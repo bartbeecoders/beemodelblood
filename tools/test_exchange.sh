@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Whether BeeModel/exchange and BeeModel/step find the same in OBJ, STL, MTL and STEP files as beemodelrt does: both read some
+# Whether BeeModel/exchange and BeeModel/step find the same in OBJ, STL, MTL, STEP, PNG and JPEG files as beemodelrt does: both read some
 # thousands of made ones, whole and damaged, and the results are compared to the last bit; of STEP to a hundred thousandth, as
 # cosines and roots aren't rounded alike everywhere (for the same reason 1 in 100 of the damaged STEP files may differ more).
 #

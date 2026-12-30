@@ -21,7 +21,9 @@ fn main() {
     let mut out = String::new();
     for line in std::fs::read_to_string(&args[1]).unwrap().lines() {
         let mut r = Reader { of: line.split_whitespace().map(|w| w.parse().unwrap()).collect(), at: 0 };
-        let mut m = mesh_of(&mut r);
+        let m = mesh_of(&mut r);
+        let map = (0..m.corners()).map(|i| [(i * 7 % 11) as f32 / 11.0, (i * 5 % 13) as f32 / 13.0]).collect();
+        let mut m = m.with_map(Some(map));
         let mut said = String::new();
         for _ in 0..r.n() {
             let kind = r.n() as usize;
@@ -39,6 +41,8 @@ fn main() {
         for f in flat { write!(out, "{} ", f).unwrap(); }
         write!(out, "{} ", m.marks().len()).unwrap();
         for k in m.marks() { write!(out, "{} {} {} {} ", k.ends[0], k.ends[1], k.sharp as u32, k.crease.to_bits()).unwrap(); }
+        out.push_str("@ ");
+        if let Some(u) = m.map() { for u in u { write!(out, "{} {} ", u[0].to_bits(), u[1].to_bits()).unwrap(); } }
         out.push_str(&said);
         out.push('\n');
     }

@@ -1,7 +1,9 @@
 """`make OUT N STEPS`: OBJ, STL and MTL files as other programs write them, and as nobody should, N of each and as many damaged;
-and what is in the STEP files of the folder STEPS, 40 times damaged for each.
+half as many pictures, PNG and, if Python has Pillow, JPEG; and what is in the STEP files of the folder STEPS, 40 times damaged for each.
 `compare A B`: whether two runs found the same in them."""
-import os, random, re, struct, sys
+import io, os, random, re, struct, sys, zlib
+try: from PIL import Image
+except ImportError: Image = None
 
 def num(r):
     k = r.randrange(12)
@@ -72,6 +74,36 @@ def mtl(r):
             out.append(k + " " + (r.choice(["a.png", "-s 1 1 1 a b.png", ""]) if k == "map_Kd" else " ".join(num(r) for _ in range(r.choice([1, 3])))))
     return "\n".join(out).encode()
 
+def png(r):
+    """Of every kind that there is, with every way to tell a row by what is around it."""
+    kind, depth = r.choice([(0, 1), (0, 2), (0, 4), (0, 8), (0, 16), (2, 8), (2, 16), (3, 1), (3, 2), (3, 4), (3, 8), (4, 8), (4, 16), (6, 8), (6, 16)])
+    w, h, woven = r.randrange(1, 40), r.randrange(1, 40), r.random() < .3
+    bits = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[kind] * depth
+    raw = b""
+    for x, y, dx, dy in [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] if woven else [(0, 0, 1, 1)]:
+        a, b = -(-max(w - x, 0) // dx), -(-max(h - y, 0) // dy)
+        if a: raw += b"".join(bytes([r.randrange(5)]) + bytes(r.choice([0, 1, 7, 255, r.randrange(256)]) for _ in range((a * bits + 7) // 8)) for _ in range(b))
+    part = lambda n, d: struct.pack(">I", len(d)) + n + d + struct.pack(">I", zlib.crc32(n + d))
+    z = zlib.compress(raw, r.randrange(10))
+    if r.random() < .1: z += b"more"
+    if r.random() < .05: z = zlib.compress(raw[:-1])
+    k = r.randrange(len(z))
+    out = b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, kind, 0, 0, woven))
+    if kind == 3: out += part(b"PLTE", bytes(r.randrange(256) for _ in range(3 * r.choice([1 << depth, 1 << depth, 1]))))
+    if r.random() < .4: out += part(b"tRNS", {0: struct.pack(">H", r.choice([0, 1, 255])), 2: struct.pack(">HHH", *[r.choice([0, 1, 255])] * 3)}.get(kind, bytes(r.randrange(256) for _ in range(r.randrange(9)))))
+    if r.random() < .2: out += part(r.choice([b"tEXt", b"gAMA", b"CgBI"]), b"some")
+    return out + part(b"IDAT", z[:k]) + part(b"IDAT", z[k:]) + part(b"IEND", b"")
+
+def jpeg(r):
+    w, h = r.randrange(1, 70), r.randrange(1, 70)
+    kind = r.choice(["RGB", "RGB", "RGB", "L", "CMYK"] if r.random() < .2 else ["RGB", "L"])
+    small = Image.frombytes(kind, (4, 4), bytes(r.randrange(256) for _ in range(16 * len(kind) if kind != "L" else 16)))
+    out = io.BytesIO()
+    more = {} if kind != "RGB" else {"subsampling": r.choice(["4:4:4", "4:2:2", "4:2:0", "4:1:1"])}
+    if r.random() < .3: more["restart_marker_blocks"] = r.randrange(1, 9)
+    small.resize((w, h), Image.BICUBIC).save(out, "JPEG", quality=r.randrange(5, 100), progressive=r.random() < .5, optimize=r.random() < .3, **more)
+    return out.getvalue()
+
 def hurt(r, d):
     d = bytearray(d)
     for i in range(r.randrange(1, 6)):
@@ -127,6 +159,13 @@ if sys.argv[1] == "make":
             whole = make(r)
             open(f"{sys.argv[2]}/{i:05}.{end}", "wb").write(whole)
             open(f"{sys.argv[2]}/{i:05} hurt.{end}", "wb").write(hurt(r, whole))
+    p = random.Random(6)
+    for i in range(int(sys.argv[3]) // 2):
+        for make in (png, jpeg) if Image else (png,):
+            whole = make(p)
+            open(f"{sys.argv[2]}/{i:05} {make.__name__}.pic", "wb").write(whole)
+            open(f"{sys.argv[2]}/{i:05} {make.__name__} hurt.pic", "wb").write(hurt(p, whole))
+    if not Image: print("no JPEG files: Python has no Pillow")
     for name in sorted(os.listdir(sys.argv[4])):
         d = open(f"{sys.argv[4]}/{name}", "rb").read()
         end = b"END-ISO-10303-21;\n"

@@ -49,10 +49,14 @@ fn main() {
                 bits(&mut out, &p.glow.map(|v| v + 0.0));
                 out.push('\n');
             }
-            // Ours keeps only whose they are, once.
-            let mut whose: Vec<String> = pictures.into_iter().map(|p| p.0).collect();
-            whose.dedup();
-            writeln!(out, "pictures {}", whose.join("|")).unwrap();
+            for (n, p) in pictures { writeln!(out, "picture {n}|{p}").unwrap(); }
+            continue;
+        }
+        if n.ends_with(".pic") {
+            match bee_exchange::read_picture(&data) {
+                Err(w) => writeln!(out, "no: {}", w.replace("HDR, EXR, ", "")).unwrap(),
+                Ok(p) => { write!(out, "{} {}", p.w, p.h).unwrap(); for d in &p.dots { write!(out, " {},{},{},{}", d[0], d[1], d[2], d[3]).unwrap(); } out.push('\n'); }
+            }
             continue;
         }
         if n.ends_with(".step") { solids(&mut out, &data); continue; }

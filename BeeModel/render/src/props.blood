@@ -1,0 +1,144 @@
+/// What a tracer has to know of a scene, but for the triangles: on the processor they go in trees, and the GPU makes its own.
+namespace bee_render
+
+/// Rays from the camera; those that a matt surface sends on; those that look whether light gets there; what is thrown back
+/// as by a mirror; and what goes through glass. trace.comp has them too.
+const CAMERA: u32 = 1
+const MATT: u32 = 2
+const SHADOW: u32 = 4
+const MIRROR: u32 = 8
+const THROUGH: u32 = 16
+/// All that go on from a surface.
+const ANY: u32 = 26
+const NO_LAMP: u64 = 0xffffffff
+/// Of something with more triangles the light is only found by chance.
+const GLOWING: u64 = 400_000
+
+/// An object, or what is of one slot of it.
+@derive(Copy)
+struct Prop {
+    /// Its mesh, as it is shown.
+    mesh: u64
+    smooth: bool
+    part: Option<u16>
+    to: bee_scene.Mat4
+    back: bee_scene.Mat4
+    /// How long a metre of its own is along each of its axes.
+    size: bee_scene.Vec3
+    matter: u64
+    cover: Option<bee_scene.Cover>
+    /// Of the cover.
+    steps: [f32; 4]
+    /// Which light it is, or `NO_LAMP`.
+    lamp: u64
+    /// The rays that it is there for.
+    rays: u32
+}
+struct Props {
+    items: Vec<Prop>
+    matters: Vec<Matter>
+    lamps: Vec<Lit>
+    /// No lamp, not even one that is turned down to nothing.
+    dark: bool
+}
+
+/// Next to nothing is thick enough for a ray, so what is squashed flat is still seen.
+priv fn thickened(v: bee_scene.Vec3) -> bee_scene.Vec3 {
+    let least = v.x.abs().max(v.y.abs()).max(v.z.abs()).max(1.0e-6) * 1.0e-6
+    vec(if v.x.abs() < least { least } else { v.x }, if v.y.abs() < least { least } else { v.y }, if v.z.abs() < least { least } else { v.z })
+}
+priv fn matter_of(l: bee_scene.Look) -> Matter {
+    // So that there aren't too many tables. Without a bend it is no more than coloured air.
+    let ior = ((l.ior * 100.0).round() / 100.0).max(1.001)
+    Matter { base: bee_scene.lights(l.color), metallic: l.metallic, roughness: l.roughness, ior, glass: l.glass, coat: l.coat, coat_roughness: l.coat_roughness, alpha: l.alpha, glow: bee_scene.lights(l.glow).times(l.strength) }
+}
+/// What of a mesh glows, in the world.
+priv fn glowing_of(m: bee_scene.Mesh, part: Option<u16>, to: bee_scene.Mat4) -> Vec<[bee_scene.Vec3; 3]> {
+    let p = m.places()
+    let out: Vec<[bee_scene.Vec3; 3]> = []
+    for t in m.triangles(part) {
+        let a = p[t.0[0].to_u64()]
+        let e = to.direction(p[t.0[1].to_u64()].minus(a))
+        let g = to.direction(p[t.0[2].to_u64()].minus(a))
+        if e.cross(g).length() > 0.0 { out.push([to.point(a), e, g]) }
+    }
+    out
+}
+fn Props.of(s: bee_scene.Scene) -> Props {
+    let k = Props { items: [], matters: [], lamps: [], dark: true }
+    for i in s.visible() {
+        let o = s.objects[i]
+        if o.absent { continue }
+        if o.light() is .Some(l) {
+            k.dark = false
+            if Lit.of(l, s.stand(i), bee_scene.lights(o.looks[0].color)) is .Some(one) { k.lamps.push(one) }
+        }
+    }
+    for i in s.pictured() { add_object(mut k, s, i) }
+    k
+}
+priv fn add_object(mut k: Props, s: bee_scene.Scene, i: u64) {
+    let o = s.objects[i]
+    // One that its parents make slanted stays that, unless it is flat.
+    let stand = s.stand(i)
+    let thick = thickened(stand.scale)
+    let to = if thick == stand.scale && o.place.volume() != 0.0 { o.place } else { bee_scene.Mat4.placed(stand.at, stand.turn, thick) }
+    let .Some(back) = to.inverse() else { return }
+    let size = vec(to.direction(vec(1.0, 0.0, 0.0)).length(), to.direction(vec(0.0, 1.0, 0.0)).length(), to.direction(vec(0.0, 0.0, 1.0)).length())
+    let rays = (if o.unseen { 0u32 } else { CAMERA }) | (if o.shadowless { 0u32 } else { SHADOW }) | (if o.kept_from & 1 != 0 { 0u32 } else { MATT }) | (if o.kept_from & 2 != 0 { 0u32 } else { MIRROR }) | (if o.kept_from & 4 != 0 { 0u32 } else { THROUGH })
+    let mesh: view bee_scene.Mesh = s.meshes[o.shown]
+    for p in s.parts(i) {
+        let look = o.looks[p.1]
+        let m = matter_of(look)
+        let matter = k.matters.find_index({ q => q == m }) ?? k.matters.len()
+        if matter == k.matters.len() { k.matters.push(m) }
+        let cover: Option<bee_scene.Cover> = if look.cover is .Some(c) { .Some(c.on(mesh)) } else { .None }
+        let steps: [f32; 4] = if cover is .Some(c) { c.steps(s.pictures[c.picture]) } else { [0.0; 4] }
+        let holes = if cover is .Some(c) { s.pictures[c.picture].holes } else { false }
+        let lamp = NO_LAMP
+        if bright(m.glow) > 0.0 {
+            // What no ray finds lights nothing, but it is a light: the scene gets no other.
+            if rays & ANY == 0 { k.dark = false } else if mesh.point_count() <= GLOWING {
+                let tris = glowing_of(mesh, p.0, to)
+                if tris.len() <= GLOWING && Lit.glowing(move tris, if holes { m.glow } else { m.glow.times(m.alpha) }, rays & ANY, holes) is .Some(l) {
+                    lamp = k.lamps.len()
+                    k.lamps.push(l)
+                }
+            }
+        }
+        k.items.push(Prop { mesh: o.shown, smooth: o.smooth, part: p.0, to, back, size, matter, cover, steps, lamp, rays })
+    }
+}
+/// Without any light the scene gets some: who chose a sky wants that to be the light. `true` if so.
+fn Props.light(mut k: Props, setup: bee_scene.Setup, back: bee_scene.Vec3, all: Bounds) -> bool {
+    let usual = bee_scene.Setup {}
+    let lit = k.dark && k.lamps.is_empty() && setup.sky == usual.sky && setup.strength == usual.strength
+    if lit { studio(back, all, mut k.lamps) }
+    lit
+}
+/// Each once; varnish has the first.
+fn Props.iors(k: Props) -> Vec<f32> {
+    let iors: Vec<f32> = [1.5]
+    for m in k.matters { if !iors.contains(m.ior) { iors.push(m.ior) } }
+    iors
+}
+/// Something lets light pass.
+fn Props.thin(k: Props, s: bee_scene.Scene) -> bool {
+    for m in k.matters { if m.alpha < 1.0 { return true } }
+    for i in k.items { if i.cover is .Some(c) && s.pictures[c.picture].holes { return true } }
+    false
+}
+/// Three soft lights around what is seen, as in a photographer's studio.
+priv fn studio(back: bee_scene.Vec3, all: Bounds, mut out: Vec<Lit>) {
+    if !(all.low.x <= all.high.x) { return }
+    let middle = all.low.plus(all.high).times(0.5)
+    let r = (all.high.minus(all.low).length() * 0.5).max(1.0e-3)
+    let level = vec(back.x, back.y, 0.0)
+    let to = if level.length() > 0.1 { level.unit() } else { vec(0.0, -1.0, 0.0) }
+    let side = vec(-to.y, to.x, 0.0)
+    for l in [[-0.9f32, 0.9, 1.2, 1.2, 190.0], [1.3, 0.5, 0.5, 1.6, 60.0], [0.3, -1.3, 1.1, 1.0, 110.0]] {
+        let way = side.times(l[0]).plus(to.times(l[1])).plus(vec(0.0, 0.0, l[2])).unit()
+        let one = bee_scene.Light { lamp: .Area, size: l[3] * r, height: l[3] * r, power: l[4] * r * r }
+        if Lit.of(one, bee_scene.Stand { at: middle.plus(way.times(r * 3.0)), turn: bee_scene.turned_from(way), scale: grey(1.0) }, grey(1.0)) is .Some(k) { out.push(k) }
+    }
+}
