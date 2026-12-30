@@ -1,0 +1,353 @@
+/// Cuts a shape into pieces, as something that broke: around places inside of it, each piece is what is nearest to one of
+/// those. The pieces hang on the object that was there, which holds them together until they are hit.
+namespace bee_scene
+
+/// In so many pieces something is cut at most.
+pub const PIECES: u64 = 500
+/// Corners times pieces: more would take too long.
+const MOST_CUTTING: u64 = 20_000_000
+
+priv fn from3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+priv fn part3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+priv fn wide3(p: Vec3) -> [f64; 3] { [p.x.to_f64(), p.y.to_f64(), p.z.to_f64()] }
+priv fn slim3(p: [f64; 3]) -> Vec3 { Vec3.new(p[0].to_f32(), p[1].to_f32(), p[2].to_f32()) }
+/// From 0 up to 1, and always the same row from the same seed.
+priv fn throw_dice(mut d: u64) -> f64 {
+    d = d.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = d
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    ((z ^ (z >> 31)) >> 11).to_f64() / 9007199254740992.0
+}
+
+/// A shape without dents: its corners, and its faces, each seen from outside against the clock.
+struct Lump { points: Vec<[f64; 3]>, faces: Vec<Vec<u64>> }
+priv fn lump(low: [f64; 3], high: [f64; 3]) -> Lump {
+    let points: Vec<[f64; 3]> = []
+    for i in 0..8 { points.push([if i & 1 == 0 { low[0] } else { high[0] }, if i & 2 == 0 { low[1] } else { high[1] }, if i & 4 == 0 { low[2] } else { high[2] }]) }
+    Lump { points, faces: [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] }
+}
+/// Without what is further along `n` than that. `size`: of all of it.
+fn Lump.chop(mut c: Lump, n: [f64; 3], far: f64, size: f64) {
+    let off: Vec<f64> = []
+    let any = false
+    for p in c.points {
+        let d = dot3(p, n) - far
+        off.push(if d.abs() < size * 1.0e-9 { 0.0 } else { d })
+        if off[off.len() - 1] > 0.0 { any = true }
+    }
+    if !any { return }
+    let made: Map<(u64, u64), u64> = Map.new()
+    let rim: Vec<u64> = []
+    let faces: Vec<Vec<u64>> = []
+    for f in std.mem.take(mut c.faces) {
+        let new: Vec<u64> = []
+        for i in 0..f.len() {
+            let a = f[i]
+            let b = f[(i + 1) % f.len()]
+            if off[a] <= 0.0 {
+                new.push(a)
+                if off[a] == 0.0 { rim.push(a) }
+            }
+            if off[a] * off[b] < 0.0 {
+                // The same from both sides.
+                let p = std.num.min(a, b)
+                let q = std.num.max(a, b)
+                let k = made.lookup((p, q)) ?? c.points.len()
+                if k == c.points.len() {
+                    c.points.push(part3(c.points[p], c.points[q], off[p] / (off[p] - off[q])))
+                    made.insert((p, q), k)
+                }
+                new.push(k)
+                rim.push(k)
+            }
+        }
+        if new.len() > 2 { faces.push(new) }
+    }
+    rim.sort_unstable()
+    let ring: Vec<u64> = []
+    for i in rim { if ring.is_empty() || ring[ring.len() - 1] != i { ring.push(i) } }
+    // What was only touched along a side has that face already.
+    if ring.len() > 2 && faces.len() > 2 { faces.push(c.lid(n, ring)) }
+    if faces.len() > 3 { c.faces = faces }
+}
+/// These, in one plane, in their order around their middle.
+priv fn Lump.lid(c: Lump, n: [f64; 3], ring: [u64]) -> Vec<u64> {
+    let mid: [f64; 3] = [0.0; 3]
+    for i in ring { for k in 0..3 { mid[k] += c.points[i][k] } }
+    for k in 0..3 { mid[k] = mid[k] / ring.len().to_f64() }
+    let x = from3(c.points[ring[0]], mid)
+    let y = cross3(n, x)
+    let l: Vec<(f64, u64)> = []
+    for i in ring {
+        let d = from3(c.points[i], mid)
+        l.push((dot3(d, y).atan2(dot3(d, x)), i))
+    }
+    l.sort_by({ (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } })
+    [p.1 for p in l]
+}
+/// `flat`: its faces stay flat in an object that is smooth.
+priv fn Lump.mesh(c: Lump, back: Mat4, slot: u16, flat: bool) -> Option<Mesh> {
+    if c.faces.len() < 4 { return .None }
+    let to: Vec<u32> = Vec.filled(c.points.len(), NIL)
+    let m = Mesh.empty()
+    for f in c.faces {
+        for i in f {
+            if to[i] == NIL {
+                to[i] = m.points.len().to_u32()
+                m.points.push(back.point(slim3(c.points[i])))
+            }
+            m.corners.push(to[i])
+        }
+        m.starts.push(m.corners.len().to_u32())
+        if slot > 0 { m.slots.push(slot) }
+    }
+    if back.volume() < 0.0 { m = flipped(m, Vec.filled(m.count(), true)) }
+    if flat { set_flat(mut m, Vec.filled(m.count(), true)) }
+    .Some(m)
+}
+
+/// How something is cut: `count` pieces, always the same for the same `seed`, and smaller near `near`. `inside`: the slot of
+/// the new faces; `smooth`: whether the old ones are, and the new ones are to be flat beside them.
+@derive(Copy) pub struct Breaks { pub count: u64 = 30, pub seed: u32 = 1, pub near: Option<Vec3> = .None, pub inside: u16 = 0, pub smooth: bool = false }
+
+/// All its faces in triangles.
+priv fn all_triangles(m: Mesh, to: Mat4) -> Vec<[[f64; 3]; 3]> {
+    let l = in_triangles(m)
+    let out: Vec<[[f64; 3]; 3]> = []
+    let k: u64 = 0
+    while k + 2 < l.len() {
+        out.push([wide3(to.point(m.points[l[k].to_u64()])), wide3(to.point(m.points[l[k + 1].to_u64()])), wide3(to.point(m.points[l[k + 2].to_u64()]))])
+        k += 3
+    }
+    out
+}
+/// Whether a line from there goes out through more faces than in.
+priv fn is_within(t: [[[f64; 3]; 3]], p: [f64; 3]) -> bool {
+    let w: [f64; 3] = [0.61371, 0.47193, 0.63317]
+    let n: i64 = 0
+    for k in t {
+        let a = from3(k[0], p)
+        let b = from3(k[1], p)
+        let c = from3(k[2], p)
+        let u = dot3(w, cross3(b, c))
+        let v = dot3(w, cross3(c, a))
+        let q = dot3(w, cross3(a, b))
+        let s: i64 = if u > 0.0 && v > 0.0 && q > 0.0 { 1 } else if u < 0.0 && v < 0.0 && q < 0.0 { -1 } else { 0 }
+        if s != 0 && dot3(a, cross3(b, c)) * s.to_f64() > 0.0 { n += s }
+    }
+    n != 0
+}
+/// Close to where it is hit there are many, and far away few.
+priv fn is_kept(p: [f64; 3], near: Option<Vec3>, size: f64, mut dice: u64) -> bool {
+    let .Some(n) = near else { return true }
+    let d = from3(p, wide3(n))
+    let k = 1.0 / (1.0 + dot3(d, d) * 60.0 / (size * size))
+    throw_dice(mut dice) < k * k.sqrt()
+}
+/// The places that the pieces are around.
+priv fn seeds_in(t: [[[f64; 3]; 3]], low: [f64; 3], high: [f64; 3], how: Breaks, size: f64) -> Vec<[f64; 3]> {
+    let dice = how.seed.to_u64() ^ 0x5bee
+    let seeds: Vec<[f64; 3]> = []
+    let tries = std.num.max(std.num.min(how.count * 300, 80_000_000 / std.num.max(t.len(), 1)), how.count)
+    while seeds.len() < how.count && tries > 0 {
+        tries -= 1
+        let p = low
+        for k in 0..3 { p[k] = low[k] + (high[k] - low[k]) * throw_dice(mut dice) }
+        if is_kept(p, how.near, size, mut dice) && is_within(t, p) { seeds.push(p) }
+    }
+    // Of something thin hardly any place is inside: then on its surface.
+    let sums: Vec<f64> = []
+    let all = 0.0f64
+    for k in t {
+        let c = cross3(from3(k[1], k[0]), from3(k[2], k[0]))
+        all += dot3(c, c).sqrt()
+        sums.push(all)
+    }
+    tries = how.count * 1000
+    while seeds.len() < how.count && all > 0.0 {
+        tries = tries.saturating_sub(1)
+        let k = throw_dice(mut dice) * all
+        let at: u64 = 0
+        let end = sums.len()
+        while at < end {
+            let m = (at + end) / 2
+            if sums[m] < k { at = m + 1 } else { end = m }
+        }
+        let c = t[std.num.min(at, t.len() - 1)]
+        let u = throw_dice(mut dice)
+        let v = throw_dice(mut dice)
+        if u + v > 1.0 {
+            u = 1.0 - u
+            v = 1.0 - v
+        }
+        let p = c[0]
+        for k in 0..3 { p[k] += (c[1][k] - c[0][k]) * u + (c[2][k] - c[0][k]) * v }
+        if tries == 0 || is_kept(p, how.near, size, mut dice) { seeds.push(p) }
+    }
+    seeds
+}
+/// What is nearer to one of the seeds than to any other.
+priv fn lump_around(seeds: [[f64; 3]], i: u64, low: [f64; 3], high: [f64; 3], size: f64) -> Lump {
+    let p = seeds[i]
+    let c = lump(low, high)
+    let l: Vec<(f64, u64)> = []
+    for k in 0..seeds.len() {
+        let d = from3(seeds[k], p)
+        if k != i && dot3(d, d) > 0.0 { l.push((dot3(d, d), k)) }
+    }
+    // The nearest first: those that are too far away change nothing.
+    l.sort_by({ (a: (f64, u64), b: (f64, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } })
+    for s in l {
+        let far = 0.0f64
+        for f in c.faces { for q in f {
+            let d = from3(c.points[q], p)
+            far = far.max(dot3(d, d))
+        } }
+        if s.0 > far * 4.0 { break }
+        let d = s.0.sqrt()
+        let n = from3(seeds[s.1], p)
+        n = [n[0] / d, n[1] / d, n[2] / d]
+        c.chop(n, dot3(n, part3(p, seeds[s.1], 0.5)), size)
+    }
+    c
+}
+/// The pieces of a closed mesh. `to`: how it lies, so that they are as wide as they are long there.
+pub fn shatter(on: Mesh, to: Mat4, how: Breaks) -> Result<Vec<Mesh>, str> {
+    if on.count() == 0 { return .Err("it has no faces") }
+    if !is_whole(on) { return .Err("it isn't closed: only what has an inside breaks. A Solidify modifier makes a sheet as thick as glass") }
+    if on.corners.len() * how.count > MOST_CUTTING { return .Err("that would take too long: it has too many faces for so many pieces") }
+    let .Some(back) = to.inverse() else { return .Err("one of its scales is 0") }
+    // One that is inside out has no inside: it is turned first.
+    let m = if volume(on) < 0.0 { flipped(on, Vec.filled(on.count(), true)) } else { on.clone() }
+    let t = all_triangles(m, to)
+    let low = t[0][0]
+    let high = t[0][0]
+    for k in t { for p in k { for x in 0..3 {
+        low[x] = low[x].min(p[x])
+        high[x] = high[x].max(p[x])
+    } } }
+    let span = from3(high, low)
+    let size = dot3(span, span).sqrt()
+    if !(size > 0.0) || !size.is_finite() { return .Err("it has no size") }
+    let seeds = seeds_in(t, low, high, how, size)
+    let more = size * 0.05
+    let a: [f64; 3] = [low[0] - more, low[1] - more, low[2] - more]
+    let b: [f64; 3] = [high[0] + more, high[1] + more, high[2] + more]
+    let out: Vec<Mesh> = []
+    // Splinters that are nothing beside the rest only cost time.
+    let least = volume(m).abs() * 1.0e-6
+    for i in 0..seeds.len() {
+        let .Some(c) = lump_around(seeds, i, a, b, size).mesh(back, how.inside, how.smooth) else { continue }
+        match cut_with(m, Other { mesh: c, to: Mat4.identity(), off: Vec3.zero() }, .Intersection) {
+            .Err(why) => return .Err(why.clone())
+            .Ok(r) => for p in in_parts(r) { if p.count() > 3 && volume(p) > least { out.push(p.clone()) } }
+        }
+    }
+    if out.is_empty() { return .Err("nothing is left of it: it may be inside out") }
+    .Ok(out)
+}
+/// A piece for each part that hangs together: the two ends of a horseshoe aren't one.
+priv fn in_parts(m: Mesh) -> Vec<Mesh> {
+    let up = sets(m.points.len())
+    for f in 0..m.count() {
+        let c = face(m, f)
+        for i in 1..c.len() { join_sets(mut up, c[0], c[i]) }
+    }
+    let of: Vec<u32> = []
+    for f in 0..m.count() { of.push(set_of(mut up, face(m, f)[0])) }
+    let kinds: Vec<u32> = []
+    for k in of { if !kinds.contains(k) { kinds.push(k) } }
+    if kinds.len() < 2 { return [m.clone()] }
+    let l: Vec<Mesh> = [only_faces(m, [o == k for o in of]) for k in kinds]
+    // A hollow inside of it is no piece of its own.
+    for p in l { if !(volume(p) > 0.0) { return [m.clone()] } }
+    l
+}
+
+/// Breaks an object into pieces that hang on it: it holds them together, and has no faces any more. How many there are.
+pub fn Scene.shatter(mut s: Scene, i: u64, how: Breaks, inside: Option<Look>, rigid: Rigid) -> Result<u64, str> {
+    if !s.is_there(i) || s.objects[i].what != .Mesh { return .Err("only shapes break") }
+    s.settle(true)
+    let o = s.objects[i].clone()
+    // Its scale goes into the pieces: or one that has turned would be slanted by it. Unless keys say what that is.
+    let large = if o.keyed { Mat4.identity() } else { Mat4.placed(Vec3.zero(), Vec3.zero(), o.scale) }
+    let .Some(small) = large.inverse() else { return .Err("one of its scales is 0") }
+    let m = s.meshes[o.shown].clone()
+    for k in 0..m.points.len() { m.points[k] = large.point(m.points[k]) }
+    if large.volume() < 0.0 { m = flipped(m, Vec.filled(m.count(), true)) }
+    let slots = o.looks.len()
+    if inside.is_some() && slots >= 65535 { return .Err("it has too many materials") }
+    let how = Breaks { count: std.num.clamp(how.count, 2, PIECES), inside: if inside.is_some() { slots.to_u16() } else { 0 }, smooth: o.smooth, ..how }
+    let l = match shatter(m, place_now(s, i).times(small), how) { .Err(why) => return .Err(why.clone()), .Ok(l) => l.clone() }
+    let sum = 0.0f64
+    for p in l { sum += volume(p) }
+    if sum < volume(m).abs() * 0.98 { return .Err("some of its parts stick into each other, and where they do pieces would be missing. A Remesh modifier makes it one shape") }
+    if l.len() < 2 { return .Err("it stays in one piece") }
+    let looks = o.looks.clone()
+    if inside is .Some(k) { looks.push(k) }
+    let called = o.called.clone()
+    if inside.is_some() && !called.is_empty() { called.push("") }
+    let others: Vec<u64> = [k for k in 0..s.objects.len() if !s.objects[k].gone && over(s, k) == .Some(i)]
+    let names = Names.of(s)
+    for p in l { s.put_piece(i, o, p, names.take("${o.name} piece"), looks, called) }
+    if !o.keyed {
+        for k in others { if s.objects[k].hung is .Some(h) {
+            s.touch_place(k)
+            s.objects[k].hung = .Some(Hung { to: i, fix: large.times(h.fix) })
+        } }
+    }
+    s.touch_shape(i)
+    s.touch_place(i)
+    if !o.keyed { s.objects[i].scale = Vec3.new(1.0, 1.0, 1.0) }
+    // Others that had the same mesh keep it.
+    s.shares += 1
+    s.objects[i].share = s.shares
+    s.objects[i].mesh = new_place(mut s, Mesh.empty())
+    s.objects[i].shown = s.objects[i].mesh
+    s.objects[i].modifiers = []
+    s.objects[i].chosen = .None
+    s.objects[i].rigid = .Some(Rigid { shape: CHILDREN, ..rigid })
+    s.settle(true)
+    .Ok(l.len())
+}
+/// One that hangs on `i`, and is about its own middle.
+priv fn Scene.put_piece(mut s: Scene, i: u64, o: Object, p: Mesh, move name: str, looks: [Look], called: [str]) {
+    let m = p.clone()
+    let (mid, _) = m.bounds()
+    for k in 0..m.points.len() { m.points[k] = m.points[k].minus(mid) }
+    let mesh = new_place(mut s, move m)
+    s.shares += 1
+    let _ = put_in(mut s, Object {
+        name, mesh, share: s.shares, shown: mesh, at: mid, hung: .Some(Hung { to: i, fix: Mat4.identity() }), locked: o.locked, visible: o.visible,
+        absent: o.absent, unseen: o.unseen, shadowless: o.shadowless, kept_from: o.kept_from, smooth: o.smooth, group: o.group.clone(), looks: looks.to_vec(), called: called.to_vec(), place: Mat4.identity(),
+    })
+}
+/// The box around all that is still one with it, where it lies now: it has no faces that show where it is.
+fn Scene.shell_lines(s: Scene, i: u64) -> Vec<(Vec3, Vec3)> {
+    let out: Vec<(Vec3, Vec3)> = []
+    let place = s.objects[i].place
+    let .Some(back) = place.inverse() else { return out }
+    let low = Vec3.zero()
+    let high = Vec3.zero()
+    let any = false
+    for k in s.shards(i) {
+        // What has come loose is a thing of its own.
+        if s.is_off(i, k) { continue }
+        let to = back.times(s.objects[k].place)
+        for p in s.meshes[s.objects[k].shown].points {
+            let q = to.point(p)
+            if !any {
+                low = q
+                high = q
+                any = true
+            }
+            low = Vec3.new(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z))
+            high = Vec3.new(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z))
+        }
+    }
+    if !any { return out }
+    let c: Vec<Vec3> = [place.point(Vec3.new(if k & 1 == 0 { low.x } else { high.x }, if k & 2 == 0 { low.y } else { high.y }, if k & 4 == 0 { low.z } else { high.z })) for k in 0..8]
+    for k in 0..8u64 { for b in [1u64, 2, 4] { if k & b == 0 { out.push((c[k], c[k | b])) } } }
+    out
+}

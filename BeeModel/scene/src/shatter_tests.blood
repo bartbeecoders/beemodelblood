@@ -1,0 +1,220 @@
+namespace bee_scene
+
+/// They are closed, and together as large as the whole.
+priv fn is_all_of(m: Mesh, l: [Mesh]) -> bool {
+    let sum = 0.0f64
+    for p in l {
+        if !is_whole(p) { return false }
+        sum += volume(p)
+    }
+    (sum - volume(m)).abs() < volume(m) * 1.0e-3
+}
+priv fn broken_up(m: Mesh, to: Mat4, how: Breaks) -> Vec<Mesh> { match shatter(m, to, how) { .Ok(l) => l.clone(), .Err(_) => [] } }
+priv fn wide_in(m: Mesh, k: u64) -> f32 {
+    let (a, b) = box_of(m.points)
+    b.get(k) - a.get(k)
+}
+
+test "the pieces of a block are all of it" {
+    let m = Mesh.cube(2.0)
+    let one = Mat4.identity()
+    for n in [2u64, 7, 60] {
+        let l = broken_up(m, one, Breaks { count: n })
+        assert l.len() == n && is_all_of(m, l)
+    }
+    // Always the same ones, and others for another seed.
+    let a = broken_up(m, one, Breaks { count: 9 })
+    let b = broken_up(m, one, Breaks { count: 9 })
+    let c = broken_up(m, one, Breaks { count: 9, seed: 2 })
+    assert a[3].points == b[3].points && a[3].points != c[3].points
+}
+test "a ring, a pane and what is mirrored break too" {
+    let ring = Mesh.torus(1.0, 0.3, 32, 16)
+    assert is_all_of(ring, broken_up(ring, Mat4.identity(), Breaks { count: 20 }))
+    let pane = Mat4.placed(Vec3.new(3.0, 1.0, 2.0), Vec3.new(0.0, 30.0, 0.0), Vec3.new(2.0, 0.01, 1.0))
+    let l = broken_up(Mesh.cube(1.0), pane, Breaks { count: 40 })
+    assert is_all_of(Mesh.cube(1.0), l)
+    // As wide as they are long where it stands: none goes all along it.
+    for p in l { assert wide_in(p, 0) < 0.6 }
+    let back = Mat4.placed(Vec3.zero(), Vec3.zero(), Vec3.new(-1.0, 1.0, 1.0))
+    assert is_all_of(ring, broken_up(ring, back, Breaks { count: 8 }))
+    let sheet = Mesh { points: [Vec3.new(-1.0, -1.0, 0.0), Vec3.new(1.0, -1.0, 0.0), Vec3.new(1.0, 1.0, 0.0)], starts: [0, 3], corners: [0, 1, 2] }
+    assert shatter(sheet, Mat4.identity(), Breaks {}) is .Err(why) && why.contains("Solidify")
+}
+test "near a place they are smaller, and the inside has its own material" {
+    let at = Vec3.new(1.0, 1.0, 1.0)
+    let n: u64 = 0
+    for p in broken_up(Mesh.cube(2.0), Mat4.identity(), Breaks { count: 60, near: .Some(at) }) { if p.bounds().0.minus(at).length() < 1.2 { n += 1 } }
+    assert n > 25
+    let seen: [u64; 2] = [0, 0]
+    for p in broken_up(Mesh.sphere(1.0, 24, 12), Mat4.identity(), Breaks { count: 12, inside: 1, smooth: true }) {
+        for f in 0..p.count() {
+            // What is new is flat, and the rest as smooth as it was.
+            assert p.is_flat(f) == (p.slots[f] == 1)
+            seen[p.slots[f].to_u64()] += 1
+        }
+    }
+    assert seen[0] > 100 && seen[1] > 30
+}
+
+/// A floor, and this one above it, broken up.
+priv fn over_floor(kind: str, at: Vec3, scale: Vec3, count: u64, r: Rigid) -> (Scene, u64, u64) {
+    let s = Scene.of(bee_files.File {})
+    let floor = s.add("Cube", "Floor", Vec3.new(0.0, 0.0, -0.5))
+    s.objects[floor].scale = Vec3.new(10.0, 10.0, 0.5)
+    s.set_rigid(floor, .Some(Rigid { falls: false }))
+    let i = s.add(kind, "Vase", at)
+    s.objects[i].scale = scale
+    s.objects[i].turn = Vec3.new(20.0, 0.0, 40.0)
+    if !r.falls { s.objects[i].turn = Vec3.zero() }
+    let n = match s.shatter(i, Breaks { count }, .None, r) { .Ok(n) => n, .Err(_) => 0 }
+    let _ = s.commit("")
+    (s, i, n)
+}
+test "a vase falls and breaks, and is whole again at the start" {
+    let (s, v, n) = over_floor("Cylinder", Vec3.new(1.0, 0.0, 2.0), Vec3.new(0.5, 0.5, 0.5), 20, Rigid { breaks: 3.0 })
+    let l = s.shards(v)
+    assert n >= 20 && l.len() == n && s.is_shell(v) && s.is_brittle(v) && s.left_out(v).is_none() && s.loose(v) == 0
+    assert s.objects[v].scale == Vec3.new(1.0, 1.0, 1.0)
+    let was: Vec<Vec3> = [origin_of(s.objects[i].place) for i in l]
+    // In the air it is still whole.
+    let _ = s.show_frame(11, ALWAYS)
+    let by = origin_of(s.objects[v].place).minus(Vec3.new(1.0, 0.0, 2.0))
+    assert by.z < -0.5 && s.loose(v) == 0
+    for k in 0..l.len() { assert origin_of(s.objects[l[k]].place).minus(was[k]).minus(by).length() < 1.0e-3 }
+    assert s.outline(v, 1.0).len() == 12
+    let _ = s.show_frame(80, ALWAYS)
+    assert s.loose(v) > n / 2
+    for i in l { assert high(s, i) > 0.0 && high(s, i) < 0.9 }
+    let _ = s.show_frame(1, 0)
+    assert s.loose(v) == 0
+    for k in 0..l.len() { assert origin_of(s.objects[l[k]].place) == was[k] }
+}
+test "a wall stays until it is hit or its frame comes, and begins where it lies" {
+    let (s, w, n) = over_floor("Cube", Vec3.new(0.0, 0.0, 1.0), Vec3.new(1.5, 0.1, 1.0), 40, Rigid { falls: false, breaks: 3.0, mass: 20.0 })
+    let l = s.shards(w)
+    assert n >= 40 && s.has_falls() && s.show_frame(50, ALWAYS) && s.loose(w) == 0
+    s.set_rigid(w, .Some(Rigid { falls: false, shape: CHILDREN, breaks: 3.0, mass: 20.0, burst: 10.0 }))
+    let _ = s.commit("")
+    let _ = s.show_frame(10, ALWAYS)
+    assert s.loose(w) == 0
+    let _ = s.show_frame(60, ALWAYS)
+    assert s.loose(w) == l.len()
+    let lies: Vec<Vec3> = [origin_of(s.objects[i].place) for i in l]
+    assert s.begin_here([w]) == l.len()
+    let _ = s.commit("")
+    assert s.frame() == 1
+    for k in 0..l.len() { assert origin_of(s.objects[l[k]].place).minus(lies[k]).length() < 1.0e-3 }
+}
+test "breaking can be undone, and is kept in a file" {
+    let s = Scene.of(bee_files.File {})
+    let a = s.add("Cube", "Pane", Vec3.new(0.0, 0.0, 2.0))
+    s.objects[a].scale = Vec3.new(3.0, 0.1, 1.0)
+    let lamp = s.add("Sphere", "Lamp", Vec3.new(1.0, 0.0, 3.0))
+    assert s.hang(lamp, a).is_ok()
+    let twin = s.duplicate([a], true)[0]
+    let h = History.new()
+    let _ = s.commit("")
+    let before = s.objects.len()
+    let was = s.objects[lamp].place
+    assert s.shatter(a, Breaks { count: 12 }, .Some(Look { color: [1.0, 0.0, 0.0] }), Rigid { breaks: 1.0 }) is .Ok(n) && n >= 12
+    h.push(s.commit("Break into pieces"))
+    // What hung on it is where it was, and one that had the same mesh keeps it.
+    for k in 0..16 { assert (s.objects[lamp].place.m[k] - was.m[k]).abs() < 1.0e-5 }
+    assert s.meshes[s.objects[twin].mesh].count() == 6 && s.meshes[s.objects[a].mesh].count() == 0
+    assert s.objects[before].looks.len() == 2 && s.objects[before].hung == .Some(Hung { to: a, fix: Mat4.identity() })
+    let f = s.to_file(bee_files.File {}, Camera.new())
+    let t = Scene.of(bee_files.read(bee_files.write(f))?)
+    assert t.missing.is_empty() && t.is_shell(a) && t.shards(a).len() == s.shards(a).len() && t.objects[before].looks == s.objects[before].looks
+    let _ = t.show_frame(30, ALWAYS)
+    let _ = s.show_frame(30, ALWAYS)
+    for i in 0..s.objects.len() { assert origin_of(t.objects[i].place).minus(origin_of(s.objects[i].place)).length() < 1.0e-4 }
+    assert h.undo(mut s).is_some() && s.meshes[s.objects[a].mesh].count() == 6 && !s.is_there(before) && s.objects[a].scale.x == 3.0
+    for k in 0..16 { assert (s.objects[lamp].place.m[k] - was.m[k]).abs() < 1.0e-5 }
+    assert h.redo(mut s).is_some() && s.is_shell(a) && s.is_there(before)
+    // A copy of what has no faces takes its pieces along.
+    let more = s.with_shards([a])
+    assert more.len() == s.shards(a).len() + 1
+    let new = s.duplicate(more, false)
+    assert s.shards(new[0]).len() + 1 == more.len()
+}
+test "bricks that hang on one of them break as well" {
+    let s = Scene.of(bee_files.File {})
+    let floor = s.add("Cube", "Floor", Vec3.new(0.0, 0.0, -10.0))
+    s.objects[floor].scale = Vec3.new(10.0, 10.0, 10.0)
+    s.set_rigid(floor, .Some(Rigid { falls: false }))
+    let l: Vec<u64> = []
+    for k in 0..6 {
+        let b = s.add("Cube", "Brick", Vec3.new((k % 3).to_f32() * 0.5, 0.0, 2.25 + (k / 3).to_f32() * 0.5))
+        s.touch_place(b)
+        s.objects[b].scale = Vec3.new(0.25, 0.25, 0.25)
+        if k > 0 { assert s.hang(b, l[0]).is_ok() }
+        l.push(b)
+    }
+    s.set_rigid(l[0], .Some(Rigid { shape: CHILDREN, breaks: 2.0 }))
+    let _ = s.commit("")
+    let _ = s.show_frame(60, ALWAYS)
+    assert s.loose(l[0]) > 0
+    for i in l { assert high(s, i) > 0.2 && high(s, i) < 1.3 }
+}
+
+test "a joint that is made here holds, can be undone, and is kept in a file" {
+    let s = cube_above()
+    let h = History.new()
+    let j = Joint { kind: HINGE, ends: true, low: -30.0, high: 60.0 }
+    let i = s.add_joint("Hinge", j, 1, .None, Vec3.new(-0.5, 0.0, 2.5), upward(Vec3.new(0.0, 1.0, 0.0)))
+    h.push(s.commit("Add joint"))
+    assert s.idle(i).is_none() && s.joint(i) == .Some(j) && s.joins(i) == (.Some(1), .None) && s.joint_lines(i, 1.0).len() == 18 && s.outline(i, 1.0).len() >= 3
+    let _ = s.show_frame(40, ALWAYS)
+    // It turned about Y and is stopped there.
+    assert high(s, 1) > 1.9 && high(s, 1) < 2.4 && near_by(origin_of(s.objects[1].place).minus(Vec3.new(-0.5, 0.0, 2.5)).length(), 0.5, 0.01)
+    let t = Scene.of(bee_files.read(bee_files.write(s.to_file(bee_files.File {}, Camera.new())))?)
+    assert t.missing.is_empty() && t.joint(i) == .Some(j) && t.joins(i) == (.Some(1), .None) && t.objects[i].what == .Other
+    let _ = t.show_frame(40, ALWAYS)
+    assert near_by(high(t, 1), high(s, 1), 1.0e-4)
+    // Changed: it falls anew, and what is undone does too.
+    s.set_joint(i, Joint { ends: false, ..j }, .Some(1), .None)
+    h.push(s.commit("Joint"))
+    assert s.frame() == 1
+    let _ = s.show_frame(40, ALWAYS)
+    assert h.undo(mut s).is_some() && s.frame() == 1 && s.joint(i) == .Some(j)
+    // Begun from where it hangs, it goes no further than before.
+    let _ = s.show_frame(100, ALWAYS)
+    let low = high(s, 1)
+    assert s.begin_here([1]) == 1
+    let _ = s.commit("Begin here")
+    assert near_by(high(s, 1), low, 1.0e-3)
+    let _ = s.show_frame(60, ALWAYS)
+    assert near_by(high(s, 1), low, 0.02)
+    // What held it is gone, which a file says too.
+    s.remove([1])
+    let _ = s.commit("Delete")
+    assert s.idle(i) == .Some("what it holds is gone")
+    let u = Scene.of(bee_files.read(bee_files.write(s.to_file(bee_files.File {}, Camera.new())))?)
+    assert u.objects.len() == 2 && u.joins(1).0.is_none() && u.idle(1).is_some()
+}
+test "which way a joint lies" {
+    for v in [Vec3.new(0.0, 0.0, 1.0), Vec3.new(0.0, 0.0, -1.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, -1.0, 0.0), Vec3.new(1.0, 2.0, -3.0)] {
+        assert column(only_turned(upward(v)), 2).minus(v.unit()).length() < 1.0e-5
+        assert column(only_turned(heading(v)), 0).minus(v.unit()).length() < 1.0e-5
+    }
+    assert Joint.new(SLIDER).high == 1.0 && Joint { ends: true, force: 3.0 }.as_a(ROPE) == Joint { kind: ROPE } && Joint.of(Joint { low: 9.0, high: 3.0 }.values()).is_none()
+}
+test "the example breaks as it should" {
+    let s = Scene.of(breaking_file())
+    assert s.missing.is_empty() && s.camera.is_some()
+    let find: Map<str, u64> = Map.new()
+    for i in 0..s.objects.len() {
+        assert s.left_out(i).is_none() && s.idle(i).is_none()
+        if !find.contains(s.objects[i].name) { find.insert(s.objects[i].name.clone(), i) }
+    }
+    let of: Vec<u64> = [find.lookup(n) ?? 0 for n in ["Wall", "Ring", "Glass", "Stone", "Pot", "Pot.001", "Pot.002", "Pot.003"]]
+    for i in of { assert s.is_brittle(i) && s.loose(i) == 0 }
+    assert s.show_frame(59, ALWAYS) && s.loose(of[3]) == 0 && s.loose(of[0]) > 5 && s.loose(of[1]) > 5 && s.loose(of[2]) > 5
+    let door = find.lookup("Door") ?? 0
+    assert s.show_frame(150, ALWAYS)
+    for i in of { assert s.loose(i) > 5 }
+    // Part of the wall still stands, the door is open, and nothing has fallen through the floor.
+    assert s.loose(of[0]) < s.shards(of[0]).len() && s.objects[door].place.m[13] > 4.2
+    for i in 0..s.objects.len() { assert s.objects[i].place.is_finite() && (i == 0 || s.objects[i].what != .Mesh || s.is_shell(i) || high(s, i) > -0.05) }
+}
