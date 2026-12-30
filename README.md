@@ -1,15 +1,16 @@
 # BeeModel in Blood
 
 [BeeModel](https://github.com/bartbeecoders/beemodelrt), a 3D modeller, rebuilt in [Blood](https://blood-lang.org/).
-So far: a window on Linux (Wayland, Vulkan 1.3) that Blood opens, draws in and gets its input from. The interface library
-(`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) is here too, and depends on neither the window nor any C.
+So far: an app of widgets in a window on Linux (Wayland, Vulkan 1.3), with text, menus, number fields and areas that
+split and join. The interface library (`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) depends on neither the window nor
+any C; `BeeUi/shell` runs an app on it, in a window or from a script.
 
 ## Build and run
 
     sudo tools/deps_ubuntu.sh             # Ubuntu 24.04; "test" after it adds what the window test needs
+    sudo pacman -S --needed clang lld shaderc wayland libxkbcommon fontconfig vulkan-headers vulkan-icd-loader   # or Arch
     curl -fsSL https://blood-lang.org/install.sh -o install.sh   # read it, then:
     sh install.sh --version 0.0.27
-    export PATH="$HOME/.blood/bin:$PATH"
     ./run.sh                              # the other words it takes are at its top
 
 ## Blood 0.0.27

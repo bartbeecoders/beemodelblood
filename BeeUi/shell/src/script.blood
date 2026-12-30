@@ -1,0 +1,200 @@
+/// An app without a window, worked by a script that names widgets by their labels, for tests and agents:
+///
+///     --do "click File; key Escape; drag Amount 50; reveal Sphere; type abc; dump; shot out.ppm" --size 1280x800
+namespace bee_shell
+
+priv fn script<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, text: str) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+    pass(mut r, mut win, mut app)
+    for part in text.split(";") {
+        let line = part.trim()
+        if line.is_empty() { continue }
+        let end = line.find(" ") ?? line.len()
+        step(mut r, mut win, mut app, line[..end], line[end..].trim())?
+        pass(mut r, mut win, mut app)
+        // What the script pasted comes as an event.
+        while win.next_event() is .Some(e) { if e is .Paste { take(mut r, mut win, mut app, e) } }
+    }
+}
+
+priv fn step<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, verb: str, rest: str) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+    match verb {
+        "click" => {
+            let at = find(r, rest)?
+            take(mut r, mut win, mut app, .Move { x: at.0, y: at.1 })
+            take(mut r, mut win, mut app, .Button { which: 0, down: true, mods: 0 })
+            take(mut r, mut win, mut app, .Button { which: 0, down: false, mods: 0 })
+        }
+        "hover" => {
+            let at = find(r, rest)?
+            take(mut r, mut win, mut app, .Move { x: at.0, y: at.1 })
+        }
+        "drag" => {
+            let .Some(i) = (try rest.rfind(" ")).ok() else { fail Stopped { why: "drag LABEL PIXELS" } }
+            let by = number(rest[i + 1..])?
+            if by.is_nan() { fail Stopped { why: "not a number of pixels" } }
+            let at = find(r, rest[..i].trim())?
+            take(mut r, mut win, mut app, .Move { x: at.0, y: at.1 })
+            take(mut r, mut win, mut app, .Button { which: 0, down: true, mods: 0 })
+            for k in 1..5 {
+                take(mut r, mut win, mut app, .Move { x: at.0 + by * k.to_f32() / 4.0, y: at.1 })
+                pass(mut r, mut win, mut app)
+            }
+            take(mut r, mut win, mut app, .Button { which: 0, down: false, mods: 0 })
+        }
+        "reveal" => reveal(mut r, mut win, mut app, rest)?
+        // The wheel where the pointer is.
+        "wheel" => take(mut r, mut win, mut app, .Scroll { x: 15.0 * number(rest)?, y: 0.0, mods: 0 })
+        // With modifiers, as in `key shift+A`.
+        "key" => {
+            let m = modifiers(rest)
+            let sym = key_named(m.1)?
+            take(mut r, mut win, mut app, .Key { sym, down: true, mods: m.0 })
+            take(mut r, mut win, mut app, .Key { sym, down: false, mods: m.0 })
+        }
+        // One key for each character; and Shift or Ctrl, held until `free`.
+        "type" => for c in rest.chars() {
+            take(mut r, mut win, mut app, .Key { sym: c, down: true, mods: 0 })
+            take(mut r, mut win, mut app, .Text { ch: c })
+            take(mut r, mut win, mut app, .Key { sym: c, down: false, mods: 0 })
+        }
+        "hold" | "free" => {
+            let k: (u32, i32) = match rest { "shift" => (0xffe1, bee_window.SHIFT), "ctrl" => (0xffe3, bee_window.CTRL), _ => fail Stopped { why: "shift or ctrl" } }
+            take(mut r, mut win, mut app, .Key { sym: k.0, down: verb == "hold", mods: if verb == "hold" { 0 } else { k.1 } })
+        }
+        // What an input method shows; `type` gives what comes of it.
+        "compose" => r.ui.on_compose("", rest)
+        // The clipboard of the script, which is no other program's; without TEXT it is printed.
+        "clipboard" => if rest.is_empty() {
+            win.paste()
+            while win.next_event() is .Some(e) { if e is .Paste { print("${win.pasted()}\n")? } }
+        } else { win.to_clipboard(rest) }
+        // As if on a monitor with so many pixels in a point.
+        "scale" => {
+            let s = number(rest)?
+            if !(s >= 0.5 && s <= 8.0) { fail Stopped { why: "0.5 to 8" } }
+            win.pretend_scale(s)
+        }
+        // The pointer itself: move X Y; press or release left, right or middle, as in `press shift+left`.
+        "move" => {
+            let i = rest.find(" ") ?? rest.len()
+            take(mut r, mut win, mut app, .Move { x: number(rest[..i])?, y: number(rest[i..])? })
+        }
+        "press" | "release" => {
+            let m = modifiers(rest)
+            let which: i32 = match m.1 { "left" => 0, "right" => 1, "middle" => 2, _ => fail Stopped { why: "left, right or middle" } }
+            take(mut r, mut win, mut app, .Button { which, down: verb == "press", mods: m.0 })
+        }
+        // As if so many seconds went by: a tip shows only after a while.
+        "wait" => r.skip += number(rest)?.max(0.0).to_f64()
+        "dump" => print(dump(r))?
+        "shot" => shot(mut r, mut win, mut app, rest)?
+        "bench" => bench(mut r, mut win, mut app, number(rest)?.max(1.0).min(100000.0).to_u64())?
+        _ => fail Stopped { why: "no such step: $verb" }
+    }
+}
+/// The wheel over a panel, for as long as it takes to show a widget.
+priv fn reveal<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, label: str) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } fails { Stopped } {
+    for _ in 0..500 {
+        let .Some(i) = r.ui.widgets.find_index({ w => w.label == label }) else { fail Stopped { why: "no widget \"$label\"" } }
+        if r.ui.widgets[i].seen { return }
+        let at = r.ui.widgets[i].rect
+        let p = r.ui.widgets[i].within
+        let y = p.y + p.h * 0.5
+        take(mut r, mut win, mut app, .Move { x: p.x + p.w * 0.5, y })
+        take(mut r, mut win, mut app, .Scroll { x: if at.y > y || at.x > p.x + p.w { 5.0 } else { -5.0 }, y: 0.0, mods: 0 })
+        pass(mut r, mut win, mut app)
+    }
+    fail Stopped { why: "\"$label\" can't be scrolled into view" }
+}
+/// One frame as a picture (PPM).
+priv fn shot<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, path: str) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } fails { Stopped } {
+    if draw(mut r, mut win, mut app) != .Yes { fail Stopped { why: "the frame wasn't drawn" } }
+    let s = win.pixel_size()
+    let rgb = win.pixels()
+    if rgb.is_empty() { fail Stopped { why: "the frame couldn't be read" } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("P6\n${s.0} ${s.1}\n255\n")
+    out.push_bytes(rgb)
+    if (try std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))).is_err() { fail Stopped { why: "$path can't be written" } }
+}
+priv fn bench<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, n: u64) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+    let cpu: Vec<f32> = []
+    for _ in 0..n + 1 {
+        if draw(mut r, mut win, mut app) != .Yes { fail Stopped { why: "the frame wasn't drawn" } }
+        cpu.push(r.stats.cpu)
+    }
+    let first = cpu[0]
+    let rest = cpu.slice(1, cpu.len())
+    rest.sort_by({ (a: f32, b: f32) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    print("first frame: cpu ${fixed(first, 1)} ms\n$n more: cpu median ${fixed(rest[n / 2], 3)} ms, gpu ${fixed(r.stats.gpu, 3)} ms, ${r.stats.shapes} shapes, ${win.gpu_name()}\n")?
+}
+priv fn dump(r: Runner) -> str {
+    let out = ""
+    for w in r.ui.widgets {
+        let b = w.rect
+        out.push("${if w.seen { "" } else { "(out of view) " }}${w.kind} \"${w.label}\" ${w.value} [${fixed(b.x, 0)} ${fixed(b.y, 0)} ${fixed(b.w, 0)} ${fixed(b.h, 0)}]\n")
+    }
+    out
+}
+priv fn fixed(v: f32, digits: u64) -> str { std.text.fmt_f32_fixed_ties_even(v, digits) }
+priv fn print(text: str) needs { std.sys.Stdio } fails { Stopped } {
+    if (try std.sys.Stdio.write_out(std.bytes.of_str(text))).is_err() { fail Stopped { why: "nobody reads what it prints" } }
+}
+
+/// The middle of a widget. A line of an open menu goes before whatever else has that label, a tool last, and one
+/// that is in view before one that isn't.
+priv fn find(r: Runner, label: str) -> (f32, f32) fails { Stopped } {
+    let hidden = false
+    for turn in 0..3 {
+        for w in r.ui.widgets {
+            let its: u64 = match w.kind { "item" => 0, "tool" => 2, _ => 1 }
+            if w.label != label || turn != its || w.kind == "fact" { continue }
+            if w.seen { return (w.rect.x + w.rect.w * 0.5, w.rect.y + w.rect.h * 0.5) }
+            hidden = true
+        }
+    }
+    fail Stopped { why: if hidden { "\"$label\" is out of view: reveal it first" } else { "no widget \"$label\"" } }
+}
+/// Those that a key or button is written with, as in `ctrl+shift+Z`, and the rest.
+priv fn modifiers(s: str) -> (i32, str) {
+    let mods: i32 = 0
+    let at: u64 = 0
+    loop {
+        let rest: view str = s[at..]
+        if rest.starts_with("shift+") { mods |= bee_window.SHIFT; at += 6 }
+        else if rest.starts_with("ctrl+") { mods |= bee_window.CTRL; at += 5 }
+        else if rest.starts_with("alt+") { mods |= bee_window.ALT; at += 4 }
+        else { return (mods, rest.to_owned()) }
+    }
+}
+/// A key by its name, or by the character on it.
+priv fn key_named(name: str) -> u32 fails { Stopped } {
+    match name {
+        "Delete" => bee_ui.DELETE
+        "Home" => bee_ui.HOME
+        "End" => bee_ui.END
+        "Escape" => bee_ui.ESCAPE
+        "Enter" => bee_ui.ENTER
+        "Backspace" => bee_ui.BACKSPACE
+        "Tab" => bee_ui.TAB
+        "Left" => bee_ui.LEFT
+        "Up" => bee_ui.UP
+        "Right" => bee_ui.RIGHT
+        "Down" => bee_ui.DOWN
+        "Space" => 0x20
+        _ => {
+            let one: Option<u32> = .None
+            let n: u64 = 0
+            for c in name.chars() {
+                one = .Some(c)
+                n += 1
+            }
+            if n != 1 { fail Stopped { why: "no key \"$name\"" } }
+            one ?? 0
+        }
+    }
+}
+priv fn number(s: str) -> f32 fails { Stopped } {
+    let .Some(v) = (try std.num.parse_f32(s.trim())).ok() else { fail Stopped { why: "not a number: $s" } }
+    v
+}

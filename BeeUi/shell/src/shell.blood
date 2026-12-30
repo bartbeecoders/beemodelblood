@@ -1,0 +1,378 @@
+/// Runs an app in a window, and sleeps while nothing happens. Or runs it with no window, from a
+/// script that names widgets by their labels, for tests and agents: see `script.blood`.
+namespace bee_shell
+
+/// How long the last frame took, in milliseconds.
+@derive(Copy)
+pub struct Stats { pub cpu: f32 = 0.0, pub gpu: f32 = 0.0, pub frames: u64 = 0, pub shapes: u64 = 0 }
+
+pub trait App {
+    /// Describes the UI. It may run many times for one frame.
+    fn pass(mut a: Self, mut u: bee_ui.Ui, s: Stats);
+    /// An event that no widget took.
+    fn event(mut a: Self, e: bee_window.Event, mut u: bee_ui.Ui);
+    /// Something moves by itself, so draw at every chance.
+    fn busy(a: Self) -> bool;
+    fn done(a: Self) -> bool;
+    /// How the window is arranged, to be kept until the next start. "" if there is nothing to keep.
+    fn layout(a: Self) -> str;
+    /// What `layout` gave once. The file may have been damaged since.
+    fn restore(mut a: Self, text: str);
+}
+
+/// Why it ended, if not because someone wanted that.
+priv struct Stopped { why: str }
+
+priv struct Runner {
+    ui: bee_ui.Ui
+    stats: Stats
+    /// Of the clock, in nanoseconds.
+    start: u64
+    /// Seconds that a script said have passed.
+    skip: f64
+    layout: Kept
+    preferences: Kept
+    kept_at: f64
+    /// Lines of the preferences that nobody here knows.
+    unknown: Vec<str>
+    /// The size of the UI in the last pass.
+    zoom: f32
+    /// Fonts that were read, or tried.
+    tried: Set<str>
+}
+
+/// More passes than this for one frame are never needed: a menu needs one to open, one to be measured, and one to
+/// be in its place; a new font or a fuller sheet of glyphs needs one too.
+const MOST_PASSES: u64 = 8
+/// Looking for a font takes a while, so only so many are looked for in a frame, and the rest in the next.
+const MOST_LOOKED: u64 = 6
+
+priv fn now(r: Runner) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - r.start).to_f64() / 1.0e9 + r.skip }
+
+/// Of the window, in points.
+priv fn size(r: Runner, win: bee_window.Window) -> (f32, f32) needs { bee_window.Shim } {
+    let s = win.size()
+    (s.0.to_f32() / r.ui.zoom, s.1.to_f32() / r.ui.zoom)
+}
+
+priv fn pass<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } {
+    r.ui.now = now(r)
+    let looked: u64 = 0
+    let anew = false
+    for _ in 0..MOST_PASSES {
+        let s = size(r, win)
+        // The pointer stays where it is in the window.
+        if r.ui.zoom != r.zoom {
+            let k = r.zoom / r.ui.zoom
+            r.ui.input.x *= k
+            r.ui.input.y *= k
+            r.zoom = r.ui.zoom
+        }
+        r.ui.draw.scale = win.scale() * r.ui.zoom
+        r.ui.begin(s.0, s.1)
+        app.pass(mut r.ui, r.stats)
+        r.ui.end()
+        if find_fonts(mut r, mut looked) { r.ui.again = true }
+        // At its largest it only starts anew: once, or else the last glyphs would push out the first for ever.
+        if r.ui.atlas.full && !anew {
+            let was = r.ui.atlas.side
+            r.ui.atlas.grow()
+            anew = r.ui.atlas.side == was
+            r.ui.again = true
+        }
+        r.ui.atlas.full = false
+        if !r.ui.again { break }
+    }
+    if std.mem.take(mut r.ui.copied) is .Some(t) { win.to_clipboard(t) }
+    if r.ui.pasting {
+        r.ui.pasting = false
+        tell_field(r, mut win)
+        win.paste()
+    }
+}
+/// Which field is typed in, for the window: before a paste too, which belongs to that field.
+priv fn tell_field(r: Runner, mut win: bee_window.Window) needs { bee_window.Shim } {
+    let z = r.ui.zoom
+    if r.ui.caret() is .Some(c) { win.typing(c.field, c.rect.x * z, c.rect.y * z, c.rect.w * z, c.rect.h * z) } else { win.no_typing() }
+}
+/// `true` if what was shown lacks glyphs that are there now.
+priv fn find_fonts(mut r: Runner, mut looked: u64) -> bool needs { bee_window.Shim, std.sys.Fs } {
+    let more = false
+    let wanted = std.mem.take(mut r.ui.atlas.missing)
+    while wanted.try_pop() is .Some(ch) {
+        if r.ui.atlas.glyph(ch) != 0 {
+            more = true
+            continue
+        }
+        if !r.ui.atlas.has_room() {
+            wanted.clear()
+            break
+        }
+        if looked >= MOST_LOOKED {
+            wanted.push(ch)
+            break
+        }
+        looked += 1
+        let .Some(f) = bee_window.find_font(ch) else { continue }
+        if !r.tried.insert("${f.which} ${f.path}") { continue }
+        let .Some(data) = (try std.sys.Fs.read(f.path)).ok() else { continue }
+        if bee_text.Font.parse_one(move data, f.which) is .Some(font) && font.glyph(ch) != 0 {
+            r.ui.atlas.add(move font)
+            more = true
+        }
+    }
+    if !wanted.is_empty() { r.ui.wake_in(0.0) }
+    r.ui.atlas.missing = wanted
+    more
+}
+
+priv fn take_modifiers(mut r: Runner, mods: i32) {
+    r.ui.input.shift = mods & bee_window.SHIFT != 0
+    r.ui.input.ctrl = mods & bee_window.CTRL != 0
+    r.ui.input.alt = mods & bee_window.ALT != 0
+}
+/// What was typed counts before what comes next.
+priv fn finish_field<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } {
+    r.ui.end_typing(true)
+    pass(mut r, mut win, mut app)
+}
+/// Gives an event to the widgets, or else to the app.
+priv fn take<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, e: bee_window.Event) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } {
+    let mine = match e {
+        .Move { x, y } => r.ui.on_move(x, y)
+        .Button { which, down, mods } => {
+            // A press elsewhere ends the typing first.
+            if down && r.ui.is_outside(r.ui.input.x, r.ui.input.y) { finish_field(mut r, mut win, mut app) }
+            take_modifiers(mut r, mods)
+            r.ui.on_button(which, down)
+        }
+        .Scroll { x, mods, .. } => {
+            // What is typed could be scrolled out of view.
+            if r.ui.types() && !r.ui.has_menu() && !r.ui.has_page() { finish_field(mut r, mut win, mut app) }
+            take_modifiers(mut r, mods)
+            r.ui.on_scroll(x)
+        }
+        // Shift itself comes with the modifiers from before it changed.
+        .Key { sym, down, mods } => {
+            take_modifiers(mut r, mods)
+            if down && r.ui.passes_on(sym, mods & bee_window.CTRL != 0) { finish_field(mut r, mut win, mut app) }
+            r.ui.on_key(sym, down)
+        }
+        .Repeat { sym, mods } => if r.ui.has_menu() || r.ui.types() || r.ui.has_page() {
+            take_modifiers(mut r, mods)
+            r.ui.on_key(sym, true)
+        } else { false }
+        .Text { ch } => r.ui.on_text(ch)
+        .Paste => {
+            r.ui.on_paste(win.pasted())
+            true
+        }
+        .Compose { bytes } => {
+            let given = win.given(bytes)
+            r.ui.on_compose(given, win.mark())
+            true
+        }
+        .Leave => {
+            r.ui.on_leave()
+            false
+        }
+        .Close | .Resize { .. } | .Wake => false
+    }
+    if !mine { app.event(e, mut r.ui) }
+    if r.ui.input.needs_pass() { pass(mut r, mut win, mut app) }
+}
+
+priv fn draw<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A) -> bee_window.Drawn needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } {
+    let start = std.sys.Clock.now()
+    pass(mut r, mut win, mut app)
+    if r.ui.atlas.dirty {
+        let side = r.ui.atlas.side
+        let sent = win.atlas(r.ui.atlas.pixels, side, side)
+        if sent != .Yes { return sent }
+        r.ui.atlas.dirty = false
+    }
+    r.stats.cpu = (std.sys.Clock.now() - start).to_f32() / 1.0e6
+    r.stats.shapes = r.ui.draw.shapes()
+    let back = r.ui.theme.back
+    let drawn = win.draw([back.r, back.g, back.b, 1.0], r.ui.draw.data)
+    if drawn == .Yes {
+        r.stats.frames += 1
+        r.stats.gpu = win.gpu_ms()
+    }
+    drawn
+}
+
+/// In a window, until it is closed or the app is done.
+priv fn live<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+    let dirty = true
+    let wait: i32 = 0
+    // When the UI asked to be shown again, as for a tip.
+    let due: Option<f64> = .None
+    loop {
+        if !win.wait(wait) {
+            if r.ui.types() { finish_field(mut r, mut win, mut app) }
+            fail Stopped { why: "the compositor went away" }
+        }
+        while win.next_event() is .Some(e) {
+            if e is .Close {
+                if r.ui.types() { finish_field(mut r, mut win, mut app) }
+                return
+            }
+            // The app and the UI count in points.
+            let z = r.ui.zoom
+            take(mut r, mut win, mut app, if e is .Move { x, y } { bee_window.Event.Move { x: x / z, y: y / z } } else { e })
+            dirty = true
+        }
+        if bee_window.told_to_end() {
+            if r.ui.types() { finish_field(mut r, mut win, mut app) }
+            return
+        }
+        if due is .Some(d) && now(r) >= d {
+            dirty = true
+            due = .None
+        }
+        if app.done() { return }
+        wait = -1
+        if (dirty || app.busy()) && win.frame_ready() {
+            match draw(mut r, mut win, mut app) {
+                .Yes => {
+                    dirty = false
+                    due = if r.ui.wake is .Some(s) { .Some(now(r) + s.to_f64()) } else { .None }
+                    win.cursor(r.ui.cursor)
+                    tell_field(r, mut win)
+                    if keep_soon(mut r, app) is .Some(next) { due = .Some(next.min(due ?? next)) }
+                }
+                .Later => {
+                    dirty = true
+                    wait = 4
+                }
+                .Lost => fail Stopped { why: "the GPU was lost" }
+            }
+        }
+        if due is .Some(d) {
+            let ms = ((d - now(r)) * 1000.0).max(1.0).min(60000.0).to_i32()
+            if wait < 0 || ms < wait { wait = ms }
+        }
+    }
+}
+
+// ---- what is kept
+/// Keeps what changed, but not at each frame of a drag, and at most once a second. Gives when it is to be asked again.
+priv fn keep_soon<A: App>(mut r: Runner, app: A) -> Option<f64> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let down = r.ui.input.down
+    if down[0] || down[1] || down[2] || (app.layout() == r.layout.text && preferences_of(r) == r.preferences.text) { return .None }
+    let next = r.kept_at + 1.0
+    if now(r) < next { return .Some(next) }
+    keep(mut r, app)
+    .None
+}
+priv fn keep<A: App>(mut r: Runner, app: A) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    write_kept(mut r.layout, app.layout())
+    let p = preferences_of(r)
+    write_kept(mut r.preferences, p)
+    r.kept_at = now(r)
+}
+priv fn preferences_of(r: Runner) -> str {
+    let out = "$PREFERENCES\ntheme ${r.ui.theme_name()}\naccent ${r.ui.accent_name()}\nsize ${r.ui.size_name()}\n"
+    for l in r.unknown { out.push("$l\n") }
+    out
+}
+/// Reads what the user prefers.
+priv fn prefer(mut r: Runner) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(text) = read_kept(r.preferences) else { return }
+    let lines = text.lines()
+    // Of another version, or damaged: then what comes with the program holds.
+    if lines.is_empty() || lines[0] != PREFERENCES {
+        if r.preferences.file is .Some(f) && (try std.sys.Fs.write("$f.old", std.bytes.of_str(text))).is_ok() { std.sys.Stdio.eprintln("$f is of another version: it is kept as $f.old") }
+        return
+    }
+    for l in lines[1..] {
+        let words = l.find(" ") ?? l.len()
+        let name: view str = l[..words]
+        let value = l[std.num.min(words + 1, l.len())..].clone()
+        let known = match name {
+            "theme" => { let _ = r.ui.set_theme(value); true }
+            "accent" => r.ui.set_accent(value)
+            "size" => { let _ = r.ui.set_size(value); true }
+            _ => false
+        }
+        if !known && !l.is_empty() && l.len() < 1000 && r.unknown.len() < 200 { r.unknown.push(l.clone()) }
+    }
+}
+
+// ---- the start
+/// What the command line asks for.
+priv struct Options { script: Option<str> = .None, layout: Option<str> = .None, preferences: Option<str> = .None, w: i32 = 1280, h: i32 = 800 }
+priv struct Misused { why: str }
+const USAGE: str = "usage: [--do SCRIPT] [--size WxH] [--layout FILE] [--preferences FILE]"
+
+priv fn options_of(args: [str]) -> Options fails { Misused } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: view str = args[i]
+        if a != "--do" && a != "--size" && a != "--layout" && a != "--preferences" { fail Misused { why: USAGE } }
+        if i + 1 >= args.len() { fail Misused { why: "$a needs something after it" } }
+        let value = args[i + 1].clone()
+        match a {
+            "--do" => o.script = .Some(value)
+            "--layout" => o.layout = .Some(value)
+            "--preferences" => o.preferences = .Some(value)
+            _ => {
+                let parts = value.split("x")
+                let bad = parts.len() != 2
+                o.w = if bad { 0 } else { std.num.parse_i32(parts[0]) ?? 0 }
+                o.h = if bad { 0 } else { std.num.parse_i32(parts[1]) ?? 0 }
+                if o.w < 1 || o.h < 1 || o.w > 8192 || o.h > 8192 { fail Misused { why: "--size needs WxH" } }
+            }
+        }
+        i += 2
+    }
+    o
+}
+/// One with more air is on most computers; or else the one that is built in.
+priv fn first_font() -> Option<bee_text.Font> needs { bee_window.Shim, std.sys.Fs } {
+    for p in ["/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"] {
+        if (try std.sys.Fs.read(p)).ok() is .Some(d) && bee_text.Font.parse(d.clone()) is .Some(f) { return .Some(move f) }
+    }
+    bee_text.Font.parse(bee_window.font())
+}
+
+/// Runs the app as the command line says. Gives the exit status.
+/// `folder` is the app's own among the user's configuration.
+pub fn run<A: App>(title: str, folder: str, mut app: A) -> u8 needs { bee_window.Shim, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let o = options_of(std.os.args())?
+        let .Some(font) = first_font() else { fail Stopped { why: "the font is broken" } }
+        let scripted = o.script.is_some()
+        let win = bee_window.Window.open(title, o.w, o.h, scripted)?
+        defer win.close()
+        // A script starts from the same every time, unless it is given a file.
+        let layout = if o.layout.is_some() || scripted { o.layout } else { config(folder, "layout") }
+        let likes = if o.preferences.is_some() || scripted { o.preferences } else { config(folder, "preferences") }
+        let r = Runner {
+            ui: bee_ui.Ui.new(bee_text.Atlas.new(move font, 512)), stats: Stats {}, start: std.sys.Clock.now(), skip: 0.0,
+            layout: Kept { file: layout, text: "", shared: false }, preferences: Kept { file: likes, text: "", shared: true },
+            kept_at: -1.0, unknown: [], zoom: 1.0, tried: Set.new(),
+        }
+        if read_kept(r.layout) is .Some(text) { app.restore(text) }
+        prefer(mut r)
+        r.layout.text = app.layout()
+        r.preferences.text = preferences_of(r)
+        let end = if o.script is .Some(s) { try script(mut r, mut win, mut app, s) } else { try live(mut r, mut win, mut app) }
+        keep(mut r, app)
+        end?
+        0
+    } catch {
+        Misused { why } => { std.sys.Stdio.eprintln(why); 2 }
+        Stopped { why } => { std.sys.Stdio.eprintln("$title: $why"); 1 }
+        bee_window.OpenError.NoCompositor => no_window(title, .NoCompositor)
+        bee_window.OpenError.NoShell => no_window(title, .NoShell)
+        bee_window.OpenError.NoGpu => no_window(title, .NoGpu)
+        bee_window.OpenError.Again => no_window(title, .Again)
+    }
+}
+priv fn no_window(title: str, e: bee_window.OpenError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$title: ${e.text()}")
+    1
+}
