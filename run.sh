@@ -3,8 +3,8 @@
 #
 #   ./run.sh                    BeeModel, in a window, with a few shapes
 #   ./run.sh FILE.bee           the same with a file
-#   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
+#   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
 #   ./run.sh widgets            the widgets of the interface, in a window
 #   ./run.sh widgets --do "click File; shot OUT.ppm"   without a window, by a script (BeeUi/shell/src/script.blood)
 #   ./run.sh build              only build, into build/
@@ -12,9 +12,9 @@
 #   ./run.sh window             test the window itself, without a screen (tools/test_window.sh)
 #   ./run.sh saving             test opening and saving in BeeModel, without a window (tools/test_saving.sh)
 #   ./run.sh editing            test selecting, moving and undo in BeeModel, without a window (tools/test_editing.sh)
-#   ./run.sh rendering [quick]   test making pictures in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
+#   ./run.sh rendering [quick]  test making pictures in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
 set -euo pipefail
 from="$PWD"
 cd "$(dirname "$0")"
@@ -58,8 +58,8 @@ case "$what" in
     window) build; build_model; tools/test_window.sh ;;
     saving) build_model; tools/test_saving.sh ;;
     editing) build_model; tools/test_editing.sh ;;
-    rendering) build_model; tools/test_rendering.sh "$@" ;;
     files) exec tools/test_files.sh "$@" ;;
     modifiers) exec tools/test_modifiers.sh "$@" ;;
+    rendering) build_model; tools/test_rendering.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;
 esac
