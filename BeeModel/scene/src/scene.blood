@@ -31,13 +31,105 @@ pub struct Scene {
     priv free: Vec<u64> = []
 }
 
-/// Works out again what an object shows: call it after any change of its modifiers.
+/// Works out again what an object shows, and what all show that need it: call it after any change of it.
 pub fn Scene.refresh(mut s: Scene, i: u64) {
+    let due: Vec<bool> = Vec.filled(s.objects.len(), false)
+    due[i] = true
+    let more = true
+    while more {
+        more = false
+        for k in 0..due.len() {
+            if due[k] { continue }
+            for m in s.objects[k].modifiers { if m.object is .Some(o) && o < due.len() && due[o] { due[k] = true } }
+            if due[k] { more = true }
+        }
+    }
+    work_out_all(mut s, due)
+}
+/// Works these out, each one after those that it needs.
+priv fn work_out_all(mut s: Scene, move due: Vec<bool>) {
+    let stack: Vec<u64> = []
+    let done: Vec<bool> = Vec.filled(due.len(), false)
+    for i in 0..due.len() {
+        if !due[i] { continue }
+        stack.push(i)
+        while !stack.is_empty() {
+            let k = stack[stack.len() - 1]
+            // The second time it comes by, all that it needs is done. In a circle one of them goes first.
+            if done[k] {
+                let _ = stack.try_pop()
+                continue
+            }
+            if due[k] {
+                due[k] = false
+                for m in s.objects[k].modifiers { if m.on && m.object is .Some(o) && o < due.len() && due[o] { stack.push(o) } }
+                if stack[stack.len() - 1] != k { continue }
+            }
+            let _ = stack.try_pop()
+            done[k] = true
+            work_out(mut s, k)
+        }
+    }
+}
+/// Whether an object's modifiers need another one, however far on. It needs itself.
+pub fn Scene.needs(s: Scene, i: u64, what: u64) -> bool {
+    if i == what { return true }
+    let seen: Vec<bool> = Vec.filled(s.objects.len(), false)
+    let list: Vec<u64> = [i]
+    while list.try_pop() is .Some(k) {
+        if k == what { return true }
+        for m in s.objects[k].modifiers { if m.object is .Some(o) && o < seen.len() && !seen[o] {
+            seen[o] = true
+            list.push(o)
+        } }
+    }
+    false
+}
+/// What a modifier of an object gets of the other one. `None` if there is none, or it can't be used.
+priv fn other_of(s: Scene, i: u64, m: Modifier) -> Option<Other> {
+    let .Some(k) = m.object else { return .None }
+    if !m.on || k >= s.objects.len() || s.needs(k, i) { return .None }
+    let .Some(to) = s.objects[i].place.to_other(s.objects[k].place) else { return .None }
+    .Some(Other { mesh: s.meshes[s.objects[k].shown].clone(), to, off: off_by(s, i, k) })
+}
+priv fn longest(m: Mat4) -> f32 { m.direction(Vec3.axis(0)).length().max(m.direction(Vec3.axis(1)).length()).max(m.direction(Vec3.axis(2)).length()) }
+/// Each of its axes is along one of the scene's.
+priv fn is_straight(m: Mat4) -> bool {
+    for i in 0..3 {
+        let d = m.direction(Vec3.axis(i))
+        let n: u64 = 0
+        for k in 0..3 { if d.get(k).abs() > d.length() * 1.0e-6 { n += 1 } }
+        if n > 1 { return false }
+    }
+    true
+}
+/// How far another object may be from where it was meant to be beside this one, along each axis of this one: places are
+/// rounded to 32 bits, and turns to ten-thousandths of a degree.
+priv fn off_by(s: Scene, i: u64, other: u64) -> Vec3 {
+    let here = s.objects[i].place
+    let there = s.objects[other].place
+    let .Some(back) = here.inverse() else { return Vec3.zero() }
+    let (c, r) = s.meshes[s.objects[other].shown].bounds()
+    let reach = (c.length() + r) * longest(there)
+    let a = here.point(Vec3.zero())
+    let b = there.point(Vec3.zero())
+    let turn: f32 = if is_straight(here) && is_straight(there) { 0.0 } else { (b.minus(a).length() + reach) * 2.0e-6 }
+    let world = turn + (a.length().max(b.length()) + reach) * 3.0e-7
+    let x = back.direction(Vec3.axis(0))
+    let y = back.direction(Vec3.axis(1))
+    let z = back.direction(Vec3.axis(2))
+    Vec3.new(Vec3.new(x.x, y.x, z.x).length() * world, Vec3.new(x.y, y.y, z.y).length() * world, Vec3.new(x.z, y.z, z.z).length() * world)
+}
+priv fn work_out(mut s: Scene, i: u64) {
     let had = s.objects[i].shown
     s.objects[i].shown = s.objects[i].mesh
     s.objects[i].said = []
     let any = false
-    for m in s.objects[i].modifiers { if m.on { any = true } }
+    let alone = true
+    for m in s.objects[i].modifiers { if m.on {
+        any = true
+        if m.object.is_some() { alone = false }
+    } }
     if had != s.objects[i].mesh {
         let used = false
         for o in s.objects { if o.shown == had { used = true } }
@@ -49,14 +141,16 @@ pub fn Scene.refresh(mut s: Scene, i: u64) {
         }
     }
     if !any { return }
-    // Copies with the same modifiers share one.
-    for k in 0..s.objects.len() {
+    // Copies with the same modifiers share one; but another object is elsewhere beside each.
+    if alone { for k in 0..s.objects.len() {
         if k == i || s.objects[k].mesh != s.objects[i].mesh || s.objects[k].shown == s.objects[k].mesh || s.objects[k].modifiers != s.objects[i].modifiers { continue }
         s.objects[i].shown = s.objects[k].shown
         s.objects[i].said = s.objects[k].said.clone()
         return
-    }
-    let (made, said) = run_stack(s.objects[i].modifiers, s.meshes[s.objects[i].mesh])
+    } }
+    let others: Vec<Option<Other>> = []
+    for m in s.objects[i].modifiers { others.push(other_of(s, i, m)) }
+    let (made, said) = run_stack(s.objects[i].modifiers, others, s.meshes[s.objects[i].mesh])
     s.objects[i].said = said
     if s.free.try_pop() is .Some(k) {
         s.meshes[k] = move made
@@ -100,6 +194,13 @@ pub fn Scene.sample() -> Scene {
     round.values[0] = 0.2
     round.values[1] = 4.0
     let _ = s.modify(0, round)
+    // A hole through the cube, by a cylinder that isn't shown.
+    add(mut s, "Drill", 3, Vec3.new(0.0, 0.0, 1.0), Vec3.new(90.0, 0.0, 20.0), Vec3.new(0.55, 0.55, 1.5), s.objects[0].looks[0])
+    s.objects[5].visible = false
+    s.objects[5].smooth = false
+    let hole = Modifier.new(BOOLEAN)
+    hole.object = .Some(5)
+    let _ = s.modify(0, hole)
     round.values[0] = 0.12
     let _ = s.modify(3, round)
     s
@@ -117,6 +218,8 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             s.meshes.push(Mesh.empty())
         }
     }
+    // The place of each thing among the objects.
+    let where_is: Vec<Option<u64>> = Vec.filled(f.things.len(), .None)
     let unable: Vec<u64> = Vec.filled(KINDS.len() + 1, 0)
     let lost: u64 = 0
     for i in 0..f.things.len() {
@@ -129,7 +232,12 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
         }
         let modifiers: Vec<Modifier> = []
         for m in t.modifiers {
-            if modifiers.len() < STACK && Modifier.from_file(m) is .Some(k) { modifiers.push(k) } else if m.on { unable[std.num.min(m.kind.to_u64(), KINDS.len())] += 1 }
+            if modifiers.len() < STACK && Modifier.from_file(m) is .Some(got) {
+                let k = got
+                // The thing's place, until all of them have one.
+                if needs_object(k.kind) && m.object is .Some(o) { k.object = .Some(o.to_u64()) }
+                modifiers.push(k)
+            } else if m.on { unable[std.num.min(m.kind.to_u64(), KINDS.len())] += 1 }
         }
         let first = Look { color: t.color, metallic: t.surface[0], roughness: t.surface[1] }
         let looks: Vec<Look> = [if t.paint is .Some(p) { painted(first, p.values) } else { first }]
@@ -138,12 +246,17 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             if v.len() < 5 { looks.push(looks[0]) } else { looks.push(painted(Look { color: [v[0], v[1], v[2]], metallic: v[3], roughness: v[4] }, v.slice(5, v.len()))) }
         }
         if f.active == .Some(i.to_u32()) { s.chosen = .Some(s.objects.len()) }
+        where_is[i] = .Some(s.objects.len())
         s.objects.push(Object { name: t.name.clone(), mesh: t.shape.to_u64(), shown: t.shape.to_u64(), modifiers, place, smooth: t.smooth, visible: t.visible, looks })
     }
     tell(mut s, broken, "damaged meshes")
     tell(mut s, lost, "objects without a sound place")
     for k in 0..unable.len() { tell(mut s, unable[k], if k < KINDS.len() { "${KINDS[k]} modifiers" } else { "unknown modifiers" }) }
-    for i in 0..s.objects.len() { s.refresh(i) }
+    for i in 0..s.objects.len() { for k in 0..s.objects[i].modifiers.len() {
+        // One that is gone is no object's place.
+        if s.objects[i].modifiers[k].object is .Some(o) { s.objects[i].modifiers[k].object = .Some(if o < where_is.len() { where_is[o] ?? NONE } else { NONE }) }
+    } }
+    work_out_all(mut s, Vec.filled(s.objects.len(), true))
     tell(mut s, f.pictures.len(), "pictures")
     tell(mut s, f.nets.len(), "node materials")
     tell(mut s, f.tracks.len(), "animated values")

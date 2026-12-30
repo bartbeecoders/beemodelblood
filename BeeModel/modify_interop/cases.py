@@ -69,36 +69,75 @@ def stacks(rnd):
     small = [m for m in one if m[0] not in (3, 7) and not (m[0] == 0 and sum(m[1][:3]) > 1)]
     for _ in range(12): yield rnd.sample(small, 2) + ([(3, [1, 0, 1])] if rnd.random() < 0.3 else [])
 
+def words(points, faces, flat, marks):
+    w = [len(points)] + [bits(c) for p in points for c in p] + [len(faces)]
+    for f in faces: w += [len(f)] + f
+    w += [len(flat)] + flat + [len(marks)]
+    for a, b, how, crease in marks: w += [a, b, how, bits(crease)]
+    return w
+def edges_of(faces): return sorted({(min(a, b), max(a, b)) for f in faces for a, b in zip(f, f[1:] + f[:1])})
+def placed(turn, scale, at):
+    """By columns, as a Mat4 is."""
+    (a, b, c) = turn; ca, sa, cb, sb, cc, sc = math.cos(a), math.sin(a), math.cos(b), math.sin(b), math.cos(c), math.sin(c)
+    r = [[cb * cc, sa * sb * cc - ca * sc, ca * sb * cc + sa * sc], [cb * sc, sa * sb * sc + ca * cc, ca * sb * sc - sa * cc], [-sb, sa * cb, ca * cb]]
+    return [v for k in range(3) for v in (r[0][k] * scale[k], r[1][k] * scale[k], r[2][k] * scale[k], 0.0)] + list(at) + [1.0]
+def pairs(rnd):
+    """What a Boolean may get: solids anywhere across each other, flush with each other, touching, apart, open ones."""
+    u = rnd.uniform
+    tube = [(math.cos(math.tau * i / 24), math.sin(math.tau * i / 24)) for i in range(24)]
+    few = {"cube": box(), "slab": box(1.5, 1.0, 0.1), "ball": ball(16, 9), "torus": torus(16, 10), "ell": prism([(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)]), "tube": prism(tube),
+        "star": prism([((1.0 if i % 2 else 0.45) * math.cos(math.tau * i / 14), (1.0 if i % 2 else 0.45) * math.sin(math.tau * i / 14)) for i in range(14)], 0.4),
+        "two": both(box(), ball(8, 5), (0.7, 0.4, 0.2)), "sheet": grid(5, 4), "torus with holes": without(torus(12, 8), 0.2, rnd), "shaken cube": shaken(box(), 0.3, rnd), "nothing": ([], [])}
+    for a in few:
+        for b in few:
+            yield few[a], few[b], placed((u(0, 6), u(0, 6), u(0, 6)), (u(0.4, 1.4),) * 3, (u(-0.8, 0.8), u(-0.8, 0.8), u(-0.8, 0.8))), 0.0
+            # Flush, or nearly: whole steps and quarter turns.
+            yield few[a], few[b], placed([rnd.choice([0, 0, math.pi / 2, math.pi]) for _ in range(3)], [rnd.choice([1.0, 0.5, 1.0, -1.0]) for _ in range(3)], [rnd.choice([0.0, 0.5, 1.0, -1.0, 2.0]) for _ in range(3)]), rnd.choice([0.0, 1.0e-6])
+    for _ in range(60):
+        yield few["cube"], few["tube"], placed((0, 0, 0), (u(0.2, 0.9),) * 2 + (u(0.5, 4),), (u(-1, 1), u(-1, 1), rnd.choice([-1.0, -2.0, 0.0]))), 0.0
+        yield few["cube"], few["cube"], placed((0, 0, rnd.choice([0, math.pi / 4])), (1.0, 1.0, u(0.5, 1.5)), (rnd.choice([0, 1.0, 2.0]), rnd.choice([0, 1.0, 2.0]), 0.0)), 1.0e-6
+        yield few["ball"], few["torus"], placed((u(0, 6), 0, 0), (0.01, 0.01, 0.01), (u(-1, 1), 0, 0)), 0.0
+    fine = ball(48, 25)
+    for _ in range(6): yield fine, torus(48, 20), placed((u(0, 6), u(0, 6), 0), (1.0,) * 3, (u(-0.5, 0.5), 0, 0)), 0.0
+
 def make(to):
     rnd = random.Random(7)
     with open(to, "w") as out:
         for turn in range(4):
             for name, (points, faces) in shapes(rnd):
-                edges = sorted({(min(a, b), max(a, b)) for f in faces for a, b in zip(f, f[1:] + f[:1])})
+                edges = edges_of(faces)
                 flat = [i for i in range(len(faces)) if rnd.random() < 0.2] if turn % 2 else []
                 marks = [(a, b, rnd.choice([0, 1, 1]), rnd.choice([0.0, 1.0, rnd.random()])) for a, b in edges if rnd.random() < 0.3] if turn else []
                 if turn == 3: points = [tuple(c * 40 + 900 for c in p) for p in points]
                 for stack in stacks(rnd):
                     if turn == 3: stack = [(k, [v[0] * 40] + v[1:]) if k in (2, 4, 7) else (k, v) for k, v in stack]
-                    w = [len(points)] + [bits(c) for p in points for c in p] + [len(faces)]
-                    for f in faces: w += [len(f)] + f
-                    w += [len(flat)] + flat + [len(marks)]
-                    for a, b, how, crease in marks: w += [a, b, how, bits(crease)]
-                    w += [len(stack)]
+                    w = words(points, faces, flat, marks) + [len(stack)]
                     for kind, v in stack: w += [kind, len(v)] + [bits(x) for x in v]
                     out.write(" ".join(map(str, w)) + "\n")
+        for turn, (x, y, to, off) in enumerate(pairs(rnd)):
+            for how in range(3):
+                told = []
+                for points, faces in (x, y):
+                    some = turn % 3 == 0
+                    told.append(words(points, faces, [i for i in range(len(faces)) if some and rnd.random() < 0.2], [(a, b, rnd.choice([0, 1]), rnd.random()) for a, b in edges_of(faces) if some and rnd.random() < 0.3]))
+                after = [4, 3] + [bits(v) for v in (0.02, 2, 30)] if turn % 5 == 0 else []
+                w = told[0] + [2 if after else 1, 5, 1, bits(float(how))] + told[1] + [bits(v) for v in to] + [bits(off)] * 3 + after
+                out.write(" ".join(map(str, w)) + "\n")
 
 def read(line):
     words, _, said = line.partition("#")
     w = list(map(int, words.split())); at = 1 + w[0] * 3
     points = [value(b) for b in w[1:at]]
     return points, w[at:], said.strip()
-NAMES = {0: "Mirror", 1: "Array", 2: "Solidify", 3: "Subdivision", 4: "Bevel", 6: "Decimate", 7: "Remesh", 9: "Smooth by angle"}
-def stack_of(line):
-    w = list(map(int, line.split())); at = 1 + w[0] * 3; n = w[at]; at += 1
+NAMES = {0: "Mirror", 1: "Array", 2: "Solidify", 3: "Subdivision", 4: "Bevel", 5: "Boolean", 6: "Decimate", 7: "Remesh", 9: "Smooth by angle"}
+def past(w, at):
+    at += 1 + w[at] * 3; n = w[at]; at += 1
     for _ in range(n): at += w[at] + 1
-    at += w[at] + 1; at += w[at] * 4 + 1; out = []; n = w[at]; at += 1
-    for _ in range(n): out.append((NAMES[w[at]], [round(value(b), 4) for b in w[at + 2:at + 2 + w[at + 1]]])); at += 2 + w[at + 1]
+    at += w[at] + 1
+    return at + w[at] * 4 + 1
+def stack_of(line):
+    w = list(map(int, line.split())); at = past(w, 0); out = []; n = w[at]; at += 1
+    for _ in range(n): out.append((NAMES[w[at]], [round(value(b), 4) for b in w[at + 2:at + 2 + w[at + 1]]])); kind = w[at]; at += 2 + w[at + 1]; at = past(w, at) + 19 if kind == 5 else at
     return out
 def compare(given, one, two):
     given, one, two = (open(p).read().splitlines() for p in (given, one, two))

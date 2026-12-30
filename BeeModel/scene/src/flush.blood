@@ -1,0 +1,159 @@
+/// What is done to two meshes on the grid before one cuts the other.
+namespace bee_scene
+
+/// Which way a triangle looks, and how wide it is at its narrowest.
+priv fn facing(t: [[f64; 3]; 3]) -> ([f64; 3], f64) {
+    let a = sub3(t[1], t[0])
+    let b = sub3(t[2], t[1])
+    let c = sub3(t[0], t[2])
+    let n = cross3(a, b)
+    let l = dot3(n, n).sqrt()
+    if l == 0.0 { return ([0.0; 3], 0.0) }
+    ([n[0] / l, n[1] / l, n[2] / l], l / dot3(a, a).max(dot3(b, b)).max(dot3(c, c)).sqrt())
+}
+priv fn is_turned_over(p: [f64; 3], q: [f64; 3], r: [f64; 3], u: u64, v: u64) -> bool { (q[u] - p[u]) * (r[v] - p[v]) - (q[v] - p[v]) * (r[u] - p[u]) <= 0.0 }
+/// Rounding can turn a narrow triangle over, or leave nothing of it, and such ones spoil what is cut next. So a face that
+/// has one is cut in others, for how its corners lie on the grid.
+priv fn cut_again(mut a: Attempt, s: Two) {
+    for second in 0..2 {
+        let first = if second == 0 { 0u64 } else { a.points_x }
+        for f in 0..(if second == 0 { s.x.count() } else { s.y.count() }) {
+            let l = if second == 0 { face(s.x, f) } else { face(s.y, f) }
+            let from = if second == 0 { s.tx.first[f].to_u64() } else { s.ty.first[f].to_u64() + a.tris_x }
+            let to = if second == 0 { s.tx.first[f + 1].to_u64() } else { s.ty.first[f + 1].to_u64() + a.tris_x }
+            if l.len() < 4 || to - from != l.len() - 2 { continue }
+            let o = a.vi[l[0].to_u64() + first]
+            let p: Vec<[f64; 3]> = Vec.with_capacity(l.len())
+            for i in l { p.push(as_wide(less3(a.vi[i.to_u64() + first], o))) }
+            let n: [f64; 3] = [0.0; 3]
+            for i in 2..l.len() {
+                let c = cross3(p[i - 1], p[i])
+                for k in 0..3 { n[k] += c[k] }
+            }
+            let k = main_axis(n)
+            let u = if n[k] > 0.0 { AXES[k][0] } else { AXES[k][1] }
+            let v = if n[k] > 0.0 { AXES[k][1] } else { AXES[k][0] }
+            // How many are over or flat, exactly.
+            let was: u64 = 0
+            for t in from..to {
+                let c = a.tri[t]
+                if is_turned_over(as_wide(less3(a.vi[c[0].to_u64()], o)), as_wide(less3(a.vi[c[1].to_u64()], o)), as_wide(less3(a.vi[c[2].to_u64()], o)), u, v) { was += 1 }
+            }
+            if was == 0 { continue }
+            let flat: Vec<(f64, f64)> = Vec.with_capacity(l.len())
+            for q in p { flat.push((q[u], q[v])) }
+            let parts: Vec<[u32; 3]> = []
+            if !ears(move flat, mut parts) || parts.len() != to - from { continue }
+            let now: u64 = 0
+            for t in parts { if is_turned_over(p[t[0].to_u64()], p[t[1].to_u64()], p[t[2].to_u64()], u, v) { now += 1 } }
+            if now >= was { continue }
+            for i in 0..parts.len() { for j in 0..3 { a.tri[from + i][j] = l[parts[i][j].to_u64()] + first.to_u32() } }
+        }
+    }
+}
+
+/// How far beyond such a plane a corner goes, in cells.
+const BEYOND: f64 = 2.0
+/// A corner that goes into a plane across an axis; and one that goes beyond an askew one: which way, and how far.
+priv struct Into { v: u32, axis: u64, to: i64, at: f32 }
+priv struct Past { v: u32, way: [f64; 3], far: f64 }
+
+priv fn heights(n: [f64; 3], p: [f64; 3], q: [[f64; 3]; 3]) -> [f64; 3] { [dot3(n, sub3(q[0], p)), dot3(n, sub3(q[1], p)), dot3(n, sub3(q[2], p))] }
+priv fn is_close(n: [f64; 3], h: [f64; 3], off: [f64; 3]) -> bool {
+    let most = n[0].abs() * off[0] + n[1].abs() * off[1] + n[2].abs() * off[2]
+    h[0].abs() <= most && h[1].abs() <= most && h[2].abs() <= most
+}
+priv fn lowest(h: [f64; 3], by: f64) -> f64 { (h[0] * by).min(h[1] * by).min(h[2] * by) }
+priv fn unrounded(a: Attempt, t: [u32; 3]) -> [[f64; 3]; 3] { [a.raw[t[0].to_u64()], a.raw[t[1].to_u64()], a.raw[t[2].to_u64()]] }
+priv fn lies_in(a: Attempt, t: [u32; 3], p: u32) -> bool {
+    let d = a.vi[p.to_u64()]
+    side_of(less3(a.vi[t[0].to_u64()], d), less3(a.vi[t[1].to_u64()], d), less3(a.vi[t[2].to_u64()], d)) == 0
+}
+
+/// Faces of the second one that lie on one of the first but for a hair, no more than rounding can have moved them: those
+/// were meant to be flush. A thin wall that is more than that stays, also if it is hardly a cell of the grid. In a plane
+/// that the grid has exactly they are put in it. In one that is askew no corner is quite where it should be: there they go
+/// beyond it, so that no skin is left, but only for what decides: corners that are in the result have their own places.
+priv fn lay_flush(mut a: Attempt, s: Two) {
+    let most = a.off[0].max(a.off[1]).max(a.off[2]) + 1.0
+    let c = second_sorted(a)
+    let wide = 0.01 + most * a.cell * c.by
+    let seen: Vec<u32> = Vec.filled(a.tris - a.tris_x, 0)
+    let on: Vec<Into> = []
+    let past: Vec<Past> = []
+    for t in 0..a.tris_x {
+        let v = a.tri[t]
+        if is_beyond(a, c, v, most * a.cell) { continue }
+        let (_, w) = facing(unrounded(a, v))
+        if w == 0.0 { continue }
+        let (from, to) = cells_of(a, c, t, wide)
+        for z in from[2]..to[2] + 1 { for y in from[1]..to[1] + 1 { for x in from[0]..to[0] + 1 {
+            let i = (z * c.n + y) * c.n + x
+            for k in c.starts[i]..c.starts[i + 1] {
+                let o = c.tri[k.to_u64()]
+                if seen[o.to_u64() - a.tris_x] == t.to_u32() + 1 { continue }
+                seen[o.to_u64() - a.tris_x] = t.to_u32() + 1
+                lay_one(a, s, v, a.tri[o.to_u64()], most, mut on, mut past)
+            }
+        } } }
+    }
+    past.sort_by({ (p: Past, q: Past) -> Ordering => p.v.cmp(q.v) })
+    let i: u64 = 0
+    while i < past.len() {
+        let v = past[i].v.to_u64()
+        let j = i
+        while j < past.len() && past[j].v == past[i].v { j += 1 }
+        // In a corner it goes beyond each of them.
+        let by: [f64; 3] = [0.0; 3]
+        for _ in 0..12 { for q in i..j {
+            let left = past[q].far - dot3(past[q].way, by)
+            if left > 1.0e-3 { for k in 0..3 { by[k] += past[q].way[k] * left } }
+        } }
+        if dot3(by, by) <= (20.0 + most * 4.0) * (20.0 + most * 4.0) { for k in 0..3 { a.vi[v][k] += nearest(by[k]) } }
+        i = j
+    }
+    // The next cut finds that plane flat, then.
+    for o in on {
+        a.vi[o.v.to_u64()][o.axis] = o.to
+        let k = o.v.to_u64() - a.points_x
+        a.own[k] = a.own[k].with(o.axis, o.at)
+    }
+    for p in past { regrid(mut a, p.v.to_u64()) }
+    for o in on { regrid(mut a, o.v.to_u64()) }
+}
+priv fn regrid(mut a: Attempt, v: u64) { for k in 0..3 { a.vd[v][k] = a.vi[v][k].to_f64() * a.cell + a.middle[k] } }
+/// Whether triangle `w` of the second one is meant to lie on `v` of the first.
+priv fn lay_one(a: Attempt, s: Two, v: [u32; 3], w: [u32; 3], most: f64, mut on: Vec<Into>, mut past: Vec<Past>) {
+    // A triangle that is narrower than this doesn't say well how its plane lies.
+    let narrow = most * 8.0
+    let p = on_grid(a, v)
+    let q = on_grid(a, w)
+    for k in 0..3 { if p[0][k].max(p[1][k]).max(p[2][k]) + most < q[0][k].min(q[1][k]).min(q[2][k]) || q[0][k].max(q[1][k]).max(q[2][k]) + most < p[0][k].min(p[1][k]).min(p[2][k]) { return } }
+    let rp = unrounded(a, v)
+    let rq = unrounded(a, w)
+    let (np, wp) = facing(rp)
+    let (nq, wq) = facing(rq)
+    for k in 0..3 {
+        if p[0][k] != p[1][k] || p[0][k] != p[2][k] { continue }
+        // One that stands on it, and is no higher than a hair, isn't one that lies on it.
+        if (wq < narrow || nq[k].abs() > 0.5) && (rq[0][k] - rp[0][k]).abs() <= a.off[k] && (rq[1][k] - rp[0][k]).abs() <= a.off[k] && (rq[2][k] - rp[0][k]).abs() <= a.off[k] {
+            for i in 0..3 { if q[i][k] != p[0][k] { on.push(Into { v: w[i], axis: k, to: p[0][k].to_i64(), at: s.x.points[v[0].to_u64()].get(k) }) } }
+        }
+        return
+    }
+    let along = dot3(np, nq)
+    if wq < 2.0 || along.abs() < 0.5 { return }
+    // Outward, but into one that it stands on if they are joined, and away from that for what they share.
+    let way: f64 = if s.way == .Difference && along > 0.0 { 1.0 } else if s.way == .Union && along < 0.0 { -1.0 } else if s.way == .Intersection && along < 0.0 { 1.0 } else { 0.0 }
+    if way == 0.0 { return }
+    let n: [f64; 3] = [np[0] * way, np[1] * way, np[2] * way]
+    let least = lowest(heights(np, p[0], q), way)
+    if !(wp >= narrow && is_close(np, heights(np, rp[0], rq), a.off)) {
+        if wq < narrow || !is_close(nq, heights(nq, rq[0], rp), a.off) { return }
+        let by = if along > 0.0 { way } else { -way }
+        n = [nq[0] * by, nq[1] * by, nq[2] * by]
+        least = lowest(heights(nq, q[0], p), -by)
+    }
+    // In it to the last bit: then the signs know what to do.
+    if least < BEYOND && !(lies_in(a, v, w[0]) && lies_in(a, v, w[1]) && lies_in(a, v, w[2])) { for i in w { past.push(Past { v: i, way: n, far: BEYOND - least }) } }
+}

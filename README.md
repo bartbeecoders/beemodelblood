@@ -42,11 +42,14 @@ animation, lights and the view that follows rays.
 ## Modifiers
 
 What an object goes through before it is shown; its own mesh stays as it is. `BeeModel/scene/src/modify.blood` has the table
-of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Decimate, Remesh and Smooth by angle. Not yet: Boolean,
+of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Boolean, Decimate, Remesh and Smooth by angle. Not yet:
 Skeleton, Cloth, Soft body, Particles and Liquid; a file that has them says so at the bottom of the view. Choose an object, and
 the panel at the side has its modifiers. Changes can't be saved yet.
 
-`./run.sh modifiers` runs three thousand stacks of them here and in beemodelrt and compares what they make. It needs `rustc`
+Boolean cuts an object with another one, joins the two, or leaves what they share: choose the other one under it, and hide
+that with the eye in the list of objects. The edges that it makes stay sharp: it can't round them yet, as beemodelrt can.
+
+`./run.sh modifiers` runs four thousand stacks of them here and in beemodelrt and compares what they make. It needs `rustc`
 and a checkout of beemodelrt beside this one.
 
 ## .bee files

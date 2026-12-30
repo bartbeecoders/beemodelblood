@@ -1,0 +1,194 @@
+/// Whether what the cuts enclose is inside or outside the other mesh, by exact rays.
+namespace bee_scene
+
+const RAYS: [[i64; 3]; 5] = [[397268980492, 548411791148, 738007750828], [-632880339924, 367344988844, 453830842372], [284920197524, -675288079484, 519101206532], [481353801116, 560948493844, -349641027932], [-532028582132, -388902471676, 604131778652]]
+const OF_SECOND: u64 = 0x8000_0000_0000_0000
+/// In a pair: nothing yet, and more than two.
+const FREE: u32 = 0xffff_ffff
+const FULL: u32 = 0xffff_fffe
+
+priv fn classify(mut a: Attempt) fails { Stuck } {
+    let n = a.pieces.len()
+    a.part = Vec.filled(n, NIL)
+    let t = table(n * 3 / 2 + 8)
+    let pairs: Vec<[u32; 2]> = Vec.with_capacity(n * 3 / 2 + 8)
+    for i in 0..n {
+        let f = a.pieces[i]
+        for k in 0..3 {
+            let (at, there) = slot_in(mut t, edge_key(f.v[k], f.v[(k + 1) % 3]) | (if is_second(a, f.of) { OF_SECOND } else { 0u64 }))
+            if !there {
+                t.values[at] = pairs.len().to_u32()
+                pairs.push([FREE; 2])
+            }
+            let q = t.values[at].to_u64()
+            // At a third one it isn't known which go on into each other: each side gets a test of its own.
+            if pairs[q][0] == FREE { pairs[q][0] = i.to_u32() } else if pairs[q][1] == FREE { pairs[q][1] = i.to_u32() } else { pairs[q][0] = FULL }
+        }
+    }
+    // One test for each, from its largest piece.
+    let best: Vec<(f64, u64)> = []
+    let stack: Vec<u64> = []
+    for seed in 0..n {
+        if a.part[seed] != NIL { continue }
+        let part = best.len().to_u32()
+        best.push((-1.0, 0))
+        a.part[seed] = part
+        stack.push(seed)
+        while stack.try_pop() is .Some(i) {
+            let f = a.pieces[i]
+            for k in 0..3 {
+                let key = edge_key(f.v[k], f.v[(k + 1) % 3])
+                if value_in(a.fixed, key) != NIL { continue }
+                let s = value_in(t, key | (if is_second(a, f.of) { OF_SECOND } else { 0u64 }))
+                if s == NIL { continue }
+                let q = pairs[s.to_u64()]
+                if q[0] == FULL { continue }
+                let o = if q[0] == i.to_u32() { q[1] } else { q[0] }
+                if o == FREE || a.part[o.to_u64()] != NIL { continue }
+                a.part[o.to_u64()] = part
+                stack.push(o.to_u64())
+            }
+        }
+    }
+    for i in 0..n {
+        let f = a.pieces[i]
+        let o = place_of_point(a, f.v[0])
+        let c = cross3(sub3(place_of_point(a, f.v[1]), o), sub3(place_of_point(a, f.v[2]), o))
+        let area = dot3(c, c)
+        if area > best[a.part[i].to_u64()].0 { best[a.part[i].to_u64()] = (area, i) }
+    }
+    a.inside = []
+    for b in best {
+        let one = is_inside(mut a, a.pieces[b.1])?
+        a.inside.push(one)
+    }
+}
+/// A mix of the corners of a triangle, in 65536ths.
+priv fn mixed(l: Vec<[i64; 3]>, t: [u32; 3], k: [i64; 3]) -> [i64; 3] {
+    let r: [i64; 3] = [0; 3]
+    for i in 0..3 { for j in 0..3 { r[i] += l[t[j].to_u64()][i] * k[j] } }
+    r
+}
+priv fn fraction(v: f64, nn: f64, most: i64) -> i64 { std.num.min(std.num.max(nearest((v / nn * 65536.0).max(-1.0).min(1.0e6)), 0), most) }
+/// Whether the middle of a piece is inside the other mesh. That is taken as a mix of its triangle's corners, so that it is
+/// exactly on the triangle and moves with it.
+priv fn is_inside(mut a: Attempt, f: Shard) -> bool fails { Stuck } {
+    let t = a.tri[f.of.to_u64()]
+    let m: [f64; 3] = [0.0; 3]
+    for v in f.v {
+        let p = place_of_point(a, v)
+        for k in 0..3 { m[k] += p[k] / 3.0 }
+    }
+    let o = place_of_point(a, t[0])
+    let e1 = sub3(place_of_point(a, t[1]), o)
+    let e2 = sub3(place_of_point(a, t[2]), o)
+    let d = sub3(m, o)
+    let n = cross3(e1, e2)
+    let nn = dot3(n, n)
+    let kb: i64 = 21845
+    let kc: i64 = 21845
+    if nn > 0.0 {
+        kb = fraction(dot3(cross3(d, e2), n), nn, 65536)
+        kc = fraction(dot3(cross3(e1, d), n), nn, 65536 - kb)
+    }
+    let k: [i64; 3] = [65536 - kb - kc, kb, kc]
+    a.ray = Moved { p: mixed(a.vi, t, k), n: mixed(a.vn, t, k), w: mixed(a.vw, t, k) }
+    shoot(mut a, if is_second(a, f.of) { 0 } else { 1 })? % 2 == 1
+}
+/// How often a ray goes through a side's triangles. It fails if each direction meets an edge.
+priv fn shoot(mut a: Attempt, side: u64) -> u32 fails { Stuck } {
+    for d in RAYS {
+        for i in 0..3 { a.ray_to[i] = a.ray.p[i] + d[i] * 2 }
+        if count_hits(mut a, side) is .Some(n) { return n }
+    }
+    fail Stuck {}
+}
+priv fn count_hits(mut a: Attempt, side: u64) -> Option<u32> {
+    let c = match std.mem.replace(mut a.cells[side], .None) {
+        .Some(c) => c
+        .None => {
+            let from = if side == 0 { 0 } else { a.tris_x }
+            let to = if side == 0 { a.tris_x } else { a.tris }
+            let n: u64 = 1
+            while n * n * n < to - from && n < 128 { n += 1 }
+            sorted_in(a, from, to, n)
+        }
+    }
+    if a.stamps.is_empty() { a.stamps = Vec.filled(a.tris, 0) }
+    a.stamp += 1
+    a.winds = 0
+    let r = walk(mut a, c)
+    a.cells[side] = .Some(c)
+    r
+}
+/// From cell to cell along the ray. `None` if it goes exactly through an edge.
+priv fn walk(mut a: Attempt, c: Cells) -> Option<u32> {
+    let wide = c.n.to_f64()
+    let o: [f64; 3] = [0.0; 3]
+    let d: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        o[k] = (a.ray.p[k].to_f64() / 65536.0 * a.cell + a.middle[k] - c.low[k]) * c.by
+        d[k] = (a.ray_to[k].to_f64() / 65536.0 * a.cell + a.middle[k] - c.low[k]) * c.by - o[k]
+    }
+    // Every ray goes along all three axes.
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    for k in 0..3 {
+        let p = (-0.02 - o[k]) / d[k]
+        let q = (wide + 0.02 - o[k]) / d[k]
+        t0 = t0.max(p.min(q))
+        t1 = t1.min(p.max(q))
+    }
+    if t0 > t1 { return .Some(0) }
+    let last = c.n.to_i64() - 1
+    let cell: [i64; 3] = [0; 3]
+    let next: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        cell[k] = std.num.min((d[k] * t0 + o[k]).max(0.0).to_i64(), last)
+        next[k] = ((cell[k] + (if d[k] > 0.0 { 1i64 } else { 0i64 })).to_f64() - o[k]) / d[k]
+    }
+    let hits: u32 = 0
+    loop {
+        let i = ((cell[2] * c.n.to_i64() + cell[1]) * c.n.to_i64() + cell[0]).to_u64()
+        for k in c.starts[i]..c.starts[i + 1] {
+            let t = c.tri[k.to_u64()]
+            if a.stamps[t.to_u64()] == a.stamp { continue }
+            a.stamps[t.to_u64()] = a.stamp
+            let .Some(one) = is_hit(mut a, t) else { return .None }
+            if one { hits += 1 }
+        }
+        let k: u64 = 0
+        for j in 1..3 { if next[j] < next[k] { k = j } }
+        if next[k] > t1 { break }
+        cell[k] += if d[k] > 0.0 { 1 } else { -1 }
+        if cell[k] < 0 || cell[k] > last { break }
+        next[k] += 1.0 / d[k].abs()
+    }
+    .Some(hits)
+}
+priv fn times_65536(v: [i64; 3]) -> [i64; 3] { [v[0] * 65536, v[1] * 65536, v[2] * 65536] }
+priv fn scaled_at(a: Attempt, v: u32) -> Moved { Moved { p: times_65536(a.vi[v.to_u64()]), n: times_65536(a.vn[v.to_u64()]), w: times_65536(a.vw[v.to_u64()]) } }
+/// `None` if it goes exactly through an edge.
+priv fn is_hit(mut a: Attempt, t: u32) -> Option<bool> {
+    let v = a.tri[t.to_u64()]
+    let x = scaled_at(a, v[0])
+    let y = scaled_at(a, v[1])
+    let z = scaled_at(a, v[2])
+    let p = a.ray
+    let q = Moved { p: a.ray_to, n: p.n, w: p.w }
+    let sp = orient(x, y, z, p)
+    let sq = orient(x, y, z, q)
+    if sp == 0 && sq == 0 { return .Some(false) }
+    if sp == 0 || sq == 0 { return .None }
+    if sp == sq { return .Some(false) }
+    let e0 = orient(p, q, x, y)
+    if e0 == 0 { return .None }
+    let e1 = orient(p, q, y, z)
+    if e1 == 0 { return .None }
+    if e1 != e0 { return .Some(false) }
+    let e2 = orient(p, q, z, x)
+    if e2 == 0 { return .None }
+    if e2 != e0 { return .Some(false) }
+    a.winds += if sp > 0 { 1 } else { -1 }
+    .Some(true)
+}

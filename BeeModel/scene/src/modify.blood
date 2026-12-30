@@ -2,24 +2,26 @@
 /// gives another one, and says why if it can't: then the mesh goes on as it came.
 namespace bee_scene
 
-/// What a value of a modifier is. A vector takes three places, everything else one.
+/// What a value of a modifier is. A vector takes three places, everything else one; `OneOf` is
+/// the place of one of its `names`.
 @derive(Eq)
-pub enum Sort { Number, Whole, Flag, Vector }
+pub enum Sort { Number, Whole, Flag, Vector, OneOf }
 /// `at`: where it is among the values. `step`: for dragging.
-pub struct Param { pub label: str, pub sort: Sort, pub at: u64, pub low: f32, pub high: f32, pub usual: [f32; 3], pub step: f32, pub about: str }
+pub struct Param { pub label: str, pub sort: Sort, pub at: u64, pub low: f32, pub high: f32, pub usual: [f32; 3], pub step: f32, pub about: str, pub names: Vec<str> = [] }
 
 pub const MIRROR: u64 = 0
 pub const ARRAY: u64 = 1
 pub const SOLIDIFY: u64 = 2
 pub const SUBDIVISION: u64 = 3
 pub const BEVEL: u64 = 4
+pub const BOOLEAN: u64 = 5
 pub const DECIMATE: u64 = 6
 pub const REMESH: u64 = 7
 pub const BY_ANGLE: u64 = 9
 /// All kinds that a file can have, in the order of their numbers there.
 pub const KINDS: [str; 14] = ["Mirror", "Array", "Solidify", "Subdivision", "Bevel", "Boolean", "Decimate", "Remesh", "Skeleton", "Smooth by angle", "Cloth", "Soft body", "Particles", "Liquid"]
 /// Those that this version can do.
-pub const READY: [u64; 8] = [MIRROR, ARRAY, SOLIDIFY, SUBDIVISION, BEVEL, DECIMATE, REMESH, BY_ANGLE]
+pub const READY: [u64; 9] = [MIRROR, ARRAY, SOLIDIFY, SUBDIVISION, BEVEL, BOOLEAN, DECIMATE, REMESH, BY_ANGLE]
 /// Places for values.
 pub const ROOM: u64 = 20
 /// A stack isn't longer than this.
@@ -35,7 +37,14 @@ pub struct Modifier {
     pub kind: u64
     pub on: bool
     pub values: [f32; 20]
+    /// The other object that it needs: its place among the objects.
+    pub object: Option<u64> = .None
 }
+/// Another object, for a modifier that needs one. `to`: from its space to that of the object that has the modifier. `off`:
+/// how far off that may be along each axis, by rounding.
+pub struct Other { pub mesh: Mesh, pub to: Mat4, pub off: Vec3 }
+/// How a message begins that says why a cut has no round edges, though it was made.
+pub const SHARP: str = "its edges stay sharp: "
 
 priv fn number(label: str, at: u64, low: f32, high: f32, usual: f32, step: f32, about: str) -> Param { Param { label: label.clone(), sort: .Number, at, low, high, usual: [usual, 0.0, 0.0], step, about: about.clone() } }
 priv fn whole(label: str, at: u64, low: f32, high: f32, usual: f32, about: str) -> Param { Param { label: label.clone(), sort: .Whole, at, low, high, usual: [usual, 0.0, 0.0], step: 0.1, about: about.clone() } }
@@ -49,6 +58,7 @@ pub fn about(kind: u64) -> str {
         SOLIDIFY => "Gives a surface a thickness."
         SUBDIVISION => "Rounds it, by cutting each face in four again and again."
         BEVEL => "Cuts off sharp edges, in a slant or rounded."
+        BOOLEAN => "Takes another object away from it, joins it, or leaves what they share. Both should be closed."
         DECIMATE => "Leaves fewer faces for about the same shape. They become triangles, and sharp edges and creases go."
         REMESH => "Makes a new surface of even squares around it, closed and in one piece. Sharp edges and creases go."
         BY_ANGLE => "Makes edges sharp where the surface bends much, on an object that is shaded smooth."
@@ -85,6 +95,8 @@ pub fn params(kind: u64) -> Vec<Param> {
             whole("Segments", 1, 1.0, 64.0, 1.0, "faces across; more is rounder"),
             number("Angle", 2, 0.0, 180.0, 30.0, 0.5, "only edges sharper than this, in degrees"),
         ]
+        // Its round edges are values 1 and 2: those stay as they are in the file until this version can make them.
+        BOOLEAN => [Param { label: "Operation", sort: .OneOf, at: 0, low: 0.0, high: 2.0, usual: [0.0; 3], step: 1.0, about: "Difference takes the other away", names: ["Difference", "Union", "Intersect"] }]
         DECIMATE => [number("Ratio", 0, 0.0, 1.0, 0.5, 0.005, "how much of the triangles is left")]
         REMESH => [
             number("Size", 0, 0.0001, 1000.0, 0.1, 0.002, "of the squares, in metres, before the object's own scale"),
@@ -99,6 +111,8 @@ priv fn is_ready(kind: u64) -> bool {
     for k in READY { if k == kind { return true } }
     false
 }
+/// Whether a kind needs another object.
+pub fn needs_object(kind: u64) -> bool { kind == BOOLEAN }
 pub fn Modifier.new(kind: u64) -> Modifier {
     let m = Modifier { kind, on: true, values: [0.0; 20] }
     for p in params(kind) { for i in 0..(if p.sort == .Vector { 3u64 } else { 1u64 }) { m.values[p.at + i] = p.usual[i] } }
@@ -118,7 +132,7 @@ pub fn Modifier.from_file(f: bee_files.Modifier) -> Option<Modifier> {
 pub fn Modifier.bound(mut m: Modifier) {
     for p in params(m.kind) { for i in p.at..p.at + (if p.sort == .Vector { 3u64 } else { 1u64 }) {
         let v = m.values[i].max(p.low).min(p.high)
-        m.values[i] = match p.sort { .Whole => v.round(), .Flag => if v >= 0.5 { 1.0 } else { 0.0 }, _ => v }
+        m.values[i] = match p.sort { .Whole | .OneOf => v.round(), .Flag => if v >= 0.5 { 1.0 } else { 0.0 }, _ => v }
     } }
 }
 pub fn Modifier.name(m: Modifier) -> str { KINDS[m.kind].clone() }
@@ -141,11 +155,13 @@ priv fn Modifier.grows(m: Modifier, n: u64) -> u64 {
             let s = m.values[1].to_u64()
             3 + 4 * s + s * s * 2 / 3
         }
+        BOOLEAN => 4
         _ => 1
     }
     n.saturating_mul(times)
 }
-pub fn Modifier.run(m: Modifier, on: Mesh) -> Result<Mesh, str> {
+/// `other`: what the object that it needs shows, if that can be used.
+pub fn Modifier.run(m: Modifier, on: Mesh, other: Option<Other>) -> Result<Mesh, str> {
     if on.count() == 0 { return .Ok(on.clone()) }
     if m.grows(on.corners.len()) > MOST { return .Err("the result would be too large") }
     let v = m.values
@@ -159,6 +175,10 @@ pub fn Modifier.run(m: Modifier, on: Mesh) -> Result<Mesh, str> {
         SOLIDIFY => solidify(on, v[0], v[1], holds_at(m, 2))
         SUBDIVISION => .Ok(subdivide(on, v[0].to_u64(), holds_at(m, 1), holds_at(m, 2)))
         BEVEL => .Ok(bevel(on, v[0], v[1].to_u64(), v[2]))
+        BOOLEAN => match other {
+            .Some(o) => cut_with(on, o, if v[0] < 0.5 { .Difference } else if v[0] < 1.5 { .Union } else { .Intersection })
+            .None => .Err(if m.object.is_some() { "the other object is gone, needs this one, or one of the two is flat: a scale is 0" } else { "choose the other object" })
+        }
         DECIMATE => .Ok(decimate(on, v[0]))
         REMESH => remesh(on, v[0], holds_at(m, 1))
         BY_ANGLE => .Ok(sharpened(on, v[0]))
@@ -169,27 +189,75 @@ pub fn Modifier.run(m: Modifier, on: Mesh) -> Result<Mesh, str> {
         .Ok(r) => {
             for p in r.points { if !(p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT) { return .Err("the result would be too far away") } }
             // Those that say nothing of marks leave them where they were.
-            if r.marks.is_empty() && !on.marks.is_empty() && m.kind != DECIMATE && m.kind != REMESH { set_marks(mut r, carried(on, r)) }
+            if r.marks.is_empty() && !on.marks.is_empty() && m.kind != BOOLEAN && m.kind != DECIMATE && m.kind != REMESH { set_marks(mut r, carried(on, r)) }
             .Ok(r)
         }
     }
 }
-/// One after another. Beside the result, why each one did nothing, if so.
-pub fn run_stack(l: [Modifier], on: Mesh) -> (Mesh, Vec<Option<str>>) {
+/// One after another. Beside the result, why each one did nothing, if so. `others`: one for each modifier.
+pub fn run_stack(l: [Modifier], others: [Option<Other>], on: Mesh) -> (Mesh, Vec<Option<str>>) {
     let now = on.clone()
     let said: Vec<Option<str>> = []
-    for m in l {
+    for i in 0..l.len() {
+        let m = l[i]
         if !m.on {
             said.push(.None)
             continue
         }
-        match m.run(now) {
+        match m.run(now, others[i]) {
             .Ok(r) => {
                 now = move r
-                said.push(.None)
+                said.push(if m.kind == BOOLEAN && m.values[1] > 0.0 { .Some("${SHARP}this version can't round them yet") } else { .None })
             }
             .Err(w) => said.push(.Some(w))
         }
     }
     (now, said)
+}
+
+/// Cuts it with another object, or joins them, with all that faces and edges had.
+priv fn cut_with(on: Mesh, other: Other, way: Way) -> Result<Mesh, str> {
+    let o = other.mesh.clone()
+    let t = other.to
+    let reach: f32 = 0.0
+    for i in 0..o.points.len() {
+        reach = reach.max(o.points[i].length())
+        o.points[i] = t.point(o.points[i])
+    }
+    let x: [Vec3; 3] = [t.direction(Vec3.axis(0)), t.direction(Vec3.axis(1)), t.direction(Vec3.axis(2))]
+    // Seen from a mirrored one, everything is inside out.
+    if x[0].cross(x[1]).dot(x[2]) < 0.0 { for f in 0..o.count() {
+        let a = o.starts[f].to_u64()
+        let b = o.starts[f + 1].to_u64()
+        while a + 1 < b {
+            b -= 1
+            o.corners.swap(a, b)
+            a += 1
+        }
+    } }
+    // What rounding may have done to the other one, along each axis: that grows with how far it reaches there.
+    let loose: [f64; 3] = [0.0; 3]
+    let origin = t.point(Vec3.zero())
+    for k in 0..3 { loose[k] = (Vec3.new(x[0].get(k), x[1].get(k), x[2].get(k)).length() * reach + origin.get(k).abs()).to_f64() }
+    match boolean(on, o, way, loose, [other.off.x.to_f64(), other.off.y.to_f64(), other.off.z.to_f64()]) {
+        .Err(w) => .Err(w)
+        .Ok(got) => {
+            let r = got.0.clone()
+            let from = got.1.clone()
+            let n = on.count().to_u32()
+            let flat: Vec<bool> = Vec.with_capacity(from.len())
+            for f in from { flat.push(if f < n { on.is_flat(f.to_u64()) } else { o.is_flat((f - n).to_u64()) }) }
+            set_flat(mut r, move flat)
+            if !on.marks.is_empty() || !o.marks.is_empty() {
+                let far: f32 = 0.0
+                for p in on.points { far = far.max(p.length()) }
+                for p in o.points { far = far.max(p.length()) }
+                let l: Vec<Marked> = []
+                marks_along(on, r, from, 0, far * 1.0e-5, mut l)
+                marks_along(o, r, from, n, far * 1.0e-5, mut l)
+                set_marks(mut r, l)
+            }
+            .Ok(r)
+        }
+    }
 }

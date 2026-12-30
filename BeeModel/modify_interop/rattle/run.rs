@@ -1,5 +1,5 @@
 //! The same as `../src/run.blood`, with the modifiers of beemodelrt.
-use bee_scene::{Marked, Mesh, Modifier, Vec3};
+use bee_scene::{Marked, Mat4, Mesh, Modifier, Vec3};
 use std::fmt::Write;
 struct Reader { of: Vec<u32>, at: usize }
 impl Reader {
@@ -26,7 +26,9 @@ fn main() {
         for _ in 0..r.n() {
             let kind = r.n() as usize;
             let v: Vec<f32> = (0..r.n()).map(|_| r.f()).collect();
-            match Modifier::from_values(kind, true, &v, None).unwrap().run(&m, None) { Ok(n) => m = n, Err(w) => write!(said, "# {} ", w).unwrap() }
+            // After a Boolean comes the other object.
+            let other = if kind == 5 { let o = mesh_of(&mut r); let mut t = Mat4::identity(); for i in 0..16 { t.m[i] = r.f(); } let x = r.f(); let y = r.f(); Some((o, t, Vec3::new(x, y, r.f()))) } else { None };
+            match Modifier::from_values(kind, true, &v, None).unwrap().run(&m, other.as_ref()) { Ok(n) => m = n, Err(w) => write!(said, "# {} ", w).unwrap() }
         }
         write!(out, "{} ", m.points().len()).unwrap();
         for p in m.points().iter() { write!(out, "{} {} {} ", p.x.to_bits(), p.y.to_bits(), p.z.to_bits()).unwrap(); }
