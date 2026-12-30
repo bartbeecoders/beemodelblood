@@ -28,6 +28,13 @@ fn main() {
         let mut w = World::new(r.v());
         if let Some(h) = std::env::args().nth(2) { w.hands(h.parse().unwrap()); }
         for _ in 0..r.u() { let still = r.u() == 1; let at = r.v(); let (mass, friction, bounce, drag, spin_drag) = (r.f(), r.f(), r.f(), r.f(), r.f()); let form = r.form(); w.add(Thing { at, form, still, mass, friction, bounce, drag, spin_drag }); }
+        let broken: Vec<(usize, Vec<usize>, usize)> = (0..r.u()).map(|_| {
+            let still = r.u() == 1; let at = r.v(); let (mass, friction, bounce, drag, spin_drag) = (r.f(), r.f(), r.f(), r.f(), r.f()); let form = r.form();
+            let (holds, when) = (r.f(), r.u());
+            let l = (0..r.u()).map(|_| (r.v(), (0..r.u()).map(|_| r.form()).collect())).collect();
+            let (n, all) = w.glue(Thing { at, form, still, mass, friction, bounce, drag, spin_drag }, l, holds).unwrap_or((0, Vec::new()));
+            (n, all, when)
+        }).collect();
         let joints: Vec<Joint> = (0..r.u()).map(|_| {
             let (kind, who, on) = (r.u(), r.u(), r.u());
             let (k, c, at) = (r.f(), r.f(), r.v());
@@ -41,10 +48,12 @@ fn main() {
         let led: Vec<(usize, Vec<(V3, Quat)>)> = (0..r.u()).map(|_| (r.u(), (0..frames).map(|_| (r.v(), r.q())).collect())).collect();
         for (i, _, on) in carried.iter() { w.carry(*i); if *on > 0 { w.ride(*i, *on - 1); } }
         let joints: Vec<Option<usize>> = joints.into_iter().map(|j| w.join(j)).collect();
+        w.anchor();
         for (i, v, s) in shoves.iter() { w.shove(*i, *v, *s); }
         let (mut out, mut took) = (String::new(), 0.0);
         for k in 0..frames {
             for (i, until, _) in carried.iter() { if *until == k { w.free(*i); } }
+            for (i, _, when) in broken.iter() { if *when == k + 1 { w.burst(*i); } }
             let to: Vec<(usize, V3, Quat)> = led.iter().map(|l| (l.0, l.1[k].0, l.1[k].1)).collect();
             let t = std::time::Instant::now();
             w.go(1.0 / 24.0, &to);
@@ -52,6 +61,7 @@ fn main() {
             let mut l: Vec<String> = Vec::new();
             for i in 0..w.len() { let (p, q) = w.place(i); for f in [p.x, p.y, p.z, q.x, q.y, q.z, q.w].iter() { l.push(f.to_bits().to_string()); } l.push((w.rests(i) as u8).to_string()); }
             for j in joints.iter() { l.push(j.map(|j| w.is_broken(j) as u8 + 1).unwrap_or(0).to_string()); }
+            for b in broken.iter() { for i in b.1.iter() { l.push((w.is_loose(*i) as u8).to_string()); } }
             l.push(w.touching().to_string());
             out += &l.join(" "); out.push('\n');
         }

@@ -10,9 +10,15 @@ class World:
     def __init__(self, name, frames, gravity=(0, 0, -9.81)):
         self.name, self.frames, self.gravity = name, frames, gravity
         self.things, self.joints, self.shoves, self.carried, self.led = [], [], [], [], []
+        self.glued = []
     def add(self, at, form, still=False, mass=1.0, friction=0.5, bounce=0.0, drag=0.04, spin_drag=0.1):
         self.things.append([int(still)] + fs([*at, mass, friction, bounce, drag, spin_drag]) + form)
         return len(self.things) - 1
+    def glue(self, at, pieces, holds, still=False, mass=40.0, burst=None, friction=0.5):
+        """`pieces`: where each is and its forms. All things have to be there already; the number of the whole, those of its pieces come next."""
+        n = len(self.things) + sum(g[0] for g in self.glued)
+        self.glued.append((1 + len(pieces), [int(still)] + fs([*at, mass, friction, 0, 0.04, 0.1]) + many() + [f(holds), 0 if burst is None else burst + 1, len(pieces)] + [w for p, l in pieces for w in fs(p) + [len(l)] + [x for k in l for x in k]]))
+        return n
     def join(self, hold, who, on, at, axes=(1, 0, 0, 0, 1, 0, 0, 0, 1), to=(0, 0, 0), length=1.0, ends=None, speed=0.0, force=0.0, breaks=0.0, meet=False, stiff=0.0, damp=0.0):
         self.joints.append([hold, who, 0 if on is None else on + 1] + fs([stiff, damp, *at, *axes, *to, length]) + [int(ends is not None)] + fs([*(ends or (0, 0)), speed, force, breaks]) + [int(meet)])
     def shove(self, i, v, w=(0, 0, 0)): self.shoves.append([i] + fs([*v, *w]))
@@ -20,7 +26,7 @@ class World:
     def lead(self, i, places): self.led.append([i] + [w for p in places for w in fs(p)])
     def words(self):
         out = [self.frames] + fs(self.gravity)
-        for l in (self.things, self.joints, self.shoves, self.carried, self.led):
+        for l in (self.things, [g[1] for g in self.glued], self.joints, self.shoves, self.carried, self.led):
             out.append(len(l))
             for k in l: out += k
         return out
@@ -214,7 +220,42 @@ def dents(frames):
         w.add((i % 3 * 1.2, i // 3 % 3 * 1.2, 1.5 + i // 9 * 1.5), pieces(turned(p, any_turn(r)), c, 32 if i % 2 else 16, 0.03))
     return w
 
-def worlds(): return [dents(120), heap(500, 120), pen(600, 120), wall(120), dominoes(300, 120), slope(378, 120), bowl(300, 120), pyramid(30, 120), links(120), joints(120), led(120), thin(48), spread(72)]
+def bricks(wide, high, by): return [((i % wide * 0.5 - wide * 0.25 + 0.25 + by[0], by[1], i // wide * 0.5 + 0.25 + by[2]), [block(0.5, 0.2, 0.5)]) for i in range(wide * high)]
+def broken(frames):
+    """Walls of bricks: one that a ball goes through, one that something led goes through, some that fall, burst, hang and are carried."""
+    w = World("broken", frames)
+    w.add((0, 0, 0), mesh(1, 60), still=True)
+    balls = [w.add((x, -3, 1.6), ball(0.25), mass=m, drag=0.0) for x, m in ((0.1, 5.0), (-1.4, 0.05), (12, 9.0))]
+    lead = w.add((6, -2, 1.5), ball(0.4), still=True)
+    w.add((0, 8, 2), block(2.5, 2, 0.1), mass=5.0)
+    w.glue((0, 0, 0), bricks(8, 6, (0, 0, 0)), 2.0, still=True)
+    w.glue((6, 0, 0), bricks(8, 6, (6, 0, 0)), 2.0, still=True)
+    for k in range(4): w.glue((-6, k * 3, 0), bricks(4 + k, 4, (-6, k * 3, 1 + k * 1.3)), 2.0)
+    w.glue((0, 8, 2.1), bricks(4, 4, (0, 8, 2.1)), 2.0)
+    w.glue((0, 12, 3), bricks(5, 5, (0, 12, 3)), 1e30, burst=9)
+    hangs = w.glue((12, 0, 3), bricks(5, 5, (12, 0, 1)), 3.0)
+    w.join(POINT, hangs, None, (11, 0, 3.5)); w.join(HINGE, hangs, None, (13, 0, 3.5), LYING, breaks=900.0)
+    c = w.glue((12, 6, 0), bricks(4, 4, (12, 6, 2)), 2.0)
+    w.carry(c, 20)
+    w.lead(c, [(12, 6 + k * 0.02, 0, *quat((0, 1, 0), k * 0.02)) for k in range(frames)])
+    w.lead(lead, [(6, -2 + (k + 1) / 6, 1.5, 0, 0, 0, 1) for k in range(frames)])
+    for b in balls: w.shove(b, (0, 12, 0))
+    return w
+def shards(frames):
+    """Odd pieces of all sizes, each of one to three forms, that fall on a hill and on each other."""
+    w, r = World("shards", frames), random.Random(13)
+    w.add((0, 0, 0), mesh(40, 30, hill), still=True)
+    for i in range(12): w.add((i % 4 * 2.5 - 4, i // 4 * 3 - 1, 9 + i * 0.3), toy(i, r, 1.0), mass=r.uniform(1, 60))
+    for i in range(8):
+        x, y, z, l = i % 4 * 2.6 - 4, i // 4 * 3.5, 3.5 + i * 0.4, []
+        for k in range(3 * 3 * 4):
+            m = [x + (k % 3 - 1) * 0.5, y + (k // 3 % 3 - 1) * 0.5, z + (k // 9) * 0.5]
+            odd = lambda s: hull([tuple(c * s + r.uniform(-0.08, 0.08) for c in p) for p in corners(0.5, 0.5, 0.5)])
+            l.append((m, [ball(r.uniform(0.15, 0.25))] if k % 11 == 5 else [odd(0.9)] if k % 3 else [odd(0.6), ball(0.15, (0, 0, 0.2)), odd(0.5)]))
+        w.glue((x, y, z), l, r.uniform(1.5, 5), mass=r.uniform(5, 200), burst=30 if i == 5 else None)
+    return w
+
+def worlds(): return [dents(120), heap(500, 120), pen(600, 120), wall(120), dominoes(300, 120), slope(378, 120), bowl(300, 120), pyramid(30, 120), links(120), joints(120), led(120), thin(48), spread(72), broken(120), shards(120)]
 def make(to):
     to.mkdir(parents=True, exist_ok=True)
     for w in worlds(): (to / (w.name.replace(" ", "_") + ".world")).write_text(" ".join(map(str, w.words())))

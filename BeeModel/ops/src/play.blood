@@ -14,13 +14,16 @@ priv fn physics(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Resul
         "physics.remove" => {
             ids.retain({ i => s.objects[i].rigid.is_some() })
             if ids.is_empty() { return .Err("it takes no part in physics") }
+            let was = idle_joints(s)
             for i in ids { s.set_rigid(i, .None) }
-            .Ok("${many(ids.len())} ${if ids.len() == 1 { "takes" } else { "take" }} no part in physics any more")
+            let less = idle_joints(s).saturating_sub(was)
+            .Ok("${many(ids.len())} ${if ids.len() == 1 { "takes" } else { "take" }} no part in physics any more${if less == 0 { "" } else if less == 1 { ". 1 joint does nothing now" } else { ". $less joints do nothing now" }}")
         }
         "physics.here" => {
             let n = s.begin_here(ids)
             if n == 0 { .Err("none of these has fallen yet: play it first") } else { .Ok("${many(n)} ${if n == 1 { "begins" } else { "begin" }} here now") }
         }
+        "physics.shatter" => break_up(mut s, ids, g)
         _ => take_part(mut s, ids, g)
     }
 }
@@ -35,7 +38,9 @@ priv fn take_part(mut s: bee_scene.Scene, ids: [u64], g: bee_commands.Given) -> 
         r.drag = g.number("drag") ?? r.drag
         r.spin_drag = g.number("spin_drag") ?? r.spin_drag
         r.until = (g.number("until") ?? r.until).round()
-        if !r.is_sound() { return .Err("a mass is 0.001 to 1000000 kg, friction 0 to 100, bounce, drag and spin_drag 0 to 1, and until a frame from 0 to 1000000") }
+        r.breaks = g.number("breaks") ?? r.breaks
+        r.burst = (g.number("burst") ?? r.burst).round()
+        if !r.is_sound() { return .Err("a mass is 0.001 to 1000000 kg, friction 0 to 100, bounce, drag and spin_drag 0 to 1, breaks 0 to 1000000, and until and burst a frame from 0 to 1000000") }
         s.set_rigid(i, .Some(r))
     }
     let falls: u64 = 0
@@ -45,9 +50,56 @@ priv fn take_part(mut s: bee_scene.Scene, ids: [u64], g: bee_commands.Given) -> 
         if s.part_of(i) is .Some(p) { return .Ok("${s.objects[i].name} is a part of ${s.objects[p].name}, which has the shape Children: only its shape counts") }
         if s.left_out(i) is .Some(why) { return .Ok("${s.objects[i].name} takes no part: $why") }
     }
+    if g.number("breaks").is_some() || g.number("burst").is_some() { for i in ids { if s.objects[i].rigid is .Some(r) && r.shape != CHILDREN { return .Ok("Only what has parts can break: physics.shatter cuts it into pieces first, or hang things on it and give it the shape Children") } } }
     let floor = false
     for i in s.rigids() { if s.objects[i].rigid is .Some(r) && !r.falls { floor = true } }
     if falls == ids.len() { .Ok("${many(falls)} ${if falls == 1 { "falls" } else { "fall" }} when it plays${if floor { "" } else { ". Nothing is there to fall on yet: make a floor passive" }}") } else if falls == 0 { .Ok("Others hit ${many(ids.len())} now") } else { .Ok("") }
+}
+/// The place of "Children" among the shapes.
+const CHILDREN: u64 = 5
+priv fn idle_joints(s: bee_scene.Scene) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.objects.len() { if s.is_there(i) && s.idle(i).is_some() { n += 1 } }
+    n
+}
+/// Into pieces that hold together until something hits them.
+priv fn break_up(mut s: bee_scene.Scene, ids: [u64], g: bee_commands.Given) -> Result<str, str> {
+    let count = g.number("count") ?? 30.0
+    if !(count >= 2.0 && count <= bee_scene.PIECES.to_f32()) { return .Err("into 2 to ${bee_scene.PIECES} pieces") }
+    let inside: Option<bee_scene.Look> = .None
+    if g.vector("inside") is .Some(c) {
+        for v in c { if !(v >= 0.0 && v <= 1.0) { return .Err("a colour is red,green,blue, each from 0 to 1") } }
+        inside = .Some(bee_scene.Look { color: [c[0], c[1], c[2]], roughness: 0.8 })
+    }
+    s.back_to_start()
+    let all: u64 = 0
+    let falls = true
+    let breaks = false
+    let late = false
+    for i in ids {
+        let name = s.objects[i].name.clone()
+        let r = s.objects[i].rigid ?? bee_scene.Rigid {}
+        if r.shape == CHILDREN || s.part_of(i).is_some() { return .Err("$name has parts, or is one: those hold together and break already, at what breaks says (physics.set). To cut it another way undo that first") }
+        for o in s.objects { if !o.gone { for m in o.modifiers { if m.object == .Some(i) { return .Err("a modifier of ${o.name} needs the shape of $name: apply that first") } } } }
+        if g.text("kind") is .Some(k) { r.falls = k == "Active" }
+        r.mass = g.number("mass") ?? r.mass
+        r.breaks = g.number("breaks") ?? 3.0
+        r.burst = (g.number("burst") ?? r.burst).round()
+        if !r.is_sound() { return .Err("a mass is 0.001 to 1000000 kg, breaks 0 to 1000000, and burst a frame") }
+        if !r.falls { falls = false }
+        if r.breaks > 0.0 || r.burst > 0.0 { breaks = true }
+        if r.burst > s.film.last.to_f32() { late = true }
+        let how = bee_scene.Breaks { count: count.round().to_u64(), seed: (g.number("seed") ?? 1.0).round().max(0.0).min(1.0e9).to_u32(), near: vector(g, "at") }
+        match s.shatter(i, how, inside, r) {
+            .Ok(n) => { all += n }
+            .Err(why) => return .Err("$name: $why")
+        }
+    }
+    s.select_only(ids)
+    let floor = false
+    for i in s.rigids() { if ids.find_index({ k => k == i }).is_none() && s.objects[i].rigid is .Some(r) && !r.falls { floor = true } }
+    if !breaks { return .Ok("$all pieces, which nothing breaks yet: physics.set breaks=3 says how fast a hit has to be, burst=40 at which frame it falls apart by itself") }
+    .Ok("$all pieces, which hold together until ${if ids.len() == 1 { "it is" } else { "they are" }} hit${if late { ". The film ends before the frame at which it falls apart by itself" } else { "" }}${if falls && !floor { ". Nothing is there to fall on yet: make a floor passive" } else { "" }}")
 }
 /// As a number of a command says it.
 priv fn frame_of(v: f32) -> i32 { v.round().max(-1.0e7).min(1.0e7).to_i32() }

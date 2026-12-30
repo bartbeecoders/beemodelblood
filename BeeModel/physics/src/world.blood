@@ -28,6 +28,8 @@ pub struct World {
     passes: u64 = 4, nail: Option<u64> = .None
     // Those that a joint keeps from hitting each other. What is carried by something that falls doesn't push that.
     joined: Vec<(u32, u32)> = [], rides: Vec<(u32, u32)> = []
+    // What comes apart; those that broke apart and weren't away from each other since, in order; and what was stopped too hard.
+    glued: Vec<Glue> = [], fresh: Vec<(u32, u32)> = [], shocks: Vec<Shock> = []
     // Something is much heavier than another.
     uneven: bool = false
     // Of each thing, while a step is solved: what `Body` has of it waits. `vels` and `wents` have one more at the end that
@@ -47,7 +49,11 @@ pub fn World.touching(w: World) -> u64 { w.contacts.len() }
 /// Its number is how many there were before it.
 pub fn World.add(mut w: World, move t: Thing) -> u64 {
     w.bodies.push(Body.new(move t))
-    // Whether some are much heavier than others.
+    w.compare()
+    w.bodies.len() - 1
+}
+/// Whether some are much heavier than others.
+fn World.compare(mut w: World) {
     let low = FAR
     let high: f32 = 0.0
     for b in w.bodies {
@@ -56,7 +62,6 @@ pub fn World.add(mut w: World, move t: Thing) -> u64 {
         high = most(high, b.light)
     }
     w.uneven = high > low * 8.0
-    w.bodies.len() - 1
 }
 priv fn World.is_loose(w: World, i: u64) -> bool { w.bodies[i].moves() || w.bodies[i].held.is_some() }
 /// Holds two of them together as they lie now, before any time has gone by. Its number, or `None` if nothing of it moves.
@@ -140,11 +145,12 @@ pub fn World.free(mut w: World, i: u64) {
     let r = w.bodies[i].radius
     let wake: Vec<u32> = []
     for k in 0..w.bodies.len() { if w.bodies[k].moves() && !w.bodies[k].awake && w.bodies[k].x.minus(x).length() < (w.bodies[k].radius + r) * 1.05 { wake.push(k.to_u32()) } }
+    w.freed(i)
     w.rouse(wake)
 }
 pub fn World.is_broken(w: World, tie: u64) -> bool { w.ties[tie].broken }
 /// Where it was put is there now, and it is turned so.
-pub fn World.place(w: World, i: u64) -> (V3, Quat) { (w.bodies[i].x.minus(w.bodies[i].q.matrix().of(w.bodies[i].off)), w.bodies[i].q) }
+pub fn World.place(w: World, i: u64) -> (V3, Quat) { w.borrowed(i) ?? (w.bodies[i].x.minus(w.bodies[i].q.matrix().of(w.bodies[i].off)), w.bodies[i].q) }
 pub fn World.moves(w: World, i: u64) -> bool { w.bodies[i].moves() }
 pub fn World.speed(w: World, i: u64) -> (V3, V3) { (w.bodies[i].v, w.bodies[i].w) }
 /// It goes so fast from now on, and spins.
@@ -221,6 +227,15 @@ fn World.step(mut w: World, dt: f32, look: (mut Touching) -> ()) {
     let h = dt / PARTS.to_f32()
     for i in 0..w.bodies.len() { if !w.bodies[i].moves() || w.bodies[i].awake { w.bodies[i].ready() } }
     w.find(dt, look)
+    // What breaks first is met in pieces; and those may break something in turn.
+    let wholes: Vec<Pace> = []
+    if !w.glued.is_empty() {
+        for _ in 0..4 {
+            if !w.crack(dt) { break }
+            w.find(dt, look)
+        }
+        wholes = w.whole_paces()
+    }
     // As stiff as so small a step can bear: or else small things sink in so far that a tower of them falls over.
     let weak = soft(0.25 / h, h)
     let firm = soft(0.25 / h * 2.0, h)
@@ -254,6 +269,7 @@ fn World.step(mut w: World, dt: f32, look: (mut Touching) -> ()) {
     w.spring(dt)
     w.hold()
     for i in 0..w.bodies.len() { w.bodies[i].arrive() }
+    if !wholes.is_empty() { w.shaken(wholes) }
     w.rest(dt)
 }
 /// All that is awake falls for a small step, and loses some of its speed: also what can't be pushed, if it was woken.
@@ -380,6 +396,7 @@ fn World.find(mut w: World, dt: f32, look: (mut Touching) -> ()) {
     std.mem.swap(mut w.finds.old, mut w.contacts)
     w.contacts.clear()
     w.finds.joined = w.joined.clone()
+    w.finds.fresh = w.fresh.clone()
     w.finds.pull = pull
     w.finds.dt = dt
     // What is held by something that moves moves too.
@@ -436,13 +453,15 @@ priv fn World.to_do(mut w: World) -> Vec<u32> {
 }
 /// Who is woken by what was found.
 priv fn World.woken_by(mut w: World, these: Vec<u32>, mut wake: Vec<u32>) {
+    let apart: Vec<(u32, u32)> = []
     for k in 0..these.len() {
         let f = w.finds.flags[k]
         let p = w.pairs[these[k].to_u64()]
         let a = p.a.to_u64()
         let b = p.b.to_u64()
-        if f & 8 != 0 { continue }
         if f & 4 != 0 { w.joined.retain({ q => !((q.0 == p.a && q.1 == p.b) || (q.0 == p.b && q.1 == p.a)) }) }
+        if f & 16 != 0 { apart.push(in_order(p.a, p.b)) }
+        if f & 8 != 0 { continue }
         if f & 1 == 0 {
             if w.bodies[b].is_led() && !w.bodies[a].awake { wake.push(p.a) }
             continue
@@ -450,6 +469,10 @@ priv fn World.woken_by(mut w: World, these: Vec<u32>, mut wake: Vec<u32>) {
         let near = f & 2 != 0
         if !w.bodies[a].awake && w.bodies[b].is_quick(near) { wake.push(p.a) }
         if w.bodies[b].moves() && !w.bodies[b].awake && w.bodies[a].is_quick(near) { wake.push(p.b) }
+    }
+    if !apart.is_empty() {
+        sort_pairs(mut apart)
+        w.fresh.retain({ p => !is_among(apart, p) })
     }
 }
 fn Body.is_quick(b: Body, comes: bool) -> bool { (b.awake && b.calm == 0.0 && comes) || b.is_led() }

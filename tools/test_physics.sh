@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Whether things fall as they do in beemodelrt: both let the same dozen worlds go, heaps, walls, slopes, chains, lifts, and
+# Whether things fall as they do in beemodelrt: both let the same worlds go, heaps, walls, slopes, chains, lifts, what breaks, and
 # where everything is has to be the same to the last bit after each frame.
 #
 #   tools/test_physics.sh [BEEMODELRT]    beemodelrt's checkout (../beemodelrt)
