@@ -3,6 +3,7 @@
 #
 #   ./run.sh                    BeeModel, in a window, with a few shapes
 #   ./run.sh FILE.bee           the same with a file
+#   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
 #   ./run.sh widgets            the widgets of the interface, in a window
 #   ./run.sh widgets --do "click File; shot OUT.ppm"   without a window, by a script (BeeUi/shell/src/script.blood)
@@ -13,6 +14,7 @@
 #   ./run.sh editing            test selecting, moving and undo in BeeModel, without a window (tools/test_editing.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
+#   ./run.sh physics            compare how things fall with beemodelrt, frame by frame (tools/test_physics.sh)
 set -euo pipefail
 from="$PWD"
 cd "$(dirname "$0")"
@@ -50,6 +52,7 @@ build_model() { blood build beemodel.main -o build/beemodel; }
 case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
+    falling) build_model; exec build/beemodel falling "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
     window) build; build_model; tools/test_window.sh ;;
@@ -57,5 +60,6 @@ case "$what" in
     editing) build_model; tools/test_editing.sh ;;
     files) exec tools/test_files.sh "$@" ;;
     modifiers) exec tools/test_modifiers.sh "$@" ;;
+    physics) exec tools/test_physics.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;
 esac

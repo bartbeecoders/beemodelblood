@@ -37,7 +37,7 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 `BeeModel/scene` has the meshes, places and cameras, `BeeModel/view` gives them to the GPU, and `BeeModel/app` is the window.
 The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag with the middle button to turn, with Shift to pan and with
 Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines. Not yet: pictures and nodes on them, sketches,
-animation, light from the lights, and the view that follows rays.
+animation by keys, light from the lights, and the view that follows rays.
 
 ## Selecting, moving and undo
 
@@ -61,6 +61,20 @@ that with the eye in the list of objects. The edges that it makes stay sharp: it
 
 `./run.sh modifiers` runs four thousand stacks of them here and in beemodelrt and compares what they make. It needs `rustc`
 and a checkout of beemodelrt beside this one.
+
+## Physics
+
+Things fall, slide, roll, pile up and hang on joints. `./run.sh falling` opens a scene to try it with: Space plays and stops, Left and Right go a
+frame back and on, and with Shift to the first and last one. Select an object, and Physics in the panel at the side says
+whether it falls (Active) or is fallen on (Passive), what shape it is taken for, its mass, friction and bounce. The Object menu has it for all
+that are selected, and "Begin here", which leaves them where they have fallen to. A change goes back to the first frame. Undo and saving know of it all.
+
+`BeeModel/physics` has the engine, which knows nothing of scenes, and `BeeModel/scene/src/fall.blood` joins the two.
+`./run.sh physics` plays thirteen worlds here and in beemodelrt, and wants every place to be the same to the last bit after every frame.
+It needs `rustc` and a checkout of beemodelrt beside this one.
+
+Not yet: things that break, cloth, soft bodies, particles, liquid, wind and fields, making a joint (those in a file work), and
+changing gravity or the last frame. The window follows what falls on one thread; the engine can use more.
 
 ## Opening and saving
 

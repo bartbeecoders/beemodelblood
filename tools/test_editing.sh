@@ -48,3 +48,12 @@ has 'item "Duplicate"'; has '"Tip.001"'; has 'object.move needs "by"'; has "no.s
 said="$(do_it edited.bee --do "run scene.list; key G; close")"
 has '"Tip" at=0.000,0.000,9.000'; has '"Tip.001"'; has "closed"
 echo "ok: menus and commands, and what was made is saved"
+
+said="$(do_it falling --do "key Right; key Right; dump; key Space; wait 2; dump; key Space; dump; key shift+Right; dump; key shift+Left; dump; run scene.list")"
+has 'button "Stop"'; has 'number "Frame" 3 '; has 'number "Frame" 250 '; has 'number "Frame" 1 '
+[[ "$(grep -c '^\(([a-z ]*) \)\?button "Play"' <<<"$said")" == 4 ]] || fail "Space plays and stops: $said"
+said="$(do_it --size 1280x1200 --do "$front; try time.play; run select.none; run select.object name=Torus; click Let it fall; title; drag Mass 40; run time.go to=30; dump; key ctrl+z; key ctrl+z; title; dump")"
+has 'nothing falls yet'; has 'number "Frame" 30 '; has 'button "Let it fall"'
+hasnt 'number "Mass" 1.000'
+[[ "$(tail -400 <<<"$said" | grep -c '^\* Untitled')" == 1 ]] || fail "undone, it is as it was: $said"
+echo "ok: what falls is played"
