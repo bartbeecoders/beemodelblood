@@ -1,0 +1,91 @@
+namespace bee_scene
+
+/// Every edge has a face on both sides, each the other way round.
+priv fn is_closed(m: Mesh) -> bool {
+    let t = topo_of(m)
+    for e in 0..t.edges.len() {
+        let u = uses_of(t, e)
+        if u.len() != 2 || ends_of(t, u[0]).0 == ends_of(t, u[1]).0 { return false }
+    }
+    m.count() > 0
+}
+priv fn volume(m: Mesh) -> f64 {
+    let v: f64 = 0.0
+    for f in 0..m.count() {
+        let c = face(m, f)
+        for i in 2..c.len() { v += dot3(wide_of(m.points[c[0].to_u64()]), cross3(wide_of(m.points[c[i - 1].to_u64()]), wide_of(m.points[c[i].to_u64()]))) / 6.0 }
+    }
+    v
+}
+/// What a modifier with these first values makes of a mesh.
+priv fn made_by(kind: u64, values: [f32], m: Mesh) -> Mesh {
+    let k = Modifier.new(kind)
+    for i in 0..values.len() { k.values[i] = values[i] }
+    match k.run(m) { .Ok(r) => r, .Err(_) => Mesh.empty() }
+}
+priv fn is_near(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-3 * b.abs().max(1.0) }
+
+test "what is closed stays closed" {
+    let cube = Mesh.cube(2.0)
+    let ring = Mesh.torus(1.0, 0.3, 24, 12)
+    for m in [cube.clone(), ring.clone()] {
+        for r in [made_by(MIRROR, [1.0, 1.0, 0.0, 0.0], m), made_by(SUBDIVISION, [2.0], m), made_by(BEVEL, [0.05, 3.0, 10.0], m), made_by(DECIMATE, [0.5], m), made_by(REMESH, [0.15], m), made_by(SOLIDIFY, [0.05], m)] { assert is_closed(r) }
+    }
+    assert is_near(volume(made_by(ARRAY, [3.0, 1.5], cube)), 24.0)
+    assert is_near(volume(made_by(SOLIDIFY, [0.5], cube)), 8.0 - 1.0)
+    assert is_near(volume(made_by(REMESH, [0.1, 1.0], cube)), 8.0)
+    // Two cubes that touch are one.
+    let two = made_by(ARRAY, [2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01], cube)
+    assert is_closed(two) && two.point_count() == 12 && two.count() == 10
+}
+test "a mirror in the middle of a cube leaves no wall" {
+    let half = Mesh.cube(2.0)
+    for i in 0..half.points.len() { half.points[i].x = half.points[i].x + 1.0 }
+    let whole = made_by(MIRROR, [1.0], half)
+    assert is_closed(whole) && whole.count() == 10 && is_near(volume(whole), 16.0)
+}
+test "smooth by angle parts the sides of a cube" {
+    let r = made_by(BY_ANGLE, [30.0], Mesh.cube(2.0))
+    assert r.marks.len() == 12 && made_by(BY_ANGLE, [91.0], Mesh.cube(2.0)).marks.is_empty()
+    assert r.pieces(true)[0].vertices == Mesh.cube(2.0).pieces(false)[0].vertices
+    // A crease keeps a cube as it is, and only as long as it is used.
+    let marks: Vec<Marked> = []
+    for k in r.marks { marks.push(Marked { ends: k.ends, sharp: false, crease: 1.0 }) }
+    set_marks(mut r, marks)
+    assert is_near(volume(made_by(SUBDIVISION, [2.0, 0.0, 1.0], r)), 8.0) && volume(made_by(SUBDIVISION, [2.0, 0.0, 0.0], r)) < 6.0
+}
+test "what can't be is told and changes nothing" {
+    let big = Modifier.new(SUBDIVISION)
+    big.values[0] = 6.0
+    let small = Modifier.new(REMESH)
+    small.values[0] = 50.0
+    let (r, said) = run_stack([Modifier.new(MIRROR), big, big, small], Mesh.sphere(1.0, 64, 32))
+    assert said[0].is_none() && said[2].is_some() && said[3].is_some() && r.count() > 0
+    // From a file: values that can't be, and kinds that this version doesn't have.
+    let odd = Modifier.from_file(bee_files.Modifier { kind: 3, on: true, drawn: true, values: [std.f32.NAN, 0.7, 1.0e30], object: .None })
+    if odd is .Some(m) { assert m.values[0] == 1.0 && m.values[1] == 1.0 && m.values[2] == 1.0 } else { assert false }
+    assert Modifier.from_file(bee_files.Modifier { kind: 5, on: true, drawn: true, values: [], object: .None }).is_none()
+}
+test "copies share a result until one of them changes" {
+    let s = Scene.sample()
+    // The cone gets the mesh of the cylinder, and its modifier.
+    s.objects[4].mesh = 3
+    s.objects[4].shown = 3
+    let bevel = s.objects[3].modifiers[0]
+    let _ = s.take_stale()
+    assert s.modify(4, bevel) && s.objects[4].shown == s.objects[3].shown && s.take_stale().is_empty()
+    let shared = s.objects[3].shown
+    let count = s.meshes.len()
+    s.objects[4].modifiers[0].values[1] = 1.0
+    s.refresh(4)
+    assert s.objects[3].shown == shared && s.objects[4].shown == count && s.meshes[count].count() < s.meshes[shared].count()
+    // Its place is used again, and the view is told.
+    s.objects[4].modifiers[0].values[1] = 2.0
+    s.refresh(4)
+    assert s.objects[4].shown == count && s.meshes.len() == count + 1 && s.take_stale() == [count]
+    s.objects[4].modifiers = []
+    s.refresh(4)
+    assert s.objects[4].shown == 3 && s.meshes[count].count() == 0
+    // Last stays what is about how the whole looks.
+    assert s.modify(4, Modifier.new(BY_ANGLE)) && s.modify(4, Modifier.new(MIRROR)) && s.objects[4].modifiers[1].kind == BY_ANGLE
+}

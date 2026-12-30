@@ -14,8 +14,9 @@ pub struct Look {
     pub alpha: f32 = 1.0
 }
 
-/// `mesh`: its place among the meshes. `looks`: one for each slot, and at least one.
-pub struct Object { pub name: str, pub mesh: u64, pub place: Mat4, pub smooth: bool, pub visible: bool, pub looks: Vec<Look> }
+/// `mesh`: its place among the meshes, and `shown` that of what its modifiers make of it: the same one without any.
+/// `said`: why each modifier did nothing, if so. `looks`: one for each slot, and at least one.
+pub struct Object { pub name: str, pub mesh: u64, pub shown: u64, pub modifiers: Vec<Modifier> = [], pub said: Vec<Option<str>> = [], pub place: Mat4, pub smooth: bool, pub visible: bool, pub looks: Vec<Look> }
 
 pub struct Scene {
     pub meshes: Vec<Mesh>
@@ -24,6 +25,61 @@ pub struct Scene {
     pub camera: Option<Camera>
     /// What the file has and isn't shown yet.
     pub missing: Vec<str>
+    /// Places among the meshes whose mesh is another one than it was.
+    priv stale: Vec<u64> = []
+    /// Places of results that no object shows any more.
+    priv free: Vec<u64> = []
+}
+
+/// Works out again what an object shows: call it after any change of its modifiers.
+pub fn Scene.refresh(mut s: Scene, i: u64) {
+    let had = s.objects[i].shown
+    s.objects[i].shown = s.objects[i].mesh
+    s.objects[i].said = []
+    let any = false
+    for m in s.objects[i].modifiers { if m.on { any = true } }
+    if had != s.objects[i].mesh {
+        let used = false
+        for o in s.objects { if o.shown == had { used = true } }
+        if !used {
+            // The memory of a large one goes at once.
+            s.meshes[had] = Mesh.empty()
+            s.stale.push(had)
+            s.free.push(had)
+        }
+    }
+    if !any { return }
+    // Copies with the same modifiers share one.
+    for k in 0..s.objects.len() {
+        if k == i || s.objects[k].mesh != s.objects[i].mesh || s.objects[k].shown == s.objects[k].mesh || s.objects[k].modifiers != s.objects[i].modifiers { continue }
+        s.objects[i].shown = s.objects[k].shown
+        s.objects[i].said = s.objects[k].said.clone()
+        return
+    }
+    let (made, said) = run_stack(s.objects[i].modifiers, s.meshes[s.objects[i].mesh])
+    s.objects[i].said = said
+    if s.free.try_pop() is .Some(k) {
+        s.meshes[k] = move made
+        s.objects[i].shown = k
+    } else {
+        s.objects[i].shown = s.meshes.len()
+        s.meshes.push(move made)
+    }
+}
+/// The places among the meshes that have changed since this was asked last.
+pub fn Scene.take_stale(mut s: Scene) -> Vec<u64> { std.mem.replace(mut s.stale, []) }
+/// Puts one at the end, but before a "Smooth by angle" there: that is about how the whole looks. `false` if there are
+/// too many.
+pub fn Scene.modify(mut s: Scene, i: u64, m: Modifier) -> bool {
+    let n = s.objects[i].modifiers.len()
+    if n >= STACK { return false }
+    let at = if n > 0 && s.objects[i].modifiers[n - 1].kind == BY_ANGLE { n - 1 } else { n }
+    let l = s.objects[i].modifiers.slice(0, at)
+    l.push(m)
+    l.append_copy(s.objects[i].modifiers.slice(at, n))
+    s.objects[i].modifiers = l
+    s.refresh(i)
+    true
 }
 
 /// Something to look at when no file is given.
@@ -40,10 +96,16 @@ pub fn Scene.sample() -> Scene {
     s.objects[0].smooth = false
     s.objects[3].smooth = false
     s.objects[4].smooth = false
+    let round = Modifier.new(BEVEL)
+    round.values[0] = 0.2
+    round.values[1] = 4.0
+    let _ = s.modify(0, round)
+    round.values[0] = 0.12
+    let _ = s.modify(3, round)
     s
 }
 priv fn add(mut s: Scene, name: str, mesh: u64, at: Vec3, turn: Vec3, scale: Vec3, look: Look) {
-    s.objects.push(Object { name: name.clone(), mesh, place: Mat4.placed(at, turn, scale), smooth: true, visible: true, looks: [look] })
+    s.objects.push(Object { name: name.clone(), mesh, shown: mesh, place: Mat4.placed(at, turn, scale), smooth: true, visible: true, looks: [look] })
 }
 
 pub fn Scene.of(f: bee_files.File) -> Scene {
@@ -55,7 +117,7 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             s.meshes.push(Mesh.empty())
         }
     }
-    let modified: u64 = 0
+    let unable: Vec<u64> = Vec.filled(KINDS.len() + 1, 0)
     let lost: u64 = 0
     for i in 0..f.things.len() {
         let t = f.things[i]
@@ -65,7 +127,10 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             lost += 1
             continue
         }
-        for m in t.modifiers { if m.on { modified += 1 } }
+        let modifiers: Vec<Modifier> = []
+        for m in t.modifiers {
+            if modifiers.len() < STACK && Modifier.from_file(m) is .Some(k) { modifiers.push(k) } else if m.on { unable[std.num.min(m.kind.to_u64(), KINDS.len())] += 1 }
+        }
         let first = Look { color: t.color, metallic: t.surface[0], roughness: t.surface[1] }
         let looks: Vec<Look> = [if t.paint is .Some(p) { painted(first, p.values) } else { first }]
         for m in t.more {
@@ -73,11 +138,12 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             if v.len() < 5 { looks.push(looks[0]) } else { looks.push(painted(Look { color: [v[0], v[1], v[2]], metallic: v[3], roughness: v[4] }, v.slice(5, v.len()))) }
         }
         if f.active == .Some(i.to_u32()) { s.chosen = .Some(s.objects.len()) }
-        s.objects.push(Object { name: t.name.clone(), mesh: t.shape.to_u64(), place, smooth: t.smooth, visible: t.visible, looks })
+        s.objects.push(Object { name: t.name.clone(), mesh: t.shape.to_u64(), shown: t.shape.to_u64(), modifiers, place, smooth: t.smooth, visible: t.visible, looks })
     }
     tell(mut s, broken, "damaged meshes")
     tell(mut s, lost, "objects without a sound place")
-    tell(mut s, modified, "modifiers")
+    for k in 0..unable.len() { tell(mut s, unable[k], if k < KINDS.len() { "${KINDS[k]} modifiers" } else { "unknown modifiers" }) }
+    for i in 0..s.objects.len() { s.refresh(i) }
     tell(mut s, f.pictures.len(), "pictures")
     tell(mut s, f.nets.len(), "node materials")
     tell(mut s, f.tracks.len(), "animated values")
@@ -112,8 +178,8 @@ pub fn Scene.ball(s: Scene, only: Option<u64>) -> (Vec3, f32) {
     let any = false
     for i in 0..s.objects.len() {
         let o = s.objects[i]
-        if (if only is .Some(k) { k != i } else { !o.visible }) || o.mesh >= s.meshes.len() { continue }
-        for p in s.meshes[o.mesh].points {
+        if (if only is .Some(k) { k != i } else { !o.visible }) || o.shown >= s.meshes.len() { continue }
+        for p in s.meshes[o.shown].points {
             let q = o.place.point(p)
             if !any {
                 low = q

@@ -1,0 +1,382 @@
+/// The bevel: edges are cut off, in a slant or rounded. A closed mesh stays closed.
+namespace bee_scene
+
+/// A new point: where it is from, its way for a width of 1, and how wide that may get.
+@derive(Copy)
+priv struct Slid { point: u32, from: Vec3, along: Vec3, most: f32, group: u32 }
+/// A new point at a corner, with its way.
+@derive(Copy)
+priv struct Spot { point: u32, along: Vec3 }
+
+/// All that a bevel puts together, over one mesh and its edges.
+priv struct Bevel {
+    made: Made
+    slid: Vec<Slid> = []
+    segs: u64
+    /// By corner: whether its edge is cut off.
+    sharp: Vec<bool>
+    /// Which way each face looks.
+    ups: Vec<Vec3>
+    /// What takes the place of a corner: one point, or several.
+    place: Vec<u32>
+    instead: Map<u32, Vec<u32>> = Map.new()
+    /// Across the bevel where an edge starts, from its left to its right.
+    across: Map<u32, Vec<u32>> = Map.new()
+    /// At the corners, and beside which face.
+    caps: Vec<(Vec<u32>, u32)> = []
+    /// How wide each group of edges that hang together may get.
+    limit: Map<u32, f32> = Map.new()
+}
+
+/// Between two ways from a corner, with the middle one and its weight: a part of a circle, if they are as long.
+priv fn arc(a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let p = way(c.minus(a))
+    let q = way(b.minus(c))
+    if p == Vec3.zero() || q == Vec3.zero() { 1.0 } else { ((1.0 + p.dot(q)) * 0.5).max(0.0).sqrt() }
+}
+/// Where the two edges beside a flat corner meet, each moved in by 1.
+priv fn miter(a: Vec3, b: Vec3, u: Vec3) -> Vec3 {
+    let s = a.plus(b)
+    let d = 1.0 + a.dot(b)
+    if d > 0.15 { s.times(1.0 / d) } else if s.length() > 1.0e-4 { s.unit() } else { u }
+}
+/// The corner across an edge, if the two faces look the same way.
+priv fn twin_of(t: Topo, c: u32) -> Option<u32> {
+    let .Some(d) = across_of(t, c) else { return .None }
+    if ends_of(t, d).0 == ends_of(t, c).1 { .Some(d) } else { .None }
+}
+priv fn edge_way(m: Mesh, t: Topo, c: u32) -> Vec3 {
+    let (a, b) = ends_of(t, c)
+    m.points[b.to_u64()].minus(m.points[a.to_u64()])
+}
+/// The unit way of the edge that a corner begins with, and of the one that ends there.
+priv fn way_out(m: Mesh, t: Topo, c: u32) -> Vec3 { way(edge_way(m, t, c)) }
+priv fn way_in(m: Mesh, t: Topo, c: u32) -> Vec3 { way(edge_way(m, t, last_of(t, c))).times(-1.0) }
+/// Between two materials, what is new is of the lower slot, as in Blender.
+priv fn lower_face(m: Mesh, t: Topo, of: [u32]) -> u32 {
+    let best = t.face[of[0].to_u64()]
+    for c in of {
+        let f = t.face[c.to_u64()]
+        if slot_of(m, f.to_u64()) < slot_of(m, best.to_u64()) { best = f }
+    }
+    best
+}
+priv fn turned_back(l: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(l.len())
+    for i in 0..l.len() { out.push(l[l.len() - 1 - i]) }
+    out
+}
+
+/// The points from one to the other around the middle, and the weight of that.
+priv fn steps(mut b: Bevel, from: Vec3, mut ways: Vec<Spot>, one: Spot, two: Spot, mid: Vec3) -> (Vec<u32>, f32) {
+    let w = arc(one.along, two.along, mid)
+    let out: Vec<u32> = [one.point]
+    if one.point != two.point {
+        for s in 1..b.segs {
+            let x = s.to_f32() / b.segs.to_f32()
+            let i = (1.0 - x) * (1.0 - x)
+            let j = 2.0 * x * (1.0 - x) * w
+            let l = x * x
+            let d = one.along.times(i).plus(mid.times(j)).plus(two.along.times(l)).times(1.0 / (i + j + l))
+            let p = made_point(mut b.made, from)
+            ways.push(Spot { point: p, along: d })
+            out.push(p)
+        }
+    }
+    while out.len() < b.segs { out.push(one.point) }
+    out.push(two.point)
+    (out, w)
+}
+
+/// All corners around a point, counterclockwise, from a border if there is one; `true` if there is.
+priv fn ring_at(t: Topo, start: u32, mut seen: Vec<bool>) -> (Vec<u32>, bool) {
+    let first = start
+    let open = false
+    loop {
+        let .Some(d) = twin_of(t, first) else {
+            open = true
+            break
+        }
+        first = next_of(t, d)
+        if first == start { break }
+    }
+    let ring: Vec<u32> = []
+    let c = first
+    while !seen[c.to_u64()] {
+        seen[c.to_u64()] = true
+        ring.push(c)
+        let .Some(d) = twin_of(t, last_of(t, c)) else { break }
+        if d == first { break }
+        c = d
+    }
+    (ring, open)
+}
+
+/// Where one edge ends: its two sides slide along the edges beside it.
+priv fn end_edge(mut b: Bevel, m: Mesh, t: Topo, ring: Vec<u32>, v: u32, mut ways: Vec<Spot>, mut way_of: Map<u32, Vec3>) {
+    let from = m.points[v.to_u64()]
+    let l = ring[0]
+    let r = ring[ring.len() - 1]
+    let e = way_out(m, t, l)
+    let one = way_in(m, t, l)
+    let two = way_out(m, t, r)
+    one = one.times(1.0 / one.cross(e).length().max(0.05))
+    two = two.times(1.0 / two.cross(e).length().max(0.05))
+    let p = made_point(mut b.made, from)
+    let q = made_point(mut b.made, from)
+    let first = Spot { point: p, along: one }
+    let second = Spot { point: q, along: two }
+    ways.push(first)
+    ways.push(second)
+    b.place[l.to_u64()] = p
+    b.place[r.to_u64()] = q
+    way_of.insert(l, one)
+    way_of.insert(r, two)
+    let (line, _) = steps(mut b, from, mut ways, first, second, Vec3.zero())
+    let back = turned_back(line)
+    b.across.insert(l, move line)
+    if ring.len() == 3 { b.instead.insert(ring[1], move back) } else {
+        b.instead.insert(ring[1], [v, p])
+        b.instead.insert(ring[ring.len() - 2], [q, v])
+        back.push(v)
+        b.caps.push((move back, lower_face(m, t, ring)))
+    }
+}
+/// Which way the point goes that these corners between two cut edges share. `side`: 1 or 2 if one of the two is a border.
+priv fn part_way(b: Bevel, m: Mesh, t: Topo, part: [u32], side: u32) -> Vec3 {
+    let c0 = part[0]
+    let c1 = part[part.len() - 1]
+    let u1 = way_out(m, t, c0)
+    let u2 = way_in(m, t, c1)
+    let sin = u1.cross(u2).length().max(0.1)
+    if side == 1 { return u1.times(1.0 / sin) }
+    if side == 2 { return u2.times(1.0 / sin) }
+    let n1 = b.ups[t.face[c0.to_u64()].to_u64()]
+    let n2 = b.ups[t.face[c1.to_u64()].to_u64()]
+    let flat = miter(n1.cross(u1), u2.cross(n2), u1)
+    let bends = false
+    for c in part { if !(b.ups[t.face[c.to_u64()].to_u64()].dot(n1) > 0.9999) { bends = true } }
+    if !bends { return flat }
+    // Along the edge that is most in the middle between them, so that it stays on the surface.
+    // Which of two that is may hang on the last bit, so the angles are worked out finely.
+    let turns: Vec<f32> = []
+    let half: f32 = 0.0
+    for c in part {
+        let p = way_out(m, t, c)
+        let q = way_in(m, t, c)
+        let a = p.cross(q).length().to_f64().atan2(p.dot(q).to_f64()).to_f32()
+        turns.push(a)
+        half += a
+    }
+    half *= 0.5
+    let sum: f32 = 0.0
+    let best = std.f32.INFINITY
+    let mid = Vec3.zero()
+    for i in 1..part.len() {
+        sum += turns[i - 1]
+        if (sum - half).abs() < best {
+            best = (sum - half).abs()
+            mid = way_out(m, t, part[i])
+        }
+    }
+    if mid == Vec3.zero() { flat } else { mid.times(2.0 / (mid.cross(u1).length() + mid.cross(u2).length()).max(0.2)) }
+}
+/// Where several cut edges meet, or one goes on; or one comes to a border.
+priv fn join_edges(mut b: Bevel, m: Mesh, t: Topo, ring: Vec<u32>, open: bool, from: Vec3, mut ways: Vec<Spot>, mut way_of: Map<u32, Vec3>) {
+    // The corners between one of these edges and the next stay together: where each part begins.
+    let parts: Vec<u64> = []
+    for i in 0..ring.len() { if i == 0 || b.sharp[ring[i].to_u64()] { parts.push(i) } }
+    let count = parts.len()
+    parts.push(ring.len())
+    let spots: Vec<Spot> = []
+    for i in 0..count {
+        let part = ring.view_of()[parts[i]..parts[i + 1]]
+        let d = part_way(b, m, t, part, if open && i == 0 { 1 } else if open && i + 1 == count { 2 } else { 0 })
+        let p = made_point(mut b.made, from)
+        ways.push(Spot { point: p, along: d })
+        spots.push(Spot { point: p, along: d })
+        for c in part {
+            b.place[c.to_u64()] = p
+            way_of.insert(c, d)
+        }
+    }
+    // From each part to the next, and what is across the edge between them.
+    let lines: Vec<Vec<u32>> = []
+    let arcs: Vec<(Vec3, f32)> = []
+    for i in 0..(if open { count - 1 } else { count }) {
+        let j = (i + 1) % count
+        let e = ring[parts[j]]
+        if count == 2 && !open && i == 1 {
+            b.across.insert(e, lines[0].clone())
+            let line = turned_back(lines[0])
+            lines.push(move line)
+            continue
+        }
+        let u = way_out(m, t, e)
+        let mid = if count == 2 { Vec3.zero() } else { u.times((spots[i].along.dot(u) + spots[j].along.dot(u)) * 0.5) }
+        let (line, w) = steps(mut b, from, mut ways, spots[i], spots[j], mid)
+        arcs.push((mid, w))
+        b.across.insert(e, turned_back(line))
+        lines.push(move line)
+    }
+    if count == 3 && !open && b.segs > 1 { round_corner(mut b, from, mut ways, spots, lines, arcs, lower_face(m, t, ring)) } else if count >= 3 {
+        let cap: Vec<u32> = []
+        for l in lines { for i in 0..b.segs { cap.push(l[i]) } }
+        if open { cap.push(spots[count - 1].point) }
+        b.caps.push((move cap, lower_face(m, t, ring)))
+    }
+}
+/// Rounded in both directions: rows between three corners.
+priv fn round_corner(mut b: Bevel, from: Vec3, mut ways: Vec<Spot>, spots: Vec<Spot>, lines: Vec<Vec<u32>>, arcs: Vec<(Vec3, f32)>, beside: u32) {
+    let segs = b.segs
+    let wide = segs + 1
+    let grid: Vec<u32> = Vec.filled(wide * wide, NIL)
+    for j in 0..wide { for l in 0..wide - j {
+        let i = segs - j - l
+        grid[j * wide + l] = if l == 0 { lines[0][j] } else if i == 0 { lines[1][l] } else if j == 0 { lines[2][i] } else {
+            let x = i.to_f32()
+            let y = j.to_f32()
+            let z = l.to_f32()
+            let p = 2.0 * x * y * arcs[0].1
+            let q = 2.0 * y * z * arcs[1].1
+            let r = 2.0 * z * x * arcs[2].1
+            let s = spots[0].along.times(x * x).plus(spots[1].along.times(y * y)).plus(spots[2].along.times(z * z)).plus(arcs[0].0.times(p)).plus(arcs[1].0.times(q)).plus(arcs[2].0.times(r))
+            // Such a patch is too flat in its middle: with this much it is a part of a ball at a square corner.
+            let more = 1.0 - 0.0885 * 27.0 * x * y * z / (segs * segs * segs).to_f32()
+            let new = made_point(mut b.made, from)
+            ways.push(Spot { point: new, along: s.times(more / (x * x + y * y + z * z + p + q + r)) })
+            new
+        }
+    } }
+    for j in 0..segs { for l in 0..segs - j {
+        let a = grid[j * wide + l]
+        let c = grid[(j + 1) * wide + l]
+        let d = grid[j * wide + l + 1]
+        let cap: Vec<u32> = if j + l + 2 <= segs { [a, c, grid[(j + 1) * wide + l + 1], d] } else { [a, c, d] }
+        b.caps.push((move cap, beside))
+    } }
+}
+
+/// Edges sharper than `angle` are cut off, with `segments` faces across. Edges at a border stay.
+priv fn bevel(m: Mesh, width: f32, segments: u64, angle: f32) -> Mesh {
+    if width <= 0.0 { return m.clone() }
+    let t = topo_of(m)
+    let n = m.corners.len()
+    let least = (angle * RAD).cos() - 1.0e-5
+    let ups = normals_of(m)
+    let sharp: Vec<bool> = Vec.filled(n, false)
+    let moves: Vec<bool> = Vec.filled(m.points.len(), false)
+    let groups = sets(m.points.len())
+    let any = false
+    for c in 0..n {
+        let .Some(d) = twin_of(t, c.to_u32()) else { continue }
+        if !(ups[t.face[c].to_u64()].dot(ups[t.face[d.to_u64()].to_u64()]) < least) { continue }
+        let (p, q) = ends_of(t, c.to_u32())
+        any = true
+        sharp[c] = true
+        moves[p.to_u64()] = true
+        join_sets(mut groups, p, q)
+    }
+    if !any { return m.clone() }
+    // Those without an area look nowhere.
+    for f in 0..m.count() { ups[f] = way(twice_area(m, f)) }
+    let b = Bevel { made: made_of(m), segs: std.num.clamp(segments, 1, 64), sharp: move sharp, ups: move ups, place: m.corners.clone() }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for c in 0..n {
+        let start = c.to_u32()
+        if seen[c] || !moves[ends_of(t, start).0.to_u64()] { continue }
+        let (ring, open) = ring_at(t, start, mut seen)
+        let k: u64 = 0
+        let first = ring.len()
+        for i in 0..ring.len() { if b.sharp[ring[i].to_u64()] {
+            k += 1
+            if first == ring.len() { first = i }
+        } }
+        if k == 0 { continue }
+        if !open && first > 0 {
+            let turned: Vec<u32> = Vec.with_capacity(ring.len())
+            for i in 0..ring.len() { turned.push(ring[(first + i) % ring.len()]) }
+            ring = move turned
+        }
+        let v = ends_of(t, ring[0]).0
+        let from = m.points[v.to_u64()]
+        let ways: Vec<Spot> = []
+        let way_of: Map<u32, Vec3> = Map.new()
+        if k == 1 && !open {
+            if ring.len() == 2 {
+                b.across.insert(ring[0], Vec.filled(b.segs + 1, v))
+                continue
+            }
+            end_edge(mut b, m, t, ring, v, mut ways, mut way_of)
+        } else { join_edges(mut b, m, t, ring, open, from, mut ways, mut way_of) }
+        let most = room_at(m, t, ring, way_of, moves)
+        let g = set_of(mut groups, v)
+        b.limit.insert(g, (b.limit.lookup(g) ?? std.f32.INFINITY).min(most))
+        for w in ways { b.slid.push(Slid { point: w.point, from, along: w.along, most: 0.0, group: g }) }
+    }
+    // As wide everywhere along edges that hang together.
+    for i in 0..b.slid.len() { b.slid[i].most = b.limit.lookup(b.slid[i].group) ?? std.f32.INFINITY }
+    finish_bevel(move b, m, t, width)
+}
+/// How wide it may get at a corner: not so far that two of them meet on an edge.
+priv fn room_at(m: Mesh, t: Topo, ring: Vec<u32>, way_of: Map<u32, Vec3>, moves: Vec<bool>) -> f32 {
+    let most = std.f32.INFINITY
+    for c in ring {
+        let .Some(d) = way_of.lookup(c) else { continue }
+        let last = last_of(t, c)
+        for k in 0..2 {
+            let u = if k == 0 { edge_way(m, t, c) } else { edge_way(m, t, last).times(-1.0) }
+            let far = if k == 0 { ends_of(t, c).1 } else { ends_of(t, last).0 }
+            let q = d.dot(u)
+            if q > 1.0e-6 * u.length() { most = most.min(u.dot(u) / q * (if moves[far.to_u64()] { 0.495f32 } else { 0.99f32 })) }
+        }
+    }
+    most
+}
+priv fn finish_bevel(move b: Bevel, m: Mesh, t: Topo, width: f32) -> Mesh {
+    let segs = b.segs
+    let c: Vec<u32> = []
+    for f in 0..m.count() {
+        c.clear()
+        for k in m.starts[f]..m.starts[f + 1] {
+            if b.instead.get_view(k) is .Some(l) { for p in l { c.push(p) } } else { c.push(b.place[k.to_u64()]) }
+        }
+        like(mut b.made, m, f)
+        let _ = made_face(mut b.made, c)
+    }
+    for k in 0..m.corners.len() {
+        let one = k.to_u32()
+        let .Some(two) = twin_of(t, one) else { continue }
+        if !b.sharp[k] || one > two { continue }
+        let .Some(p) = b.across.get_view(one) else { continue }
+        let .Some(q) = b.across.get_view(two) else { continue }
+        for s in 0..segs {
+            // Each half is of what is on that side.
+            like(mut b.made, m, (if 2 * s + 1 < segs { t.face[k] } else if 2 * s + 1 > segs { t.face[two.to_u64()] } else { lower_face(m, t, [one, two]) }).to_u64())
+            let _ = made_face(mut b.made, [q[segs - s], p[s], p[s + 1], q[segs - s - 1]])
+        }
+    }
+    for cap in b.caps {
+        like(mut b.made, m, cap.1.to_u64())
+        let _ = made_face(mut b.made, cap.0)
+    }
+    let Bevel { made, slid, .. } = move b
+    let (out, to) = made_done(move made)
+    // Before its points slide away from where they were.
+    if !m.marks.is_empty() { set_marks(mut out, beside_old(out, m.count(), carried(m, out))) }
+    for s in slid { if to[s.point.to_u64()] != NIL { out.points[to[s.point.to_u64()].to_u64()] = s.from.plus(s.along.times(width.min(s.most))) } }
+    out
+}
+/// Those marks that are beside a face that was there already: lines within what is rounded would make slivers.
+priv fn beside_old(new: Mesh, count: u64, marks: Vec<Marked>) -> Vec<Marked> {
+    let t = topo_of(new)
+    let out: Vec<Marked> = []
+    for k in marks {
+        let .Some(e) = between(t, k.ends[0], k.ends[1]) else { continue }
+        for c in uses_of(t, e.to_u64()) { if t.face[c.to_u64()].to_u64() < count {
+            out.push(k)
+            break
+        } }
+    }
+    out
+}

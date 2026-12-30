@@ -1,0 +1,359 @@
+/// The modifiers that repeat a mesh, or give it a thickness.
+namespace bee_scene
+
+priv fn mirror(m: Mesh, axis: u64, merge: f32) -> Mesh {
+    let made = made_of(m)
+    let to: Vec<u32> = Vec.with_capacity(m.points.len())
+    for i in 0..m.points.len() {
+        let p = m.points[i]
+        if merge > 0.0 && p.get(axis).abs() <= merge {
+            made.points[i] = p.with(axis, 0.0)
+            to.push(i.to_u32())
+        } else { to.push(made_point(mut made, p.with(axis, -p.get(axis)))) }
+    }
+    // What lies in the mirror would be a wall inside.
+    let flat: Vec<bool> = Vec.with_capacity(m.count())
+    let all = true
+    for f in 0..m.count() {
+        let lies = true
+        for c in face(m, f) { if to[c.to_u64()] != c { lies = false } }
+        flat.push(lies)
+        if !lies { all = false }
+    }
+    for f in 0..m.count() {
+        if flat[f] && !all { continue }
+        like(mut made, m, f)
+        let _ = made_face(mut made, face(m, f))
+    }
+    if all {
+        let (whole, _) = made_done(move made)
+        return whole
+    }
+    let back: Vec<u32> = []
+    for f in 0..m.count() {
+        if flat[f] { continue }
+        let c = face(m, f)
+        back.clear()
+        for i in 0..c.len() { back.push(to[c[c.len() - 1 - i].to_u64()]) }
+        like(mut made, m, f)
+        let _ = made_face(mut made, back)
+    }
+    let (out, new) = made_done(move made)
+    sew(mut out, new, m, [sets(m.points.len()), to])
+    out
+}
+
+/// Which point of the one before each point of the next lies on, if they lie `by` apart; or `NIL`.
+priv fn lies_on(m: Mesh, by: Vec3, merge: f32) -> Vec<u32> {
+    let n = m.points.len()
+    let on: Vec<u32> = Vec.filled(n, NIL)
+    // Nearer than a hair is the same as not at all, and one of a few hundred candidates is as good as the nearest.
+    let wide = merge.max(1.0e-4)
+    let grid: Map<(i64, i64, i64), Vec<u32>> = Map.new()
+    for i in 0..n { grid.push_entry(cell_of(m.points[i], wide), i.to_u32()) }
+    let taken: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let p = m.points[i].plus(by)
+        let c = cell_of(p, wide)
+        let best = NIL
+        let far: f32 = 0.0
+        for x in 0i64..3 { for y in 0i64..3 { for z in 0i64..3 {
+            let .Some(l) = grid.get_view((c.0 + x - 1, c.1 + y - 1, c.2 + z - 1)) else { continue }
+            let tried: u64 = 0
+            for q in l {
+                if taken[q.to_u64()] { continue }
+                tried += 1
+                if tried > 64 { break }
+                let d = m.points[q.to_u64()].minus(p).length()
+                if d <= merge && q.to_u64() != i && (best == NIL || d < far) {
+                    best = q
+                    far = d
+                }
+            }
+        } } }
+        if best != NIL {
+            taken[best.to_u64()] = true
+            on[i] = best
+        }
+    }
+    on
+}
+priv fn cell_of(p: Vec3, wide: f32) -> (i64, i64, i64) { ((p.x / wide).floor().to_i64(), (p.y / wide).floor().to_i64(), (p.z / wide).floor().to_i64()) }
+
+priv fn array(m: Mesh, count: u64, relative: Vec3, offset: Vec3, merge: f32) -> Mesh {
+    if count < 2 { return m.clone() }
+    let a = m.points[0]
+    let b = a
+    for p in m.points {
+        a = Vec3.new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z))
+        b = Vec3.new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))
+    }
+    let size = b.minus(a)
+    let by = Vec3.new(size.x * relative.x + offset.x, size.y * relative.y + offset.y, size.z * relative.z + offset.z)
+    let n = m.points.len()
+    let on: Vec<u32> = if merge > 0.0 { lies_on(m, by, merge) } else { Vec.filled(n, NIL) }
+    let made = made_of(m)
+    for f in 0..m.count() {
+        like(mut made, m, f)
+        let _ = made_face(mut made, face(m, f))
+    }
+    let last = sets(n)
+    let copies: Vec<Vec<u32>> = [last.clone()]
+    let c: Vec<u32> = []
+    for k in 1..count {
+        let far = by.times(k.to_f32())
+        let next: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n { next.push(if on[i] != NIL { last[on[i].to_u64()] } else { made_point(mut made, m.points[i].plus(far)) }) }
+        for f in 0..m.count() {
+            c.clear()
+            for i in face(m, f) { c.push(next[i.to_u64()]) }
+            like(mut made, m, f)
+            let _ = made_face(mut made, c)
+        }
+        if !m.marks.is_empty() { copies.push(next.clone()) }
+        last = move next
+    }
+    if merge > 0.0 {
+        let (out, to) = unpaired(move made)
+        sew(mut out, to, m, copies)
+        return out
+    }
+    let out = made_whole(move made)
+    sew(mut out, [], m, copies)
+    out
+}
+/// From its lowest corner on, one way or the other.
+priv fn from_lowest(c: [u32], back: bool) -> Vec<u32> {
+    let n = c.len()
+    let k: u64 = 0
+    for i in 1..n { if c[i] < c[k] { k = i } }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(c[if back { (k + n - i) % n } else { (k + i) % n }]) }
+    out
+}
+/// Without pairs of faces that lie on each other, back to back: what is between two parts that were joined.
+priv fn unpaired(move made: Made) -> (Mesh, Vec<u32>) {
+    let m = made_whole(move made)
+    let seen: Map<Vec<u32>, Vec<u64>> = Map.new()
+    let gone: Vec<bool> = Vec.filled(m.count(), false)
+    let any = false
+    for f in 0..m.count() {
+        let back = from_lowest(face(m, f), true)
+        let l = seen.lookup(back) ?? []
+        if !l.is_empty() {
+            gone[f] = true
+            gone[l[l.len() - 1]] = true
+            l.truncate(l.len() - 1)
+            seen.insert(move back, move l)
+            any = true
+            continue
+        }
+        seen.push_entry(from_lowest(face(m, f), false), f)
+    }
+    if !any { return (m, []) }
+    let out = made_of(m)
+    for f in 0..m.count() {
+        if gone[f] { continue }
+        like(mut out, m, f)
+        let _ = made_face(mut out, face(m, f))
+    }
+    made_done(move out)
+}
+
+/// For each point, how it moves when all of its faces move out by 1: exact where up to three of them meet.
+priv fn outward(m: Mesh, even: bool) -> Vec<Vec3> {
+    let sum: Vec<[f64; 9]> = Vec.filled(m.points.len(), [0.0; 9])
+    for f in 0..m.count() {
+        let c = face(m, f)
+        let u = m.normal(f)
+        let n = c.len()
+        for i in 0..n {
+            let at = c[i].to_u64()
+            let p = m.points[at]
+            let a = m.points[c[(i + 1) % n].to_u64()].minus(p).unit()
+            let b = m.points[c[(i + n - 1) % n].to_u64()].minus(p).unit()
+            let w = a.dot(b).max(-1.0).min(1.0).acos().to_f64()
+            let x = u.x.to_f64()
+            let y = u.y.to_f64()
+            let z = u.z.to_f64()
+            let v: [f64; 9] = [x * x, y * y, z * z, x * y, x * z, y * z, x, y, z]
+            for k in 0..9 { sum[at][k] += w * v[k] }
+        }
+    }
+    let out: Vec<Vec3> = Vec.with_capacity(sum.len())
+    for s in sum {
+        let u = Vec3.new(s[6].to_f32(), s[7].to_f32(), s[8].to_f32()).unit()
+        out.push(if even { evened(s, u) } else { u })
+    }
+    out
+}
+/// The least that moves every plane by 1. The small part more decides where the planes leave it open.
+priv fn evened(s: [f64; 9], u: Vec3) -> Vec3 {
+    let e = (s[0] + s[1] + s[2]) * 1.0e-5
+    let a = s[0] + e
+    let b = s[1] + e
+    let c = s[2] + e
+    let d = s[3]
+    let f = s[4]
+    let g = s[5]
+    let p = b * c - g * g
+    let q = f * g - d * c
+    let r = d * g - b * f
+    let det = a * p + d * q + f * r
+    if !(det.abs() > 0.0) { return u }
+    let x = s[6]
+    let y = s[7]
+    let z = s[8]
+    let v = Vec3.new(((p * x + q * y + r * z) / det).to_f32(), ((q * x + (a * c - f * f) * y + (d * f - a * g) * z) / det).to_f32(), ((r * x + (d * f - a * g) * y + (a * b - d * d) * z) / det).to_f32())
+    let long = v.length()
+    // A needle's point would go very far.
+    if !v.is_finite() { u } else if long > 5.0 { v.times(5.0 / long) } else { v }
+}
+
+/// Which faces are of a closed piece that has no room inside for an inner wall `by` away: that one would come out at the
+/// other side. The room inside shrinks as the wall gets thicker. Once it doesn't, or is less than nothing, that is where
+/// the wall is.
+priv fn no_room(m: Mesh, t: Topo, out: Vec<Vec3>, by: f64) -> Vec<bool> {
+    let filled: Vec<bool> = Vec.filled(m.count(), false)
+    if by >= 0.0 { return filled }
+    let to = sets(m.points.len())
+    for e in t.edges { join_sets(mut to, e[0], e[1]) }
+    let open: Vec<bool> = Vec.filled(to.len(), false)
+    for e in 0..t.edges.len() { if uses_of(t, e).len() != 2 { open[set_of(mut to, t.edges[e][0]).to_u64()] = true } }
+    // As it is, with the wall, and with one a little thinner.
+    let rooms: Vec<[f64; 3]> = Vec.filled(to.len(), [0.0; 3])
+    let sides: [f64; 3] = [0.0, by, by * 0.98]
+    for f in 0..m.count() {
+        let c = face(m, f)
+        let i = set_of(mut to, c[0]).to_u64()
+        if open[i] { continue }
+        let o = m.points[i]
+        for k in 0..3 {
+            let a = moved_out(m, out, c[0], o, sides[k])
+            for j in 2..c.len() { rooms[i][k] += dot3(a, cross3(moved_out(m, out, c[j - 1], o, sides[k]), moved_out(m, out, c[j], o, sides[k]))) }
+        }
+    }
+    // A wide thin part can outweigh one that has room: so that is looked at in some places too.
+    let tried: Map<u32, Vec<u64>> = Map.new()
+    for f in 0..m.count() {
+        let i = set_of(mut to, face(m, f)[0])
+        if !open[i.to_u64()] && is_full(rooms[i.to_u64()]) { tried.push_entry(i, f) }
+    }
+    for i in tried.keys() { if has_room(m, tried.lookup(i) ?? [], -(by.to_f32())) { open[i.to_u64()] = true } }
+    for f in 0..m.count() {
+        let i = set_of(mut to, face(m, f)[0]).to_u64()
+        filled[f] = !open[i] && is_full(rooms[i])
+    }
+    filled
+}
+priv fn is_full(r: [f64; 3]) -> bool { r[0] > 0.0 && (r[1] <= 0.0 || r[1] >= r[2]) }
+priv fn moved_out(m: Mesh, out: Vec<Vec3>, v: u32, o: Vec3, by: f64) -> [f64; 3] {
+    let p = m.points[v.to_u64()]
+    let u = out[v.to_u64()]
+    [p.x.to_f64() - o.x.to_f64() + u.x.to_f64() * by, p.y.to_f64() - o.y.to_f64() + u.y.to_f64() * by, p.z.to_f64() - o.z.to_f64() + u.z.to_f64() * by]
+}
+/// Whether a wall `by` inward from the middle of one of these faces has all others at least as far away. They are a closed
+/// piece. Up to 64 of them are tried.
+priv fn has_room(m: Mesh, faces: Vec<u64>, by: f32) -> bool {
+    let all: Vec<[Vec3; 3]> = []
+    let parts: Vec<[u32; 3]> = []
+    for f in faces {
+        let c = face(m, f)
+        let _ = m.cut(f, mut parts)
+        for t in parts { all.push([m.points[c[t[0].to_u64()].to_u64()], m.points[c[t[1].to_u64()].to_u64()], m.points[c[t[2].to_u64()].to_u64()]]) }
+    }
+    let step = std.num.max((faces.len() + 63) / 64, 1)
+    let i: u64 = 0
+    while i < faces.len() {
+        let c = face(m, faces[i])
+        let sum = Vec3.zero()
+        for p in c { sum = sum.plus(m.points[p.to_u64()]) }
+        if holds(sum.times(1.0 / c.len().to_f32()).minus(m.normal(faces[i]).times(by)), by * 0.98, all) { return true }
+        i += step
+    }
+    false
+}
+priv fn solidify(m: Mesh, thickness: f32, side: f32, even: bool) -> Result<Mesh, str> {
+    if thickness == 0.0 { return .Err("the thickness is 0") }
+    let n = m.points.len()
+    let more = n.to_u32()
+    let out = outward(m, even)
+    let one = thickness * (side + 1.0) * 0.5
+    let two = thickness * (side - 1.0) * 0.5
+    let high = one.max(two)
+    let low = one.min(two)
+    let t = topo_of(m)
+    let filled = no_room(m, t, out, low.to_f64())
+    let made = made_of(m)
+    for i in 0..n { made.points[i] = m.points[i].plus(out[i].times(high)) }
+    for i in 0..n { let _ = made_point(mut made, m.points[i].plus(out[i].times(low))) }
+    let back: Vec<u32> = []
+    for f in 0..m.count() {
+        let c = face(m, f)
+        like(mut made, m, f)
+        let _ = made_face(mut made, c)
+        if filled[f] { continue }
+        back.clear()
+        for i in 0..c.len() { back.push(c[c.len() - 1 - i] + more) }
+        let _ = made_face(mut made, back)
+    }
+    // A wall where the surface ends.
+    for e in 0..t.edges.len() {
+        let u = uses_of(t, e)
+        if u.len() != 1 { continue }
+        let (a, b) = ends_of(t, u[0])
+        like(mut made, m, t.face[u[0].to_u64()].to_u64())
+        let _ = made_face(mut made, [b, a, a + more, b + more])
+    }
+    let inner: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { inner.push(i.to_u32() + more) }
+    let (r, to) = made_done(move made)
+    sew(mut r, to, m, [sets(n), inner])
+    .Ok(r)
+}
+
+/// Whether a point is inside these, which are closed, and at least `far` from each.
+priv fn holds(p: Vec3, far: f32, triangles: Vec<[Vec3; 3]>) -> bool {
+    let dir = Vec3.new(0.5377, 0.2871, 0.7927)
+    let inside = false
+    for t in triangles {
+        let d = to_triangle(p, t)
+        for i in 0..3 { d = d.min(to_line(p, t[i], t[(i + 1) % 3])) }
+        if d < far * far { return false }
+        if pierced(p, dir, t) { inside = !inside }
+    }
+    inside
+}
+/// Whether a line from `from` over `dir` goes through it, however far off.
+priv fn pierced(from: Vec3, dir: Vec3, t: [Vec3; 3]) -> bool {
+    let e = t[1].minus(t[0])
+    let g = t[2].minus(t[0])
+    let p = dir.cross(g)
+    let det = e.dot(p)
+    if det == 0.0 { return false }
+    let k = 1.0 / det
+    let s = from.minus(t[0])
+    let u = s.dot(p) * k
+    if !(u >= 0.0 && u <= 1.0) { return false }
+    let q = s.cross(e)
+    let v = dir.dot(q) * k
+    if !(v >= 0.0 && u + v <= 1.0) { return false }
+    g.dot(q) * k >= 0.0
+}
+/// From a point to a triangle, squared. Its edges are left to `to_line`.
+priv fn to_triangle(p: Vec3, t: [Vec3; 3]) -> f32 {
+    let n = t[1].minus(t[0]).cross(t[2].minus(t[0]))
+    let long = n.dot(n)
+    if !(long > 0.0) { return std.f32.INFINITY }
+    for i in 0..3 { if n.cross(t[(i + 1) % 3].minus(t[i])).dot(p.minus(t[i])) < 0.0 { return std.f32.INFINITY } }
+    let d = n.dot(p.minus(t[0]))
+    d * d / long
+}
+/// From a point to a piece of line, squared.
+priv fn to_line(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let e = b.minus(a)
+    let w = p.minus(a)
+    let c = e.dot(e)
+    let off = w.minus(e.times(if c > 0.0 { (e.dot(w) / c).max(0.0).min(1.0) } else { 0.0 }))
+    off.dot(off)
+}

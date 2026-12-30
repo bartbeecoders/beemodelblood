@@ -31,23 +31,43 @@ pub struct View {
     /// Those that have been cut in pieces.
     priv known: Set<(u64, bool)>
     priv next: u32
+    /// Slots before that one that are free again.
+    priv free: Vec<u32>
     /// The scene is as it was sent last, but for what `changed` told.
     priv sent: bool
     /// Pieces that the GPU had no room for.
     pub left_out: u64
 }
 
-pub fn View.new() -> View { View { loaded: [], known: Set.new(), next: 0, sent: false, left_out: 0 } }
+pub fn View.new() -> View { View { loaded: [], known: Set.new(), next: 0, free: [], sent: false, left_out: 0 } }
 /// `false` if the GPU can't. A window must be open.
 pub fn View.open(mut _v: View) -> bool needs { Shim } { Shim.open() != 0 }
 /// Something else is chosen, shown or hidden.
 pub fn View.changed(mut v: View) { v.sent = false }
+/// A mesh is another one than it was.
+pub fn View.renew(mut v: View, mesh: u64) needs { Shim } {
+    let kept: Vec<Loaded> = []
+    for l in v.loaded {
+        if l.mesh != mesh {
+            kept.push(l)
+            continue
+        }
+        Shim.drop(l.slot)
+        v.free.push(l.slot)
+        if !l.fits { v.left_out -= 1 }
+    }
+    v.loaded = kept
+    let _ = v.known.remove((mesh, false))
+    let _ = v.known.remove((mesh, true))
+    v.sent = false
+}
 /// It is another scene.
 pub fn View.forget(mut v: View) needs { Shim } {
     for l in v.loaded { Shim.drop(l.slot) }
     v.loaded.clear()
     v.known.clear()
     v.next = 0
+    v.free.clear()
     v.sent = false
     v.left_out = 0
 }
@@ -79,20 +99,21 @@ priv fn push_camera(s: Shown, scale: f32, mut out: Vec<f32>) {
 priv fn load(mut v: View, s: bee_scene.Scene, mesh: u64, smooth: bool) needs { Shim } {
     if !v.known.insert((mesh, smooth)) { return }
     for p in s.meshes[mesh].pieces(smooth) {
-        let fits = Shim.mesh(v.next, p.vertices, p.triangles, p.lines, []) != 0
+        let slot = v.free.pop() ?? v.next
+        if slot == v.next { v.next += 1 }
+        let fits = Shim.mesh(slot, p.vertices, p.triangles, p.lines, []) != 0
         if !fits { v.left_out += 1 }
-        v.loaded.push(Loaded { mesh, smooth, part: p.slot, slot: v.next, fits })
-        v.next += 1
+        v.loaded.push(Loaded { mesh, smooth, part: p.slot, slot, fits })
     }
 }
 priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     let list: Vec<Drawn> = []
     for i in 0..s.objects.len() {
         let o = s.objects[i]
-        if !o.visible || o.mesh >= s.meshes.len() || o.looks.is_empty() { continue }
-        load(mut v, s, o.mesh, o.smooth)
+        if !o.visible || o.shown >= s.meshes.len() || o.looks.is_empty() { continue }
+        load(mut v, s, o.shown, o.smooth)
         for l in v.loaded {
-            if l.mesh != o.mesh || l.smooth != o.smooth || !l.fits { continue }
+            if l.mesh != o.shown || l.smooth != o.smooth || !l.fits { continue }
             list.push(Drawn { slot: l.slot, chosen: s.chosen == .Some(i), object: i, look: std.num.min(l.part.to_u64(), o.looks.len() - 1) })
         }
     }
@@ -110,7 +131,7 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
             continue
         }
         for w in [d.slot, i.to_u32(), 1u32, if d.chosen { 1u32 } else { 0u32 }] { runs.push(w) }
-        let (c, r) = s.meshes[s.objects[d.object].mesh].bounds()
+        let (c, r) = s.meshes[s.objects[d.object].shown].bounds()
         for f in [c.x, c.y, c.z, r] { balls.push(f) }
     }
     // One word, so that there is something to read: no net of nodes is sent yet.

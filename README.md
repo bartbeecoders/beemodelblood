@@ -36,8 +36,18 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 
 `BeeModel/scene` has the meshes, places and cameras, `BeeModel/view` gives them to the GPU, and `BeeModel/app` is the window.
 The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag to turn, with Shift to move and with Ctrl to zoom;
-the wheel zooms too. It shows meshes with their colours and materials. Not yet: pictures and nodes on them, modifiers,
-sketches, sharp edges and flat faces in smooth objects, animation, lights and the view that follows rays.
+the wheel zooms too. It shows meshes with their colours and materials. Not yet: pictures and nodes on them, sketches,
+animation, lights and the view that follows rays.
+
+## Modifiers
+
+What an object goes through before it is shown; its own mesh stays as it is. `BeeModel/scene/src/modify.blood` has the table
+of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Decimate, Remesh and Smooth by angle. Not yet: Boolean,
+Skeleton, Cloth, Soft body, Particles and Liquid; a file that has them says so at the bottom of the view. Choose an object, and
+the panel at the side has its modifiers. Changes can't be saved yet.
+
+`./run.sh modifiers` runs three thousand stacks of them here and in beemodelrt and compares what they make. It needs `rustc`
+and a checkout of beemodelrt beside this one.
 
 ## .bee files
 

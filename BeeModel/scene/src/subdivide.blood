@@ -1,0 +1,256 @@
+/// Subdivision: each face is cut in four again and again, which rounds what isn't told to stay sharp.
+namespace bee_scene
+
+/// How many cuts deep creases are looked at, as in Blender.
+const DEEP: u64 = 3
+
+/// Catmull and Clark's, and at the end each point goes to where it would be after cutting for ever.
+priv fn subdivide(m: Mesh, levels: u64, simple: bool, creases: bool) -> Mesh {
+    let now = m.clone()
+    if !creases {
+        let marks = m.marks.clone()
+        for i in 0..marks.len() { marks[i].crease = 0.0 }
+        set_marks(mut now, marks)
+    }
+    for k in 0..levels { now = cut_in_four(now, simple, k >= DEEP) }
+    if levels > 0 && !simple { settle(mut now, if levels < DEEP { DEEP - levels } else { 0 }) }
+    now
+}
+/// How hard each edge is: 0 not at all, and one that ends the surface for ever. It is one less after each cut.
+/// `soft`: only what is hard for ever still is.
+priv fn hard_edges(m: Mesh, t: Topo, soft: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(t.edges.len())
+    for e in 0..t.edges.len() {
+        let u = uses_of(t, e)
+        out.push(if u.len() == 2 && m.corners[u[0].to_u64()] != m.corners[u[1].to_u64()] { 0.0 } else { std.f32.INFINITY })
+    }
+    for k in m.marks {
+        if !(k.crease > 0.0) || (soft && k.crease < 1.0) { continue }
+        if between(t, k.ends[0], k.ends[1]) is .Some(e) { out[e.to_u64()] = out[e.to_u64()].max(hard_of(k)) }
+    }
+    out
+}
+priv fn hard_of(k: Marked) -> f32 { if k.crease >= 1.0 { std.f32.INFINITY } else { hardness(k.crease) } }
+
+/// The hard edges at a point (DeRose, Kass and Truong): how many, and the ends of the first two.
+@derive(Copy)
+priv struct Hard { n: u32 = 0, ends: [u32; 2] = [0, 0] }
+/// How the hard edges at a point have it move: now, and after the next cut; and how much of what is now counts, where
+/// edges stop being hard with this one.
+@derive(Copy)
+priv struct Ruled { now: Hard = Hard {}, then: Hard = Hard {}, part: f32 = 0.0, parts: u32 = 0 }
+
+priv fn add_hard(mut h: Hard, to: u32) {
+    if h.n < 2 { h.ends[h.n.to_u64()] = to }
+    h.n += 1
+}
+priv fn rules_of(t: Topo, hard: Vec<f32>, n: u64) -> Vec<Ruled> {
+    let out: Vec<Ruled> = Vec.filled(n, Ruled {})
+    for e in 0..t.edges.len() {
+        let h = hard[e]
+        if !(h > 0.0) { continue }
+        for k in 0..2 {
+            let p = t.edges[e][k].to_u64()
+            let q = t.edges[e][1 - k]
+            add_hard(mut out[p].now, q)
+            if h > 1.0 { add_hard(mut out[p].then, q) } else {
+                out[p].part += h
+                out[p].parts += 1
+            }
+        }
+    }
+    out
+}
+/// Of a point with one face: how hard it is itself, as the softer of its two edges. Below 0 for others.
+priv fn lone_points(m: Mesh, t: Topo) -> Vec<f32> {
+    let n = m.points.len()
+    let count: Vec<u32> = Vec.filled(n, 0)
+    for c in m.corners { count[c.to_u64()] += 1 }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for k in count { out.push(if k == 1 { 0.0 } else { -1.0 }) }
+    if !m.marks.is_empty() {
+        let had: Vec<(u32, f32)> = Vec.filled(n, (0, std.f32.INFINITY))
+        for k in m.marks {
+            if !(k.crease > 0.0) || between(t, k.ends[0], k.ends[1]).is_none() { continue }
+            for p in k.ends { had[p.to_u64()] = (had[p.to_u64()].0 + 1, had[p.to_u64()].1.min(hard_of(k))) }
+        }
+        for i in 0..n { if out[i] >= 0.0 && had[i].0 == 2 { out[i] = had[i].1 } }
+    }
+    // Nor does one move where more than two faces meet, or where one is inside out beside another.
+    for e in 0..t.edges.len() {
+        let u = uses_of(t, e)
+        if u.len() > 2 || (u.len() == 2 && m.corners[u[0].to_u64()] == m.corners[u[1].to_u64()]) { for p in t.edges[e] { out[p.to_u64()] = std.f32.INFINITY } }
+    }
+    out
+}
+
+/// What is around a point: the middles of its faces, those of its edges, and how many faces.
+@derive(Copy)
+priv struct Round { faces: Vec3, mids: Vec3, n: u32 }
+
+priv fn cut_point(m: Mesh, p: Vec3, r: Round, of: Hard) -> Vec3 {
+    if of.n < 2 && r.n > 0 {
+        let k = r.n.to_f32()
+        return r.faces.times(1.0 / k).plus(r.mids.times(2.0 / k)).plus(p.times(k - 3.0)).times(1.0 / k)
+    }
+    if of.n == 2 { return p.times(0.75).plus(m.points[of.ends[0].to_u64()].plus(m.points[of.ends[1].to_u64()]).times(0.125)) }
+    p
+}
+priv fn cut_in_four(m: Mesh, simple: bool, soft: bool) -> Mesh {
+    let t = topo_of(m)
+    let n = m.points.len()
+    let e = t.edges.len()
+    let count = m.count()
+    let hard: Vec<f32> = if simple { [] } else { hard_edges(m, t, soft) }
+    let faces: Vec<Vec3> = Vec.with_capacity(count)
+    for f in 0..count {
+        let c = face(m, f)
+        let s = Vec3.zero()
+        for p in c { s = s.plus(m.points[p.to_u64()]) }
+        faces.push(s.times(1.0 / c.len().to_f32()))
+    }
+    let mids: Vec<Vec3> = Vec.with_capacity(e)
+    for d in t.edges { mids.push(m.points[d[0].to_u64()].plus(m.points[d[1].to_u64()]).times(0.5)) }
+    let points: Vec<Vec3> = Vec.with_capacity(n + e + count)
+    if simple { points.append_copy(m.points) } else {
+        let rules = rules_of(t, hard, n)
+        let lone = lone_points(m, t)
+        let sum: Vec<Round> = Vec.filled(n, Round { faces: Vec3.zero(), mids: Vec3.zero(), n: 0 })
+        for f in 0..count { for p in face(m, f) {
+            let i = p.to_u64()
+            sum[i].faces = sum[i].faces.plus(faces[f])
+            sum[i].n += 1
+        } }
+        for i in 0..e { for p in t.edges[i] { sum[p.to_u64()].mids = sum[p.to_u64()].mids.plus(mids[i]) } }
+        for i in 0..n {
+            let p = m.points[i]
+            let r = rules[i]
+            let now = cut_point(m, p, sum[i], r.now)
+            points.push(if lone[i] >= 0.0 {
+                let h = lone[i].min(1.0)
+                p.times(h).plus(now.times(1.0 - h))
+            } else if r.parts == 0 { now } else {
+                let w = r.part / r.parts.to_f32()
+                now.times(w).plus(cut_point(m, p, sum[i], r.then).times(1.0 - w))
+            })
+        }
+    }
+    for i in 0..e {
+        let u = uses_of(t, i)
+        let h: f32 = if simple { 1.0 } else { hard[i].min(1.0) }
+        points.push(if h >= 1.0 || u.len() != 2 { mids[i] } else {
+            let round = mids[i].times(0.5).plus(faces[t.face[u[0].to_u64()].to_u64()].plus(faces[t.face[u[1].to_u64()].to_u64()]).times(0.25))
+            if h > 0.0 { mids[i].times(h).plus(round.times(1.0 - h)) } else { round }
+        })
+    }
+    points.append_copy(faces)
+    let corners: Vec<u32> = Vec.with_capacity(m.corners.len() * 4)
+    let starts: Vec<u32> = Vec.with_capacity(m.corners.len() + 1)
+    starts.push(0)
+    let first = n.to_u32()
+    let middle = (n + e).to_u32()
+    for k in 0..m.corners.len() {
+        corners.push(m.corners[k])
+        corners.push(first + t.of[k])
+        corners.push(middle + t.face[k])
+        corners.push(first + t.of[last_of(t, k.to_u32()).to_u64()])
+        starts.push(corners.len().to_u32())
+    }
+    let new = Mesh { points, starts, corners }
+    if !m.slots.is_empty() { for f in t.face { new.slots.push(m.slots[f.to_u64()]) } }
+    if !m.flat.is_empty() { for f in t.face { new.flat.push(m.flat[f.to_u64()]) } }
+    if m.marks.is_empty() { return new }
+    let marks: Vec<Marked> = []
+    for k in m.marks {
+        let .Some(d) = between(t, k.ends[0], k.ends[1]) else { continue }
+        let crease: f32 = if k.crease >= 1.0 || simple { k.crease } else if soft { 0.0 } else { softness(hardness(k.crease) - 1.0) }
+        for p in k.ends { marks.push(Marked { ends: [p, first + d], sharp: k.sharp, crease }) }
+    }
+    set_marks(mut new, marks)
+    new
+}
+
+priv fn settled_point(m: Mesh, p: Vec3, s: Vec3, n: u32, of: Hard) -> Vec3 {
+    if of.n < 2 && n > 0 {
+        let k = n.to_f32()
+        return p.times(k * k).plus(s).times(1.0 / (k * (k + 5.0)))
+    }
+    if of.n == 2 { return p.times(4.0).plus(m.points[of.ends[0].to_u64()]).plus(m.points[of.ends[1].to_u64()]).times(1.0 / 6.0) }
+    p
+}
+/// Its faces have four corners each. `more`: how many cuts deeper it has to be looked at. Where nothing is hard, or for
+/// ever, that makes no difference.
+priv fn settle(mut m: Mesh, more: u64) {
+    let t = topo_of(m)
+    let n = m.points.len()
+    let left = hard_edges(m, t, false)
+    let rules = rules_of(t, if more == 0 { hard_edges(m, t, true) } else { left.clone() }, n)
+    let lone = lone_points(m, t)
+    // At a corner of one face, and where one edge that is hard for ever ends among some that still are, Blender takes
+    // what those cuts give.
+    let ends: Vec<u32> = Vec.filled(n, 0)
+    let soon: Vec<bool> = Vec.filled(n, false)
+    for e in 0..left.len() { for p in t.edges[e] { if left[e] == std.f32.INFINITY { ends[p.to_u64()] += 1 } else if left[e] > 1.0e-4 { soon[p.to_u64()] = true } } }
+    let sum: Vec<Vec3> = Vec.filled(n, Vec3.zero())
+    let count: Vec<u32> = Vec.filled(n, 0)
+    for e in t.edges {
+        let a = e[0].to_u64()
+        let b = e[1].to_u64()
+        sum[a] = sum[a].plus(m.points[b].times(4.0))
+        sum[b] = sum[b].plus(m.points[a].times(4.0))
+    }
+    for f in 0..m.count() {
+        let c = face(m, f)
+        if c.len() != 4 { continue }
+        for i in 0..4 {
+            let k = c[i].to_u64()
+            sum[k] = sum[k].plus(m.points[c[(i + 2) % 4].to_u64()])
+            count[k] += 1
+        }
+    }
+    let points: Vec<Vec3> = Vec.with_capacity(n)
+    let deep: Vec<u32> = []
+    for i in 0..n {
+        let p = m.points[i]
+        let stays = lone[i] >= 0.0 || (ends[i] == 1 && soon[i])
+        if more > 0 && (soon[i] || stays || ends[i] == 1) { deep.push(i.to_u32()) }
+        let r = rules[i]
+        points.push(if stays { p } else if r.parts == 0 { settled_point(m, p, sum[i], count[i], r.now) } else {
+            let w = r.part / r.parts.to_f32()
+            settled_point(m, p, sum[i], count[i], r.now).times(w).plus(settled_point(m, p, sum[i], count[i], r.then).times(1.0 - w))
+        })
+    }
+    if !deep.is_empty() {
+        let to = deeper(m, deep, more)
+        for i in 0..deep.len() { points[deep[i].to_u64()] = to[i] }
+    }
+    m.points = move points
+}
+/// Where these points go with more cuts. Only the faces around them count for that, each time.
+priv fn deeper(m: Mesh, points: Vec<u32>, more: u64) -> Vec<Vec3> {
+    let now = m.clone()
+    let ids = points.clone()
+    for k in 0..more + 1 {
+        let (patch, new) = patch_at(now, ids)
+        for i in 0..ids.len() { ids[i] = new[ids[i].to_u64()] }
+        now = if k < more { cut_in_four(patch, false, false) } else { move patch }
+    }
+    settle(mut now, 0)
+    let out: Vec<Vec3> = Vec.with_capacity(ids.len())
+    for i in ids { out.push(now.points[i.to_u64()]) }
+    out
+}
+/// The faces that have one of these points alone, with their marks; and the new number of each point.
+priv fn patch_at(m: Mesh, points: Vec<u32>) -> (Mesh, Vec<u32>) {
+    let is: Vec<bool> = Vec.filled(m.points.len(), false)
+    for p in points { is[p.to_u64()] = true }
+    let made = made_of(m)
+    for f in 0..m.count() {
+        let near = false
+        for c in face(m, f) { if is[c.to_u64()] { near = true } }
+        if near { let _ = made_face(mut made, face(m, f)) }
+    }
+    let (new, to) = made_done(move made)
+    sew(mut new, to, m, [sets(m.points.len())])
+    (new, to)
+}
