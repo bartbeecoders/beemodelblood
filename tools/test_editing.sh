@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Selects, moves and undoes in BeeModel, by scripts without a window: with the pointer, keys, menus, panels and commands.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+model="$PWD/build/beemodel"
+fail() { head -c 6000 <<<"FAIL: $*" >&2; exit 1; }
+HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME
+trap 'rm -rf "$HOME"' EXIT
+cd "$HOME"
+do_it() { "$model" "$@" 2>&1; }
+has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
+hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
+# Where an object of the list is, in the N-th list that was printed.
+at() { grep -F "\"$1\" at=" <<<"$said" | sed -n "${2}p" | sed 's/.* at=\([^ ]*\).*/\1/'; }
+# From the front, where the scene is as flat as the screen.
+front="run view.front; try view.flat; run view.all"
+
+# The torus is in front of all others, at the left of the middle; the ground is empty in the corner.
+said="$(do_it --do "$front; run select.none; dump; click Torus; dump; move 200 700; press left; release left; dump")"
+[[ "$(grep -c '^choice "Torus" true' <<<"$said")" == 1 ]] || fail "a click beside everything didn't let go of the torus: $said"
+said="$(do_it --do "$front; move 60 60; press left; move 500 400; move 1020 780; release left; dump")"
+[[ "$(grep -c '^choice .* true' <<<"$said")" == 5 ]] || fail "a box around everything didn't select all five: $said"
+echo "ok: a click and a box select"
+
+said="$(do_it --do "run scene.list; move 300 300; key G; move 380 300; key X; key 2; key Enter; run scene.list; title; key ctrl+z; run scene.list; title; key ctrl+shift+z; run scene.list")"
+[[ "$(at Cube 1)" == 0.000,0.000,1.000 && "$(at Cube 2)" == 2.000,0.000,1.000 && "$(at Cube 3)" == "$(at Cube 1)" && "$(at Cube 4)" == "$(at Cube 2)" ]] || fail "G X 2 and undo: $said"
+[[ "$(grep -c '\* BeeModel\|^\* Untitled' <<<"$said")" == 1 ]] || fail "undone, it is as it was saved: $said"
+said="$(do_it --do "key G; move 700 300; press right; release right; run scene.list; key G; move 300 300; key Escape; run scene.list; title")"
+[[ "$(at Cube 1)" == 0.000,0.000,1.000 && "$(at Cube 2)" == 0.000,0.000,1.000 ]] || fail "right click and Escape: $said"
+hasnt "* Untitled"
+echo "ok: keys move, undo takes it back, and Escape cancels"
+
+# With the tool, a drag from anywhere moves what is selected, until it is let go: over a panel too.
+said="$(do_it --do "$front; run scene.list; click Tool Move; move 300 600; press left; move 400 600; move 1100 500; release left; move 200 200; run scene.list; click Edit; dump; key Escape; key ctrl+z; run scene.list")"
+[[ "$(at Cube 1)" != "$(at Cube 2)" && "$(at Cube 3)" == "$(at Cube 1)" ]] || fail "the tool Move: $said"
+has 'tab "Tool Move" true'
+echo "ok: a tool moves with a drag"
+
+# In a panel: many small changes of one drag, and one step to undo.
+said="$(do_it --do "drag Location X 30; run scene.list; key ctrl+z; run scene.list; click Name; key ctrl+a; type Box; key Enter; run scene.list; key ctrl+z; run scene.list")"
+[[ "$(at Cube 1)" != 0.000,* && "$(at Cube 2)" == 0.000,0.000,1.000 && -n "$(at Box 1)" && -n "$(at Cube 3)" ]] || fail "the panel: $said"
+said="$(do_it --do "drag Width 60; drag Segments 10; key ctrl+z; key ctrl+z; title; dump")"
+has 'number "Width" 0.200'; has 'number "Segments" 4'; hasnt "* Untitled"
+echo "ok: a drag in a panel is one step"
+
+said="$(do_it --do "$front; run object.add kind=Cone name=Tip at=0,0,9; run object.duplicate; move 300 300; press right; release right; dump; key Escape; key Delete; run scene.list; click Edit; click Undo; run scene.list; try object.move; try no.such; key ctrl+s; type ~/edited; key Enter")"
+has 'item "Duplicate"'; has '"Tip.001"'; has 'object.move needs "by"'; has "no.such"
+said="$(do_it edited.bee --do "run scene.list; key G; close")"
+has '"Tip" at=0.000,0.000,9.000'; has '"Tip.001"'; has "closed"
+echo "ok: menus and commands, and what was made is saved"

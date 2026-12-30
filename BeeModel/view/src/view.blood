@@ -12,19 +12,16 @@ extern service Shim {
     fn camera(camera: [f32], line: f32) -> i32 = "bee_view_camera"
 }
 
-@derive(Copy, Eq, Show)
-pub enum Shading { Wireframe, Solid, Material }
-
 /// A view: its camera, and where it is in the window, in pixels.
 @derive(Copy)
-pub struct Shown { pub camera: bee_scene.Camera, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub shading: Shading }
+pub struct Shown { pub camera: bee_scene.Camera, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub shading: bee_scene.Shading }
 
 /// A piece of a mesh that the GPU has, by its slot there.
 @derive(Copy)
 priv struct Loaded { mesh: u64, smooth: bool, part: u16, slot: u32, fits: bool }
-/// What is drawn: with which slot of the GPU, whether it is chosen, which object and which of its looks.
+/// What is drawn: with which slot of the GPU, how (1: it is selected, 2: only its edges), which object and which of its looks.
 @derive(Copy)
-priv struct Drawn { slot: u32, chosen: bool, object: u64, look: u64 }
+priv struct Drawn { slot: u32, how: u32, object: u64, look: u64 }
 
 pub struct View {
     priv loaded: Vec<Loaded>
@@ -108,29 +105,31 @@ priv fn load(mut v: View, s: bee_scene.Scene, mesh: u64, smooth: bool) needs { S
 }
 priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     let list: Vec<Drawn> = []
+    let edges = s.cutters()
     for i in 0..s.objects.len() {
         let o = s.objects[i]
-        if !o.visible || o.shown >= s.meshes.len() || o.looks.is_empty() { continue }
+        if !o.is_there() || !o.visible || o.what != .Mesh || o.shown >= s.meshes.len() || o.looks.is_empty() { continue }
+        let how = (if o.selected { 1u32 } else { 0u32 }) | (if edges[i] { 2u32 } else { 0u32 })
         load(mut v, s, o.shown, o.smooth)
         for l in v.loaded {
             if l.mesh != o.shown || l.smooth != o.smooth || !l.fits { continue }
-            list.push(Drawn { slot: l.slot, chosen: s.chosen == .Some(i), object: i, look: std.num.min(l.part.to_u64(), o.looks.len() - 1) })
+            list.push(Drawn { slot: l.slot, how, object: i, look: std.num.min(l.part.to_u64(), o.looks.len() - 1) })
         }
     }
     // Those with one mesh follow each other, and are drawn as one.
-    list.sort_by({ (a: Drawn, b: Drawn) -> Ordering => (a.slot.to_u64() * 2 + (if a.chosen { 1u64 } else { 0u64 })).cmp(b.slot.to_u64() * 2 + (if b.chosen { 1u64 } else { 0u64 })) })
+    list.sort_by({ (a: Drawn, b: Drawn) -> Ordering => (a.slot.to_u64() * 4 + a.how.to_u64()).cmp(b.slot.to_u64() * 4 + b.how.to_u64()) })
     let objects: Vec<f32> = Vec.with_capacity(list.len() * 28)
     let runs: Vec<u32> = []
     let balls: Vec<f32> = []
     for i in 0..list.len() {
         let d = list[i]
-        push_object(s.objects[d.object], d, mut objects)
-        if i > 0 && list[i - 1].slot == d.slot && list[i - 1].chosen == d.chosen {
+        push_object(s.objects[d.object], d, s.active == .Some(d.object), mut objects)
+        if i > 0 && list[i - 1].slot == d.slot && list[i - 1].how == d.how {
             let n = runs.len()
             runs[n - 2] += 1
             continue
         }
-        for w in [d.slot, i.to_u32(), 1u32, if d.chosen { 1u32 } else { 0u32 }] { runs.push(w) }
+        for w in [d.slot, i.to_u32(), 1u32, d.how] { runs.push(w) }
         let (c, r) = s.meshes[s.objects[d.object].shown].bounds()
         for f in [c.x, c.y, c.z, r] { balls.push(f) }
     }
@@ -138,11 +137,12 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     Shim.scene(objects, runs, balls, [0u32]) != 0
 }
 /// 28 floats, as `common.glsl` reads them.
-priv fn push_object(o: bee_scene.Object, d: Drawn, mut out: Vec<f32>) {
+priv fn push_object(o: bee_scene.Object, d: Drawn, active: bool, mut out: Vec<f32>) {
     let m = o.place.m
     let l = o.looks[d.look]
-    // With which object it is, for the line around all of its parts.
-    let state = ((d.object.to_u32() & 0x3f_ffff) << 2 | (if d.chosen { 2u32 } else { 0u32 })).to_f32()
+    // With which object it is, for the line around all of its parts; and that line's colour.
+    let line: u32 = if d.how & 1 == 0 { 0 } else if active { 2 } else { 1 }
+    let state = ((d.object.to_u32() & 0x3f_ffff) << 2 | line).to_f32()
     let all: [f32; 28] = [
         m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14],
         l.color[0], l.color[1], l.color[2], state,

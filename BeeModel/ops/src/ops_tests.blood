@@ -1,0 +1,177 @@
+namespace bee_ops
+
+/// From the front, 40 points in a metre, with the middle of the scene in the middle of the view.
+priv fn new_editor() -> Editor {
+    let e = Editor.new(bee_scene.Scene.of(bee_scene.sample_file()))
+    e.w = 800.0
+    e.h = 600.0
+    e.camera = bee_scene.Camera { yaw: -90.0, pitch: 0.0, flat: true, distance: 7.5 / (20.0 * bee_scene.RAD).tan(), ..bee_scene.Camera.new() }
+    let _ = e.run("select.object name=Torus")
+    e
+}
+priv fn at_of(e: Editor, name: str) -> bee_scene.Vec3 { if e.scene.named(name) is .Some(i) { e.scene.stand(i).at } else { bee_scene.Vec3.zero() } }
+priv fn is_at(e: Editor, name: str, x: f32, y: f32, z: f32) -> bool { at_of(e, name).minus(bee_scene.Vec3.new(x, y, z)).length() < 1.0e-3 }
+priv fn point_at(mut e: Editor, p: bee_scene.Vec3) { if e.sight().pixel(p) is .Some(q) { e.moved(q.0, q.1) } }
+priv fn press(mut e: Editor, keys: [str]) { for k in keys { e.transform_key(k) } }
+
+test "every command and every key is known" {
+    let ids: Set<str> = Set.new()
+    for c in COMMANDS {
+        assert ids.insert(c.id.clone()) && !c.label.is_empty()
+        let e = new_editor()
+        // With what it needs, or without: but none is one that nobody here knows.
+        let args: Vec<str> = []
+        for a in c.args.split(" ") { if a.ends_with("!") {
+            let i = a.find(":") ?? 0
+            let kind = a[i + 1..a.len() - 1].clone()
+            let one = match kind { "vector" => "1,2,3", "number" => "1", "flag" => "true", "text" => "Cube", _ => kind.split("|")[0].clone() }
+            args.push("${a[..i]}=$one")
+        } }
+        if e.run("${c.id} ${std.text.join(args, " ")}") is .Err(why) { assert !why.contains("command") && !why.contains("should be") && !why.contains("has no \"") }
+    }
+    let chords: Set<str> = Set.new()
+    for k in KEYS {
+        let (id, rest) = bee_commands.parted(k.1)
+        let .Some(i) = COMMANDS.find_index({ c => c.id == id }) else { assert false
+            return }
+        assert COMMANDS[i].read(rest).is_ok() && chords.insert(k.0.clone())
+    }
+    assert hint("edit.undo") == "Ctrl+Z" && hint("object.clear what=Turn") == "Alt+R"
+}
+test "a move follows the pointer, and is one step" {
+    let e = new_editor()
+    let was = at_of(e, "Torus")
+    e.moved(100.0, 100.0)
+    assert e.run("transform.move").is_ok() && e.run("object.delete").is_err()
+    e.moved(140.0, 60.0)
+    e.moved(180.0, 60.0)
+    e.settle()
+    // 40 points are a metre, and the view looks along Y.
+    assert is_at(e, "Torus", was.x + 2.0, was.y, was.z + 1.0) && e.scene.is_open()
+    e.finish(true)
+    assert !e.scene.is_open() && e.history.done[e.history.done.len() - 1].told() == "Move: Torus"
+    assert e.run("edit.undo") == .Ok("Undid Move: Torus") && at_of(e, "Torus") == was
+    assert e.run("edit.redo").is_ok() && is_at(e, "Torus", was.x + 2.0, was.y, was.z + 1.0)
+    // Dropped, nothing stays of it.
+    let n = e.history.done.len()
+    let _ = e.run("transform.scale")
+    e.moved(500.0, 60.0)
+    e.finish(false)
+    assert is_at(e, "Torus", was.x + 2.0, was.y, was.z + 1.0) && e.history.done.len() == n && !e.scene.is_open()
+}
+test "axes, numbers and steps" {
+    let e = new_editor()
+    let was = at_of(e, "Torus")
+    e.moved(100.0, 100.0)
+    let _ = e.run("transform.move")
+    press(mut e, ["X"])
+    e.moved(140.0, 60.0)
+    e.settle()
+    assert is_at(e, "Torus", was.x + 1.0, was.y, was.z)
+    // Ctrl goes from metre to metre, and Shift slows it.
+    e.moved(150.0, 60.0)
+    e.held(false, true)
+    e.settle()
+    assert is_at(e, "Torus", was.x + 1.0, was.y, was.z)
+    e.held(true, false)
+    e.moved(190.0, 60.0)
+    e.settle()
+    assert is_at(e, "Torus", was.x + 1.35, was.y, was.z)
+    // What is typed counts from then on: a sum, another sign, and another axis.
+    press(mut e, ["2", "*", "1", ".", "5", "-"])
+    e.settle()
+    assert is_at(e, "Torus", was.x + 2.0, was.y, was.z) || is_at(e, "Torus", was.x + 3.0, was.y, was.z)
+    press(mut e, ["Backspace", "Backspace", "Backspace", "Backspace", "Backspace", "-", "Z"])
+    e.settle()
+    assert is_at(e, "Torus", was.x, was.y, was.z - 2.0)
+    let .Some(t) = e.transform else { assert false
+        return }
+    assert t.says() == "Move  Z [-2|]   along the scene's Z" && t.lines().len() == 1
+    press(mut e, ["R", "Z", "9", "0", "Enter"])
+    let .Some(i) = e.scene.named("Torus") else { assert false
+        return }
+    assert e.transform.is_none() && e.scene.objects[i].turn == bee_scene.Vec3.new(0.0, 0.0, 90.0) && at_of(e, "Torus") == was
+    // Not along Z: X and Y are typed, with Tab between them.
+    let _ = e.run("transform.move")
+    press(mut e, ["shift+Z", "1", "Tab", "Num 2", "Enter"])
+    assert is_at(e, "Torus", was.x + 1.0, was.y + 2.0, was.z)
+    // Twice X: its own, which is the scene's Y now.
+    let _ = e.run("transform.move")
+    press(mut e, ["X", "X", "1", "Enter"])
+    assert is_at(e, "Torus", was.x + 1.0, was.y + 3.0, was.z)
+    let _ = e.run("transform.scale")
+    press(mut e, ["3", "Enter"])
+    assert e.scene.objects[i].scale == bee_scene.Vec3.new(3.0, 3.0, 3.0)
+}
+test "copies that are moved are one step, and stay if the move is dropped" {
+    let e = new_editor()
+    let n = e.history.done.len()
+    let _ = e.run("object.duplicate_move")
+    e.moved(100.0, 0.0)
+    e.finish(true)
+    assert e.scene.named("Torus.001").is_some() && e.history.done.len() == n + 1
+    let _ = e.run("edit.undo")
+    assert e.scene.named("Torus.001").is_none() && e.scene.selected().len() == 1
+    let _ = e.run("object.duplicate_linked_move")
+    e.moved(200.0, 0.0)
+    e.finish(false)
+    let .Some(i) = e.scene.named("Torus.001") else { assert false
+        return }
+    assert at_of(e, "Torus.001") == at_of(e, "Torus") && e.scene.linked(i) == 2
+}
+test "clicks and boxes" {
+    let e = new_editor()
+    point_at(mut e, at_of(e, "Sphere"))
+    e.click(false, false)
+    let .Some(sphere) = e.scene.named("Sphere") else { assert false
+        return }
+    let .Some(cylinder) = e.scene.named("Cylinder") else { assert false
+        return }
+    assert e.scene.selected() == [sphere] && e.scene.active == .Some(sphere)
+    point_at(mut e, at_of(e, "Cylinder"))
+    e.click(true, false)
+    assert e.scene.selected() == [sphere, cylinder] && e.scene.active == .Some(cylinder)
+    // A click on one of a group takes both, and with Alt only that one.
+    let _ = e.run("object.group")
+    e.click(false, true)
+    assert e.scene.selected() == [cylinder]
+    e.click(false, false)
+    assert e.scene.selected().len() == 2
+    // Again on the active one: off.
+    e.click(true, false)
+    assert e.scene.selected().is_empty()
+    e.moved(3.0, 3.0)
+    e.click(false, false)
+    let state = e.history.state()
+    e.moved(0.0, 0.0)
+    e.box_select(800.0, 600.0, 0)
+    assert e.scene.selected().len() == 5
+    e.box_select(400.0, 600.0, 2)
+    assert !e.scene.selected().contains(cylinder) && e.history.state() == state
+}
+test "parents, hiding and what is too large" {
+    let e = new_editor()
+    let _ = e.run("select.object name=Sphere")
+    let _ = e.run("select.object name=Cube extend=true")
+    assert e.run("object.parent") == .Ok("1 object on Cube")
+    let was = at_of(e, "Sphere")
+    let _ = e.run("select.object name=Cube")
+    let _ = e.run("object.move by=0,0,2")
+    assert is_at(e, "Sphere", was.x, was.y, was.z + 2.0)
+    assert e.run("object.delete") == .Ok("Deleted 1 object; 1 object without a parent now") && is_at(e, "Sphere", was.x, was.y, was.z + 2.0)
+    let _ = e.run("edit.undo")
+    assert e.scene.named("Cube").is_some() && e.scene.above(1).len() == 1
+    let state = e.history.state()
+    assert e.run("object.scale by=1000,1000,1000").is_ok() && e.run("object.scale by=9999,9999,9999").is_err() && e.bad
+    let _ = e.run("edit.undo")
+    assert e.history.state() == state
+    let _ = e.run("select.object name=Torus")
+    let _ = e.run("object.hide_others")
+    assert e.scene.visible().len() == 1 && e.run("object.show_all").is_ok() && e.scene.visible().len() == 6
+    assert e.run("object.set name=Torus rename=Cube size=1,1,1 at=1,2,3").is_ok()
+    let .Some(i) = e.scene.named("Cube.001") else { assert false
+        return }
+    assert (e.scene.long(i).x * e.scene.objects[i].scale.x - 1.0).abs() < 1.0e-4 && is_at(e, "Cube.001", 1.0, 2.0, 3.0)
+    let list = listed(e.scene)
+    assert list.contains("\"Cube.001\" at=1.000,2.000,3.000") && list.contains("parent=\"Cube\"") && list.lines().len() == 6
+}

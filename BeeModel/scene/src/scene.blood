@@ -1,4 +1,4 @@
-/// The things of a scene that have a shape, and where they are.
+/// The objects of a scene: what they are, where they are, and what they show.
 namespace bee_scene
 
 /// What a surface is made of, as the screen shows it.
@@ -14,38 +14,137 @@ pub struct Look {
     pub alpha: f32 = 1.0
 }
 
-/// `mesh`: its place among the meshes, and `shown` that of what its modifiers make of it: the same one without any.
-/// `said`: why each modifier did nothing, if so. `looks`: one for each slot, and at least one. `thing`: its place among the
-/// things of the file that the scene is of.
-pub struct Object { pub thing: u64, pub name: str, pub mesh: u64, pub shown: u64, pub modifiers: Vec<Modifier> = [], pub said: Vec<Option<str>> = [], pub place: Mat4, pub smooth: bool, pub visible: bool, pub looks: Vec<Look> }
+/// `Mesh`: it has a shape. `Other`: a light, a camera and the like, shown by a few lines. `Broken`: the file has it at no
+/// sound place, or without its shape: it isn't shown and can't be chosen, and stays in the file as it is.
+@derive(Copy, Eq)
+pub enum What { Mesh, Other, Broken }
+
+/// On which object, and what is between that one's place and its own.
+@derive(Copy, Eq)
+pub struct Hung { pub to: u64, pub fix: Mat4 }
+
+/// An object keeps its place among the objects for as long as the document is open: one that is deleted is `gone`, and what
+/// comes later gets a new place.
+pub struct Object {
+    pub name: str
+    pub what: What = .Mesh
+    /// The thing of the file that it was, or that it is a copy of: that has what this version doesn't know.
+    pub origin: Option<u64> = .None
+    /// What it is if it isn't a shape.
+    pub lamp: Option<bee_files.Lamp> = .None
+    /// Its place among the meshes; and a number that only those have which are linked: they are changed together.
+    pub mesh: u64
+    pub share: u64
+    /// By its own numbers: see `hung`.
+    pub at: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub turn: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub hung: Option<Hung> = .None
+    pub selected: bool = false
+    /// A click in the view doesn't select it.
+    pub locked: bool = false
+    pub visible: bool = true
+    pub smooth: bool = false
+    pub gone: bool = false
+    /// Keys of an animation say where it is, or something else of it.
+    pub keyed: bool = false
+    /// "" for none. A group is there as long as something is in it.
+    pub group: str = ""
+    pub modifiers: Vec<Modifier> = []
+    /// Other objects that its thing in the file names: the two of a joint, then the bones that pull it.
+    pub links: Vec<Option<u64>> = []
+    /// One for each slot, and at least one.
+    pub looks: Vec<Look>
+    // What follows from the rest.
+    /// The place among the meshes of what its modifiers make of its own: the same one without any.
+    pub shown: u64
+    /// Why each modifier did nothing, if so.
+    pub said: Vec<Option<str>> = []
+    /// From its own space to the scene.
+    pub place: Mat4
+}
+/// It can be shown, chosen and changed.
+pub fn Object.is_there(o: Object) -> bool { !o.gone && o.what != .Broken }
+pub fn Object.own(o: Object) -> Stand { Stand { at: o.at, turn: o.turn, scale: o.scale } }
 
 pub struct Scene {
     pub meshes: Vec<Mesh>
     pub objects: Vec<Object>
-    pub chosen: Option<u64>
+    /// The one whose values the panels show. It can be active without being selected, as in Blender.
+    pub active: Option<u64>
     pub camera: Option<Camera>
+    /// How many times wider than high its pictures are.
+    pub aspect: f32 = 1.7777778
     /// What the file has and isn't shown yet.
     pub missing: Vec<str>
     /// Places among the meshes whose mesh is another one than it was.
     priv stale: Vec<u64> = []
     /// Places of results that no object shows any more.
     priv free: Vec<u64> = []
+    /// The last that an object got as its `share`.
+    priv shares: u64 = 0
+    /// Shapes to add, by name, with their places among the meshes.
+    priv primitives: Vec<(str, u64)> = []
+    /// The open transaction: see `change.blood`.
+    priv open: Option<Open> = .None
+    /// Whose place or shape has to be worked out again; and what waits for that until a drag ends.
+    priv moved: Vec<u64> = []
+    priv remade: Vec<u64> = []
+    priv late: Vec<u64> = []
 }
 
-/// Works out again what an object shows, and what all show that need it: call it after any change of it.
-pub fn Scene.refresh(mut s: Scene, i: u64) {
-    let due: Vec<bool> = Vec.filled(s.objects.len(), false)
-    due[i] = true
+/// Corners that modifiers may work through in one frame of a drag. More of them wait for its end.
+const SWIFT: u64 = 60_000
+
+/// Works out what follows from what was changed: where objects are, and what they show. `all`: also what takes long.
+pub fn Scene.settle(mut s: Scene, all: bool) {
+    let moved = std.mem.take(mut s.moved)
+    let remade = std.mem.take(mut s.remade)
+    if moved.is_empty() && remade.is_empty() && !(all && !s.late.is_empty()) { return }
+    let n = s.objects.len()
+    let went: Vec<bool> = Vec.filled(n, false)
+    if !moved.is_empty() { for i in s.with_children(moved) {
+        went[i] = true
+        s.objects[i].place = place_now(s, i)
+    } }
+    let due: Vec<bool> = Vec.filled(n, false)
+    for i in remade { due[i] = true }
+    for i in s.late { due[i] = true }
+    s.late = []
+    for k in 0..n {
+        if s.objects[k].gone || due[k] { continue }
+        // What it is cut with is elsewhere beside it.
+        for m in s.objects[k].modifiers { if m.on && m.object is .Some(o) && o < n && (went[k] || went[o]) { due[k] = true } }
+    }
     let more = true
     while more {
         more = false
-        for k in 0..due.len() {
-            if due[k] { continue }
-            for m in s.objects[k].modifiers { if m.object is .Some(o) && o < due.len() && due[o] { due[k] = true } }
+        for k in 0..n {
+            if due[k] || s.objects[k].gone { continue }
+            for m in s.objects[k].modifiers { if m.object is .Some(o) && o < n && due[o] { due[k] = true } }
             if due[k] { more = true }
         }
     }
+    if !all && is_slow(s, due) {
+        for k in 0..n { if due[k] { s.late.push(k) } }
+        return
+    }
     work_out_all(mut s, due)
+}
+priv fn is_slow(s: Scene, due: [bool]) -> bool {
+    let sum: u64 = 0
+    for k in 0..due.len() {
+        if !due[k] { continue }
+        sum += s.meshes[s.objects[k].mesh].corners.len() + s.meshes[s.objects[k].shown].corners.len()
+        for m in s.objects[k].modifiers { if m.on && m.object is .Some(o) && o < due.len() { sum += s.meshes[s.objects[o].shown].corners.len() } }
+    }
+    sum > SWIFT
+}
+/// Works out again what an object shows, and what all show that need it.
+pub fn Scene.refresh(mut s: Scene, i: u64) {
+    s.moved.push(i)
+    s.remade.push(i)
+    s.settle(true)
 }
 /// Works these out, each one after those that it needs.
 priv fn work_out_all(mut s: Scene, move due: Vec<bool>) {
@@ -89,7 +188,7 @@ pub fn Scene.needs(s: Scene, i: u64, what: u64) -> bool {
 /// What a modifier of an object gets of the other one. `None` if there is none, or it can't be used.
 priv fn other_of(s: Scene, i: u64, m: Modifier) -> Option<Other> {
     let .Some(k) = m.object else { return .None }
-    if !m.on || k >= s.objects.len() || s.needs(k, i) { return .None }
+    if !m.on || k >= s.objects.len() || !s.objects[k].is_there() || s.objects[k].what != .Mesh || s.needs(k, i) { return .None }
     let .Some(to) = s.objects[i].place.to_other(s.objects[k].place) else { return .None }
     .Some(Other { mesh: s.meshes[s.objects[k].shown].clone(), to, off: off_by(s, i, k) })
 }
@@ -141,7 +240,7 @@ priv fn work_out(mut s: Scene, i: u64) {
             s.free.push(had)
         }
     }
-    if !any { return }
+    if !any || s.objects[i].gone || s.objects[i].what != .Mesh { return }
     // Copies with the same modifiers share one; but another object is elsewhere beside each.
     if alone { for k in 0..s.objects.len() {
         if k == i || s.objects[k].mesh != s.objects[i].mesh || s.objects[k].shown == s.objects[k].mesh || s.objects[k].modifiers != s.objects[i].modifiers { continue }
@@ -172,8 +271,9 @@ pub fn Scene.modify(mut s: Scene, i: u64, m: Modifier) -> bool {
     let l = s.objects[i].modifiers.slice(0, at)
     l.push(m)
     l.append_copy(s.objects[i].modifiers.slice(at, n))
+    s.touch_shape(i)
     s.objects[i].modifiers = l
-    s.refresh(i)
+    s.settle(true)
     true
 }
 
@@ -208,8 +308,10 @@ priv fn add(mut f: bee_files.File, name: str, shape: u32, at: [f32; 3], turn: [f
     f.things.len() - 1
 }
 
+/// Every thing of the file is the object at the same place.
 pub fn Scene.of(f: bee_files.File) -> Scene {
-    let s = Scene { meshes: [], objects: [], chosen: .None, camera: if f.look is .Some(l) { .Some(Camera.of(l)) } else { .None }, missing: [] }
+    let s = Scene { meshes: [], objects: [], active: .None, camera: if f.look is .Some(l) { .Some(Camera.of(l)) } else { .None }, missing: [] }
+    if f.setup is .Some(v) && v.values.len() > 5 && v.values[4] >= 1.0 && v.values[5] >= 1.0 { s.aspect = (v.values[4] / v.values[5]).max(0.01).min(100.0) }
     let broken: u64 = 0
     for shape in f.shapes {
         if Mesh.from_shape(shape) is .Some(m) { s.meshes.push(move m) } else {
@@ -217,19 +319,14 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             s.meshes.push(Mesh.empty())
         }
     }
-    // The place of each thing among the objects.
-    let where_is: Vec<Option<u64>> = Vec.filled(f.things.len(), .None)
+    s.shares = s.meshes.len()
+    // For one without a shape.
+    let none = s.meshes.len()
+    s.meshes.push(Mesh.empty())
     let unable: Vec<u64> = Vec.filled(KINDS.len() + 1, 0)
-    let lost: u64 = 0
     for i in 0..f.things.len() {
         let t = f.things[i]
-        if t.lamp.is_some() || t.shape.to_u64() >= s.meshes.len() { continue }
-        let place = place_of(f, i)
-        if !place.is_finite() {
-            lost += 1
-            continue
-        }
-        // They need things, until all of those have a place among the objects.
+        let mesh = if t.shape.to_u64() < f.shapes.len() { t.shape.to_u64() } else { none }
         let modifiers: Vec<Modifier> = []
         for k in 0..t.modifiers.len() {
             let m = t.modifiers[k]
@@ -241,19 +338,41 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             let v = m.values
             if v.len() < 5 { looks.push(looks[0]) } else { looks.push(painted(Look { color: [v[0], v[1], v[2]], metallic: v[3], roughness: v[4] }, v.slice(5, v.len()))) }
         }
-        if f.active == .Some(i.to_u32()) { s.chosen = .Some(s.objects.len()) }
-        where_is[i] = .Some(s.objects.len())
-        s.objects.push(Object { thing: i, name: t.name.clone(), mesh: t.shape.to_u64(), shown: t.shape.to_u64(), modifiers, place, smooth: t.smooth, visible: t.visible, looks })
+        let group = ""
+        if t.group is .Some(g) && g.to_u64() < f.groups.len() { group = f.groups[g.to_u64()].clone() }
+        s.objects.push(Object {
+            name: t.name.clone(), what: if t.lamp.is_some() { .Other } else { .Mesh }, origin: .Some(i), lamp: t.lamp.clone(), mesh, share: mesh, shown: mesh,
+            at: Vec3.of(t.at), turn: Vec3.of(t.turn), scale: Vec3.of(t.scale), hung: if t.parent is .Some(p) { .Some(Hung { to: p.thing.to_u64(), fix: Mat4.of_rows(p.fix) }) } else { .None },
+            selected: t.selected, locked: t.locked, visible: t.visible, smooth: t.smooth, group, modifiers, links: links_of(t), looks, place: Mat4.identity(),
+        })
+    }
+    for t in f.tracks { if t.thing.to_u64() < s.objects.len() { s.objects[t.thing.to_u64()].keyed = true } }
+    if f.active is .Some(a) && a.to_u64() < s.objects.len() { s.active = .Some(a.to_u64()) }
+    let lost: u64 = 0
+    for i in 0..s.objects.len() {
+        let place = place_now(s, i)
+        let sound = place.is_finite() && hangs_well(s, i)
+        if !sound { lost += 1 }
+        if sound { s.objects[i].place = place }
+        if !sound || (s.objects[i].what == .Mesh && s.objects[i].mesh == none) {
+            s.objects[i].what = .Broken
+            s.objects[i].selected = false
+        }
     }
     tell(mut s, broken, "damaged meshes")
     tell(mut s, lost, "objects without a sound place")
     for k in 0..unable.len() { tell(mut s, unable[k], if k < KINDS.len() { "${KINDS[k]} modifiers" } else { "unknown modifiers" }) }
-    for i in 0..s.objects.len() { for k in 0..s.objects[i].modifiers.len() { s.objects[i].modifiers[k].object = among(where_is, s.objects[i].modifiers[k].object) } }
     work_out_all(mut s, Vec.filled(s.objects.len(), true))
     tell(mut s, f.pictures.len(), "pictures")
     tell(mut s, f.nets.len(), "node materials")
     tell(mut s, f.tracks.len(), "animated values")
     s
+}
+priv fn links_of(t: bee_files.Thing) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    if t.joint is .Some(j) { for l in [j.holds, j.held] { out.push(if l is .Some(k) { .Some(k.to_u64()) } else { .None }) } }
+    for l in t.pullers { out.push(if l is .Some(k) { .Some(k.to_u64()) } else { .None }) }
+    out
 }
 priv fn tell(mut s: Scene, n: u64, what: str) { if n > 0 { s.missing.push("$n $what") } }
 /// `v`: the glow (3), how strong, glass, ior, coat, that one's roughness, alpha.
@@ -261,32 +380,17 @@ priv fn painted(l: Look, v: [f32]) -> Look {
     if v.len() < 9 { return l }
     Look { glow: [v[0], v[1], v[2]], strength: v[3], glass: v[4], alpha: v[8], ..l }
 }
-/// Where a thing is in the scene: by its own numbers, and by all that it hangs on.
-priv fn place_of(f: bee_files.File, i: u64) -> Mat4 {
-    let own = own_place(f.things[i])
-    let next = f.things[i].parent
-    // In a damaged file they could hang on each other in a circle.
-    for _ in 0..f.things.len() {
-        let .Some(p) = next else { break }
-        if p.thing.to_u64() >= f.things.len() { break }
-        let on = f.things[p.thing.to_u64()]
-        own = own_place(on).times(Mat4.of_rows(p.fix).times(own))
-        next = on.parent
-    }
-    own
-}
-priv fn own_place(t: bee_files.Thing) -> Mat4 { Mat4.placed(Vec3.of(t.at), Vec3.of(t.turn), Vec3.of(t.scale)) }
-
-/// A ball around one object, or around all that are visible.
-pub fn Scene.ball(s: Scene, only: Option<u64>) -> (Vec3, f32) {
+/// A ball around these objects, or around all that are visible.
+pub fn Scene.ball(s: Scene, only: Option<[u64]>) -> (Vec3, f32) {
+    let all: Vec<u64> = if only is .Some(l) { l.to_vec() } else { s.visible() }
     let low = Vec3.zero()
     let high = Vec3.zero()
     let any = false
-    for i in 0..s.objects.len() {
+    for i in all {
         let o = s.objects[i]
-        if (if only is .Some(k) { k != i } else { !o.visible }) || o.shown >= s.meshes.len() { continue }
-        for p in s.meshes[o.shown].points {
-            let q = o.place.point(p)
+        if !o.is_there() { continue }
+        let points: Vec<Vec3> = if o.what == .Mesh { [o.place.point(p) for p in s.meshes[o.shown].points] } else { [o.place.point(Vec3.zero())] }
+        for q in points {
             if !any {
                 low = q
                 high = q

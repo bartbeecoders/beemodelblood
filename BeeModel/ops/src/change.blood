@@ -1,0 +1,251 @@
+/// The commands that change a scene. Each says what it did, or why it can't; then nothing of it stays.
+namespace bee_ops
+
+priv fn many(n: u64) -> str { if n == 1 { "1 object" } else { "$n objects" } }
+priv fn some(s: bee_scene.Scene) -> Result<Vec<u64>, str> {
+    let ids = s.selected()
+    if ids.is_empty() { .Err("nothing is selected") } else { .Ok(ids) }
+}
+priv fn vector(g: bee_commands.Given, name: str) -> Option<bee_scene.Vec3> { if g.vector(name) is .Some(v) { .Some(bee_scene.Vec3.of(v)) } else { .None } }
+priv fn is_name(t: str) -> bool {
+    let n: u64 = 0
+    for c in t.chars() {
+        let u: u32 = c
+        if u < 32 { return false }
+        n += 1
+    }
+    n <= 200 && !t.trim().is_empty()
+}
+priv fn change(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Result<str, str> {
+    // Those that need nothing selected.
+    match id {
+        "object.add" => {
+            let kind = g.text("kind") ?? "Cube"
+            let name = g.text("name") ?? kind.clone()
+            if !is_name(name) { return .Err("a name needs 1 to 200 characters") }
+            let i = s.add(kind, name.trim(), vector(g, "at") ?? bee_scene.Vec3.zero())
+            return .Ok("Added ${s.objects[i].name}")
+        }
+        "object.set" => return set(mut s, g)
+        "object.show_all" => {
+            let ids = [i for i in 0..s.objects.len() if s.is_there(i) && !s.objects[i].visible]
+            if ids.is_empty() { return .Err("nothing is hidden") }
+            for i in ids { s.show(i, true) }
+            s.select_only(ids)
+            return .Ok("Showed ${many(ids.len())}")
+        }
+        "select.all" | "select.invert" => {
+            // What is locked is left alone, as by a click.
+            for i in s.visible() { if !s.objects[i].locked { s.select(i, id == "select.all" || !s.objects[i].selected) } }
+            return .Ok("")
+        }
+        "select.none" => {
+            s.select_only([])
+            return .Ok("")
+        }
+        "select.object" => {
+            let name = g.text("name") ?? ""
+            let .Some(i) = s.named(name) else { return .Err("no object \"$name\"") }
+            if !s.objects[i].visible { return .Err("it is hidden") }
+            if g.flag("extend") == .Some(true) {
+                s.select(i, true)
+                s.set_active(.Some(i))
+            } else { s.select_only([i]) }
+            return .Ok("")
+        }
+        "select.group" => {
+            let name = g.text("name") ?? ""
+            let ids = [i for i in s.visible() if s.objects[i].group == name && !name.is_empty()]
+            if ids.is_empty() { return .Err("no group \"$name\" is shown") }
+            s.select_only(ids)
+            return .Ok("")
+        }
+        _ => {}
+    }
+    let ids = match some(s) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let n = many(ids.len())
+    match id {
+        "object.delete" => {
+            let going = ids.len()
+            let left: u64 = 0
+            for i in 0..s.objects.len() { if s.is_there(i) && !ids.contains(i) && s.objects[i].hung is .Some(h) && ids.contains(h.to) { left += 1 } }
+            s.remove(ids)
+            .Ok("Deleted ${many(going)}${if left > 0 { "; ${many(left)} without a parent now" } else { "" }}")
+        }
+        "object.duplicate" | "object.duplicate_linked" => {
+            let linked = id == "object.duplicate_linked"
+            let new = s.duplicate(ids, linked)
+            if vector(g, "by") is .Some(by) { shift(mut s, new, by) }
+            .Ok("Duplicated $n${if linked { ", linked" } else { "" }}")
+        }
+        "object.move" => {
+            shift(mut s, ids, vector(g, "by") ?? bee_scene.Vec3.zero())
+            .Ok("Moved $n")
+        }
+        "object.rotate" => {
+            let axis = vector(g, "axis") ?? bee_scene.Vec3.zero()
+            if !(axis.length() > 1.0e-6) { return .Err("the axis has no direction") }
+            let r = bee_scene.Mat4.turned(axis.unit(), g.number("degrees") ?? 0.0)
+            let middle = s.middle(ids)
+            for i in s.tops(ids) { s.stand_at(i, turned(s.stand(i), r, middle)) }
+            .Ok("Turned $n")
+        }
+        "object.scale" => {
+            let by = vector(g, "by") ?? rest(.Scale)
+            let middle = s.middle(ids)
+            for i in s.tops(ids) { s.stand_at(i, scaled(s.stand(i), by, false, middle)) }
+            .Ok("Scaled $n")
+        }
+        "object.clear" => {
+            let what = g.text("what") ?? ""
+            for i in s.from_the_top(ids) {
+                s.touch_place(i)
+                match what {
+                    "Place" => s.objects[i].at = bee_scene.Vec3.zero()
+                    "Turn" => s.objects[i].turn = bee_scene.Vec3.zero()
+                    _ => s.objects[i].scale = rest(.Scale)
+                }
+            }
+            .Ok("")
+        }
+        "object.shade" => shade(mut s, ids, g.flag("smooth") ?? false, g.number("angle"))
+        "object.group" => {
+            let names = bee_scene.Names.of(s)
+            let name = if g.text("name") is .Some(t) { t.trim() } else { names.take("Group") }
+            if !is_name(name) { return .Err("the group needs a name of up to 200 characters") }
+            if s.named(name).is_some() { return .Err("an object is called $name already: give the group another name") }
+            for i in ids {
+                s.touch(i)
+                s.objects[i].group = name.clone()
+            }
+            .Ok("$n in the group $name")
+        }
+        "object.ungroup" => {
+            let in_one = [i for i in ids if !s.objects[i].group.is_empty()]
+            if in_one.is_empty() { return .Err("what is selected isn't in a group") }
+            for i in in_one {
+                s.touch(i)
+                s.objects[i].group = ""
+            }
+            .Ok("${many(in_one.len())} in no group now")
+        }
+        "object.parent" => {
+            let to = s.active
+            if g.text("to") is .Some(name) {
+                to = s.named(name)
+                if to.is_none() { return .Err("no object \"$name\"") }
+            }
+            let .Some(p) = to else { return .Err("select the children first, and the parent last") }
+            let kids = [i for i in ids if i != p]
+            if kids.is_empty() || !s.is_there(p) { return .Err("select the children first, and the parent last") }
+            for i in s.tops(kids) { if s.hang(i, p) is .Err(why) { return .Err(why.clone()) } }
+            .Ok("${many(kids.len())} on ${s.objects[p].name}")
+        }
+        "object.unparent" => {
+            let hung = [i for i in ids if s.objects[i].hung.is_some()]
+            if hung.is_empty() { return .Err("what is selected has no parent") }
+            s.let_go(hung)
+            .Ok("${many(hung.len())} without a parent now")
+        }
+        "object.hide" => {
+            for i in ids { s.show(i, false) }
+            .Ok("Hid $n")
+        }
+        "object.hide_others" => {
+            let others = [i for i in s.visible() if !s.objects[i].selected]
+            if others.is_empty() { return .Err("there are no others") }
+            for i in others { s.show(i, false) }
+            .Ok("Hid ${many(others.len())}")
+        }
+        "select.children" => {
+            let kids = [i for i in s.with_children(ids) if !s.objects[i].selected && s.is_there(i) && s.objects[i].visible]
+            if kids.is_empty() { return .Err("nothing that is shown hangs on it") }
+            for i in kids { s.select(i, true) }
+            .Ok("${many(kids.len())} selected too")
+        }
+        _ => .Err("no command \"$id\"")
+    }
+}
+priv fn shift(mut s: bee_scene.Scene, ids: [u64], by: bee_scene.Vec3) {
+    for i in s.tops(ids) {
+        let was = s.stand(i)
+        s.stand_at(i, bee_scene.Stand { at: was.at.plus(by), ..was })
+    }
+}
+priv fn shade(mut s: bee_scene.Scene, ids: [u64], smooth: bool, angle: Option<f32>) -> Result<str, str> {
+    if angle is .Some(a) {
+        if !(a >= 0.0 && a <= 180.0) { return .Err("the angle is from 0 to 180 degrees") }
+        if !smooth { return .Err("only smooth shading has an angle") }
+    }
+    for i in ids {
+        if s.objects[i].what != .Mesh { continue }
+        let l = [m for m in s.objects[i].modifiers if m.kind != bee_scene.BY_ANGLE]
+        if angle is .Some(a) {
+            if l.len() >= bee_scene.STACK { return .Err("${s.objects[i].name} has as many modifiers as there can be") }
+            let m = bee_scene.Modifier.new(bee_scene.BY_ANGLE)
+            m.values[0] = a
+            l.push(m)
+        }
+        s.touch(i)
+        s.objects[i].smooth = smooth
+        if l != s.objects[i].modifiers {
+            s.touch_shape(i)
+            s.objects[i].modifiers = l
+        }
+    }
+    .Ok("")
+}
+priv fn set(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    if g.vector("size").is_some() && g.vector("scale").is_some() { return .Err("a size or a scale, not both") }
+    let ids: Vec<u64> = []
+    if g.text("name") is .Some(name) {
+        let .Some(i) = s.named(name) else { return .Err("no object \"$name\"") }
+        ids.push(i)
+    } else { ids = match some(s) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) } }
+    let names = bee_scene.Names.of(s)
+    if g.text("rename") is .Some(name) {
+        if !is_name(name) { return .Err("a name needs 1 to 200 characters") }
+        for i in ids { names.free(s.objects[i].name) }
+    }
+    // Where a parent goes decides where its children are, so it is first.
+    for i in s.from_the_top(ids) {
+        s.touch(i)
+        let was = s.stand(i)
+        s.stand_at(i, bee_scene.Stand { at: vector(g, "at") ?? was.at, turn: vector(g, "turn") ?? was.turn, ..was })
+        // How large it is depends on how it is turned, if its parent is stretched.
+        let now = s.stand(i)
+        if vector(g, "scale") is .Some(v) { s.stand_at(i, bee_scene.Stand { scale: v, ..now }) }
+        if vector(g, "size") is .Some(v) {
+            if s.objects[i].what != .Mesh { return .Err("${s.objects[i].name} has no size") }
+            let long = s.long(i)
+            let scale = now.scale
+            for k in 0..3 { if long.get(k) > 0.0 { scale = scale.with(k, v.get(k) / long.get(k)) } }
+            s.stand_at(i, bee_scene.Stand { scale, ..now })
+        }
+        if g.text("rename") is .Some(name) { s.objects[i].name = names.take(name.trim()) }
+        if g.flag("smooth") is .Some(v) { s.objects[i].smooth = v }
+        if g.flag("locked") is .Some(v) { s.objects[i].locked = v }
+        if g.flag("visible") is .Some(v) { s.show(i, v) }
+    }
+    .Ok("")
+}
+priv fn three(v: bee_scene.Vec3) -> str { "${plain(v.x, 0.0005, 3)},${plain(v.y, 0.0005, 3)},${plain(v.z, 0.0005, 3)}" }
+/// Each object on a line of its own.
+priv fn listed(s: bee_scene.Scene) -> str {
+    let out: Vec<str> = []
+    for i in 0..s.objects.len() {
+        if !s.is_there(i) { continue }
+        let o = s.objects[i]
+        let stand = s.stand(i)
+        let line = "${bee_commands.quoted(o.name)} at=${three(stand.at)} turn=${three(stand.turn)} scale=${three(stand.scale)} faces=${if o.what == .Mesh { s.meshes[o.shown].count() } else { 0 }}"
+        if !o.group.is_empty() { line.push(" in=${bee_commands.quoted(o.group)}") }
+        if o.hung is .Some(h) { line.push(" parent=${bee_commands.quoted(s.objects[h.to].name)}") }
+        if o.what == .Mesh && s.linked(i) > 1 { line.push(" linked=${s.linked(i)}") }
+        if o.selected { line.push(" selected") }
+        if s.active == .Some(i) { line.push(" active") }
+        if !o.visible { line.push(" hidden") }
+        if o.locked { line.push(" locked") }
+        out.push(line)
+    }
+    std.text.join(out, "\n")
+}

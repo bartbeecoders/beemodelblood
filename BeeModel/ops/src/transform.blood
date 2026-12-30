@@ -1,0 +1,315 @@
+/// Moving, turning and scaling that follows the pointer, with Blender's keys.
+namespace bee_ops
+
+@derive(Copy, Eq, Show)
+pub enum Way { Move, Rotate, Scale }
+pub fn Way.name(w: Way) -> str { match w { .Move => "Move", .Rotate => "Rotate", .Scale => "Scale" } }
+/// Along one axis, or along the other two.
+@derive(Copy, Eq, Show)
+pub enum Lock { None, Axis(u64), Plane(u64) }
+
+/// `was`: as it stood in the scene. `own`: by its own numbers, if it hangs on another.
+@derive(Copy)
+priv struct Item { id: u64, was: bee_scene.Stand, own: bee_scene.Stand }
+
+pub struct Transform {
+    pub way: Way
+    pub lock: Lock = .None
+    /// Along each object's own axes, not the scene's.
+    pub own: bool = false
+    pub middle: bee_scene.Vec3
+    pub shift: bool = false
+    pub ctrl: bool = false
+    /// It belongs with the step before it: they are undone as one.
+    pub joins: bool = false
+    priv items: Vec<Item>
+    /// Whose axes the pointer follows, if they are their own.
+    priv lead: u64
+    priv start: (f32, f32)
+    /// The pointer; and where it would be if Shift hadn't slowed it.
+    priv real: (f32, f32)
+    priv slow: (f32, f32)
+    /// Degrees around the middle so far.
+    priv swept: f32 = 0.0
+    priv typed: Vec<str>
+    priv field: u64 = 0
+    /// The last good value: metres, degrees (in x) or factors.
+    priv value: bee_scene.Vec3
+}
+const AXES: [str; 3] = ["X", "Y", "Z"]
+/// What leaves an object as it is.
+priv fn rest(way: Way) -> bee_scene.Vec3 { if way == .Scale { bee_scene.Vec3.new(1.0, 1.0, 1.0) } else { bee_scene.Vec3.zero() } }
+
+pub fn Transform.new(way: Way, s: bee_scene.Scene, ids: [u64], x: f32, y: f32) -> Transform {
+    let items: Vec<Item> = []
+    let lead: u64 = 0
+    // What hangs on another one of them goes along by itself.
+    for i in s.tops(ids) {
+        if s.active == .Some(i) { lead = items.len() }
+        items.push(Item { id: i, was: s.stand(i), own: s.objects[i].own() })
+    }
+    Transform { way, middle: s.middle(ids), items, lead, start: (x, y), real: (x, y), slow: (x, y), typed: ["", "", ""], value: rest(way) }
+}
+/// Another way, from the start again: what the first one did is dropped.
+pub fn Transform.become(mut t: Transform, way: Way) {
+    if way == t.way { return }
+    t.way = way
+    t.lock = .None
+    t.own = false
+    t.start = t.real
+    t.slow = t.real
+    t.swept = 0.0
+    t.typed = ["", "", ""]
+    t.field = 0
+    t.value = rest(way)
+}
+priv fn is_typed(t: Transform) -> bool { !t.typed[0].is_empty() || !t.typed[1].is_empty() || !t.typed[2].is_empty() }
+/// Which of X, Y and Z the first, second and third number are.
+priv fn fields(t: Transform) -> Vec<u64> {
+    if t.way == .Rotate { return [0] }
+    match t.lock {
+        .None => [0, 1, 2]
+        .Axis(a) => [a]
+        .Plane(a) => [i for i in 0u64..3 if i != a]
+    }
+}
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+/// `key`: as in a table of keys, without Ctrl and the like.
+pub fn Transform.key(mut t: Transform, key: str, shift: bool) {
+    for a in 0..3 { if key == AXES[a] {
+        // Once the scene's axis, twice the object's own, and a third time none.
+        let want: Lock = if shift && t.way != .Rotate { .Plane(a) } else { .Axis(a) }
+        if t.lock != want {
+            t.lock = want
+            t.own = false
+        } else if !t.own { t.own = true } else {
+            t.lock = .None
+            t.own = false
+        }
+        let n = fields(t).len()
+        if t.field >= n { t.field = 0 }
+        for i in n..3 { t.typed[i] = "" }
+        return
+    } }
+    let k = t.field
+    let now = t.typed[k].clone()
+    match key {
+        "Backspace" => if now.is_empty() { t.field = k.saturating_sub(1) } else { t.typed[k] = now[..now.len() - 1].clone() }
+        "-" => {
+            // In a sum it is a minus; else it turns the number's sign around.
+            let sum = false
+            for b in 0..now.len() { if "+*/(^".contains(now[b..b + 1]) { sum = true } }
+            t.typed[k] = if sum { "$now-" } else if now.starts_with("-") { now[1..].clone() } else { "-$now" }
+        }
+        "." => {
+            let i = now.len()
+            while i > 0 && is_digit(now.byte(i - 1)) { i -= 1 }
+            if i == 0 || now.byte(i - 1) != 46 { t.typed[k] = "$now." }
+        }
+        "Tab" => t.field = (k + 1) % fields(t).len()
+        "+" | "*" | "/" | "(" | ")" | "^" => if now.len() < 40 { t.typed[k] = "$now$key" }
+        _ => if key.len() == 1 && is_digit(key.byte(0)) && now.len() < 40 { t.typed[k] = "$now$key" }
+    }
+}
+/// The pointer is there now, in points of the view.
+pub fn Transform.moved(mut t: Transform, x: f32, y: f32, eye: bee_scene.Sight) {
+    let k: f32 = if t.shift { 0.1 } else { 1.0 }
+    t.slow = (t.slow.0 + (x - t.real.0) * k, t.slow.1 + (y - t.real.1) * k)
+    // The turn is measured from the real pointer: that is what goes around the middle.
+    let c = t.centre(eye)
+    let ax = t.real.0 - c.0
+    let ay = c.1 - t.real.1
+    let bx = x - c.0
+    let by = c.1 - y
+    if ax.abs() + ay.abs() > 1.0 && bx.abs() + by.abs() > 1.0 { t.swept += (ax * by - ay * bx).atan2(ax * bx + ay * by) / bee_scene.RAD * k }
+    t.real = (x, y)
+}
+/// The middle, in points of the view.
+pub fn Transform.centre(t: Transform, eye: bee_scene.Sight) -> (f32, f32) { eye.pixel(t.middle) ?? (eye.w * 0.5, eye.h * 0.5) }
+/// The direction of an axis: the scene's, or this item's own.
+priv fn axis(t: Transform, item: u64, a: u64) -> bee_scene.Vec3 {
+    let v = bee_scene.Vec3.axis(a)
+    if !t.own || item >= t.items.len() { return v }
+    bee_scene.Stand { at: bee_scene.Vec3.zero(), turn: t.items[item].was.turn, scale: rest(.Scale) }.place().direction(v)
+}
+/// The axes that it moves along, for the view to show.
+pub fn Transform.lines(t: Transform) -> Vec<(u64, bee_scene.Vec3)> {
+    let out: Vec<(u64, bee_scene.Vec3)> = []
+    for a in 0..3 {
+        let on = match t.lock { .None => false, .Axis(b) => a == b, .Plane(b) => a != b }
+        if on { out.push((a, axis(t, t.lead, a))) }
+    }
+    out
+}
+priv fn meet(r: bee_scene.Ray, on: bee_scene.Vec3, normal: bee_scene.Vec3) -> Option<bee_scene.Vec3> {
+    let d = r.dir.dot(normal)
+    if d.abs() < 1.0e-3 { return .None }
+    let k = on.minus(r.from).dot(normal) / d
+    if k > 0.0 { .Some(r.at(k)) } else { .None }
+}
+/// What the pointer asks for; `None` where it says nothing.
+priv fn pointed(t: Transform, eye: bee_scene.Sight) -> Option<bee_scene.Vec3> {
+    let c = t.centre(eye)
+    match t.way {
+        .Move => {
+            let dx = t.slow.0 - t.start.0
+            let dy = t.slow.1 - t.start.1
+            let out = bee_scene.Vec3.zero()
+            if dx == 0.0 && dy == 0.0 { return .Some(out) }
+            if eye.pixel(t.middle).is_none() {
+                // Behind the eye there is nothing to follow: as far as at the view's target.
+                let k = eye.size_at(eye.ray(eye.w * 0.5, eye.h * 0.5).at(1.0))
+                let by = eye.axes.right.times(dx * k).minus(eye.axes.up.times(dy * k))
+                if t.lock == .None { return .Some(by) }
+                for l in t.lines() { out = out.with(l.0, by.dot(l.1)) }
+                return .Some(out)
+            }
+            let ray = eye.ray(c.0 + dx, c.1 + dy)
+            match t.lock {
+                .None => {
+                    let .Some(p) = meet(ray, t.middle, eye.axes.back) else { return .None }
+                    .Some(p.minus(t.middle))
+                }
+                .Axis(a) => {
+                    let along = axis(t, t.lead, a)
+                    // The point of the axis that is nearest to the ray.
+                    let d = along.dot(ray.dir)
+                    let w = t.middle.minus(ray.from)
+                    let flat = 1.0 - d * d
+                    let s = if flat < 1.0e-3 { -dy * eye.size_at(t.middle) } else { (d * w.dot(ray.dir) - w.dot(along)) / flat }
+                    // Past the horizon the axis comes back from behind: keep what there was.
+                    if t.middle.plus(along.times(s)).minus(ray.from).dot(ray.dir) <= 0.0 { return .None }
+                    .Some(out.with(a, s))
+                }
+                .Plane(a) => {
+                    let .Some(p) = meet(ray, t.middle, axis(t, t.lead, a)) else { return .None }
+                    for i in 0..3 { if i != a { out = out.with(i, p.minus(t.middle).dot(axis(t, t.lead, i))) } }
+                    .Some(out)
+                }
+            }
+        }
+        .Rotate => {
+            // About the view, numbers count clockwise, as in Blender.
+            let sign: f32 = match t.lock {
+                .Axis(a) => if axis(t, t.lead, a).dot(eye.axes.back) < 0.0 { -1.0 } else { 1.0 }
+                _ => -1.0
+            }
+            .Some(bee_scene.Vec3.new(t.swept * sign, 0.0, 0.0))
+        }
+        .Scale => {
+            let ax = t.start.0 - c.0
+            let ay = t.start.1 - c.1
+            let bx = t.slow.0 - c.0
+            let by = t.slow.1 - c.1
+            let from = (ax * ax + ay * ay).sqrt()
+            let to = (bx * bx + by * by).sqrt()
+            // Close to the middle every point would be a leap: it counts as this far away, and is 1 at the start.
+            let least = from.max(20.0)
+            // Begun right in the middle, no side is the other one.
+            let k = if from >= 20.0 && ax * bx + ay * by < 0.0 { -to / least } else { (to + least - from) / least }
+            let out = rest(.Scale)
+            for i in fields(t) { out = out.with(i, k) }
+            .Some(out)
+        }
+    }
+}
+/// While a sum isn't finished, as far as it can be worked out.
+priv fn sum_of(text: str) -> Option<f32> {
+    let n = text.len()
+    while n > 0 {
+        if bee_calc.work_out(text[..n]) is .Some(v) { return .Some(v.to_f32()) }
+        n -= 1
+    }
+    .None
+}
+priv fn wanted(t: Transform, eye: bee_scene.Sight) -> bee_scene.Vec3 {
+    if is_typed(t) {
+        let out = rest(t.way)
+        let f = fields(t)
+        for i in 0..f.len() { if sum_of(t.typed[i]) is .Some(v) { out = out.with(f[i], v) } }
+        // One number scales every way.
+        if t.way == .Scale && t.typed[1].is_empty() && t.typed[2].is_empty() && sum_of(t.typed[0]) is .Some(v) { for i in f { out = out.with(i, v) } }
+        return out
+    }
+    let .Some(v) = pointed(t, eye) else { return t.value }
+    if !(v.length() < 1.0e6) { return t.value }
+    if !t.ctrl { return v }
+    let step: f32 = match t.way { .Move => if t.shift { 0.1 } else { 1.0 }, .Rotate => if t.shift { 1.0 } else { 5.0 }, .Scale => if t.shift { 0.01 } else { 0.1 } }
+    bee_scene.Vec3.new(snapped(v.x, step), snapped(v.y, step), snapped(v.z, step))
+}
+priv fn snapped(v: f32, step: f32) -> f32 { (v / step).round() * step }
+/// Puts the objects where the pointer, or what was typed, says: from where they were, each time.
+pub fn Transform.apply(mut t: Transform, mut s: bee_scene.Scene, eye: bee_scene.Sight) {
+    t.value = wanted(t, eye)
+    let v = t.value
+    for k in 0..t.items.len() {
+        let i = t.items[k]
+        s.touch_place(i.id)
+        s.objects[i.id].at = i.own.at
+        s.objects[i.id].turn = i.own.turn
+        s.objects[i.id].scale = i.own.scale
+        if v == rest(t.way) { continue }
+        s.stand_at(i.id, match t.way {
+            .Move => {
+                let by = v
+                if t.lock != .None {
+                    by = bee_scene.Vec3.zero()
+                    for a in 0..3 { by = by.plus(axis(t, k, a).times(v.get(a))) }
+                }
+                bee_scene.Stand { at: i.was.at.plus(by), ..i.was }
+            }
+            .Rotate => turned(i.was, bee_scene.Mat4.turned(if t.lock is .Axis(a) { axis(t, k, a) } else { eye.axes.back.times(-1.0) }, v.x), t.middle)
+            .Scale => scaled(i.was, v, t.own, t.middle)
+        })
+    }
+}
+/// Not "-0.00".
+priv fn plain(v: f32, least: f32, digits: u64) -> str { std.text.fmt_f32_fixed_ties_even(if v.abs() < least { 0.0 } else { v }, digits) }
+/// What it does now, in words.
+pub fn Transform.says(t: Transform) -> str {
+    let out = t.way.name()
+    if t.way == .Rotate { out.push(if t.typed[0].is_empty() { "  ${plain(t.value.x, 0.005, 2)}°" } else { "  [${t.typed[0]}|]°" }) } else {
+        let f = fields(t)
+        for i in 0..f.len() {
+            let name = AXES[f[i]]
+            out.push(if is_typed(t) && i == t.field { "  $name [${t.typed[i]}|]" } else { "  $name ${plain(t.value.get(f[i]), 0.0005, 3)}" })
+        }
+    }
+    let whose = if t.own { "own" } else { "the scene's" }
+    match t.lock {
+        .None => {}
+        .Axis(a) => out.push("   along $whose ${AXES[a]}")
+        .Plane(a) => out.push("   not along $whose ${AXES[a]}")
+    }
+    out
+}
+
+/// From where it was, by `r` about `middle`.
+priv fn turned(was: bee_scene.Stand, r: bee_scene.Mat4, middle: bee_scene.Vec3) -> bee_scene.Stand {
+    let axes = bee_scene.Stand { at: bee_scene.Vec3.zero(), scale: rest(.Scale), ..was }.place()
+    bee_scene.Stand { at: middle.plus(r.direction(was.at.minus(middle))), turn: bee_scene.tidy_turn(r.times(axes).euler(was.turn)), ..was }
+}
+priv fn part_by(v: bee_scene.Vec3, by: bee_scene.Vec3) -> bee_scene.Vec3 { bee_scene.Vec3.new(v.x * by.x, v.y * by.y, v.z * by.z) }
+/// Along its `own` axes, or the scene's. A turned object can't be stretched askew: each of its axes gets the length that the
+/// stretch gives it.
+priv fn scaled(was: bee_scene.Stand, by: bee_scene.Vec3, own: bool, middle: bee_scene.Vec3) -> bee_scene.Stand {
+    let axes = bee_scene.Stand { at: bee_scene.Vec3.zero(), scale: rest(.Scale), ..was }.place()
+    let away = was.at.minus(middle)
+    let out = was
+    if own {
+        out.at = middle
+        for i in 0..3 {
+            let a = axes.direction(bee_scene.Vec3.axis(i))
+            out.at = out.at.plus(a.times(a.dot(away) * by.get(i)))
+        }
+        out.scale = part_by(was.scale, by)
+        return out
+    }
+    out.at = middle.plus(part_by(away, by))
+    for i in 0..3 {
+        let a = axes.direction(bee_scene.Vec3.axis(i))
+        let b = part_by(a, by)
+        out.scale = out.scale.with(i, was.scale.get(i) * b.length() * (if a.dot(b) < 0.0 { -1.0f32 } else { 1.0f32 }))
+    }
+    out
+}

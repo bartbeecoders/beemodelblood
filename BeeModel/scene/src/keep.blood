@@ -1,5 +1,5 @@
-/// Back into a file: what was changed goes into the file that the scene is of, and all else stays there as it was, also
-/// what this version doesn't show.
+/// Back into a file: what was changed goes into a copy of the file that the scene is of, and all else is there as it was,
+/// also what this version doesn't show.
 namespace bee_scene
 
 /// A modifier of a thing, if this version can do it. The object that it needs is a thing's place.
@@ -11,41 +11,127 @@ priv fn known_of(t: bee_files.Thing, k: u64) -> Option<Modifier> {
     if needs_object(m.kind) && t.modifiers[k].object is .Some(o) { m.object = .Some(o.to_u64()) }
     .Some(m)
 }
-/// From a thing's place to an object's. One that is gone is no object's place.
-priv fn among(where_is: [Option<u64>], thing: Option<u64>) -> Option<u64> {
-    let .Some(o) = thing else { return .None }
-    .Some(if o < where_is.len() { where_is[o] ?? NONE } else { NONE })
+/// The place among the things that an object gets; `None` for one that is gone.
+priv fn thing_of(to: [Option<u32>], object: Option<u64>) -> Option<u32> {
+    let .Some(o) = object else { return .None }
+    if o < to.len() { to[o] } else { .None }
 }
+priv fn wide(v: Option<u32>) -> Option<u64> { if v is .Some(k) { .Some(k.to_u64()) } else { .None } }
 
-/// Puts the scene into `f`, which it was made of with `Scene.of`.
-pub fn Scene.keep_in(s: Scene, mut f: bee_files.File, camera: Camera) {
-    let where_is: Vec<Option<u64>> = Vec.filled(f.things.len(), .None)
-    for i in 0..s.objects.len() { where_is[s.objects[i].thing] = .Some(i) }
-    for o in s.objects {
-        if f.things[o.thing].visible != o.visible { f.things[o.thing].visible = o.visible }
-        if stack_for(s, o, f.things[o.thing], where_is) is .Some(l) { f.things[o.thing].modifiers = l }
-    }
-    // One that can't be chosen here, such as a light, stays chosen until another one is.
-    let was: Option<u64> = if f.active is .Some(a) && a.to_u64() < where_is.len() { where_is[a.to_u64()] } else { .None }
-    if s.chosen != was {
-        f.active = .None
-        for i in 0..f.things.len() { if f.things[i].selected { f.things[i].selected = false } }
-        if s.chosen is .Some(c) {
-            f.active = .Some(s.objects[c].thing.to_u32())
-            f.things[s.objects[c].thing].selected = true
-        }
+/// The scene as a file. `base` is the one that it was made of with `Scene.of`.
+pub fn Scene.to_file(s: Scene, base: bee_files.File, camera: Camera) -> bee_files.File {
+    let f = base.clone()
+    let to: Vec<Option<u32>> = Vec.filled(s.objects.len(), .None)
+    let n: u32 = 0
+    for i in 0..s.objects.len() { if !s.objects[i].gone {
+        to[i] = .Some(n)
+        n += 1
+    } }
+    let had = std.mem.take(mut f.things)
+    f.things = Vec.with_capacity(n.to_u64())
+    let shapes = keep_shapes(s, had, mut f)
+    keep_groups(s, had, mut f)
+    for i in 0..s.objects.len() { if !s.objects[i].gone { f.things.push(thing_for(s, i, had, f.groups, to, shapes.lookup(s.objects[i].share) ?? 0)) } }
+    f.active = thing_of(to, s.active)
+    if f.setup is .Some(v) { f.setup = .Some(bee_files.Setup { camera: thing_of(to, wide(v.camera)), values: v.values.clone() }) }
+    // What the file knows by the places of things: for those that are left, and then for copies.
+    f.tracks.clear()
+    f.sketches.clear()
+    f.wears.clear()
+    for t in base.tracks { if thing_of(to, .Some(t.thing.to_u64())) is .Some(k) { f.tracks.push(bee_files.Track { thing: k, prop: t.prop, keys: t.keys.clone() }) } }
+    for t in base.sketches { if thing_of(to, .Some(t.thing.to_u64())) is .Some(k) { f.sketches.push(bee_files.Sketch { thing: k, words: t.words.clone() }) } }
+    for w in base.wears { if thing_of(to, .Some(w[0].to_u64())) is .Some(k) { f.wears.push([k, w[1], w[2]]) } }
+    for i in had.len()..s.objects.len() {
+        let .Some(k) = to[i] else { continue }
+        let .Some(from) = s.objects[i].origin else { continue }
+        for t in base.tracks { if t.thing.to_u64() == from { f.tracks.push(bee_files.Track { thing: k, prop: t.prop, keys: t.keys.clone() }) } }
+        for t in base.sketches { if t.thing.to_u64() == from { f.sketches.push(bee_files.Sketch { thing: k, words: t.words.clone() }) } }
+        for w in base.wears { if w[0].to_u64() == from { f.wears.push([k, w[1], w[2]]) } }
     }
     f.look = .Some(camera.to_look())
+    f
 }
-/// The modifiers of an object as its thing has to have them; `None` if they are as they were.
-priv fn stack_for(s: Scene, o: Object, t: bee_files.Thing, where_is: [Option<u64>]) -> Option<Vec<bee_files.Modifier>> {
-    let had: Vec<Option<Modifier>> = []
-    for k in 0..t.modifiers.len() {
-        had.push(if known_of(t, k) is .Some(m) { .Some(Modifier { object: among(where_is, m.object), ..m }) } else { .None })
+/// The shapes that something still has, and those of copies and of what was added. Gives the place of each by its `share`.
+priv fn keep_shapes(s: Scene, had: [bee_files.Thing], mut f: bee_files.File) -> Map<u64, u32> {
+    let places: Map<u64, u32> = Map.new()
+    let used: Set<u64> = Set.new()
+    for o in s.objects { if !o.gone { let _ = used.insert(o.share) } }
+    let orphaned: Set<u64> = Set.new()
+    for t in had { if !used.contains(t.shape.to_u64()) { let _ = orphaned.insert(t.shape.to_u64()) } }
+    let was = std.mem.take(mut f.shapes)
+    let copies: Vec<(u64, bee_files.Shape)> = []
+    for o in s.objects {
+        if o.gone || o.share < was.len() || places.contains(o.share) { continue }
+        places.insert(o.share, 0)
+        copies.push((o.share, if o.mesh < was.len() { was[o.mesh].clone() } else { s.meshes[o.mesh].to_shape() }))
     }
+    let i: u64 = 0
+    for shape in move was {
+        // One that nothing had to begin with stays.
+        if !orphaned.contains(i) {
+            places.insert(i, f.shapes.len().to_u32())
+            f.shapes.push(move shape)
+        }
+        i += 1
+    }
+    for c in move copies {
+        let (share, shape) = move c
+        places.insert(share, f.shapes.len().to_u32())
+        f.shapes.push(move shape)
+    }
+    places
+}
+/// The names of the groups that something is still in, in the order that they had, and then the new ones.
+priv fn keep_groups(s: Scene, had: [bee_files.Thing], mut f: bee_files.File) {
+    let used: Set<str> = Set.new()
+    for o in s.objects { if !o.gone && !o.group.is_empty() { let _ = used.insert(o.group.clone()) } }
+    let left: Set<str> = Set.new()
+    for t in had { if t.group is .Some(g) && g.to_u64() < f.groups.len() && !used.contains(f.groups[g.to_u64()]) { let _ = left.insert(f.groups[g.to_u64()].clone()) } }
+    let was = std.mem.take(mut f.groups)
+    for g in was { if !left.contains(g) { f.groups.push(g.clone()) } }
+    for o in s.objects { if !o.gone && !o.group.is_empty() && !f.groups.contains(o.group) { f.groups.push(o.group.clone()) } }
+}
+priv fn thing_for(s: Scene, i: u64, had: [bee_files.Thing], groups: [str], to: [Option<u32>], shape: u32) -> bee_files.Thing {
+    let o = s.objects[i]
+    let first = o.looks[0]
+    let t = if o.origin is .Some(k) && k < had.len() { had[k].clone() } else { bee_files.Thing { name: "", shape, color: first.color, surface: [first.metallic, first.roughness] } }
+    let was = t.group
+    t.name = o.name.clone()
+    t.shape = shape
+    t.at = [o.at.x, o.at.y, o.at.z]
+    t.turn = [o.turn.x, o.turn.y, o.turn.z]
+    t.scale = [o.scale.x, o.scale.y, o.scale.z]
+    // One that can't be shown stays as it was in the file.
+    if o.what != .Broken { t.selected = o.selected }
+    t.locked = o.locked
+    t.visible = o.visible
+    t.smooth = o.smooth
+    t.group = .None
+    if !o.group.is_empty() {
+        if was is .Some(g) && g.to_u64() < groups.len() && groups[g.to_u64()] == o.group { t.group = was } else {
+            for g in 0..groups.len() { if t.group.is_none() && groups[g] == o.group { t.group = .Some(g.to_u32()) } }
+        }
+    }
+    t.parent = .None
+    if o.hung is .Some(h) && thing_of(to, .Some(h.to)) is .Some(p) { t.parent = .Some(bee_files.Parent { thing: p, fix: h.fix.to_rows() }) }
+    let l = 0u64
+    if t.joint is .Some(j) && o.links.len() >= 2 {
+        t.joint = .Some(bee_files.Joint { holds: held_by(to, o.links[0]), held: held_by(to, o.links[1]), values: j.values.clone() })
+        l = 2
+    }
+    for k in 0..t.pullers.len() { t.pullers[k] = if l + k < o.links.len() { thing_of(to, o.links[l + k]) } else { .None } }
+    keep_stack(o, mut t, to)
+    t
+}
+/// Held by the world, by something, or by something that is gone.
+priv fn held_by(to: [Option<u32>], l: Option<u64>) -> Option<u32> { if l.is_none() { .None } else { .Some(thing_of(to, l) ?? bee_files.GONE) } }
+/// The modifiers of an object, as its thing has to have them.
+priv fn keep_stack(o: Object, mut t: bee_files.Thing, to: [Option<u32>]) {
+    let had: Vec<Option<Modifier>> = [known_of(t, k) for k in 0..t.modifiers.len()]
     let were: Vec<Modifier> = []
     for h in had { if h is .Some(m) { were.push(m) } }
-    if were == o.modifiers { return .None }
+    let was = std.mem.take(mut t.modifiers)
+    let out: Vec<bee_files.Modifier> = []
     // Those that didn't change stay themselves; then one that did is the first of its kind that is left.
     let from: Vec<Option<u64>> = Vec.filled(o.modifiers.len(), .None)
     let used: Vec<bool> = Vec.filled(had.len(), false)
@@ -59,18 +145,20 @@ priv fn stack_for(s: Scene, o: Object, t: bee_files.Thing, where_is: [Option<u64
             break
         }
     } }
-    let out: Vec<bee_files.Modifier> = []
     for i in 0..from.len() {
         let m = o.modifiers[i]
-        let was: Option<bee_files.Modifier> = if from[i] is .Some(k) { .Some(t.modifiers[k].clone()) } else { .None }
+        let old: Option<bee_files.Modifier> = if from[i] is .Some(k) { .Some(was[k].clone()) } else { .None }
         if from[i] is .Some(k) && had[k] == .Some(m) {
-            out.push(t.modifiers[k].clone())
-            continue
-        }
-        let needs: Option<u32> = if m.object is .Some(k) && k < s.objects.len() { .Some(s.objects[k].thing.to_u32()) } else { .None }
-        out.push(m.to_file(needs, was))
+            let same = was[k].clone()
+            same.object = thing_of(to, wide(same.object))
+            out.push(same)
+        } else { out.push(m.to_file(thing_of(to, m.object), old)) }
     }
     // What this version can't do keeps its place, as near as there is one.
-    for k in 0..had.len() { if had[k].is_none() { let _ = try out.insert(std.num.min(k, out.len()), t.modifiers[k].clone()) } }
-    .Some(out)
+    for k in 0..had.len() { if had[k].is_none() {
+        let other = was[k].clone()
+        other.object = thing_of(to, wide(other.object))
+        let _ = try out.insert(std.num.min(k, out.len()), other)
+    } }
+    t.modifiers = out
 }
