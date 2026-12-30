@@ -1,0 +1,174 @@
+/// Import: other programs' files, read on threads of their own.
+namespace beemodel
+
+/// What such a thread is given, and what it gives back. `id`: the number that `Files.begin_other` gave.
+struct Job { id: u64, path: str, form: bee_ops.Form, how: bee_ops.How }
+struct Done { id: u64, path: str, got: Result<bee_ops.Incoming, str> }
+/// One that waits for a disk that never answers must not hold up the next import.
+const READERS: u64 = 3
+
+linear struct Dock { jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done> }
+fn Dock.new() -> Dock { Dock { jobs: std.sync.Channel.unbounded<Job>(), done: std.sync.Channel.unbounded<Done>() } }
+fn Dock.close(move d: Dock) {
+    let Dock { jobs, done } = d
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+/// The same for whoever works with it.
+struct Pier { jobs: view std.sync.Channel<Job>, done: view std.sync.Channel<Done> }
+fn Dock.pier(d: Dock) -> Pier { Pier { jobs: d.jobs, done: d.done } }
+
+/// Reads what is asked for until `Pier.jobs` is closed.
+fn read_jobs(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..READERS { hands.push_linear(fork { read_some(p, d) }) }
+        Vec.drain_with(move hands, { move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+priv fn read_some(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Fs } {
+    while (try p.jobs.recv()).ok() is .Some(j) {
+        let got = read_one(j)
+        // Whoever stopped waiting wants no answer either, but the shell counts it.
+        let _ = p.done.send(Done { id: j.id, path: j.path.clone(), got })
+        d.tell(j.id)
+    }
+}
+priv fn read_one(j: Job) -> Result<bee_ops.Incoming, str> needs { std.sys.Fs } {
+    let l = match bee_shell.read_file(j.path) { .Ok(l) => l.data.clone(), .Err(why) => return .Err(why.clone()) }
+    let folder = (try std.path.parent(j.path)).ok() ?? "."
+    bee_ops.read_incoming(j.form, l, j.how, stem_of(j.path), { (name: str) -> Option<Vec<u8>> =>
+        if is_beside(name) && bee_shell.read_file(std.path.join(folder, name.replace("\\", "/"))) is .Ok(l) { .Some(l.data.clone()) } else { .None }
+    })
+}
+/// Only what is in the same folder, or in one in it: a file has no business elsewhere.
+fn is_beside(name: str) -> bool {
+    let n = name.replace("\\", "/")
+    if n.is_empty() || n.starts_with("/") || n.contains("\0") { return false }
+    for w in n.split("/") { if w == ".." { return false } }
+    true
+}
+fn name_of(path: str) -> str { (try std.path.file_name(path)).ok() ?? path.clone() }
+priv fn stem_of(path: str) -> str {
+    let n = name_of(path)
+    n[..(try n.rfind(".")).ok() ?? n.len()].clone()
+}
+
+const UPS_SHOWN: [str; 3] = ["Usual (Y, in STL Z)", "Y", "Z"]
+const SCALES: [f32; 3] = [1.0, 1000.0, 0.001]
+const SCALES_SHOWN: [str; 3] = ["× 1", "× 1000 (metres to mm)", "× 0.001 (mm to metres)"]
+/// For scripts and agents; without a path the person chooses.
+const IMPORT: bee_commands.Command = bee_commands.Command { id: "file.import", label: "Import…", args: "path:text up:Usual|Y|Z scale:number", about: "adds the objects of an OBJ or STL file" }
+
+/// How files are imported, and what came of the last one.
+struct Trade {
+    /// For the threads, and from them.
+    jobs: Vec<Job> = []
+    done: Vec<Done> = []
+    /// Where the last one was, and how: the next one begins there. Places in `UPS` and `SCALES`.
+    folder: Option<str> = .None
+    up: u64 = 0
+    scale: u64 = 0
+    /// What the last import couldn't take over, and from which file.
+    from: str = ""
+    lost: Vec<str> = []
+    /// A file that the program was started with.
+    first: Option<str> = .None
+}
+/// Between here and the threads.
+fn Trade.carry(mut t: Trade, p: Pier) {
+    for j in move std.mem.replace(mut t.jobs, []) { let _ = p.jobs.send(move j) }
+    while p.done.try_recv().ok() is .Some(d) { t.done.push(move d) }
+}
+/// For the preferences, and one of those lines back.
+fn Trade.write(t: Trade) -> str {
+    let .Some(f) = t.folder else { return "" }
+    if f.contains("\n") { "" } else { "import ${t.up} ${t.scale} $f\n" }
+}
+fn Trade.read(mut t: Trade, line: str) -> bool {
+    if !line.starts_with("import ") { return false }
+    let w = line.splitn(" ", 4)
+    if w.len() == 4 && w[3].starts_with("/") {
+        t.up = place(w[1], bee_ops.UPS.len())
+        t.scale = place(w[2], SCALES.len())
+        t.folder = .Some(w[3].clone())
+    }
+    true
+}
+priv fn place(text: str, n: u64) -> u64 { let k = std.text.parse_u64(text) ?? 0
+    if k < n { k } else { 0 } }
+
+/// The page for choosing a file to import.
+fn ask_import(mut m: Model, mut u: bee_ui.Ui) {
+    let asks = bee_shell.Asks {
+        verb: "Import", what: "model", ends: bee_ops.IMPORTS.to_vec(), backups: false,
+        choices: [
+            bee_shell.Choice { label: "Up", values: UPS_SHOWN.to_vec(), at: m.trade.up, about: "Which axis is up in the file" },
+            bee_shell.Choice { label: "Scale", values: SCALES_SHOWN.to_vec(), at: m.trade.scale, about: "One unit here is a metre" },
+        ],
+    }
+    m.files.ask(mut u, mut m.doc, asks, m.trade.folder.clone())
+}
+/// That file was chosen there.
+fn chosen_import(mut m: Model, mut u: bee_ui.Ui, path: str) {
+    let at = m.files.browser.chosen()
+    if at.len() == 2 {
+        m.trade.up = at[0]
+        m.trade.scale = at[1]
+    }
+    m.trade.folder = .Some((try std.path.parent(path)).ok() ?? "/")
+    if begin_import(mut m, mut u, path, bee_ops.UPS[m.trade.up], SCALES[m.trade.scale]) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
+}
+/// Starts to read it. It is added once it is read, and the window works meanwhile.
+fn begin_import(mut m: Model, mut u: bee_ui.Ui, path: str, up: str, scale: f32) -> Result<str, str> {
+    let .Some(form) = bee_ops.Form.of(path) else { return .Err("only OBJ and STL files can be imported") }
+    let how = match bee_ops.How.of(form, up, scale) { .Ok(h) => h, .Err(why) => return .Err(why.clone()) }
+    let .Some(id) = m.files.begin_other(mut u, mut m.doc, "Importing ${name_of(path)}") else { return .Err("something else is still being done") }
+    m.trade.jobs.push(Job { id, path: path.clone(), form, how })
+    .Ok("")
+}
+/// `file.import` as a command.
+fn order_import(mut m: Model, mut u: bee_ui.Ui, rest: str) -> Result<str, str> {
+    let g = match IMPORT.read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
+    if g.text("path") is .Some(p) { return begin_import(mut m, mut u, p, g.text("up") ?? "Usual", g.number("scale") ?? 1.0) }
+    ask_import(mut m, mut u)
+    .Ok("")
+}
+/// A thread has read one.
+fn hear_import(mut m: Model, mut u: bee_ui.Ui) {
+    let all = std.mem.replace(mut m.trade.done, [])
+    for d in move all {
+        let Done { id: mine, path, got } = move d
+        // Those that nobody waits for any more are dropped.
+        if !m.files.awaits(mine) { continue }
+        let name = name_of(path)
+        let r: Result<str, str> = match move got {
+            .Err(why) => .Err("$name can't be imported: $why")
+            .Ok(all) => {
+                m.end_all()
+                let lost = all.lost.clone()
+                match m.doc.ed.bring(move all, name) {
+                    .Err(why) => .Err("$name can't be imported: $why")
+                    .Ok(t) => {
+                        if !lost.is_empty() { u.open_dialog("missing", 520.0) }
+                        m.trade.from = name.clone()
+                        m.trade.lost = lost
+                        .Ok(t.clone())
+                    }
+                }
+            }
+        }
+        m.view.changed()
+        m.files.over(mut u, mut m.doc, r)
+    }
+    u.again = true
+}
+/// What the last import couldn't take over. Call it at the end of each pass.
+fn missing_list(m: Model, mut u: bee_ui.Ui) {
+    if !u.popup("missing") { return }
+    u.group("${m.trade.from} is imported, but not all of it:")
+    let wide = (u.window_width() - 60.0).min(480.0).max(120.0)
+    for l in m.trade.lost { for w in u.wrap("•  $l", wide) { u.group(w) } }
+    let _ = u.item("Close", "Esc")
+    u.end_menu()
+}

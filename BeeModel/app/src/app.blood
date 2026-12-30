@@ -12,6 +12,7 @@ enum Drag { None, Orbit, Pan, Zoom, Press { x: f32, y: f32, alt: bool }, Box { x
 struct Model {
     doc: Doc
     files: bee_shell.Files
+    trade: Trade
     view: bee_view.View
     /// The GPU can't show it.
     blind: bool
@@ -26,7 +27,7 @@ struct Model {
 }
 
 fn Model.new(move doc: Doc, move files: bee_shell.Files) -> Model {
-    Model { doc, files, view: bee_view.View.new(), blind: false, at: bee_ui.Rect.new(0.0, 0.0, 1.0, 1.0), x: 0.0, y: 0.0, drag: .None, tweak: "Edit" }
+    Model { doc, files, trade: Trade {}, view: bee_view.View.new(), blind: false, at: bee_ui.Rect.new(0.0, 0.0, 1.0, 1.0), x: 0.0, y: 0.0, drag: .None, tweak: "Edit" }
 }
 /// The pointer goes there, in points of the window.
 fn Model.point(mut m: Model, x: f32, y: f32) {
@@ -66,7 +67,7 @@ fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim } {
     m.view.show(m.doc.ed.scene, [one], m.doc.ed.grid, scale)
 }
 
-const COMMANDS: [(str, str); 5] = [("New", "Ctrl+N"), ("Open…", "Ctrl+O"), ("Save", "Ctrl+S"), ("Save as…", "Ctrl+Shift+S"), ("Quit", "Ctrl+Q")]
+const COMMANDS: [(str, str); 6] = [("New", "Ctrl+N"), ("Open…", "Ctrl+O"), ("Save", "Ctrl+S"), ("Save as…", "Ctrl+Shift+S"), ("Import…", ""), ("Quit", "Ctrl+Q")]
 priv fn command(mut m: Model, mut u: bee_ui.Ui, name: str) {
     m.end_all()
     match name {
@@ -74,6 +75,7 @@ priv fn command(mut m: Model, mut u: bee_ui.Ui, name: str) {
         "Open…" => m.files.open(mut u, mut m.doc, .None)
         "Save" => m.files.save(mut u, mut m.doc)
         "Save as…" => m.files.save_as(mut u, mut m.doc)
+        "Import…" => ask_import(mut m, mut u)
         _ => m.files.leave(mut u, mut m.doc)
     }
 }
@@ -220,7 +222,7 @@ impl bee_shell.App for Model {
     fn pass(mut m: Self, mut u: bee_ui.Ui, s: bee_shell.Stats) {
         let c = u.draw.clip()
         if m.files.browser.is_open() {
-            m.files.page(mut u, mut m.doc, bee_ui.Rect.new(0.0, 0.0, c.w, c.h))
+            if m.files.page(mut u, mut m.doc, bee_ui.Rect.new(0.0, 0.0, c.w, c.h)) is .Some(p) { chosen_import(mut m, mut u, p) }
             m.files.questions(mut u, mut m.doc)
             return
         }
@@ -233,6 +235,7 @@ impl bee_shell.App for Model {
             m.doc.fit = false
         }
         m.doc.ed.settle()
+        if std.mem.take(mut m.trade.first) is .Some(p) && begin_import(mut m, mut u, p, "Usual", 1.0) is .Err(why) { m.doc.ed.say(why, true) }
         u.bar("top", bee_ui.Rect.new(0.0, 0.0, c.w, BAR))
         menus(mut m, mut u)
         named(m, mut u, c.w)
@@ -253,6 +256,7 @@ impl bee_shell.App for Model {
             m.view.changed()
             u.again = true
         }
+        missing_list(m, mut u)
         m.files.questions(mut u, mut m.doc)
     }
     fn event(mut m: Self, e: bee_window.Event, mut u: bee_ui.Ui) {
@@ -297,16 +301,19 @@ impl bee_shell.App for Model {
     fn done(m: Self) -> bool { m.files.quit }
     fn title(m: Self) -> str { m.files.title(m.doc) }
     fn grabs(m: Self) -> bool { m.doc.ed.transform.is_some() }
-    fn command(mut m: Self, text: str, mut u: bee_ui.Ui) -> Result<str, str> { m.run(u, text) }
+    fn command(mut m: Self, text: str, mut u: bee_ui.Ui) -> Result<str, str> {
+        let (id, rest) = bee_commands.parted(text)
+        if id == IMPORT.id { order_import(mut m, mut u, rest) } else { m.run(u, text) }
+    }
     fn close(mut m: Self, mut u: bee_ui.Ui) -> bool {
         m.end_all()
         m.files.leave(mut u, mut m.doc)
         m.files.quit
     }
-    fn preferences(m: Self) -> str { m.files.write() }
-    fn prefer(mut m: Self, line: str) -> bool { m.files.read(line) }
+    fn preferences(m: Self) -> str { "${m.files.write()}${m.trade.write()}" }
+    fn prefer(mut m: Self, line: str) -> bool { m.trade.read(line) || m.files.read(line) }
     fn wants(mut m: Self) -> Vec<bee_shell.Ask> { m.files.take_wants() }
-    fn hear(mut m: Self, move t: bee_shell.Told, mut u: bee_ui.Ui) { m.files.hear(mut u, mut m.doc, move t) }
+    fn hear(mut m: Self, move t: bee_shell.Told, mut u: bee_ui.Ui) { if t is .Other { .. } { hear_import(mut m, mut u) } else { m.files.hear(mut u, mut m.doc, move t) } }
     fn holds(m: Self) -> bool { m.files.is_saving() }
     fn layout(_m: Self) -> str { "" }
     fn restore(mut _m: Self, _text: str) {}
@@ -387,19 +394,24 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
     }
 }
 
-/// What `main` does with the command line: a file may come first.
+/// What `main` does with the command line: a file may come first, ours or another program's.
 fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     let path: Option<str> = if !args.is_empty() && !args[0].starts_with("--") { .Some(bee_shell.whole_path(args[0])) } else { .None }
     let rest = args.slice(if path.is_some() { 1 } else { 0 }, args.len())
-    let m = Model.new(Doc.new(bee_scene.sample_file()), new_files(bee_shell.home_folder()))
-    if path is .Some(p) {
-        let why: Option<str> = match bee_shell.read_file(p) {
-            .Ok(l) => match m.files.start_with(mut m.doc, p, l) { .Ok(_) => .None, .Err(w) => .Some(w.clone()) }
+    let brings = if path is .Some(p) { bee_ops.Form.of(p).is_some() } else { false }
+    let dock = Dock.new()
+    defer dock.close()
+    let p = dock.pier()
+    // What is imported comes alone.
+    let m = Model.new(Doc.new(if brings { bee_files.File {} } else { bee_scene.sample_file() }), new_files(bee_shell.home_folder()))
+    if brings { m.trade.first = path.clone() } else if path is .Some(at) {
+        let why: Option<str> = match bee_shell.read_file(at) {
+            .Ok(l) => match m.files.start_with(mut m.doc, at, l) { .Ok(_) => .None, .Err(w) => .Some(w.clone()) }
             .Err(w) => .Some(w.clone())
         }
         if why is .Some(w) {
-            std.sys.Stdio.eprintln("BeeModel: $p can't be opened: $w")
+            std.sys.Stdio.eprintln("BeeModel: $at can't be opened: $w")
             return 1
         }
     }
@@ -408,8 +420,11 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     let d = office.desk()
     scope {
         let hands = fork { bee_shell.serve(d) }
-        let code = bee_shell.run_over("BeeModel", "beemodel-blood", rest, d, mut m, { (mut a: Model, scale: f32) -> () => a.show(scale) })
+        let readers = fork { read_jobs(p, d) }
+        let code = bee_shell.run_over("BeeModel", "beemodel-blood", rest, d, mut m, { (mut a: Model, scale: f32) -> () => a.show(scale) }, { (mut a: Model) -> () => a.trade.carry(p) })
+        std.sync.Channel.close(p.jobs)
         std.tasks.Task.join_ok(move hands)
+        std.tasks.Task.join_ok(move readers)
         code
     }
 }

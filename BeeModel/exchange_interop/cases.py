@@ -1,0 +1,100 @@
+"""`make OUT N`: OBJ, STL and MTL files as other programs write them, and as nobody should, N of each and as many damaged.
+`compare A B`: whether two runs found the same in them."""
+import random, struct, sys
+
+def num(r):
+    k = r.randrange(12)
+    v = r.uniform(-5, 5)
+    if k == 0: return str(r.randrange(-9, 9))
+    if k == 1: return f"{v:.3e}"
+    if k == 2: return f"{v * 10 ** r.randrange(-40, 40):.7g}"
+    if k == 3: return f"{v:.17f}"
+    if k == 4: return r.choice(["+1.5", ".5", "-.25", "3.", "1E2", "-0", "nan", "inf", "1e999", "0x10", "1,5", "--1", "1e", "e5", "1_0", ""])
+    return f"{v:.6f}"
+
+def obj(r):
+    out, points, maps = [], 0, 0
+    if r.random() < .1: out.append("\ufeff# marked")
+    if r.random() < .6: out.append("mtllib " + r.choice(["a.mtl", "a b.mtl", "a.mtl b.mtl", " x.mtl "]))
+    for part in range(r.randrange(1, 4)):
+        if r.random() < .8: out.append(r.choice(["o ", "g ", "o\t"]) + r.choice(["Box", "a b", "", "über", "default", "x " * 40]))
+        n = r.randrange(3, 12)
+        for i in range(n):
+            out.append("v " + " ".join(num(r) for _ in range(r.choice([3] * 8 + [4, 6, 7, 2]))))
+        points += n
+        if r.random() < .5:
+            m = r.randrange(1, 9)
+            out += ["vt " + " ".join(num(r) for _ in range(r.choice([2, 2, 2, 3, 1]))) for _ in range(m)]
+            maps += m
+        if r.random() < .3: out += ["vn 0 0 1"] * 2
+        for i in range(r.randrange(1, 14)):
+            if r.random() < .3: out.append("usemtl " + r.choice(["red", "blue", "a b", "", "grün"]))
+            if r.random() < .2: out.append("s " + r.choice(["0", "1", "off", "on", "2", ""]))
+            if r.random() < .1: out.append(r.choice(["# note", "l 1 2 3", "p 1", "curv 0 1", "vp 1 2", "surf 0 1 0 1 1 2", "", "cstype bezier", "call x.obj", "junk"]))
+            kind, w = r.randrange(5), []
+            for c in range(r.choice([3, 3, 4, 4, 5, 8, 2, 1])):
+                p = r.randrange(1, points + 1)
+                if r.random() < .2: p -= points + 1
+                if r.random() < .02: p = r.choice([0, points + 3, -points - 2, 10 ** 12])
+                t = r.randrange(1, maps + 2)
+                w.append([f"{p}", f"{p}/{t}", f"{p}//1", f"{p}/{t}/1", f"{p}/"][kind])
+            line = "f " + " ".join(w)
+            if r.random() < .05: line = line.replace(" ", " \\\n", 2)
+            out.append(line)
+    end = r.choice(["\n", "\n", "\r\n", "\r"])
+    return end.join(out + [""] * r.randrange(2)).encode()
+
+def stl(r):
+    n = r.randrange(0, 20)
+    grid = [[r.choice([0.0, -0.0, 1.0, 2.5, r.uniform(-9, 9)]) for _ in range(3)] for _ in range(8)]
+    tris = [[r.choice(grid) for _ in range(3)] for _ in range(n)]
+    if r.random() < .5:
+        head = r.choice([b"", b"solid x", b"COLOR=\1\2\3\4", bytes(80)]).ljust(80, r.choice([b"\0", b" "]))[:80]
+        body = b"".join(struct.pack("<12fH", 0, 0, 1, *sum(t, []), r.choice([0, 0, 0x8001, 7])) for t in tris)
+        return head + struct.pack("<I", n + r.choice([0] * 9 + [1, -n, 5])) + body + r.choice([b"", b"", b"more"])
+    out = ["solid " + r.choice(["", "thing", "a b"])]
+    for t in tris:
+        out.append("facet normal 0 0 1\n outer loop")
+        out += ["  vertex " + " ".join(num(r) if r.random() < .1 else repr(v) for v in p) for p in t]
+        out.append(" endloop\nendfacet")
+        if r.random() < .05: out.append("endsolid\nsolid second")
+    out.append("endsolid")
+    t = r.choice(["\n", "\r\n"]).join(out)
+    return (t.upper() if r.random() < .1 else t).encode()
+
+def mtl(r):
+    out = []
+    for m in range(r.randrange(0, 5)):
+        out.append("newmtl " + r.choice(["red", "blue", "a b", "", "red"]))
+        for i in range(r.randrange(0, 7)):
+            k = r.choice(["Kd", "Kd", "Ke", "Pm", "Pr", "d", "Tr", "Ni", "map_Kd", "Ks", "kd"])
+            out.append(k + " " + (r.choice(["a.png", "-s 1 1 1 a b.png", ""]) if k == "map_Kd" else " ".join(num(r) for _ in range(r.choice([1, 3])))))
+    return "\n".join(out).encode()
+
+def hurt(r, d):
+    d = bytearray(d)
+    for i in range(r.randrange(1, 6)):
+        if not d: break
+        a = r.randrange(len(d))
+        k = r.randrange(5)
+        if k == 0: d[a] = r.randrange(256)
+        elif k == 1: del d[a:a + r.randrange(1, 9)]
+        elif k == 2: d[a:a] = bytes(r.choice(b"/- \n\r\\f0123456789.e") for _ in range(r.randrange(1, 5)))
+        elif k == 3 and r.random() < .3: del d[a:]
+        else: d[a:a] = d[r.randrange(len(d)):][:20]
+    return bytes(d)
+
+if sys.argv[1] == "make":
+    r = random.Random(5)
+    for i in range(int(sys.argv[3])):
+        for end, make in (("obj", obj), ("stl", stl), ("mtl", mtl)):
+            whole = make(r)
+            open(f"{sys.argv[2]}/{i:05}.{end}", "wb").write(whole)
+            open(f"{sys.argv[2]}/{i:05} hurt.{end}", "wb").write(hurt(r, whole))
+else:
+    a, b = (open(p, "rb").read().split(b"== ")[1:] for p in sys.argv[2:4])
+    bad = [i for i in range(min(len(a), len(b))) if a[i] != b[i]]
+    read = sum(b"\nno: " not in x for x in a)
+    print(f"{len(a)} files, {read} of them read, {len(bad)} differ")
+    for i in bad[:5]: print(a[i][:600], b[i][:600], sep="\n  -- and --\n")
+    sys.exit(len(a) != len(b) or bool(bad) or not a)

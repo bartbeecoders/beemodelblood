@@ -1,0 +1,126 @@
+/// The files of other programs as objects of a scene. BeeModel's Z is up and a unit is a metre; in OBJ mostly Y is up.
+namespace bee_ops
+
+@derive(Copy, Eq, Show)
+pub enum Form { Obj, Stl }
+/// By the end of a file's name.
+pub fn Form.of(name: str) -> Option<Form> {
+    let n = std.text.lower(name)
+    if n.ends_with(".obj") { .Some(.Obj) } else if n.ends_with(".stl") { .Some(.Stl) } else { .None }
+}
+/// How the names of files end that can be imported.
+pub const IMPORTS: [str; 2] = [".obj", ".stl"]
+/// Which axis is up in a file: as is usual for its form, or one of these.
+pub const UPS: [str; 3] = ["Usual", "Y", "Z"]
+
+@derive(Copy, Eq)
+pub struct How { pub y_up: bool, pub scale: f32 = 1.0 }
+/// `up`: one of `UPS`.
+pub fn How.of(form: Form, up: str, scale: f32) -> Result<How, str> {
+    if !(scale > 0.0 && scale <= 1.0e6) { return .Err("the scale has to be more than 0, and at most a million") }
+    .Ok(How { y_up: match up { "Y" => true, "Z" => false, _ => form != .Stl }, scale })
+}
+
+/// Objects ready to be added, and what of the file isn't there.
+pub struct Incoming { pub guests: Vec<bee_scene.Guest>, pub lost: Vec<str> }
+
+/// The number of a point in the file as the place that it has here.
+priv fn turned_up(p: [f32; 3], how: How) -> [f32; 3] {
+    let k = how.scale
+    if how.y_up { [p[0] * k, -(p[2] * k), p[1] * k] } else { [p[0] * k, p[1] * k, p[2] * k] }
+}
+/// Colours are kept as the screen shows them; other programs calculate with light.
+priv fn shown(c: f32) -> f32 { (if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.pow(1.0 / 2.4) - 0.055 }).max(0.0).min(1.0) }
+priv fn shown_all(c: [f32; 3]) -> [f32; 3] { [shown(c[0]), shown(c[1]), shown(c[2])] }
+priv fn look_of(p: bee_exchange.Paint) -> bee_scene.Look {
+    let l = bee_scene.Look { color: shown_all(p.color), alpha: p.alpha }
+    if p.metallic is .Some(v) { l.metallic = v }
+    if p.roughness is .Some(v) { l.roughness = v }
+    let k = p.glow[0].max(p.glow[1]).max(p.glow[2])
+    if k > 0.0 {
+        l.strength = k.min(1.0e6)
+        l.glow = shown_all([p.glow[0] / k, p.glow[1] / k, p.glow[2] / k])
+    }
+    l
+}
+const GRAY: [f32; 3] = [0.72, 0.72, 0.72]
+
+/// `called`: for objects without a name. `beside`: gives the file of that name in the same folder.
+pub fn read_incoming(form: Form, data: [u8], how: How, called: str, beside: str -> Option<Vec<u8>> from { beside }) -> Result<Incoming, str> {
+    let read = match form {
+        .Obj => bee_exchange.read_obj(data, called)
+        .Stl => bee_exchange.read_stl(data, called)
+    }
+    match move read {
+        .Err(why) => .Err(why)
+        .Ok(f) => {
+            let paints: Map<str, bee_exchange.Paint> = Map.new()
+            if form == .Obj { colors_of(mut f, called, mut paints, beside) }
+            guests_of(move f, called, how, paints)
+        }
+    }
+}
+/// The colours that an OBJ has in files beside it.
+priv fn colors_of(mut f: bee_exchange.Found, called: str, mut paints: Map<str, bee_exchange.Paint>, beside: str -> Option<Vec<u8>> from { beside }) {
+    let files: Vec<Vec<u8>> = []
+    for l in f.libraries {
+        // Several may be on one line.
+        if beside(l) is .Some(d) { files.push(d) } else { for w in l.split(" ") { if !w.is_empty() && beside(w) is .Some(d) { files.push(d) } } }
+    }
+    // Some programs leave the line out if it has the file's own name.
+    if files.is_empty() && beside("$called.mtl") is .Some(d) { files.push(d) }
+    let used: Set<str> = Set.new()
+    for p in f.parts { for m in p.materials { if !m.is_empty() { let _ = used.insert(m.clone()) } } }
+    let covered = false
+    for d in files {
+        let c = bee_exchange.read_colors(d)
+        for k in c.all { paints.insert(k.0.clone(), k.1) }
+        for m in c.pictures { if used.contains(m) { covered = true } }
+    }
+    let bare = false
+    for m in used.items_view() { if !paints.contains(m) { bare = true } }
+    if bare { f.lost.push(if files.is_empty() { "colours (their file isn't there)" } else { "colours that their file doesn't have" }) }
+    if covered { f.lost.push("pictures on it (this version has none yet)") }
+}
+priv fn guests_of(move f: bee_exchange.Found, called: str, how: How, paints: Map<str, bee_exchange.Paint>) -> Result<Incoming, str> {
+    let bee_exchange.Found { parts, lost, .. } = move f
+    let out: Vec<bee_scene.Guest> = []
+    for p in move parts {
+        let bee_exchange.Part { name, points, starts, corners, map, smooth, materials, slots, flat } = move p
+        let low: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        let high: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+        for i in 0..points.len() {
+            let v = turned_up(points[i], how)
+            points[i] = v
+            for k in 0..3 {
+                if !(v[k].abs() <= FAR) { return .Err("it reaches farther than a million metres: import it smaller") }
+                low[k] = low[k].min(v[k])
+                high[k] = high[k].max(v[k])
+            }
+        }
+        // Its place is its middle, or it would turn about a point that may be far away.
+        let at = bee_scene.Vec3.of(low).plus(bee_scene.Vec3.of(high)).times(0.5)
+        for i in 0..points.len() { points[i] = [points[i][0] - at.x, points[i][1] - at.y, points[i][2] - at.z] }
+        let shape = bee_files.Shape { points, starts, corners, slots }
+        for i in 0..flat.len() { if flat[i] { shape.flat.push(i.to_u32()) } }
+        let .Some(mesh) = bee_scene.Mesh.from_shape(shape) else { return .Err("it is damaged") }
+        let looks: Vec<bee_scene.Look> = [if paints.lookup(m) is .Some(c) { look_of(c) } else { bee_scene.Look { color: GRAY } } for m in materials]
+        out.push(bee_scene.Guest { name: if name.trim().is_empty() { called.clone() } else { name }, at, mesh, smooth, looks, called: materials, map })
+    }
+    .Ok(Incoming { guests: out, lost })
+}
+/// Nothing is farther from the middle of the scene.
+const FAR: f32 = 1.0e6
+
+/// Adds them, selected, as one step to undo, and looks at them. `what`: the name of the file.
+pub fn Editor.bring(mut e: Editor, move from: Incoming, what: str) -> Result<str, str> {
+    if e.transform.is_some() { e.finish(false) }
+    e.end_open("Edit")
+    let Incoming { guests, lost } = move from
+    let n = guests.len()
+    e.scene.bring(move guests)
+    if e.keep("Import $what") is .Err(why) { return .Err(why.clone()) }
+    // They may lie far from where was looked.
+    e.frame(.Some(e.scene.selected()))
+    .Ok("Imported ${many(n)} from $what${if lost.is_empty() { "" } else { ". Not taken over: ${std.text.join(lost, "; ")}" }}")
+}
