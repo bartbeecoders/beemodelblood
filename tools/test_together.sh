@@ -52,3 +52,14 @@ said="$(do_it falling --do "key Space; $small; key F12; key Escape; dump")"
 has 'button "Play"'
 echo "ok: imports beside edit mode and pictures"
 if [[ -n "${1:-}" ]]; then cp "$tmp"/*.ppm "$tmp"/*.png "$1/"; fi
+
+# What breaks and hangs on a joint is saved, and falls the same way from the file.
+said="$(do_it --size 1280x1200 --do "$clear; run object.add kind=Plane name=Floor; run physics.add kind=Passive; run file.import path=block.obj; run object.move by=0,0,4; run physics.add; run physics.shatter count=12; run object.add kind=Cube name=Weight at=5,0,4; run physics.add; run joint.add kind=Rope; run select.object name=Block; run time.go to=60; dump; run view.all; shot apart.ppm; run time.go to=1; key ctrl+s; type ~/apart; key Enter; title")"
+has "apart.bee"; parts="$(grep '^fact "Parts"' <<<"$said")"
+[[ "$parts" =~ ,\ [1-9][0-9]*\ loose ]] || fail "it doesn't break: $said"
+said="$(do_it apart.bee --size 1280x1200 --do "run select.object name=Block; run time.go to=60; dump; run view.all; shot again.ppm; click Rope Weight; dump")"
+[[ "$(grep '^fact "Parts"' <<<"$said")" == "$parts" ]] || fail "from the file it breaks differently ($parts): $said"
+has 'menu "Joint" Rope'; has 'menu "Holds" Weight'
+# The bar at the top has the name of the file.
+cmp -i $((30 * 1280 * 3 + 17)) "$tmp/apart.ppm" "$tmp/again.ppm" || fail "from the file it falls differently"
+echo "ok: pieces and joints are saved, and fall the same"

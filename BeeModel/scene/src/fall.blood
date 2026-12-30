@@ -29,11 +29,16 @@ pub struct Rigid {
     pub spin_drag: f32 = 0.1
     /// What falls stays up to this frame, and is let go then. 0: it falls from the first one.
     pub until: f32 = 0.0
-    /// When it comes apart, and at which frame it does by itself. This version keeps that and doesn't do it.
+    /// What has the shape `CHILDREN` comes apart when it is hit faster than this, in metres a second; 0: never. And at which
+    /// frame it does by itself, or 0.
     pub breaks: f32 = 0.0
     pub burst: f32 = 0.0
 }
 priv fn is_from(v: f32, low: f32, high: f32) -> bool { v >= low && v <= high }
+/// All that hangs on it is one with it.
+pub fn Rigid.is_whole(r: Rigid) -> bool { r.shape == CHILDREN }
+/// It has parts that come loose.
+pub fn Rigid.is_brittle(r: Rigid) -> bool { r.shape == CHILDREN && (r.breaks > 0.0 || r.burst > 0.0) }
 pub fn Rigid.is_sound(r: Rigid) -> bool {
     r.shape < RIGIDS.len() && is_from(r.mass, 0.001, 1.0e6) && is_from(r.friction, 0.0, 100.0) && is_from(r.bounce, 0.0, 1.0) && is_from(r.drag, 0.0, 1.0) && is_from(r.spin_drag, 0.0, 1.0) &&
     is_from(r.until, 0.0, 1.0e6) && is_from(r.breaks, 0.0, 1.0e6) && is_from(r.burst, 0.0, 1.0e6)
@@ -68,6 +73,9 @@ priv fn film_of(f: bee_files.File) -> Span {
 /// A joint: which number it has in the world, and which of those that fall it goes along with.
 @derive(Copy) priv struct Tied { i: u64, tie: u64, on: Option<u64>, from: Mat4 }
 @derive(Copy) priv struct Lying { at: bee_physics.V3, q: bee_physics.Quat }
+/// What comes apart: which object, its number in the world, at which frame it does by itself, which of those that fall are its
+/// parts, and since which frame, counted from the first one, a part of it is loose.
+priv struct Brittle { i: u64, n: u64, burst: f32, shards: Vec<u64>, since: Option<u64> = .None }
 struct Run {
     world: bee_physics.World
     falling: Vec<Faller> = []
@@ -78,6 +86,7 @@ struct Run {
     ties: Vec<Tied> = []
     /// Joints that broke, and at which frame.
     broke: Vec<(u64, i32)> = []
+    brittle: Vec<Brittle> = []
     /// What hangs on something that takes part, however far up.
     hangs: Vec<u64> = []
     /// Where each that falls is, frame by frame.
@@ -97,6 +106,8 @@ const MOST_PLACES: u64 = 14_000_000
 /// In so many pieces at most something is cut that falls: as Auto, and as Mesh.
 const ROUGH: u64 = 32
 const FINE: u64 = 64
+/// And each part of what comes apart: there are many of those.
+const SHARD: u64 = 6
 
 priv fn to_v3(v: Vec3) -> bee_physics.V3 { bee_physics.V3 { x: v.x, y: v.y, z: v.z } }
 priv fn origin_of(m: Mat4) -> Vec3 { Vec3.new(m.m[12], m.m[13], m.m[14]) }
@@ -190,7 +201,9 @@ priv fn holds_water(m: Mesh) -> bool {
 }
 priv fn hull_form(points: [Vec3], m: Mat4) -> Option<bee_physics.Form> { if bee_physics.Hull.around([to_v3(m.direction(p)) for p in points]) is .Some(h) { .Some(.Hull(h)) } else { .None } }
 /// The shape of a mesh that lies like `m`, seen from its origin. `None` if there is nothing to hit.
-priv fn form_of(mut cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>>, mesh: Mesh, m: Mat4, shape: u64, falls: bool) -> Option<bee_physics.Form> {
+priv fn form_of(mut cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>>, mesh: Mesh, m: Mat4, shape: u64, falls: bool) -> Option<bee_physics.Form> { form_in(mut cuts, mesh, m, shape, if !falls { 0 } else if shape == MESH { FINE } else { ROUGH }) }
+/// `most`: in so many pieces, or 0 for its mesh as it is.
+priv fn form_in(mut cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>>, mesh: Mesh, m: Mat4, shape: u64, most: u64) -> Option<bee_physics.Form> {
     if mesh.count() == 0 { return .None }
     let own = used_points(mesh)
     let (low, high) = box_of(own)
@@ -201,7 +214,7 @@ priv fn form_of(mut cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>>, mesh: Mesh,
     if shape == BALL || (shape == AUTO && is_ball(mesh, m, own, middle, far)) { return .Some(.Ball(to_v3(middle), far)) }
     if shape == BOX { return hull_form([Vec3.new(if i & 1 == 0 { low.x } else { high.x }, if i & 2 == 0 { low.y } else { high.y }, if i & 4 == 0 { low.z } else { high.z }) for i in 0..8], m) }
     if shape == HULL { return hull_form(own, m) }
-    if falls { return dented(mut cuts, mesh, m, own, if shape == MESH { FINE } else { ROUGH }) }
+    if most > 0 { return dented(mut cuts, mesh, m, own, most) }
     // Without dents it is the same, and nothing can get inside it.
     if shape != MESH && mesh.count() <= 200 && holds_water(mesh) && hull_form(own, m) is .Some(h) && h is .Hull(k) {
         let a = k.weight().volume
@@ -213,7 +226,7 @@ priv fn form_of(mut cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>>, mesh: Mesh,
 priv fn dented(mut cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>>, mesh: Mesh, m: Mat4, own: [Vec3], most: u64) -> Option<bee_physics.Form> {
     let key = print_of(mesh, most)
     if !cuts.contains(key) {
-        if cuts.len() >= 200 { cuts.clear() }
+        if cuts.len() >= 4 * PIECES { cuts.clear() }
         cuts.insert(key, bee_physics.pieces([to_v3(p) for p in mesh.points], in_triangles(mesh), most, if most > ROUGH { 0.01 } else { 0.03 }))
     }
     let out: Vec<bee_physics.Form> = []
@@ -248,9 +261,51 @@ priv fn parts_of(s: Scene, i: u64) -> Vec<u64> {
 priv fn own_shape(s: Scene, i: u64) -> u64 { if rigid_of(s, i) is .Some(r) && r.shape != CHILDREN { r.shape } else { AUTO } }
 /// All that takes part.
 pub fn Scene.rigids(s: Scene) -> Vec<u64> { [i for i in 0..s.objects.len() if rigid_of(s, i).is_some() && s.part_of(i).is_none()] }
-/// Something falls when it plays.
+/// Something falls when it plays, or comes apart.
 pub fn Scene.has_falls(s: Scene) -> bool {
-    for i in 0..s.objects.len() { if falls_itself(s, i) { return true } }
+    for i in 0..s.objects.len() { if falls_itself(s, i) || s.is_brittle(i) { return true } }
+    false
+}
+/// It has parts that come loose.
+pub fn Scene.is_brittle(s: Scene, i: u64) -> bool { if rigid_of(s, i) is .Some(r) { r.is_brittle() } else { false } }
+/// It holds its parts together and has no faces itself.
+pub fn Scene.is_shell(s: Scene, i: u64) -> bool { if rigid_of(s, i) is .Some(r) { r.shape == CHILDREN && s.meshes[s.objects[i].mesh].count() == 0 } else { false } }
+/// What it is a piece of, if that has no faces itself.
+pub fn Scene.piece_of(s: Scene, i: u64) -> Option<u64> { if s.part_of(i) is .Some(p) && s.is_shell(p) { .Some(p) } else { .None } }
+/// These, and the parts of those that have no faces themselves: without them they would be nothing.
+pub fn Scene.with_shards(s: Scene, ids: [u64]) -> Vec<u64> {
+    let out = ids.to_vec()
+    let had = marked(s, ids)
+    for i in ids { if s.is_shell(i) { for k in s.shards(i) { if !had[k] {
+        had[k] = true
+        out.push(k)
+    } } } }
+    out
+}
+/// Those that are one with it, itself too if it has faces.
+pub fn Scene.shards(s: Scene, i: u64) -> Vec<u64> { [k for k in parts_of(s, i) if s.meshes[s.objects[k].shown].count() > 0] }
+/// How many of its parts have come loose by now.
+pub fn Scene.loose(s: Scene, i: u64) -> u64 {
+    if !is_apart_by_now(s, i) { return 0 }
+    let n: u64 = 0
+    for k in s.shards(i) { if k != i && s.is_off(i, k) { n += 1 } }
+    n
+}
+/// Whether something of it is loose at the frame that is shown.
+priv fn is_apart_by_now(s: Scene, i: u64) -> bool {
+    let .Some(r) = s.falls.run else { return false }
+    for b in r.brittle { if b.i == i && b.since is .Some(k) { return s.falls.now >= k } }
+    false
+}
+/// That part isn't any more where the whole would have it.
+fn Scene.is_off(s: Scene, whole: u64, i: u64) -> bool {
+    let .Some(back) = place_now(s, whole).inverse() else { return false }
+    let goes = s.objects[whole].place.times(back).times(place_now(s, i))
+    let now = s.objects[i].place
+    let far = goes.lengths()
+    let size = far.x.max(far.y).max(far.z).max(1.0e-6)
+    if origin_of(now).minus(origin_of(goes)).length() > 1.0e-3 { return true }
+    for k in 0..12 { if (now.m[k] - goes.m[k]).abs() > size * 1.0e-2 { return true } }
     false
 }
 /// Why one that should take part doesn't.
@@ -271,8 +326,10 @@ pub fn Scene.idle(s: Scene, i: u64) -> Option<str> {
     let .Some(who) = s.objects[i].links[0] else { return .Some("it is not said what it holds") }
     let on = s.objects[i].links[1]
     if on is .Some(o) && !s.is_there(o) { return .Some("what held it is gone") }
-    if on is .Some(o) && s.is_there(who) && root_of(s, o) == root_of(s, who) { return .Some("both are parts of one thing") }
-    if !s.is_there(who) || rigid_of(s, root_of(s, who)).is_none() { return .Some("what it holds takes no part in physics") }
+    if !s.is_there(who) { return .Some("what it holds is gone") }
+    if on == .Some(who) { return .Some("it can't hold something to itself") }
+    if on is .Some(o) && root_of(s, o) == root_of(s, who) { return .Some("both are parts of one thing") }
+    if rigid_of(s, root_of(s, who)).is_none() { return .Some("what it holds takes no part in physics") }
     let moves = falls_itself(s, root_of(s, who))
     if on is .Some(o) {
         if rigid_of(s, root_of(s, o)).is_none() { return .Some("what it is held by takes no part in physics") }
@@ -317,6 +374,7 @@ priv fn put_body(mut s: Scene, mut run: Run, i: u64, mut bodies: Map<u64, u64>) 
     let .Some(r) = rigid_of(s, i) else { return }
     if s.left_out(i).is_some() { return }
     let m = place_now(s, i)
+    if r.is_brittle() { return put_brittle(mut s, mut run, i, r, m, mut bodies) }
     if !r.falls && r.shape == CHILDREN {
         // What stays keeps the mesh of each of its parts: they needn't be one for that.
         for k in parts_of(s, i) {
@@ -337,6 +395,31 @@ priv fn put_body(mut s: Scene, mut run: Run, i: u64, mut bodies: Map<u64, u64>) 
     run.world.carry(n)
     run.late.push((n, r.until.to_i32()))
 }
+/// One that comes apart: it, and after it each of its parts.
+priv fn put_brittle(mut s: Scene, mut run: Run, i: u64, r: Rigid, m: Mat4, mut bodies: Map<u64, u64>) {
+    let from: Vec<(u64, Mat4)> = []
+    let pieces: Vec<(bee_physics.V3, Vec<bee_physics.Form>)> = []
+    for k in s.shards(i) {
+        let p = place_now(s, k)
+        let shape = own_shape(s, k)
+        let .Some(f) = form_in(mut s.falls.cuts, s.meshes[s.objects[k].shown], p, shape, if shape == MESH { FINE } else { SHARD }) else { continue }
+        from.push((k, p))
+        pieces.push((to_v3(origin_of(p)), if f is .Many(all) { all.clone() } else { [f] }))
+    }
+    let .Some(all) = run.world.glue(thing_as(r, m, .Many([])), pieces, if r.breaks > 0.0 { r.breaks } else { 1.0e30 }) else { return }
+    let n = all.0
+    bodies.insert(i, n)
+    if r.falls { run.falling.push(Faller { i, n, from: m }) }
+    let shards: Vec<u64> = []
+    for k in 0..from.len() {
+        shards.push(run.falling.len())
+        run.falling.push(Faller { i: from[k].0, n: all.1[k], from: from[k].1 })
+    }
+    run.brittle.push(Brittle { i, n, burst: r.burst, shards })
+    if !r.falls || !is_late(s, i) { return }
+    run.world.carry(n)
+    run.late.push((n, r.until.to_i32()))
+}
 priv fn begin(mut s: Scene) -> Run {
     let g = s.film.gravity
     let run = Run { world: bee_physics.World.new(to_v3(g)) }
@@ -344,7 +427,7 @@ priv fn begin(mut s: Scene) -> Run {
     for i in s.rigids() { put_body(mut s, mut run, i, mut bodies) }
     // On something that falls it goes along with that, until it is let go.
     for f in run.falling.clone() {
-        if !is_late(s, f.i) { continue }
+        if !is_late(s, f.i) || until_of(run, f.n) == 0 { continue }
         let rides = false
         for a in s.above(f.i) {
             let root = root_of(s, a)
@@ -356,6 +439,7 @@ priv fn begin(mut s: Scene) -> Run {
         if rides { run.led.push(f) }
     }
     for i in 0..s.objects.len() { if s.is_there(i) && !s.objects[i].joint.is_empty() && s.idle(i).is_none() { put_joint(s, mut run, i, bodies) } }
+    run.world.anchor()
     for i in 0..s.objects.len() { if s.is_there(i) { for a in s.above(i) { if bodies.contains(a) { run.hangs.push(i); break } } } }
     run.frames.push(lying_now(run))
     run
@@ -425,7 +509,14 @@ priv fn go_on(s: Scene, mut run: Run) {
         if f <= until && along(s, run, l, f) is .Some(m) { led.push(bee_physics.Led { i: l.n, at: to_v3(origin_of(m)), q: twist(l.from, m) }) }
     }
     for l in run.late { if f - 1 == l.1 { run.world.free(l.0) } }
+    for b in run.brittle { if b.burst > 0.0 && ((f.to_f32() > b.burst && (f - 1).to_f32() <= b.burst) || (f - 1 == s.film.first && b.burst <= s.film.first.to_f32())) { run.world.burst(b.n) } }
     run.world.go(step, led)
+    for k in 0..run.brittle.len() {
+        if run.brittle[k].since.is_some() { continue }
+        let any = false
+        for l in run.brittle[k].shards { if run.world.is_away(run.falling[l].n) { any = true } }
+        if any { run.brittle[k].since = .Some(run.frames.len()) }
+    }
     run.frames.push(lying_now(run))
     for t in run.ties { if run.world.is_broken(t.tie) && !run.broke.contains((t.i, f)) {
         let had = false
@@ -441,6 +532,8 @@ fn Scene.rewind(mut s: Scene) {
     put_back(mut s)
 }
 priv fn put_back(mut s: Scene) { for i in std.mem.take(mut s.falls.shown) { s.objects[i].place = place_now(s, i) } }
+/// Shows the first frame again, and all that falls is where it begins.
+pub fn Scene.back_to_start(mut s: Scene) { s.rewind() }
 /// The frame that is shown.
 pub fn Scene.frame(s: Scene) -> i32 { s.film.first + s.falls.now.to_i32() }
 /// Shows this frame, or as far as it gets in about so many nanoseconds: `true` if it is there. It does one frame at least.
@@ -470,8 +563,12 @@ priv fn show_run(mut s: Scene, run: Run) {
     let frame = s.frame()
     let now = run.frames[s.falls.now]
     let went: Set<u64> = Set.new()
+    // As long as it holds its parts go along with it, as all that hangs on something.
+    let held: Set<u64> = Set.new()
+    for b in run.brittle { if b.since.is_none() || s.falls.now < (b.since ?? 0) { for k in b.shards { let _ = held.insert(k) } } }
     for k in 0..run.falling.len() {
         let f = run.falling[k]
+        if held.contains(k) { continue }
         if until_of(run, f.n) >= frame { continue }
         s.objects[f.i].place = gone_with(f.from, now[k].at, now[k].q)
         s.falls.shown.push(f.i)
@@ -502,13 +599,68 @@ pub fn Scene.is_broken(s: Scene, i: u64) -> bool {
     for b in r.broke { if b.0 == i && b.1 <= s.frame() { return true } }
     false
 }
+/// A part of something that comes apart.
+priv fn is_piece(s: Scene, i: u64) -> bool { if s.part_of(i) is .Some(p) { s.is_brittle(p) } else { false } }
+/// Joints of these, which are going to begin where they are now: how far they go is said from there. Gives those that move along
+/// with what holds them.
+priv fn Scene.joints_begin(mut s: Scene, ids: [u64]) -> Vec<u64> {
+    let had = marked(s, ids)
+    let out: Vec<u64> = []
+    for i in 0..s.objects.len() {
+        if !s.is_there(i) || s.objects[i].joint.is_empty() || s.idle(i).is_some() { continue }
+        let .Some(j) = s.joint(i) else { continue }
+        let (.Some(who), on) = s.joins(i) else { continue }
+        let along = if on is .Some(o) { goes_along(s, had, o) } else { false }
+        if !goes_along(s, had, who) && !along { continue }
+        // One that broke on the way holds nothing any more.
+        if s.is_broken(i) {
+            s.set_joint(i, j, .Some(who), .Some(NOTHING_THERE))
+            continue
+        }
+        // Where both were at the start, and where they will be.
+        let place = place_now(s, i)
+        let m = place_now(s, who)
+        let m2 = if goes_along(s, had, who) { s.objects[who].place } else { m }
+        let n = if on is .Some(o) { place_now(s, o) } else { Mat4.identity() }
+        let n2 = if on is .Some(o) && along { s.objects[o].place } else { n }
+        let new = j
+        if j.has_length() && j.length == 0.0 { new.length = origin_of(m).minus(origin_of(place)).length() }
+        if j.has_way() && j.ends {
+            let qa = twist(n, n2).matrix()
+            let qb = twist(m, m2).matrix()
+            let x = to_v3(column(turn_only(place), 0))
+            let far: f32 = 0.0
+            if j.turns() {
+                let a = qa.of(x)
+                let b = qb.of(x)
+                far = a.cross(b).dot(qa.of(to_v3(column(turn_only(place), 2)))).atan2(a.dot(b)) / RAD
+            } else {
+                let at = to_v3(origin_of(place))
+                let a = to_v3(origin_of(n2)).plus(qa.of(at.minus(to_v3(origin_of(n)))))
+                let b = to_v3(origin_of(m2)).plus(qb.of(at.minus(to_v3(origin_of(m)))))
+                far = b.minus(a).dot(qa.of(x))
+            }
+            new.low = (j.low - far).max(-j.reach()).min(j.reach())
+            new.high = (j.high - far).max(-j.reach()).min(j.reach())
+        }
+        if new.is_sound() { s.set_joint(i, new, .Some(who), on) }
+        if along { out.push(i) }
+    }
+    out
+}
+priv fn goes_along(s: Scene, had: [bool], i: u64) -> bool { had[i] || had[root_of(s, i)] }
 /// Those of these that fall begin where they are now: so a heap can be made by letting things fall. How many there were.
 pub fn Scene.begin_here(mut s: Scene, ids: [u64]) -> u64 {
     let now: Map<u64, Mat4> = Map.new()
     for i in s.falls.shown { now.insert(i, s.objects[i].place) }
     let n: u64 = 0
-    for i in s.from_the_top(ids) {
-        if !falls_itself(s, i) { continue }
+    // Those that are loose by now begin where they are too; and joints on them go along.
+    let all = ids.to_vec()
+    for i in ids { if is_apart_by_now(s, i) { for k in s.shards(i) { if !all.contains(k) { all.push(k) } } } }
+    let ends = s.joints_begin(all)
+    for k in ends { if now.contains(k) && !all.contains(k) { all.push(k) } }
+    for i in s.from_the_top(all) {
+        if !falls_itself(s, i) && !ends.contains(i) && !is_piece(s, i) { continue }
         let .Some(m) = now.lookup(i) else { continue }
         if s.base(i) is .Some(b) && b.inverse() is .Some(back) { m = back.times(m) }
         // Its size is as before, also where that is mirrored.
@@ -518,7 +670,7 @@ pub fn Scene.begin_here(mut s: Scene, ids: [u64]) -> u64 {
         s.objects[i].at = stand.at
         s.objects[i].turn = tidy_turn(stand.turn)
         if s.objects[i].rigid is .Some(r) { s.objects[i].rigid = .Some(Rigid { until: 0.0, ..r }) }
-        n += 1
+        if falls_itself(s, i) || is_piece(s, i) { n += 1 }
     }
     n
 }

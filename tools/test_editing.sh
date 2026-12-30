@@ -77,3 +77,18 @@ has 'nothing falls yet'; has 'number "Frame" 30 '; has 'button "Let it fall"'
 hasnt 'number "Mass" 1.000'
 [[ "$(tail -400 <<<"$said" | grep -c '^\* Untitled')" == 1 ]] || fail "undone, it is as it was: $said"
 echo "ok: what falls is played"
+
+# An object is broken into pieces from the panel: one step to undo, and the pieces are folded in the list.
+box="run select.all; run object.delete; run object.add kind=Plane name=Floor; run physics.add kind=Passive; run object.add kind=Cube name=Box at=0,0,4"
+said="$(do_it --size 1300x1300 --do "$box; run physics.add; click Break into pieces; dump; run time.go to=60; dump; run time.go to=1; key ctrl+z; dump")"
+has 'checkbox "Its pieces" false'; hasnt 'choice "Box piece'; has 'menu "Shape" Children'
+[[ "$(grep -c '^fact "Parts" [0-9]*, 0 loose now' <<<"$said")" == 1 && "$(grep -c '^fact "Parts" [0-9]*, [1-9][0-9]* loose now' <<<"$said")" == 1 ]] || fail "it doesn't break when it falls: $said"
+[[ "$(grep -c '^button "Break into pieces"' <<<"$said")" == 1 ]] || fail "undone, it is whole: $said"
+echo "ok: an object breaks when it falls"
+
+# A joint is made between the two that are selected, and its panel changes it.
+two="$box; run physics.add; run object.add kind=Cube name=Arm at=2.5,0,4; run physics.add; run select.object name=Box; run select.object name=Arm extend=true"
+said="$(do_it --size 1300x1300 --do "$two; click New joint; click Hinge; dump; click Motor; dump; key ctrl+z; click Joint; click Rope; dump; click To; click The world; dump; key ctrl+z; key ctrl+z; key ctrl+z; run scene.list; run select.all; run select.object name=Box; click New joint; click Point; dump")"
+has 'menu "Joint" Hinge'; has 'checkbox "Motor" true'; has 'menu "Joint" Rope'; has 'menu "To" The world'; has 'menu "Joint" Point'
+[[ -n "$(at Arm 1)" && "$(grep -c '^"Hinge Box"' <<<"$said")" == 0 ]] || fail "undone, there is no joint: $said"
+echo "ok: a joint is made and changed"

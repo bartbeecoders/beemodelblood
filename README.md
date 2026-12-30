@@ -88,17 +88,23 @@ this one; `./run.sh rendering quick` tests the rest.
 
 ## Physics
 
-Things fall, slide, roll, pile up and hang on joints. `./run.sh falling` opens a scene to try it with: Space plays and stops, Left and Right go a
+Things fall, slide, roll, pile up, hang on joints and break. `./run.sh falling` and `./run.sh breaking` open scenes to try it with: Space plays and stops, Left and Right go a
 frame back and on, and with Shift to the first and last one. Select an object, and Physics in the panel at the side says
 whether it falls (Active) or is fallen on (Passive), what shape it is taken for, its mass, friction and bounce. The Object menu has it for all
 that are selected, and "Begin here", which leaves them where they have fallen to. A change goes back to the first frame. Undo and saving know of it all.
 
+"Break into pieces" cuts an object that falls into as many pieces as you say, held together until something hits it hard enough. "Breaks at" is
+how hard; "Falls apart by itself" needs no hit. The pieces are folded under the object in the list. On smooth round things faint cracks may show
+before they break.
+
+"New joint" ties the selected object to the world, or two that are selected to each other: fixed, a point, a hinge, a slider, a spring or a rope.
+The joint is an object of its own, which can be moved and turned, and its panel has what it holds, its ends, a motor and the force that breaks it.
+
 `BeeModel/physics` has the engine, which knows nothing of scenes, and `BeeModel/scene/src/fall.blood` joins the two.
-`./run.sh physics` plays thirteen worlds here and in beemodelrt, and wants every place to be the same to the last bit after every frame.
+`./run.sh physics` plays fifteen worlds here and in beemodelrt, and wants every place to be the same to the last bit after every frame.
 It needs `rustc` and a checkout of beemodelrt beside this one.
 
-Not yet: things that break, cloth, soft bodies, particles, liquid, wind and fields, making a joint (those in a file work), and
-changing gravity or the last frame. The window follows what falls on one thread; the engine can use more.
+Not yet: cloth, soft bodies, particles, liquid, wind and fields, and changing gravity or the last frame. The window follows what falls on one thread; the engine can use more.
 
 ## Opening and saving
 

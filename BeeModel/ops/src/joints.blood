@@ -1,0 +1,151 @@
+/// Joints that are made and changed by commands: what holds what, and how.
+namespace bee_ops
+
+priv fn has_any(g: bee_commands.Given, names: [str]) -> bool {
+    for n in names { if g.number(n).is_some() { return true } }
+    false
+}
+/// What is given of its values.
+priv fn with_given(j: bee_scene.Joint, g: bee_commands.Given) -> Result<bee_scene.Joint, str> {
+    if !j.has_way() && (g.flag("ends") == .Some(true) || has_any(g, ["low", "high", "speed", "force"])) { return .Err("only a Hinge and a Slider have ends and a motor") }
+    if (!j.has_length() && g.number("length").is_some()) || (!j.is_spring() && has_any(g, ["stiffness", "damping"])) { return .Err("only a Spring has a stiffness and a damping, and only that and a Rope a length") }
+    if j.has_way() && (g.number("speed") ?? 0.0) != 0.0 && g.number("force").is_none() && j.force == 0.0 { return .Err("a motor needs a force too: how strong it is") }
+    let n = bee_scene.Joint {
+        low: g.number("low") ?? j.low, high: g.number("high") ?? j.high, speed: g.number("speed") ?? j.speed, force: g.number("force") ?? j.force, stiff: g.number("stiffness") ?? j.stiff,
+        damp: g.number("damping") ?? j.damp, length: g.number("length") ?? j.length, breaks: g.number("breaks") ?? j.breaks, ends: g.flag("ends") ?? (j.ends || has_any(g, ["low", "high"])), meet: g.flag("collide") ?? j.meet, ..j
+    }
+    if n.is_sound() { return .Ok(n) }
+    .Err(if n.low > n.high { "low is more than high: ${n.low} and ${n.high}. Give both" } else if n.turns() && (n.low < -180.0 || n.high > 180.0) { "a hinge has its ends between -180 and 180 degrees" } else if n.speed.abs() > 1.0e5 { "a motor goes at most 100000" } else if !(n.length >= 0.0 && n.length <= 1.0e4) { "a length is 0 to 10000 metres" } else if n.low < -1.0e4 || n.high > 1.0e4 { "a slider has its ends at most 10000 metres away" } else { "force, stiffness, damping and breaks are 0 to 1000000000" })
+}
+priv fn kind_of(name: str) -> u64 { bee_scene.JOINTS.find_index({ n => n == name }) ?? 2 }
+priv fn shape_named(s: bee_scene.Scene, name: str) -> Result<u64, str> {
+    let .Some(i) = s.named(name) else { return .Err("no object \"$name\"") }
+    if s.objects[i].what == .Mesh { .Ok(i) } else { .Err("$name is no shape: only those can hold and be held") }
+}
+/// How a joint is turned whose axis goes that way.
+priv fn turn_along(j: bee_scene.Joint, v: bee_scene.Vec3) -> Result<bee_scene.Vec3, str> {
+    if !(v.length() > 1.0e-6) || !v.length().is_finite() { return .Err("an axis needs a direction, as 0,0,1") }
+    .Ok(if j.has_way() && !j.turns() { bee_scene.heading(v) } else { bee_scene.upward(v) })
+}
+priv fn spot_of(s: bee_scene.Scene, i: u64) -> bee_scene.Vec3 { s.stand(i).at }
+/// Where the boxes around two of them touch, or the middle of what is between them.
+priv fn halfway(s: bee_scene.Scene, a: u64, b: u64) -> bee_scene.Vec3 {
+    let (l, h) = s.around(a)
+    let (m, k) = s.around(b)
+    bee_scene.Vec3.new((l.x.max(m.x) + h.x.min(k.x)) * 0.5, (l.y.max(m.y) + h.y.min(k.y)) * 0.5, (l.z.max(m.z) + h.z.min(k.z)) * 0.5)
+}
+/// Which are held by which.
+priv fn pairs_of(s: bee_scene.Scene, g: bee_commands.Given) -> Result<Vec<(u64, Option<u64>)>, str> {
+    let to: Option<u64> = .None
+    if g.text("to") is .Some(n) && !n.is_empty() { match shape_named(s, n) { .Ok(i) => { to = .Some(i) }, .Err(why) => return .Err(why.clone()) } }
+    if g.text("name") is .Some(n) { return match shape_named(s, n) { .Ok(i) => .Ok([(i, to)]), .Err(why) => .Err(why.clone()) } }
+    let ids = s.selected()
+    if ids.is_empty() { return .Err("nothing is selected") }
+    for i in ids { if s.objects[i].what != .Mesh { return .Err("${s.objects[i].name} is no shape: only those can hold and be held. Leave it out, or select one shape for the world to hold") } }
+    let first = to
+    if to.is_none() && s.active is .Some(a) && ids.contains(a) { first = .Some(a) }
+    let rest: Vec<u64> = [i for i in ids if first != .Some(i)]
+    if rest.is_empty() { return if to.is_none() { .Ok([(ids[0], .None)]) } else { .Err("it can't hold something to itself") } }
+    if g.flag("chain") != .Some(true) { return if first.is_some() { .Ok([(i, first) for i in rest]) } else { .Err("click what holds the others last") } }
+    if rest.len() > 2000 { return .Err("that is too much for one chain") }
+    .Ok(chain_from(s, first, rest))
+}
+/// Each is held by the nearest one before it.
+priv fn chain_from(s: bee_scene.Scene, first: Option<u64>, rest: [u64]) -> Vec<(u64, Option<u64>)> {
+    let out: Vec<(u64, Option<u64>)> = []
+    let last = first ?? rest[0]
+    let left: Vec<u64> = [i for i in rest if i != last]
+    while !left.is_empty() {
+        let p = spot_of(s, last)
+        let next = left[0]
+        for i in left { if spot_of(s, i).minus(p).length() < spot_of(s, next).minus(p).length() { next = i } }
+        out.push((next, .Some(last)))
+        left.retain({ i => i != next })
+        last = next
+    }
+    out
+}
+priv fn told_of(l: Vec<str>, one: str, more: str) -> str { if l.is_empty() { "" } else if l.len() == 1 { "${l[0]} $one" } else if l.len() <= 3 { "${std.text.join(l, ", ")} $more" } else { "${l.len()} things $more" } }
+priv fn add_joints(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let kind = if g.text("kind") is .Some(k) { kind_of(k) } else { 2 }
+    let wheel = g.flag("wheel") == .Some(true)
+    let j = match with_given(bee_scene.Joint.new(kind), g) { .Ok(j) => j, .Err(why) => return .Err(why.clone()) }
+    if wheel && !j.turns() { return .Err("a wheel turns on a Hinge") }
+    let pairs = match pairs_of(s, g) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    for p in pairs { if p.1 == .Some(p.0) { return .Err("it can't hold something to itself") } }
+    if pairs.len() > 1 && g.vector("at").is_some() { return .Err("at is for one joint: those of several are each halfway between the two") }
+    // It is about where they begin, and not where they have fallen to.
+    s.back_to_start()
+    // What is held falls, and what only holds stays, unless it was said otherwise before.
+    let fall: Vec<str> = []
+    let stay: Vec<str> = []
+    for p in pairs { if s.objects[p.0].rigid.is_none() {
+        s.set_rigid(p.0, .Some(bee_scene.Rigid {}))
+        fall.push(s.objects[p.0].name.clone())
+    } }
+    for p in pairs { if p.1 is .Some(b) && s.objects[b].rigid.is_none() {
+        s.set_rigid(b, .Some(bee_scene.Rigid { falls: wheel }))
+        if wheel { fall.push(s.objects[b].name.clone()) } else { stay.push(s.objects[b].name.clone()) }
+    } }
+    let new: Vec<u64> = []
+    for p in pairs { match add_one(mut s, g, j, wheel, p.0, p.1) { .Ok(i) => new.push(i), .Err(why) => return .Err(why.clone()) } }
+    s.select_only(new)
+    let told: Vec<str> = []
+    if !fall.is_empty() { told.push(told_of(fall, "falls now", "fall now")) }
+    if !stay.is_empty() { told.push(told_of(stay, "stays: make it active if it should fall", "stay")) }
+    if j.has_way() && !wheel && g.vector("at").is_none() && pairs.len() == 1 { told.push(if j.turns() { "move the joint to where it should turn" } else { "move the joint to where it should slide" }) }
+    let what = if pairs.len() > 1 { "${pairs.len()} joints" } else { "${s.objects[pairs[0].0].name} is held by ${if pairs[0].1 is .Some(b) { s.objects[b].name.clone() } else { "the world" }}" }
+    .Ok(if told.is_empty() { what } else { "$what. ${std.text.join(told, "; ")}" })
+}
+priv fn add_one(mut s: bee_scene.Scene, g: bee_commands.Given, j: bee_scene.Joint, wheel: bool, who: u64, on: Option<u64>) -> Result<u64, str> {
+    let p = spot_of(s, who)
+    let at = p
+    if vector(g, "at") is .Some(v) { at = v } else if j.has_length() { at = if on is .Some(b) { spot_of(s, b) } else { p.plus(bee_scene.Vec3.new(0.0, 0.0, if j.length > 0.0 { j.length } else { 2.0 })) } } else if on is .Some(b) && !wheel { at = halfway(s, who, b) }
+    let turn = bee_scene.Vec3.zero()
+    let way = vector(g, "axis")
+    if way.is_none() && wheel { way = .Some(s.round_about(who)) }
+    if way is .Some(v) { match turn_along(j, v) { .Ok(t) => { turn = t }, .Err(why) => return .Err(why.clone()) } }
+    let i = s.add_joint("${bee_scene.JOINTS[j.kind]} ${s.objects[who].name}", j, who, on, at, turn)
+    if s.idle(i) is .Some(why) { return .Err("${s.objects[who].name}: $why") }
+    .Ok(i)
+}
+priv fn set_joints(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let ids = s.selected()
+    if g.text("name") is .Some(name) {
+        let .Some(i) = s.named(name) else { return .Err("no object \"$name\"") }
+        ids = [i]
+    }
+    ids.retain({ i => s.joint(i).is_some() })
+    if ids.is_empty() { return .Err("that is no joint: joint.add makes one") }
+    if g.flag("same") == .Some(true) { return same_joints(mut s, ids) }
+    let holds: Option<u64> = .None
+    if g.text("holds") is .Some(n) {
+        if n.is_empty() { return .Err("a joint has to hold something; object.delete takes it away") }
+        match shape_named(s, n) { .Ok(i) => { holds = .Some(i) }, .Err(why) => return .Err(why.clone()) }
+    }
+    let to: Option<u64> = .None
+    if g.text("to") is .Some(n) && !n.is_empty() { match shape_named(s, n) { .Ok(i) => { to = .Some(i) }, .Err(why) => return .Err(why.clone()) } }
+    let says = ""
+    for i in ids {
+        let j = s.joint(i) ?? bee_scene.Joint {}
+        let (who, on) = s.joins(i)
+        if g.text("kind") is .Some(k) { j = j.as_a(kind_of(k)) }
+        match with_given(j, g) { .Ok(n) => { j = n }, .Err(why) => return .Err(why.clone()) }
+        s.set_joint(i, j, if holds.is_some() { holds } else { who }, if g.text("to").is_some() { to } else { on })
+        if vector(g, "axis") is .Some(v) {
+            if s.objects[i].hung.is_some() { return .Err("it hangs on something: turn it with object.set") }
+            match turn_along(j, v) { .Ok(t) => { s.objects[i].turn = t }, .Err(why) => return .Err(why.clone()) }
+        }
+        if s.idle(i) is .Some(why) { says = "${s.objects[i].name} holds nothing yet: $why" }
+    }
+    .Ok(says)
+}
+priv fn same_joints(mut s: bee_scene.Scene, ids: [u64]) -> Result<str, str> {
+    let from: Option<bee_scene.Joint> = if s.active is .Some(a) { s.joint(a) } else { .None }
+    let .Some(j) = from else { return .Err("the active object is no joint: click the one whose values the others are to get last") }
+    for i in ids {
+        let (who, on) = s.joins(i)
+        s.set_joint(i, j, who, on)
+    }
+    .Ok("${ids.len()} joints are alike now")
+}

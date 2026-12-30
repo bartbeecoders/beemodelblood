@@ -4,6 +4,7 @@
 #   ./run.sh                    BeeModel, in a window, with a few shapes
 #   ./run.sh FILE.bee           the same with a file; an .obj, .stl or .step file is imported
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
+#   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
 #   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
 #   ./run.sh widgets            the widgets of the interface, in a window
@@ -60,7 +61,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling) build_model; exec build/beemodel falling "$@" ;;
+    falling | breaking) build_model; exec build/beemodel "$what" "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
     window) build; build_model; tools/test_window.sh ;;
