@@ -1,6 +1,7 @@
-"""`make OUT N`: OBJ, STL and MTL files as other programs write them, and as nobody should, N of each and as many damaged.
+"""`make OUT N STEPS`: OBJ, STL and MTL files as other programs write them, and as nobody should, N of each and as many damaged;
+and what is in the STEP files of the folder STEPS, 40 times damaged for each.
 `compare A B`: whether two runs found the same in them."""
-import random, struct, sys
+import os, random, re, struct, sys
 
 def num(r):
     k = r.randrange(12)
@@ -84,6 +85,41 @@ def hurt(r, d):
         else: d[a:a] = d[r.randrange(len(d)):][:20]
     return bytes(d)
 
+def hurt_step(r, d):
+    lines = d.split(b";\n")
+    for _ in range(r.choice([1, 1, 2, 4, 12])):
+        k, j = r.randrange(9), r.randrange(len(lines))
+        l = lines[j]
+        nums = [m.span() for m in re.finditer(rb"(?<=[(,])-?\d+\.\d*(E[-+]?\d+)?", l)]
+        refs = [m.span() for m in re.finditer(rb"#\d+", l)][1:]
+        if k == 0: l = b""
+        if k == 1: p = r.randrange(len(l) + 1); l = l[:p] + bytes([r.randrange(256)]) + l[p + 1:]
+        if k in (2, 3) and nums:
+            a, b = r.choice(nums)
+            l = l[:a] + r.choice([b"0.", b"-1.", b"1.E300", b"1.E-300", b"3.", b"1.E9", b"$", b"nan", b"-0.", b"2"]) + l[b:]
+        if k in (4, 5) and refs:
+            a, b = r.choice(refs)
+            l = l[:a] + b"#%d" % r.randrange(1, len(lines)) + l[b:]
+        if k == 6: l = l.replace(b".T.", b".F.", 1) if b".T." in l else l.replace(b".F.", b".T.", 1)
+        if k == 7: l = l[:r.randrange(len(l) + 1)]
+        if k == 8: l = l.replace(b",", r.choice([b"", b",,", b",(", b"),"]), 1)
+        lines[j] = l
+    return b";\n".join(lines)
+
+def number(t): return struct.unpack("<f", struct.pack("<I", int(t)))[0]
+def nearly(a, b):
+    """The same but for the last bits of places in STEP: cosines and roots needn't be rounded alike."""
+    a, b = a.decode("utf8", "replace").split("\n"), b.decode("utf8", "replace").split("\n")
+    if ".step" not in a[0] or len(a) != len(b): return False
+    for x, y in zip(a, b):
+        p, q = x.split(" "), y.split(" ")
+        if x == y: continue
+        if p[0] not in ("points", "looks", "matrix") or len(p) != len(q): return False
+        p, q = ([number(v) for v in l[1:]] for l in (p, q))
+        most = max(map(abs, p))
+        if not all(abs(u - v) <= most * 1e-5 for u, v in zip(p, q)): return False
+    return True
+
 if sys.argv[1] == "make":
     r = random.Random(5)
     for i in range(int(sys.argv[3])):
@@ -91,10 +127,23 @@ if sys.argv[1] == "make":
             whole = make(r)
             open(f"{sys.argv[2]}/{i:05}.{end}", "wb").write(whole)
             open(f"{sys.argv[2]}/{i:05} hurt.{end}", "wb").write(hurt(r, whole))
+    for name in sorted(os.listdir(sys.argv[4])):
+        d = open(f"{sys.argv[4]}/{name}", "rb").read()
+        end = b"END-ISO-10303-21;\n"
+        for n, one in enumerate(f for f in d.split(end) if b"DATA;" in f):
+            open(f"{sys.argv[2]}/{name[:-5]} {n}.step", "wb").write(one.lstrip() + end)
+            for i in range(40): open(f"{sys.argv[2]}/{name[:-5]} {n} hurt {i}.step", "wb").write(hurt_step(r, one.lstrip() + end))
 else:
     a, b = (open(p, "rb").read().split(b"== ")[1:] for p in sys.argv[2:4])
     bad = [i for i in range(min(len(a), len(b))) if a[i] != b[i]]
+    near = [i for i in bad if nearly(a[i], b[i])]
+    bad = [i for i in bad if i not in near]
+    # A damaged STEP file can put a point just on the seam of a surface, where the last bit decides on which side it is, and with
+    # it what becomes of the face, in both alike. So a few of them may differ.
+    seam = [i for i in bad if re.match(rb"[^\n]* hurt \d+\.step\n", a[i])]
+    few = sum(bool(re.match(rb"[^\n]* hurt \d+\.step\n", x)) for x in a) // 100
+    if len(seam) <= few: bad = [i for i in bad if i not in seam]
     read = sum(b"\nno: " not in x for x in a)
-    print(f"{len(a)} files, {read} of them read, {len(bad)} differ")
+    print(f"{len(a)} files, {read} of them read, {len(bad)} differ, {len(near)} only in the last bits of a place, and {len(seam)} damaged STEP files (of which {few} may)")
     for i in bad[:5]: print(a[i][:600], b[i][:600], sep="\n  -- and --\n")
     sys.exit(len(a) != len(b) or bool(bad) or not a)

@@ -28,18 +28,18 @@ fn read_jobs(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Fs, s
 }
 priv fn read_some(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Fs } {
     while (try p.jobs.recv()).ok() is .Some(j) {
-        let got = read_one(j)
+        let got = read_one(j, d)
         // Whoever stopped waiting wants no answer either, but the shell counts it.
         let _ = p.done.send(Done { id: j.id, path: j.path.clone(), got })
         d.tell(j.id)
     }
 }
-priv fn read_one(j: Job) -> Result<bee_ops.Incoming, str> needs { std.sys.Fs } {
+priv fn read_one(j: Job, d: bee_shell.Desk) -> Result<bee_ops.Incoming, str> needs { std.sys.Fs } {
     let l = match bee_shell.read_file(j.path) { .Ok(l) => l.data.clone(), .Err(why) => return .Err(why.clone()) }
     let folder = (try std.path.parent(j.path)).ok() ?? "."
-    bee_ops.read_incoming(j.form, l, j.how, stem_of(j.path), { (name: str) -> Option<Vec<u8>> =>
+    bee_ops.read_incoming(j.form, move l, j.how, stem_of(j.path), { (name: str) -> Option<Vec<u8>> =>
         if is_beside(name) && bee_shell.read_file(std.path.join(folder, name.replace("\\", "/"))) is .Ok(l) { .Some(l.data.clone()) } else { .None }
-    })
+    }, { () -> bool => d.is_dropped(j.id) })
 }
 /// Only what is in the same folder, or in one in it: a file has no business elsewhere.
 fn is_beside(name: str) -> bool {
@@ -54,21 +54,25 @@ priv fn stem_of(path: str) -> str {
     n[..(try n.rfind(".")).ok() ?? n.len()].clone()
 }
 
-const UPS_SHOWN: [str; 3] = ["Usual (Y, in STL Z)", "Y", "Z"]
+const UPS_SHOWN: [str; 3] = ["Usual (OBJ: Y, others: Z)", "Y", "Z"]
 const SCALES: [f32; 3] = [1.0, 1000.0, 0.001]
 const SCALES_SHOWN: [str; 3] = ["× 1", "× 1000 (metres to mm)", "× 0.001 (mm to metres)"]
+/// How fine what is round becomes: into how many parts a circle goes.
+const ROUNDS: [f32; 3] = [16.0, 32.0, 64.0]
+const ROUNDS_SHOWN: [str; 3] = ["Coarse", "Normal", "Fine"]
 /// For scripts and agents; without a path the person chooses.
-const IMPORT: bee_commands.Command = bee_commands.Command { id: "file.import", label: "Import…", args: "path:text up:Usual|Y|Z scale:number", about: "adds the objects of an OBJ or STL file" }
+const IMPORT: bee_commands.Command = bee_commands.Command { id: "file.import", label: "Import…", args: "path:text up:Usual|Y|Z scale:number round:number", about: "adds the objects of an OBJ, STL or STEP file" }
 
 /// How files are imported, and what came of the last one.
 struct Trade {
     /// For the threads, and from them.
     jobs: Vec<Job> = []
     done: Vec<Done> = []
-    /// Where the last one was, and how: the next one begins there. Places in `UPS` and `SCALES`.
+    /// Where the last one was, and how: the next one begins there. Places in `UPS`, `SCALES` and `ROUNDS`.
     folder: Option<str> = .None
     up: u64 = 0
     scale: u64 = 0
+    round: u64 = 1
     /// What the last import couldn't take over, and from which file.
     from: str = ""
     lost: Vec<str> = []
@@ -83,15 +87,16 @@ fn Trade.carry(mut t: Trade, p: Pier) {
 /// For the preferences, and one of those lines back.
 fn Trade.write(t: Trade) -> str {
     let .Some(f) = t.folder else { return "" }
-    if f.contains("\n") { "" } else { "import ${t.up} ${t.scale} $f\n" }
+    if f.contains("\n") { "" } else { "import ${t.up} ${t.scale} ${t.round} $f\n" }
 }
 fn Trade.read(mut t: Trade, line: str) -> bool {
     if !line.starts_with("import ") { return false }
-    let w = line.splitn(" ", 4)
-    if w.len() == 4 && w[3].starts_with("/") {
+    let w = line.splitn(" ", 5)
+    if w.len() == 5 && w[4].starts_with("/") {
         t.up = place(w[1], bee_ops.UPS.len())
         t.scale = place(w[2], SCALES.len())
-        t.folder = .Some(w[3].clone())
+        t.round = place(w[3], ROUNDS.len())
+        t.folder = .Some(w[4].clone())
     }
     true
 }
@@ -104,7 +109,8 @@ fn ask_import(mut m: Model, mut u: bee_ui.Ui) {
         verb: "Import", what: "model", ends: bee_ops.IMPORTS.to_vec(), backups: false,
         choices: [
             bee_shell.Choice { label: "Up", values: UPS_SHOWN.to_vec(), at: m.trade.up, about: "Which axis is up in the file" },
-            bee_shell.Choice { label: "Scale", values: SCALES_SHOWN.to_vec(), at: m.trade.scale, about: "One unit here is a metre" },
+            bee_shell.Choice { label: "Scale", values: SCALES_SHOWN.to_vec(), at: m.trade.scale, about: "One unit here is a metre; STEP says itself what it is in" },
+            bee_shell.Choice { label: "Round", values: ROUNDS_SHOWN.to_vec(), at: m.trade.round, about: "How fine curves in STEP become: 16, 32 or 64 parts in a circle" },
         ],
     }
     m.files.ask(mut u, mut m.doc, asks, m.trade.folder.clone())
@@ -112,17 +118,18 @@ fn ask_import(mut m: Model, mut u: bee_ui.Ui) {
 /// That file was chosen there.
 fn chosen_import(mut m: Model, mut u: bee_ui.Ui, path: str) {
     let at = m.files.browser.chosen()
-    if at.len() == 2 {
+    if at.len() == 3 {
         m.trade.up = at[0]
         m.trade.scale = at[1]
+        m.trade.round = at[2]
     }
     m.trade.folder = .Some((try std.path.parent(path)).ok() ?? "/")
-    if begin_import(mut m, mut u, path, bee_ops.UPS[m.trade.up], SCALES[m.trade.scale]) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
+    if begin_import(mut m, mut u, path, bee_ops.UPS[m.trade.up], SCALES[m.trade.scale], ROUNDS[m.trade.round]) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
 }
 /// Starts to read it. It is added once it is read, and the window works meanwhile.
-fn begin_import(mut m: Model, mut u: bee_ui.Ui, path: str, up: str, scale: f32) -> Result<str, str> {
-    let .Some(form) = bee_ops.Form.of(path) else { return .Err("only OBJ and STL files can be imported") }
-    let how = match bee_ops.How.of(form, up, scale) { .Ok(h) => h, .Err(why) => return .Err(why.clone()) }
+fn begin_import(mut m: Model, mut u: bee_ui.Ui, path: str, up: str, scale: f32, round: f32) -> Result<str, str> {
+    let .Some(form) = bee_ops.Form.of(path) else { return .Err("only OBJ, STL and STEP files can be imported") }
+    let how = match bee_ops.How.of(form, up, scale, round) { .Ok(h) => h, .Err(why) => return .Err(why.clone()) }
     let .Some(id) = m.files.begin_other(mut u, mut m.doc, "Importing ${name_of(path)}") else { return .Err("something else is still being done") }
     m.trade.jobs.push(Job { id, path: path.clone(), form, how })
     .Ok("")
@@ -130,7 +137,7 @@ fn begin_import(mut m: Model, mut u: bee_ui.Ui, path: str, up: str, scale: f32) 
 /// `file.import` as a command.
 fn order_import(mut m: Model, mut u: bee_ui.Ui, rest: str) -> Result<str, str> {
     let g = match IMPORT.read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
-    if g.text("path") is .Some(p) { return begin_import(mut m, mut u, p, g.text("up") ?? "Usual", g.number("scale") ?? 1.0) }
+    if g.text("path") is .Some(p) { return begin_import(mut m, mut u, p, g.text("up") ?? "Usual", g.number("scale") ?? 1.0, g.number("round") ?? 32.0) }
     ask_import(mut m, mut u)
     .Ok("")
 }

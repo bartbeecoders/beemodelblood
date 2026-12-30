@@ -1,28 +1,35 @@
-/// The files of other programs as objects of a scene. BeeModel's Z is up and a unit is a metre; in OBJ mostly Y is up.
+/// The files of other programs as objects of a scene. BeeModel's Z is up and a unit is a metre; in OBJ mostly Y is up,
+/// and STEP says itself what it is measured in.
 namespace bee_ops
 
 @derive(Copy, Eq, Show)
-pub enum Form { Obj, Stl }
+pub enum Form { Obj, Stl, Step }
 /// By the end of a file's name.
 pub fn Form.of(name: str) -> Option<Form> {
     let n = std.text.lower(name)
-    if n.ends_with(".obj") { .Some(.Obj) } else if n.ends_with(".stl") { .Some(.Stl) } else { .None }
+    if n.ends_with(".obj") { .Some(.Obj) } else if n.ends_with(".stl") { .Some(.Stl) } else if n.ends_with(".step") || n.ends_with(".stp") { .Some(.Step) } else { .None }
 }
 /// How the names of files end that can be imported.
-pub const IMPORTS: [str; 2] = [".obj", ".stl"]
+pub const IMPORTS: [str; 4] = [".obj", ".stl", ".step", ".stp"]
 /// Which axis is up in a file: as is usual for its form, or one of these.
 pub const UPS: [str; 3] = ["Usual", "Y", "Z"]
 
 @derive(Copy, Eq)
-pub struct How { pub y_up: bool, pub scale: f32 = 1.0 }
+pub struct How {
+    pub y_up: bool
+    pub scale: f32 = 1.0
+    /// Of STEP, which has exact curves: into how many parts a whole circle goes.
+    pub round: f64 = 32.0
+}
 /// `up`: one of `UPS`.
-pub fn How.of(form: Form, up: str, scale: f32) -> Result<How, str> {
+pub fn How.of(form: Form, up: str, scale: f32, round: f32) -> Result<How, str> {
     if !(scale > 0.0 && scale <= 1.0e6) { return .Err("the scale has to be more than 0, and at most a million") }
-    .Ok(How { y_up: match up { "Y" => true, "Z" => false, _ => form != .Stl }, scale })
+    if !(round >= 8.0 && round <= 256.0) { return .Err("a circle goes into 8 to 256 parts") }
+    .Ok(How { y_up: match up { "Y" => true, "Z" => false, _ => form == .Obj }, scale, round: round.to_f64() })
 }
 
 /// Objects ready to be added, and what of the file isn't there.
-pub struct Incoming { pub guests: Vec<bee_scene.Guest>, pub lost: Vec<str> }
+pub struct Incoming { pub guests: Vec<bee_scene.Guest>, pub meshes: Vec<bee_scene.Mesh>, pub lost: Vec<str> }
 
 /// The number of a point in the file as the place that it has here.
 priv fn turned_up(p: [f32; 3], how: How) -> [f32; 3] {
@@ -45,11 +52,13 @@ priv fn look_of(p: bee_exchange.Paint) -> bee_scene.Look {
 }
 const GRAY: [f32; 3] = [0.72, 0.72, 0.72]
 
-/// `called`: for objects without a name. `beside`: gives the file of that name in the same folder.
-pub fn read_incoming(form: Form, data: [u8], how: How, called: str, beside: str -> Option<Vec<u8>> from { beside }) -> Result<Incoming, str> {
+/// `called`: for objects without a name. `beside`: gives the file of that name in the same folder. `stop`: whether it isn't
+/// wanted any more.
+pub fn read_incoming(form: Form, move data: Vec<u8>, how: How, called: str, beside: str -> Option<Vec<u8>> from { beside }, stop: () -> bool) -> Result<Incoming, str> {
     let read = match form {
         .Obj => bee_exchange.read_obj(data, called)
         .Stl => bee_exchange.read_stl(data, called)
+        .Step => return match bee_step.read_step(move data, called, how.round, stop) { .Ok(w) => parts_of(w, how), .Err(why) => .Err(why.clone()) }
     }
     match move read {
         .Err(why) => .Err(why)
@@ -85,6 +94,7 @@ priv fn colors_of(mut f: bee_exchange.Found, called: str, mut paints: Map<str, b
 priv fn guests_of(move f: bee_exchange.Found, called: str, how: How, paints: Map<str, bee_exchange.Paint>) -> Result<Incoming, str> {
     let bee_exchange.Found { parts, lost, .. } = move f
     let out: Vec<bee_scene.Guest> = []
+    let meshes: Vec<bee_scene.Mesh> = []
     for p in move parts {
         let bee_exchange.Part { name, points, starts, corners, map, smooth, materials, slots, flat } = move p
         let low: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
@@ -93,7 +103,7 @@ priv fn guests_of(move f: bee_exchange.Found, called: str, how: How, paints: Map
             let v = turned_up(points[i], how)
             points[i] = v
             for k in 0..3 {
-                if !(v[k].abs() <= FAR) { return .Err("it reaches farther than a million metres: import it smaller") }
+                if !(v[k].abs() <= FAR) { return .Err(TOO_FAR) }
                 low[k] = low[k].min(v[k])
                 high[k] = high[k].max(v[k])
             }
@@ -105,20 +115,54 @@ priv fn guests_of(move f: bee_exchange.Found, called: str, how: How, paints: Map
         for i in 0..flat.len() { if flat[i] { shape.flat.push(i.to_u32()) } }
         let .Some(mesh) = bee_scene.Mesh.from_shape(shape) else { return .Err("it is damaged") }
         let looks: Vec<bee_scene.Look> = [if paints.lookup(m) is .Some(c) { look_of(c) } else { bee_scene.Look { color: GRAY } } for m in materials]
-        out.push(bee_scene.Guest { name: if name.trim().is_empty() { called.clone() } else { name }, at, mesh, smooth, looks, called: materials, map })
+        out.push(bee_scene.Guest { name: if name.trim().is_empty() { called.clone() } else { name }, at, mesh: meshes.len(), smooth, looks, called: materials, map })
+        meshes.push(move mesh)
     }
-    .Ok(Incoming { guests: out, lost })
+    .Ok(Incoming { guests: out, meshes, lost })
 }
 /// Nothing is farther from the middle of the scene.
 const FAR: f32 = 1.0e6
+priv const TOO_FAR: str = "it reaches farther than a million metres: import it smaller"
+
+/// The solids of a CAD file. Those that are there more than once have one mesh.
+priv fn parts_of(w: bee_step.World, how: How) -> Result<Incoming, str> {
+    let meshes: Vec<bee_scene.Mesh> = []
+    for s in w.shapes {
+        let points: Vec<[f32; 3]> = [[p[0] * how.scale, p[1] * how.scale, p[2] * how.scale] for p in s.points]
+        for p in points { if !(p[0].abs().max(p[1].abs()).max(p[2].abs()) <= FAR) { return .Err(TOO_FAR) } }
+        let shape = bee_files.Shape { points, starts: s.starts.clone(), corners: s.corners.clone(), slots: [std.num.min(k, 65535).to_u16() for k in s.slots] }
+        shape.marks = [bee_files.Mark { ends, how: 1, crease: 0.0 } for ends in s.marks]
+        let .Some(mesh) = bee_scene.Mesh.from_shape(shape) else { return .Err("it is damaged") }
+        meshes.push(move mesh)
+    }
+    let guests: Vec<bee_scene.Guest> = []
+    for t in w.things {
+        let m = bee_scene.Mat4.identity()
+        for c in 0..4 {
+            let k: f64 = if c == 3 { how.scale.to_f64() } else { 1.0 }
+            let (x, y, z) = ((t.matrix[c * 4] * k).to_f32(), (t.matrix[c * 4 + 1] * k).to_f32(), (t.matrix[c * 4 + 2] * k).to_f32())
+            m.m[c * 4] = x
+            m.m[c * 4 + 1] = if how.y_up { -z } else { y }
+            m.m[c * 4 + 2] = if how.y_up { y } else { z }
+        }
+        let bee_scene.Stand { at, turn, scale } = m.parted(bee_scene.Vec3.zero())
+        if !(at.x.abs().max(at.y.abs()).max(at.z.abs()) <= FAR) { return .Err(TOO_FAR) }
+        let looks: Vec<bee_scene.Look> = []
+        for s in t.stuffs { looks.push(if s is .Some(k) { bee_scene.Look { color: w.stuffs[k].color, alpha: w.stuffs[k].alpha } } else { bee_scene.Look { color: GRAY } }) }
+        guests.push(bee_scene.Guest { name: t.name.clone(), at, turn, scale, mesh: t.shape, group: t.group.clone(), smooth: w.shapes[t.shape].smooth, looks })
+    }
+    let lost: Vec<str> = [l.text() for l in w.lost]
+    if !w.folders.is_empty() { lost.push("the folders of its assemblies (this version has none yet)") }
+    .Ok(Incoming { guests, meshes, lost })
+}
 
 /// Adds them, selected, as one step to undo, and looks at them. `what`: the name of the file.
 pub fn Editor.bring(mut e: Editor, move from: Incoming, what: str) -> Result<str, str> {
     if e.transform.is_some() { e.finish(false) }
     e.end_open("Edit")
-    let Incoming { guests, lost } = move from
+    let Incoming { guests, meshes, lost } = move from
     let n = guests.len()
-    e.scene.bring(move guests)
+    e.scene.bring(move guests, move meshes)
     if e.keep("Import $what") is .Err(why) { return .Err(why.clone()) }
     // They may lie far from where was looked.
     e.frame(.Some(e.scene.selected()))

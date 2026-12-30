@@ -2,7 +2,7 @@
 # Build and run. It says what is missing, and how to install that.
 #
 #   ./run.sh                    BeeModel, in a window, with a few shapes
-#   ./run.sh FILE.bee           the same with a file; an .obj or .stl file is imported
+#   ./run.sh FILE.bee           the same with a file; an .obj, .stl or .step file is imported
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
 #   ./run.sh widgets            the widgets of the interface, in a window
 #   ./run.sh widgets --do "click File; shot OUT.ppm"   without a window, by a script (BeeUi/shell/src/script.blood)
@@ -11,10 +11,10 @@
 #   ./run.sh window             test the window itself, without a screen (tools/test_window.sh)
 #   ./run.sh saving             test opening and saving in BeeModel, without a window (tools/test_saving.sh)
 #   ./run.sh editing            test selecting, moving and undo in BeeModel, without a window (tools/test_editing.sh)
-#   ./run.sh importing          test importing OBJ and STL files in BeeModel, without a window (tools/test_importing.sh)
+#   ./run.sh importing          test importing OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
-#   ./run.sh exchange           compare what is read in OBJ and STL files with what beemodelrt reads (tools/test_exchange.sh)
+#   ./run.sh exchange           compare what is read in OBJ, STL and STEP files with what beemodelrt reads (tools/test_exchange.sh)
 set -euo pipefail
 from="$PWD"
 cd "$(dirname "$0")"
@@ -41,7 +41,7 @@ if ! command -v blood >/dev/null; then
 fi
 what="${1:-model}"
 shopt -s nocasematch
-if [[ "$what" == *.bee || "$what" == *.obj || "$what" == *.stl ]]; then what=model; else shift || true; fi
+if [[ "$what" == *.bee || "$what" == *.obj || "$what" == *.stl || "$what" == *.step || "$what" == *.stp ]]; then what=model; else shift || true; fi
 shopt -u nocasematch
 # What the C includes, made anew if a source of it changed.
 gen=BeeUi/window/gen/window

@@ -75,13 +75,18 @@ a slow one doesn't stop the window. `./run.sh saving` tests it.
 
 ## Importing
 
-File, Import… adds the objects of an OBJ or STL file to the scene, as one step to undo: with their names, faces, smooth and flat
+File, Import… adds the objects of an OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
 faces, colours from the OBJ's .mtl file, and where each corner is in a picture, which this version keeps but doesn't show. At the bottom
-of the page one chooses which axis is up and a scale, as one unit is a metre here. What isn't taken over is listed. `./run.sh FILE.obj` starts with that file
-alone, and `run file.import path=x.stl scale=0.001` does it in a script. STEP comes next.
+of the page one chooses which axis is up and a scale, as one unit is a metre here. What isn't taken over is listed.
 
-`BeeModel/exchange` reads them, on another thread, so the window goes on. `./run.sh importing` tests it, and `./run.sh exchange` reads thousands of files, whole and damaged, here and in
-beemodelrt, and compares what was found to the last bit. That one needs `rustc` and a checkout of beemodelrt beside this one.
+STEP files (.step, .stp) have solids with exact curves and surfaces. They become meshes, in the size that the file says, with the
+place, name and colours of each part; Round says how fine they become: 16, 32 or 64 parts in a circle. Parts that are there more
+than once share a mesh. An assembly comes without its folders, which this version doesn't have yet. `./run.sh FILE.obj` starts
+with that file alone, and `run file.import path=x.stl scale=0.001` does it in a script, with `round=64` for STEP.
+
+`BeeModel/exchange` reads OBJ and STL, and `BeeModel/step` STEP, on another thread, so the window goes on. `./run.sh importing`
+tests it, and `./run.sh exchange` reads thousands of files, whole and damaged, here and in beemodelrt, and compares what was
+found. That one needs `rustc` and a checkout of beemodelrt beside this one.
 
 ## .bee files
 

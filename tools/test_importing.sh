@@ -3,6 +3,7 @@
 # what comes in is saved, and what can't be read changes nothing. In a folder of its own.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+samples="$PWD/BeeModel/step/samples"
 model="$PWD/build/beemodel"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME
@@ -38,14 +39,14 @@ has 'choice "two things.obj"'; hasnt notes.txt; has 'menu "Up" Usual'
 # The list of what isn't taken over, here a picture, was up.
 has 'item "Close"'
 has '"Block" at=1.000,0.500,1.500'; has '"Roof" at='; has '"Cube"'; has '* Untitled - BeeModel'
-grep -qxF "import 2 0 $HOME/From elsewhere" likes || fail "the choices weren't kept: $(cat likes)"
+grep -qxF "import 2 0 1 $HOME/From elsewhere" likes || fail "the choices weren't kept: $(cat likes)"
 said="$(do_it --preferences "$HOME/likes" --do "click File; click Import…; dump")"
 has 'choice "two things.obj"'; has 'menu "Up" Z'
 echo "ok: from the page, with how it was done the last time"
 
 said="$(do_it --do "run file.import path=flat.stl scale=0.001 up=Z; run scene.list; key ctrl+z; run scene.list; try file.import path=likes; try file.import path=flat.stl scale=0")"
 [[ "$(grep -c '"flat" at=1.000,0.000,2.000' <<<"$said")" == 1 ]] || fail "by a command, and undone: $said"
-has "only OBJ and STL files can be imported"; has "the scale has to be more than 0"
+has "only OBJ, STL and STEP files can be imported"; has "the scale has to be more than 0"
 echo "ok: by a command, as one step to undo"
 
 # On the command line it comes alone, with its colours, and is saved as a scene.
@@ -56,9 +57,20 @@ has '"Block" at=1.000,-1.500,0.500'; has '"flat" at=1000.000,0.000,2000.000'; ha
 for w in red blue; do grep -qa "$w" two.bee || fail "the name $w isn't in the file"; done
 echo "ok: from the command line, and saved"
 
-printf 'hello' > bad.obj; head -c 90 /dev/zero > bad.stl
+# STEP: in metres, whatever the file is in, as fine as chosen; and parts that are there twice have one mesh.
+cp "$samples/every_kind.step" "All kinds.STEP"
+said="$(do_it "All kinds.STEP" --do "dump; key Escape; run scene.list; key ctrl+s; type ~/kinds; key Enter; title")"
+hasnt '"Cube"'; has 'item "Close"'; has '"Ring" at=0.080,0.000,0.000'; has '"Vase é中"'; has "kinds.bee - BeeModel"
+[[ "$(grep -c '"Plate.* linked=2' <<<"$said")" == 2 ]] || fail "the plates share no mesh: $said"
+faces() { grep '"Ring"' <<<"$1" | sed 's/.*faces=\([0-9]*\).*/\1/'; }
+said="$(do_it --preferences "$HOME/likes" --do "click File; click Import…; click Round; click Fine; type ~/All kinds.STEP; key Enter; key Escape; run scene.list")"
+grep -q "^import 2 0 2 " likes || fail "how round isn't kept: $(cat likes)"
+fine="$(faces "$said")"; said="$(do_it kinds.bee --do "run scene.list")"; ((fine > 2 * $(faces "$said"))) || fail "Fine isn't finer: $fine"
+echo "ok: STEP, in metres and as fine as chosen"
+
+printf 'hello' > bad.obj; printf 'hello' > bad.stp; head -c 90 /dev/zero > bad.stl
 printf 'v 0 0 0\nv 9e6 0 0\nv 0 1 0\nf 1 2 3\n' > far.obj
-for one in "bad.obj it isn't an OBJ file" "bad.stl it isn't an STL file" "far.obj it reaches farther than a million metres"; do
+for one in "bad.obj it isn't an OBJ file" "bad.stl it isn't an STL file" "bad.stp it isn't a STEP file" "far.obj it reaches farther than a million metres"; do
     said="$(do_it --do "click File; click Import…; type ~/${one%% *}; key Enter; dump; key Escape; key Escape; run scene.list; title")"
     has "${one%% *} can't be imported: ${one#* }"; has '"Cube"'; hasnt "* Untitled"
 done
