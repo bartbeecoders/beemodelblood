@@ -1,7 +1,7 @@
 # BeeModel in Blood
 
 [BeeModel](https://github.com/bartbeecoders/beemodelrt), a 3D modeller, rebuilt in [Blood](https://blood-lang.org/).
-So far: a 3D view that shows and turns the models of a .bee file, and an app of widgets in a window on Linux (Wayland, Vulkan 1.3), with text, menus, number fields and areas that
+So far: a 3D view that shows the models of a .bee file, where objects are selected, moved and changed with undo, and an app of widgets in a window on Linux (Wayland, Vulkan 1.3), with text, menus, number fields and areas that
 split and join. The interface library (`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) depends on neither the window nor
 any C; `BeeUi/shell` runs an app on it, in a window or from a script.
 
@@ -35,15 +35,25 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 ## The 3D view
 
 `BeeModel/scene` has the meshes, places and cameras, `BeeModel/view` gives them to the GPU, and `BeeModel/app` is the window.
-The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag to turn, with Shift to move and with Ctrl to zoom;
-the wheel zooms too. It shows meshes with their colours and materials. Not yet: pictures and nodes on them, sketches,
-animation, lights and the view that follows rays.
+The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag with the middle button to turn, with Shift to pan and with
+Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines. Not yet: pictures and nodes on them, sketches,
+animation, light from the lights, and the view that follows rays.
+
+## Selecting, moving and undo
+
+A click selects, a drag draws a box, and Shift adds to it. G moves what is selected, R turns it and S scales it: X, Y or Z then keeps to
+an axis (twice for its own one, with Shift for the other two), numbers are typed, Ctrl goes in steps and Shift slowly. A click or Enter
+keeps it; the right button or Escape cancels. The tools at the edge of the view do the same with a drag. The Object menu, which is under the right button too, has the rest,
+with its keys. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
+
+`BeeModel/ops/src/table.blood` has every command and key once; menus and scripts use them from there: `run object.move by=1,0,0` in a
+`--do` script, and `run scene.list` prints the objects. `BeeUi/commands` reads them, for any app. `./run.sh editing` tests all this.
 
 ## Modifiers
 
 What an object goes through before it is shown; its own mesh stays as it is. `BeeModel/scene/src/modify.blood` has the table
 of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Boolean, Decimate, Remesh and Smooth by angle. Not yet:
-Skeleton, Cloth, Soft body, Particles and Liquid; a file that has them says so at the bottom of the view. Choose an object, and
+Skeleton, Cloth, Soft body, Particles and Liquid; a file that has them says so at the bottom of the view. Select an object, and
 the panel at the side has its modifiers. File, Save keeps what was changed.
 
 Boolean cuts an object with another one, joins the two, or leaves what they share: choose the other one under it, and hide

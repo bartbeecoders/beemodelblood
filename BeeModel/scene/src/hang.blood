@@ -1,0 +1,158 @@
+/// Objects that hang on others. A child has a place, turn and scale of its own, as Blender has them: they are
+/// seen from its parent, by way of what was fixed when it was hung there. What is in the scene follows from that.
+namespace bee_scene
+
+/// So many objects above each other can be; and so many are followed in a file, where they could hang in a circle.
+const MOST_DEEP: u64 = 200
+const DEEPEST: u64 = 1000
+
+/// The next one above, if there is one.
+priv fn over(s: Scene, i: u64) -> Option<u64> { if s.objects[i].hung is .Some(h) && h.to < s.objects.len() { .Some(h.to) } else { .None } }
+priv fn hangs_well(s: Scene, i: u64) -> bool {
+    let next = over(s, i)
+    for _ in 0..DEEPEST {
+        let .Some(p) = next else { return true }
+        next = over(s, p)
+    }
+    false
+}
+/// What its own place is seen from: `None` for one that hangs on nothing.
+pub fn Scene.base(s: Scene, i: u64) -> Option<Mat4> {
+    if over(s, i).is_none() { return .None }
+    let m = Mat4.identity()
+    let at = i
+    for _ in 0..DEEPEST {
+        let .Some(h) = s.objects[at].hung else { break }
+        if h.to >= s.objects.len() { break }
+        m = s.objects[h.to].own().place().times(h.fix.times(m))
+        at = h.to
+    }
+    .Some(m)
+}
+/// Where it is by the numbers as they are now.
+priv fn place_now(s: Scene, i: u64) -> Mat4 {
+    let own = s.objects[i].own().place()
+    if s.base(i) is .Some(b) { b.times(own) } else { own }
+}
+/// How it stands in the scene. What its parents make slanted isn't told of.
+pub fn Scene.stand(s: Scene, i: u64) -> Stand { if over(s, i).is_none() { s.objects[i].own() } else { place_now(s, i).parted(s.objects[i].turn) } }
+/// Its parent, that one's parent and so on.
+pub fn Scene.above(s: Scene, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = over(s, i)
+    while next is .Some(p) && out.len() < DEEPEST {
+        out.push(p)
+        next = over(s, p)
+    }
+    out
+}
+priv fn marked(s: Scene, ids: [u64]) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(s.objects.len(), false)
+    for i in ids { out[i] = true }
+    out
+}
+/// Whether it hangs on one of these, however far down.
+priv fn is_under(s: Scene, i: u64, had: [bool]) -> bool {
+    let next = over(s, i)
+    for _ in 0..DEEPEST {
+        let .Some(p) = next else { return false }
+        if had[p] { return true }
+        next = over(s, p)
+    }
+    false
+}
+/// These, and all that hangs on them however far down.
+pub fn Scene.with_children(s: Scene, ids: [u64]) -> Vec<u64> {
+    let had = marked(s, ids)
+    let out: Vec<u64> = []
+    for i in 0..had.len() { if had[i] || is_under(s, i, had) { out.push(i) } }
+    out
+}
+/// Of these, those that don't go along with another one of them.
+pub fn Scene.tops(s: Scene, ids: [u64]) -> Vec<u64> {
+    let had = marked(s, ids)
+    [i for i in ids if !is_under(s, i, had)]
+}
+/// These, parents before what hangs on them.
+pub fn Scene.from_the_top(s: Scene, ids: [u64]) -> Vec<u64> {
+    let all: Vec<(u64, u64)> = [(s.above(i).len(), i) for i in ids]
+    all.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) })
+    [a.1 for a in all]
+}
+
+/// It goes along with `to` from now on, and stays where it is.
+pub fn Scene.hang(mut s: Scene, i: u64, to: u64) -> Result<(), str> {
+    let above = s.above(to)
+    let name = s.objects[to].name.clone()
+    if i == to { return .Err("${s.objects[i].name} can't hang on itself") }
+    if above.contains(i) { return .Err("${s.objects[i].name} can't hang on $name: that hangs on it") }
+    let below: u64 = 0
+    for k in s.with_children([i]) { below = std.num.max(below, s.above(k).len() - s.above(i).len()) }
+    if above.len() + below + 1 >= MOST_DEEP { return .Err("at most $MOST_DEEP objects can hang below each other") }
+    let .Some(back) = place_now(s, to).inverse() else { return .Err("$name is scaled to 0: nothing can hang on it") }
+    for v in back.m { if !(v.abs() <= 1.0e12) { return .Err("it is too far away from its parent") } }
+    s.let_go([i])
+    s.touch_place(i)
+    s.objects[i].hung = .Some(Hung { to, fix: back })
+    .Ok(())
+}
+/// They hang on nothing any more, and stay where they are; but a slant that came from above goes. What hangs on them stays in
+/// its place too.
+pub fn Scene.let_go(mut s: Scene, ids: [u64]) {
+    // Where each is, is found before the first one goes.
+    let all: Vec<(u64, Mat4, Stand)> = []
+    for i in ids { if s.objects[i].hung.is_some() { all.push((i, place_now(s, i), s.stand(i))) } }
+    // Those that lost a slant, with what brings their children back to where they were.
+    let lost: Map<u64, Mat4> = Map.new()
+    for a in all {
+        let i = a.0
+        s.touch_place(i)
+        s.objects[i].at = a.2.at
+        s.objects[i].turn = tidy_turn(a.2.turn)
+        s.objects[i].scale = a.2.scale
+        s.objects[i].hung = .None
+        let now = s.objects[i].own().place()
+        let far = a.1.lengths()
+        let most = far.x.max(far.y).max(far.z)
+        let off = false
+        for k in 0..12 { if (now.m[k] - a.1.m[k]).abs() > most * 1.0e-5 { off = true } }
+        if off && now.inverse() is .Some(b) { lost.insert(i, b.times(a.1)) }
+    }
+    if lost.len() == 0 { return }
+    for k in 0..s.objects.len() {
+        if s.objects[k].hung is .Some(h) && lost.lookup(h.to) is .Some(b) {
+            s.touch_place(k)
+            s.objects[k].hung = .Some(Hung { to: h.to, fix: b.times(h.fix) })
+        }
+    }
+}
+/// It stands there in the scene from now on, whatever it hangs on. What isn't changed there isn't here.
+pub fn Scene.stand_at(mut s: Scene, i: u64, now: Stand) {
+    let .Some(base) = s.base(i) else {
+        s.touch_place(i)
+        s.objects[i].at = now.at
+        s.objects[i].turn = now.turn
+        s.objects[i].scale = now.scale
+        return
+    }
+    let was = s.stand(i)
+    s.touch_place(i)
+    if base.inverse() is .Some(b) {
+        if now.at != was.at { s.objects[i].at = b.point(now.at) }
+        // How it was turned in the scene, seen from its parent.
+        if now.turn != was.turn {
+            let old = s.objects[i].turn
+            let turn = b.times(only_turned(now.turn)).times(only_turned(was.turn).unturned()).times(base).times(only_turned(old)).parted(old).turn
+            s.objects[i].turn = tidy_turn(turn)
+        }
+    }
+    for k in 0..3 {
+        let a = was.scale.get(k)
+        let b = now.scale.get(k)
+        if a == b { continue }
+        let own = s.objects[i].scale.get(k)
+        let grown = base.direction(only_turned(s.objects[i].turn).direction(Vec3.axis(k))).length()
+        s.objects[i].scale = s.objects[i].scale.with(k, if a != 0.0 && own != 0.0 { own * (b / a) } else if grown > 0.0 { b / grown } else { b })
+    }
+}
+priv fn only_turned(turn: Vec3) -> Mat4 { Mat4.placed(Vec3.zero(), turn, Vec3.new(1.0, 1.0, 1.0)) }

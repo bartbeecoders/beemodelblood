@@ -1,5 +1,5 @@
 // A pointer for tests: it moves and clicks in a compositor that has no mouse, and stays there until it is done.
-//   pointer WIDTH HEIGHT  move X Y | down | up | wait MS  ...
+//   pointer WIDTH HEIGHT  move X Y | down | up | middown | midup | wait MS  ...
 #include "wlr-virtual-pointer-unstable-v1.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +31,8 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "wait") && i + 1 < argc) { rest(atol(argv[++i])); continue; }
         if (!strcmp(a, "move") && i + 2 < argc) {
             zwlr_virtual_pointer_v1_motion_absolute(p, t, (uint32_t)atoi(argv[i + 1]), (uint32_t)atoi(argv[i + 2]), w, h); i += 2;
-        } else if (!strcmp(a, "down") || !strcmp(a, "up")) zwlr_virtual_pointer_v1_button(p, t, 0x110, a[0] == 'd');
+        } else if (!strcmp(a, "middown") || !strcmp(a, "midup")) zwlr_virtual_pointer_v1_button(p, t, 0x112, a[3] == 'd');
+        else if (!strcmp(a, "down") || !strcmp(a, "up")) zwlr_virtual_pointer_v1_button(p, t, 0x110, a[0] == 'd');
         else { fprintf(stderr, "pointer: what is %s?\n", a); return 1; }
         zwlr_virtual_pointer_v1_frame(p);
         wl_display_roundtrip(display);

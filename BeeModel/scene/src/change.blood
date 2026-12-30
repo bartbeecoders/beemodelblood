@@ -1,0 +1,227 @@
+/// Changes that can be undone. Whoever changes an object says so first, with `touch`, `touch_place` or `touch_shape`;
+/// `commit` ends the transaction and gives a step for the `History`, and `roll_back` drops it.
+namespace bee_scene
+
+/// How an object was, or how it will be again.
+priv struct Kept { at: u64, object: Object }
+priv struct Open { active: Option<u64>, was: Vec<Kept>, touched: Set<u64> }
+
+/// What a transaction replaced. To undo it is to swap that with what is there; and once more redoes it.
+pub struct Step {
+    pub name: str
+    /// What it was about: a name, or how many.
+    pub about: str
+    priv active: Option<u64>
+    priv objects: Vec<Kept>
+    /// No other step has it.
+    priv number: u64 = 0
+    /// What is selected, and nothing else.
+    priv selects: bool
+}
+/// Its name, with what it was about.
+pub fn Step.told(s: Step) -> str { if s.about.is_empty() { s.name.clone() } else { "${s.name}: ${s.about}" } }
+
+/// The same but for what follows from the rest, and for whether it is selected.
+priv fn is_like(a: Object, b: Object) -> bool {
+    a.gone == b.gone && a.at == b.at && a.turn == b.turn && a.scale == b.scale && a.visible == b.visible && a.locked == b.locked && a.smooth == b.smooth && a.mesh == b.mesh && a.share == b.share &&
+    a.hung == b.hung && a.name == b.name && a.group == b.group && a.modifiers == b.modifiers && a.links == b.links && a.looks == b.looks
+}
+
+pub fn Scene.is_open(s: Scene) -> bool { s.open.is_some() }
+priv fn open(mut s: Scene) { if s.open.is_none() { s.open = .Some(Open { active: s.active, was: [], touched: Set.new() }) } }
+/// This object is going to be changed: its name, what is said of it, whether it is shown or selected.
+pub fn Scene.touch(mut s: Scene, i: u64) {
+    open(mut s)
+    if s.open is .Some(o) && o.touched.contains(i) { return }
+    let k = Kept { at: i, object: s.objects[i].clone() }
+    let .Some(o) = std.mem.take(mut s.open) else { return }
+    let _ = o.touched.insert(i)
+    o.was.push(k)
+    s.open = .Some(o)
+}
+/// The same, and it goes elsewhere.
+pub fn Scene.touch_place(mut s: Scene, i: u64) {
+    s.touch(i)
+    s.moved.push(i)
+}
+/// The same, and it gets another shape.
+pub fn Scene.touch_shape(mut s: Scene, i: u64) {
+    s.touch(i)
+    s.remade.push(i)
+}
+/// Every object that the transaction changed, and what hangs on it, is where it can be drawn.
+pub fn Scene.is_sound(s: Scene) -> bool {
+    let .Some(o) = s.open else { return true }
+    for i in s.with_children([k.at for k in o.was]) {
+        if !s.objects[i].is_there() { continue }
+        let own = s.objects[i].own()
+        for v in [own.at, own.turn, own.scale] { for k in 0..3 { if !(v.get(k).abs() <= LIMIT) { return false } } }
+        for v in place_now(s, i).m { if !(v.abs() <= LIMIT) { return false } }
+    }
+    true
+}
+/// Ends the transaction. `None` if nothing is different from before it.
+pub fn Scene.commit(mut s: Scene, name: str) -> Option<Step> {
+    s.settle(true)
+    let .Some(o) = std.mem.take(mut s.open) else { return .None }
+    let Open { active, was, .. } = move o
+    let kept: Vec<Kept> = []
+    let n: u64 = 0
+    let one = ""
+    for k in move was {
+        let alike = is_like(k.object, s.objects[k.at])
+        if alike && k.object.selected == s.objects[k.at].selected { continue }
+        if !alike {
+            n += 1
+            one = s.objects[k.at].name.clone()
+        }
+        kept.push(move k)
+    }
+    if kept.is_empty() && active == s.active { return .None }
+    .Some(Step { name: name.clone(), about: if n == 0 { "" } else if n == 1 { one } else { "$n objects" }, active, objects: kept, selects: n == 0 })
+}
+/// Ends the transaction, and everything is as it was before it.
+pub fn Scene.roll_back(mut s: Scene) {
+    let .Some(o) = std.mem.take(mut s.open) else { return }
+    let Open { active, was, .. } = move o
+    s.active = active
+    for k in move was { let _ = swap_in(mut s, move k) }
+    s.settle(true)
+}
+/// Puts an object where it was, and gives the one that was there. What follows from the rest is worked out by `settle`.
+priv fn swap_in(mut s: Scene, move k: Kept) -> Kept {
+    let Kept { at, object } = move k
+    let now = std.mem.replace(mut s.objects[at], move object)
+    // Where the result of the modifiers is, only the scene as it is now knows.
+    s.objects[at].shown = if now.shown == now.mesh { s.objects[at].mesh } else { now.shown }
+    s.objects[at].said = now.said.clone()
+    s.objects[at].place = now.place
+    if now.own() != s.objects[at].own() || now.hung != s.objects[at].hung { s.moved.push(at) }
+    if now.modifiers != s.objects[at].modifiers || now.gone != s.objects[at].gone || now.mesh != s.objects[at].mesh { s.remade.push(at) }
+    Kept { at, object: move now }
+}
+priv fn swap(mut s: Scene, mut c: Step) {
+    let active = s.active
+    s.active = c.active
+    c.active = active
+    let back: Vec<Kept> = []
+    for k in move std.mem.take(mut c.objects) { back.push(swap_in(mut s, move k)) }
+    c.objects = back
+    s.settle(true)
+}
+
+/// The changes made, and those undone, the newest last.
+pub struct History {
+    pub done: Vec<Step>
+    pub undone: Vec<Step>
+    /// The last number that a step got, and that of the last one dropped.
+    priv count: u64
+    priv dropped: u64
+}
+/// Objects that all steps together may keep.
+const MOST_KEPT: u64 = 200_000
+
+pub fn History.new() -> History { History { done: [], undone: [], count: 0, dropped: 0 } }
+/// Empty, for another document: no state of that one is taken for one of this.
+pub fn History.anew(mut h: History) {
+    h.done.clear()
+    h.undone.clear()
+    h.count += 1
+    h.dropped = h.count
+}
+/// Tells the states of the document apart: the same again after undoing back to it. What is selected counts for nothing.
+pub fn History.state(h: History) -> u64 {
+    let i = h.done.len()
+    while i > 0 {
+        i -= 1
+        if !h.done[i].selects { return h.done[i].number }
+    }
+    h.dropped
+}
+pub fn History.push(mut h: History, move c: Option<Step>) {
+    let .Some(s) = move c else { return }
+    h.count += 1
+    s.number = h.count
+    h.undone.clear()
+    h.done.push(move s)
+    let sum: u64 = 0
+    for d in h.done { sum += d.objects.len() + 1 }
+    // The newest always stays, whatever it holds.
+    let drop: u64 = 0
+    while sum > MOST_KEPT && drop + 1 < h.done.len() {
+        sum -= h.done[drop].objects.len() + 1
+        if !h.done[drop].selects { h.dropped = h.done[drop].number }
+        drop += 1
+    }
+    if drop > 0 {
+        let kept: Vec<Step> = []
+        let i: u64 = 0
+        for d in move std.mem.take(mut h.done) {
+            if i >= drop { kept.push(move d) }
+            i += 1
+        }
+        h.done = kept
+    }
+}
+/// What it was, or `None` if there is nothing to undo or something is being changed.
+pub fn History.undo(mut h: History, mut s: Scene) -> Option<str> {
+    if s.is_open() { return .None }
+    let .Some(c) = h.done.try_pop() else { return .None }
+    swap(mut s, mut c)
+    let told = c.told()
+    h.undone.push(move c)
+    .Some(told)
+}
+pub fn History.redo(mut h: History, mut s: Scene) -> Option<str> {
+    if s.is_open() { return .None }
+    let .Some(c) = h.undone.try_pop() else { return .None }
+    swap(mut s, mut c)
+    let told = c.told()
+    h.done.push(move c)
+    .Some(told)
+}
+/// The last two steps become one, with the name of the first.
+pub fn History.join(mut h: History) {
+    if h.done.len() < 2 { return }
+    let .Some(b) = h.done.try_pop() else { return }
+    let .Some(a) = h.done.try_pop() else { return }
+    let had: Set<u64> = Set.new()
+    for k in a.objects { let _ = had.insert(k.at) }
+    let Step { objects, number, selects, .. } = move b
+    for k in move objects { if !had.contains(k.at) { a.objects.push(move k) } }
+    a.number = number
+    a.selects = a.selects && selects
+    h.done.push(move a)
+}
+
+/// Gives names that no object and no group has: `Cube`, then `Cube.001`.
+pub struct Names { priv taken: Set<str>, priv next: Map<str, u64> }
+pub fn Names.of(s: Scene) -> Names {
+    let n = Names { taken: Set.new(), next: Map.new() }
+    for o in s.objects { if !o.gone {
+        let _ = n.taken.insert(o.name.clone())
+        if !o.group.is_empty() { let _ = n.taken.insert(o.group.clone()) }
+    } }
+    n
+}
+pub fn Names.free(mut n: Names, name: str) { let _ = n.taken.remove(name) }
+/// `wanted` itself if it is free, or else its stem with the first number that is.
+pub fn Names.take(mut n: Names, wanted: str) -> str {
+    if n.taken.insert(wanted.clone()) { return wanted.clone() }
+    let stem = wanted.clone()
+    if (try wanted.rfind(".")).ok() is .Some(i) && i > 0 && i + 1 < wanted.len() {
+        let digits = true
+        for b in i + 1..wanted.len() { if wanted.byte(b) < 48 || wanted.byte(b) > 57 { digits = false } }
+        if digits { stem = wanted[..i].clone() }
+    }
+    let k = n.next.lookup(stem) ?? 1
+    loop {
+        let name = "$stem.${three_digits(k)}"
+        k += 1
+        if n.taken.insert(name.clone()) {
+            n.next.insert(stem.clone(), k)
+            return name
+        }
+    }
+}
+priv fn three_digits(k: u64) -> str { if k < 10 { "00$k" } else if k < 100 { "0$k" } else { "$k" } }

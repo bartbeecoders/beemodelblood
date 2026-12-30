@@ -19,7 +19,7 @@ grep -q '^slider "Amount" 0.48 ' <<<"$said" || fail "the slider did not move"
 echo "ok: a script without a window"
 # The 3D view: each of five shapes is there, and a drag turns them.
 model="$PWD/build/beemodel"
-"$model" --do "shot build/model.ppm; move 400 400; press left; move 520 430; release left; shot build/turned.ppm"
+"$model" --do "shot build/model.ppm; move 400 400; press middle; move 520 430; release middle; shot build/turned.ppm"
 [[ "$(colours build/model.ppm 1000x700+10+80)" -gt 500 ]] || fail "there is no model in the 3D view"
 differs() { [[ "$(compare -metric AE "$1" "$2" null: 2>&1 || true)" -gt 10000 ]]; }
 differs build/model.ppm build/turned.ppm || fail "a drag did not turn the model"
@@ -54,19 +54,27 @@ gone() { ! kill -0 $app_pid 2>/dev/null; }
 soon gone
 wait $app_pid || fail "it ended with an error"
 echo "ok: Ctrl+Q closes it"
-# BeeModel in the same way, where a drag in the 3D view turns the model.
+# BeeModel in the same way, where a drag in the 3D view with the middle button turns the model.
 "$model" --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
 there() { swaymsg -t get_tree | grep -q ' - BeeModel"'; }
 soon there; sleep 2
 grim build/model_window.png
-build/pointer 1400 900  move 400 400 down move 450 420 move 520 430 up  wait 500
+build/pointer 1400 900  move 400 400 middown move 450 420 move 520 430 midup  wait 500
 sleep 1; grim build/model_turned.png
 [[ "$(colours build/model_window.png 1000x700+10+80)" -gt 500 ]] || fail "there is no model in the window"
 differs build/model_window.png build/model_turned.png || fail "a drag in the window did not turn the model"
+echo "ok: a model in a window, and a drag turns it"
+# The active one, moved with G and the pointer, until a click; then undone, so that nothing has to be saved.
+build/pointer 1400 900  move 400 700  wait 1500 & pointer_pid=$!
+sleep 1; wtype -k g; wait $pointer_pid
+build/pointer 1400 900  move 400 700 move 450 650 move 520 600  wait 200 down up  wait 500
+sleep 1; grim build/model_moved.png
+differs build/model_turned.png build/model_moved.png || fail "G and the pointer did not move the model"
+wtype -M ctrl -s 100 -k z -s 100 -m ctrl; sleep 1
 wtype -M ctrl -s 100 -k q -s 100 -m ctrl
 soon gone
 wait $app_pid || fail "BeeModel ended with an error"
-echo "ok: a model in a window, and a drag turns it"
+echo "ok: an object is moved in the window, and undone"
 # Saved from the window, where other threads work with the disk.
 "$model" --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
 soon there; sleep 2
