@@ -1,0 +1,435 @@
+/// A window divided into areas, as in Blender: edges are dragged, corners split and join, and each area
+/// shows one of the app's editors. It can be written as text and read again.
+namespace bee_ui
+
+/// `id` stays the same for as long as the area exists; `kind` is the app's number for an editor.
+@derive(Copy, Eq, Show)
+pub struct Area { pub id: u32, pub kind: u32, pub rect: Rect }
+
+/// An area, or something that is divided in two. A tree of them is a list: each split has its first half right after
+/// itself, and its second half after all of that.
+@derive(Copy, Eq, Show)
+priv struct Node {
+    /// How many nodes it is with all that is in it: 1 for an area. `measure` keeps it.
+    size: u64 = 1
+    id: u32 = 0
+    kind: u32 = 0
+    /// One over the other. `at` is where the second begins, as a part of the whole.
+    down: bool = false
+    at: f32 = 0.0
+}
+
+/// Areas aren't made smaller than this.
+const LEAST: f32 = 60.0
+const GAP: f32 = 2.0
+const DEEPEST: u64 = 24
+
+@derive(Copy, Eq)
+priv enum Drag { None, Edge(u64), Corner(u32, f32, f32) }
+
+pub struct Areas {
+    priv nodes: Vec<Node>
+    priv next: u32
+    priv drag: Drag
+    /// The one area that fills the window for now; 0 is none.
+    priv full: u32
+    /// From before an edge was dragged; empty if none is.
+    priv before: Vec<Node>
+}
+
+priv fn areas_of(move nodes: Vec<Node>, next: u32) -> Areas { Areas { nodes, next, drag: .None, full: 0, before: [] } }
+pub fn Areas.new(kind: u32) -> Areas { areas_of([Node { id: 1, kind }], 2) }
+
+pub fn Areas.layout(a: Areas, r: Rect) -> Vec<Area> {
+    let out: Vec<Area> = []
+    place(a.nodes, 0, r, mut out)
+    if a.full != 0 && area_in(out, a.full) is .Some(one) { return [Area { rect: r, ..one }] }
+    out
+}
+pub fn Areas.has(a: Areas, id: u32) -> bool { leaf_of(a.nodes, id).is_some() }
+pub fn Areas.count(a: Areas) -> u64 { (a.nodes.len() + 1) / 2 }
+
+/// The new area takes the part after `at`, with the same editor. `None` if there is no such area, or no room.
+pub fn Areas.split(mut a: Areas, id: u32, down: bool, at: f32) -> Option<u32> {
+    let .Some(i) = leaf_of(a.nodes, id) else { return .None }
+    if !(at > 0.0 && at < 1.0) || depth_of(a.nodes, i) >= DEEPEST || a.next == std.u32.MAX { return .None }
+    let new = a.next
+    let one = a.nodes[i]
+    let out = a.nodes.slice(0, i)
+    out.push(Node { down, at, size: 3 })
+    out.push(one)
+    out.push(Node { id: new, ..one })
+    out.append_copy(a.nodes.slice(i + 1, a.nodes.len()))
+    measure(mut out)
+    a.nodes = out
+    a.next += 1
+    a.full = 0
+    .Some(new)
+}
+/// The last one stays.
+pub fn Areas.close(mut a: Areas, id: u32) -> bool {
+    if a.full == id { a.full = 0 }
+    remove(mut a.nodes, id)
+}
+pub fn Areas.set_kind(mut a: Areas, id: u32, kind: u32) { if leaf_of(a.nodes, id) is .Some(i) { a.nodes[i].kind = kind } }
+/// What is in one goes to the other's place.
+pub fn Areas.swap(mut a: Areas, one: u32, other: u32) -> bool {
+    let .Some(i) = leaf_of(a.nodes, one) else { return false }
+    let .Some(k) = leaf_of(a.nodes, other) else { return false }
+    if i == k { return false }
+    a.nodes.swap(i, k)
+    true
+}
+pub fn Areas.is_full(a: Areas) -> bool { a.full != 0 }
+pub fn Areas.toggle_full(mut a: Areas, id: u32) { a.full = if a.full != 0 || !a.has(id) { 0 } else { id } }
+pub fn Areas.filled(a: Areas) -> Option<u32> { if a.full != 0 { .Some(a.full) } else { .None } }
+
+/// `keep` grows over `gone`, and the others stay as they are. Only if they share a whole edge.
+pub fn Areas.join(mut a: Areas, keep: u32, gone: u32, r: Rect) -> bool {
+    if !a.can_join(keep, gone, r) { return false }
+    let .Some(g) = area_in(a.layout(r), gone) else { return false }
+    absolute(mut a.nodes, 0, r)
+    move_past(mut a.nodes, keep, gone, g.rect)
+    remove(mut a.nodes, gone)
+    relative(mut a.nodes, 0, r)
+    true
+}
+pub fn Areas.can_join(a: Areas, keep: u32, gone: u32, r: Rect) -> bool {
+    if keep == gone || a.full != 0 { return false }
+    let .Some(i) = leaf_of(a.nodes, keep) else { return false }
+    let .Some(k) = leaf_of(a.nodes, gone) else { return false }
+    // Whatever holds both, and parts them, must be no wider or higher along their edge than they are.
+    let here = r
+    let n: u64 = 0
+    while parted(a.nodes, n, i, k) is .Some(into) {
+        let h = halves(here, a.nodes[n].down, a.nodes[n].at)
+        here = if into == n + 1 { h.0 } else { h.1 }
+        n = into
+    }
+    let down = a.nodes[n].down
+    let all = a.layout(r)
+    let .Some(x) = area_in(all, keep) else { return false }
+    let .Some(y) = area_in(all, gone) else { return false }
+    let edge = if down { touching(x.rect.y, x.rect.h, y.rect.y, y.rect.h) } else { touching(x.rect.x, x.rect.w, y.rect.x, y.rect.w) }
+    edge && as_long(x.rect, here, down) && as_long(y.rect, here, down)
+}
+/// They touch, but for the gap between areas.
+priv fn touching(a: f32, long: f32, b: f32, other: f32) -> bool { (b - a - long - GAP).abs() < 1.0 || (a - b - other - GAP).abs() < 1.0 }
+priv fn as_long(s: Rect, whole: Rect, down: bool) -> bool {
+    if down { (s.x - whole.x).abs() < 1.0 && (s.w - whole.w).abs() < 1.0 } else { (s.y - whole.y).abs() < 1.0 && (s.h - whole.h).abs() < 1.0 }
+}
+
+// ---- as text
+/// Editors by their names, so that the text outlives a change of their numbers.
+pub fn Areas.write(a: Areas, names: [str]) -> str {
+    let out = ""
+    for n in a.nodes {
+        if n.size > 1 {
+            out.push(if n.down { "below " } else { "beside " })
+            out.push(spelled_out(n.at))
+            out.push(" ")
+        } else {
+            let name = if n.kind.to_u64() < names.len() { spelled(names[n.kind.to_u64()]) } else { "?" }
+            out.push("area ${n.id} $name ")
+        }
+    }
+    out
+}
+/// `None` if it isn't what `write` gives. An editor that isn't there any more becomes the first.
+pub fn Areas.read(text: str, names: [str]) -> Option<Areas> {
+    let words = std.text.split_whitespace(text)
+    if words.len() > 4096 { return .None }
+    let nodes: Vec<Node> = []
+    let .Some(end) = read_node(words, 0, names, mut nodes, 0) else { return .None }
+    if end != words.len() { return .None }
+    let ids: Vec<u32> = []
+    for n in nodes { if n.size == 1 { ids.push(n.id) } }
+    ids.sort()
+    for i in 1..ids.len() { if ids[i] == ids[i - 1] { return .None } }
+    let last = ids[ids.len() - 1]
+    if ids[0] == 0 || last == std.u32.MAX { return .None }
+    .Some(areas_of(nodes, last + 1))
+}
+
+// ---- with the pointer
+/// Ends a drag of an edge or a corner as if it hadn't been. Let go of the pointer too.
+pub fn Areas.cancel(mut a: Areas) {
+    if a.drag is .Edge(_) && !a.before.is_empty() { a.nodes = std.mem.take(mut a.before) }
+    a.drag = .None
+}
+/// Edges and corners. Call it before the areas' own widgets, and then show those in what it gives.
+pub fn Areas.show(mut a: Areas, mut u: Ui, r: Rect) -> Vec<Area> {
+    if a.full == 0 {
+        drag_edges(mut a, mut u, r)
+        hold_corners(mut a, mut u, r)
+        if a.drag is .Corner(id, x, y) { drag_corner(mut a, mut u, r, id, x, y) }
+    }
+    a.layout(r)
+}
+priv fn drag_edges(mut a: Areas, mut u: Ui, r: Rect) {
+    let edges: Vec<Edge> = []
+    edges_of(a.nodes, 0, r, mut edges)
+    for e in edges { u.draw.rect(if e.down { Rect.new(e.whole.x, e.at - GAP * 0.5, e.whole.w, GAP) } else { Rect.new(e.at - GAP * 0.5, e.whole.y, GAP, e.whole.h) }, 0.0, u.theme.outline) }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let w = e.whole
+        let hit = if e.down { Rect.new(w.x + 14.0, e.at - 3.0, w.w - 28.0, 6.0) } else { Rect.new(e.at - 3.0, w.y + 14.0, 6.0, w.h - 28.0) }
+        let its = touch(mut u, hash(2, "$i"), hit)
+        u.cover(hit)
+        if its.hot || its.held { u.cursor = if e.down { 5 } else { 3 } }
+        if its.held {
+            if a.drag != .Edge(i) { a.before = a.nodes.clone() }
+            a.drag = .Edge(i)
+            let p = if e.down { u.input.y - w.y } else { u.input.x - w.x }
+            let long = if e.down { w.h } else { w.w }
+            // Where there is no room for all of them it stays.
+            if !p.is_nan() && e.least + e.most <= long { a.nodes[e.node].at = p.max(e.least).min(long - e.most) / long }
+        } else if a.drag == .Edge(i) { a.drag = .None }
+    }
+}
+priv fn hold_corners(mut a: Areas, mut u: Ui, r: Rect) {
+    for one in a.layout(r) {
+        let b = one.rect
+        for k in 0..4 {
+            let x = if k % 2 == 0 { b.x } else { b.x + b.w - 12.0 }
+            let y = if k < 2 { b.y } else { b.y + b.h - 12.0 }
+            let hit = Rect.new(x, y, 12.0, 12.0)
+            let was = u.held
+            let its = touch(mut u, hash(3 + k, "${one.id}"), hit)
+            u.cover(hit)
+            if its.hot || its.held { u.cursor = 6 }
+            if its.held && was == 0 { a.drag = .Corner(one.id, u.input.x, u.input.y) }
+        }
+    }
+}
+/// Within its own area a corner splits it; over another it joins the two, or swaps them with Ctrl.
+priv fn drag_corner(mut a: Areas, mut u: Ui, r: Rect, id: u32, x: f32, y: f32) {
+    let all = a.layout(r)
+    let px = u.input.x
+    let py = u.input.y
+    let done = !u.input.down[0]
+    // Losing the pointer isn't letting go.
+    let go = done && u.input.released[0] && u.input.inside
+    if done { a.drag = .None }
+    let .Some(from) = area_in(all, id) else { return }
+    let .Some(on) = all.find({ o => o.rect.has(px, py) }) else { return }
+    u.cursor = 6
+    draw_over(mut u.draw)
+    if on.id != id { drag_onto(mut a, mut u, r, from, on, go) }
+    else if (px - x).abs().max((py - y).abs()) > 10.0 { drag_within(mut a, mut u, from, (py - y).abs() > (px - x).abs(), go) }
+    draw_under(mut u.draw)
+}
+priv fn drag_onto(mut a: Areas, mut u: Ui, r: Rect, from: Area, on: Area, go: bool) {
+    let light = Color.hex(0xffffff)
+    if u.input.ctrl {
+        u.draw.border(on.rect.inset(2.0), 4.0, 2.0, light.fade(0.8))
+        u.draw.border(from.rect.inset(2.0), 4.0, 2.0, light.fade(0.8))
+        if go { let _ = a.swap(from.id, on.id) }
+    } else if a.can_join(from.id, on.id, r) {
+        u.draw.rect(on.rect, 0.0, Color.hex(0).fade(0.55))
+        u.draw.border(from.rect.inset(2.0), 4.0, 2.0, light.fade(0.6))
+        if go { let _ = a.join(from.id, on.id, r) }
+    }
+}
+priv fn drag_within(mut a: Areas, mut u: Ui, from: Area, down: bool, go: bool) {
+    let light = Color.hex(0xffffff)
+    let b = from.rect
+    let long = if down { b.h } else { b.w }
+    if long < 2.0 * LEAST { return }
+    let p = (if down { u.input.y - b.y } else { u.input.x - b.x }).max(LEAST).min(long - LEAST)
+    if down { u.draw.line(b.x, b.y + p, b.x + b.w, b.y + p, 2.0, light) } else { u.draw.line(b.x + p, b.y, b.x + p, b.y + b.h, 2.0, light) }
+    if go { let _ = a.split(from.id, down, p / long) }
+}
+
+/// The room for two of them.
+priv fn has_room(long: f32) -> bool { long >= 2.0 * LEAST }
+/// The ground of an area's header, `h` high, with what can be done with it at its right. `lit`: it is the one that is worked
+/// in. Gives the room that is left for `menu` and the editor's own.
+pub fn Areas.head(mut a: Areas, mut u: Ui, area: Area, h: f32, lit: bool, need: f32, fill: str) -> Rect {
+    let r = Rect.new(area.rect.x, area.rect.y, area.rect.w, h.min(area.rect.h))
+    u.draw.rect(r, 0.0, u.theme.header)
+    u.cover(r)
+    if lit { draw_edge(mut u, r) }
+    let left = Rect.new(r.x + 3.0, r.y, (r.w - 3.0).max(0.0), r.h)
+    // Where it is narrow the menu has them.
+    if r.w < need { return left }
+    let n: f32 = 4.0 * 21.0 + 6.0
+    let x = r.x + r.w - n
+    let y = r.y + 2.0
+    let high = (r.h - 4.0).max(0.0)
+    let id = area.id
+    u.draw.push_clip(r)
+    let full = a.is_full()
+    let more = !full && a.count() > 1
+    let first = if full { "Show all areas" } else { "Fill the window" }
+    if head_button(mut u, Rect.new(x, y, 21.0, high), id, first, "$first: $fill", .Maximize, full || more) { a.toggle_full(id) }
+    if head_button(mut u, Rect.new(x + 21.0, y, 21.0, high), id, "Split to the right", "Splits it: another one to the right", .SplitH, has_room(area.rect.w)) { a.split(id, false, 0.5) }
+    if head_button(mut u, Rect.new(x + 42.0, y, 21.0, high), id, "Split below", "Splits it: another one below", .SplitV, has_room(area.rect.h)) { a.split(id, true, 0.5) }
+    if head_button(mut u, Rect.new(x + 63.0, y, 21.0, high), id, "Close area", "Closes it", .Close, more) { a.close(id) }
+    u.draw.pop_clip()
+    Rect.new(left.x, left.y, (left.w - n - 2.0).max(0.0), left.h)
+}
+priv fn head_button(mut u: Ui, at: Rect, id: u32, name: str, tip: str, icon: Icon, on: bool) -> bool {
+    let hit = u.paint_in(at, "$name##head$id", icon, if on { u.theme.dim } else { u.theme.dim.fade(0.4) })
+    u.tip(tip)
+    if hit && on { u.again = true }
+    hit && on
+}
+/// The menu in an area's header: which editor it shows, and what can be done with the area. `fill` is
+/// the app's key for filling the window with it.
+pub fn Areas.menu(mut a: Areas, mut u: Ui, area: Area, names: [str], pictures: [Icon], fill: str) {
+    let kind = area.kind.to_u64()
+    let name = if kind < names.len() { names[kind].clone() } else { "?" }
+    if !u.title("Editor ${area.id}", name) { return }
+    for i in 0..names.len() {
+        if i < pictures.len() { u.picture(pictures[i]) }
+        if u.item_if(names[i], "", true, kind == i) { a.set_kind(area.id, i.to_u32()) }
+    }
+    u.group("")
+    if u.item_if("Split to the right", "", has_room(area.rect.w), false) { a.split(area.id, false, 0.5) }
+    if u.item_if("Split below", "", has_room(area.rect.h), false) { a.split(area.id, true, 0.5) }
+    if u.item(if a.is_full() { "Show all areas" } else { "Fill the window" }, fill) { a.toggle_full(area.id) }
+    if u.item_if("Close area", "", a.count() > 1 && !a.is_full(), false) { a.close(area.id) }
+    u.end_menu()
+}
+
+// ---- the tree
+/// Where the second half of the split `i` begins.
+priv fn second_of(n: [Node], i: u64) -> u64 { i + 1 + n[i + 1].size }
+/// Sets every `size` anew, from the last to the first. A split is told by its size being more than 1.
+priv fn measure(mut n: Vec<Node>) {
+    let i = n.len()
+    while i > 0 {
+        i -= 1
+        if n[i].size > 1 { n[i].size = 1 + n[i + 1].size + n[second_of(n, i)].size }
+    }
+}
+priv fn leaf_of(n: [Node], id: u32) -> Option<u64> {
+    for i in 0..n.len() { if n[i].size == 1 && n[i].id == id { return .Some(i) } }
+    .None
+}
+priv fn area_in(all: [Area], id: u32) -> Option<Area> {
+    for a in all { if a.id == id { return .Some(a) } }
+    .None
+}
+/// How many splits are around it, and itself.
+priv fn depth_of(n: [Node], i: u64) -> u64 {
+    let d: u64 = 1
+    for k in 0..i { if i < k + n[k].size { d += 1 } }
+    d
+}
+/// The half of `at` that both are in, or `None` if it is `at` that parts them.
+priv fn parted(n: [Node], at: u64, i: u64, k: u64) -> Option<u64> {
+    let second = second_of(n, at)
+    if i < second && k < second { .Some(at + 1) } else if i >= second && k >= second { .Some(second) } else { .None }
+}
+priv fn halves(r: Rect, down: bool, at: f32) -> (Rect, Rect) {
+    let g = GAP * 0.5
+    if down {
+        let y = (r.y + r.h * at).round()
+        (Rect.new(r.x, r.y, r.w, (y - g - r.y).max(0.0)), Rect.new(r.x, y + g, r.w, (r.y + r.h - y - g).max(0.0)))
+    } else {
+        let x = (r.x + r.w * at).round()
+        (Rect.new(r.x, r.y, (x - g - r.x).max(0.0), r.h), Rect.new(x + g, r.y, (r.x + r.w - x - g).max(0.0), r.h))
+    }
+}
+priv fn place(n: [Node], i: u64, r: Rect, mut out: Vec<Area>) {
+    let one = n[i]
+    if one.size == 1 {
+        out.push(Area { id: one.id, kind: one.kind, rect: r })
+        return
+    }
+    let h = halves(r, one.down, one.at)
+    place(n, i + 1, h.0, mut out)
+    place(n, second_of(n, i), h.1, mut out)
+}
+/// How wide or high it has to be for each area in it to have the least.
+priv fn need(n: [Node], i: u64, tall: bool) -> f32 {
+    let one = n[i]
+    if one.size == 1 { return LEAST }
+    let x = need(n, i + 1, tall)
+    let y = need(n, second_of(n, i), tall)
+    if one.down == tall { (x / one.at).max(y / (1.0 - one.at)) } else { x.max(y) }
+}
+/// A split's direction, what it divides, where, and what its two sides need.
+@derive(Copy)
+priv struct Edge { node: u64, down: bool, whole: Rect, at: f32, least: f32, most: f32 }
+priv fn edges_of(n: [Node], i: u64, r: Rect, mut out: Vec<Edge>) {
+    let one = n[i]
+    if one.size == 1 { return }
+    let h = halves(r, one.down, one.at)
+    let second = second_of(n, i)
+    out.push(Edge { node: i, down: one.down, whole: r, at: (if one.down { h.1.y } else { h.1.x }) - GAP * 0.5, least: need(n, i + 1, one.down), most: need(n, second, one.down) })
+    edges_of(n, i + 1, h.0, mut out)
+    edges_of(n, second, h.1, mut out)
+}
+/// The split around it goes too, and its other half takes that place.
+priv fn remove(mut n: Vec<Node>, id: u32) -> bool {
+    let .Some(i) = leaf_of(n, id) else { return false }
+    if i == 0 { return false }
+    // The nearest split around it.
+    let k = i - 1
+    while n[k].size == 1 || k + n[k].size <= i { k -= 1 }
+    let out: Vec<Node> = []
+    for j in 0..n.len() { if j != i && j != k { out.push(n[j]) } }
+    measure(mut out)
+    n = out
+    true
+}
+/// Edges as places in the window, and back: so that some can move while the rest stay.
+priv fn absolute(mut n: Vec<Node>, i: u64, r: Rect) {
+    let one = n[i]
+    if one.size == 1 { return }
+    let h = halves(r, one.down, one.at)
+    n[i].at = if one.down { r.y + r.h * one.at } else { r.x + r.w * one.at }
+    absolute(mut n, i + 1, h.0)
+    absolute(mut n, second_of(n, i), h.1)
+}
+priv fn relative(mut n: Vec<Node>, i: u64, r: Rect) {
+    let one = n[i]
+    if one.size == 1 { return }
+    let from = if one.down { r.y } else { r.x }
+    let long = if one.down { r.h } else { r.w }
+    let at = if long > 0.0 { ((one.at - from) / long).max(0.001).min(0.999) } else { 0.5 }
+    n[i].at = at
+    let h = halves(r, one.down, at)
+    relative(mut n, i + 1, h.0)
+    relative(mut n, second_of(n, i), h.1)
+}
+/// The edge that parts the two goes to the far side of `gone`, which is at `g`.
+priv fn move_past(mut n: Vec<Node>, keep: u32, gone: u32, g: Rect) {
+    let .Some(i) = leaf_of(n, keep) else { return }
+    let .Some(k) = leaf_of(n, gone) else { return }
+    let at: u64 = 0
+    while parted(n, at, i, k) is .Some(into) { at = into }
+    let half = GAP * 0.5
+    let first = i < k
+    n[at].at = if n[at].down { if first { g.y + g.h + half } else { g.y - half } } else { if first { g.x + g.w + half } else { g.x - half } }
+}
+priv fn spelled(name: str) -> str { name.replace(" ", "_") }
+/// Reads what begins at the word `at`, and gives where that ends.
+priv fn read_node(w: [str], at: u64, names: [str], mut out: Vec<Node>, depth: u64) -> Option<u64> {
+    if at + 1 >= w.len() || depth > DEEPEST { return .None }
+    if w[at] == "area" {
+        if at + 2 >= w.len() { return .None }
+        let .Some(id) = (try std.num.parse_u32(w[at + 1])).ok() else { return .None }
+        let kind: u32 = 0
+        for i in 0..names.len() {
+            if spelled(names[i]) == w[at + 2] {
+                kind = i.to_u32()
+                break
+            }
+        }
+        out.push(Node { id, kind })
+        return .Some(at + 3)
+    }
+    if w[at] != "below" && w[at] != "beside" { return .None }
+    let .Some(part) = (try std.num.parse_f32(w[at + 1])).ok() else { return .None }
+    if !(part > 0.0 && part < 1.0) { return .None }
+    let i = out.len()
+    out.push(Node { down: w[at] == "below", at: part })
+    let .Some(half) = read_node(w, at + 2, names, mut out, depth + 1) else { return .None }
+    let .Some(end) = read_node(w, half, names, mut out, depth + 1) else { return .None }
+    out[i].size = out.len() - i
+    .Some(end)
+}

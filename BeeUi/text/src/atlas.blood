@@ -1,0 +1,156 @@
+/// Glyphs packed in rows into one image, each drawn the first time that it is asked for.
+namespace bee_text
+
+@derive(Copy, Eq, Show)
+pub struct Slot { pub x: u32, pub y: u32, pub w: u32, pub h: u32, pub left: i32, pub top: i32 }
+
+pub struct Atlas {
+    /// The first is the UI's own; what it lacks is looked for in the others.
+    priv fonts: Vec<Font>
+    pub side: u32
+    pub pixels: Vec<u8>
+    /// The image has changed since the caller last cleared this.
+    pub dirty: bool
+    /// A glyph didn't fit: `grow`, and show everything again.
+    pub full: bool
+    /// Characters that no font has yet: the caller may `add` one that does.
+    pub missing: Vec<u32>
+    priv asked: Set<u32>
+    priv slots: Map<u64, Slot>
+    priv x: u32
+    priv y: u32
+    priv row: u32
+}
+
+/// A glyph's number has its font's place above these bits.
+const FONT: u32 = 24
+const GLYPH: u32 = 0xffffff
+const LARGEST: u32 = 4096
+const MOST_FONTS: u64 = 16
+/// The most characters that are remembered as asked for.
+const MOST_ASKED: u64 = 10000
+
+priv fn blank(side: u32) -> Vec<u8> { Vec.filled(side.to_u64() * side.to_u64(), 0) }
+
+pub fn Atlas.new(move font: Font, side: u32) -> Atlas {
+    let fonts: Vec<Font> = []
+    fonts.push(move font)
+    Atlas { fonts, side, pixels: blank(side), dirty: true, full: false, missing: [], asked: Set.new(), slots: Map.new(), x: 1, y: 1, row: 0 }
+}
+pub fn Atlas.has_room(a: Atlas) -> bool { a.fonts.len() < MOST_FONTS }
+pub fn Atlas.add(mut a: Atlas, move font: Font) { if a.fonts.len() < MOST_FONTS { a.fonts.push(move font) } }
+
+/// Empty again, and larger if it may be.
+pub fn Atlas.grow(mut a: Atlas) {
+    a.side = std.num.min(a.side * 2, std.num.max(LARGEST, a.side))
+    a.pixels = blank(a.side)
+    a.slots = Map.new()
+    a.dirty = true
+    a.full = false
+    a.x = 1
+    a.y = 1
+    a.row = 0
+}
+
+/// The glyph of a character in the first font that has it, or 0.
+pub fn Atlas.glyph(a: Atlas, ch: u32) -> u32 {
+    for i in 0..a.fonts.len() {
+        let g = a.fonts[i].glyph(ch)
+        if g != 0 && g <= GLYPH { return i.to_u32() << FONT | g }
+    }
+    0
+}
+/// The same, and it is `missing` if there is none; asked for once.
+pub fn Atlas.find(mut a: Atlas, ch: u32) -> u32 {
+    let g = a.glyph(ch)
+    if g == 0 && ch > 32 && a.asked.len() < MOST_ASKED && a.asked.insert(ch) { a.missing.push(ch) }
+    g
+}
+pub fn Atlas.advance(a: Atlas, glyph: u32, px: f32) -> f32 {
+    let i = (glyph >> FONT).to_u64()
+    if i < a.fonts.len() { a.fonts[i].advance(glyph & GLYPH, px) } else { 0.0 }
+}
+pub fn Atlas.width(a: Atlas, text: str, px: f32) -> f32 {
+    let w: f32 = 0.0
+    for c in text.chars() { w += a.advance(a.glyph(c), px) }
+    w
+}
+pub fn Atlas.ascent(a: Atlas, px: f32) -> f32 { a.fonts[0].ascent_at(px) }
+pub fn Atlas.descent(a: Atlas, px: f32) -> f32 { a.fonts[0].descent_at(px) }
+
+/// Sizes are in quarters of a pixel. `None` if the glyph is blank, or the image is full.
+pub fn Atlas.slot(mut a: Atlas, glyph: u32, px4: u32) -> Option<Slot> {
+    let key = px4.to_u64() << 32 | glyph.to_u64()
+    if a.slots.lookup(key) is .Some(s) { return if s.w == 0 { .None } else { .Some(s) } }
+    let i = (glyph >> FONT).to_u64()
+    if i >= a.fonts.len() { return .None }
+    let b = a.fonts[i].raster(glyph & GLYPH, px4.to_f32() / 4.0)
+    keep(mut a, key, b)
+}
+
+/// A small picture of 16 by 16 as a glyph, `side` pixels large; `number` is the caller's own for it. Each row is a
+/// number, with four bits for a pixel, the lowest ones at the left.
+pub fn Atlas.stamp(mut a: Atlas, number: u32, side: u32, rows: [u64; 16]) -> Option<Slot> {
+    let size = std.num.clamp(side, 1, 256)
+    let key = size.to_u64() << 32 | 0xff000000 | (number & GLYPH).to_u64()
+    if a.slots.lookup(key) is .Some(s) { return if s.w == 0 { .None } else { .Some(s) } }
+    let b = enlarged(rows, size.to_u64())
+    keep(mut a, key, b)
+}
+
+priv fn keep(mut a: Atlas, key: u64, b: Bitmap) -> Option<Slot> {
+    let w = b.w.to_u32()
+    let h = b.h.to_u32()
+    if a.x + w + 1 > a.side {
+        a.x = 1
+        a.y += a.row + 1
+        a.row = 0
+    }
+    let fits = w > 0 && w + 2 <= a.side && a.y + h + 1 <= a.side
+    if w > 0 && !fits && w + 2 <= a.side && h + 2 <= a.side {
+        a.full = true
+        return .None
+    }
+    if !fits {
+        a.slots.insert(key, Slot { x: 0, y: 0, w: 0, h: 0, left: 0, top: 0 })
+        return .None
+    }
+    let s = Slot { x: a.x, y: a.y, w, h, left: b.left, top: b.top }
+    for r in 0..b.h {
+        let to = (a.y.to_u64() + r) * a.side.to_u64() + a.x.to_u64()
+        a.pixels.copy_from_slice(to, b.pixels, r * b.w, b.w)
+    }
+    a.x += w + 1
+    a.row = std.num.max(a.row, h)
+    a.dirty = true
+    a.slots.insert(key, s)
+    .Some(s)
+}
+
+/// A pixel of a small picture, from 0 to 1.
+priv fn shade_at(rows: [u64; 16], x: i32, y: i32) -> f32 {
+    if x < 0 || y < 0 || x > 15 || y > 15 { return 0.0 }
+    (rows[y.to_u64()] >> (4 * x.to_u64()) & 15).to_f32() / 15.0
+}
+
+/// Between its pixels it goes evenly, and larger ones get their sharp edge back.
+priv fn enlarged(rows: [u64; 16], side: u64) -> Bitmap {
+    let k = side.to_f32() / 16.0
+    let steep = 1.0 + (k - 1.0).max(0.0) * 0.8
+    let pixels = Vec.with_capacity<u8>(side * side)
+    for j in 0..side {
+        for i in 0..side {
+            let x = (i.to_f32() + 0.5) / k - 0.5
+            let y = (j.to_f32() + 0.5) / k - 0.5
+            let fx = x - x.floor()
+            let fy = y - y.floor()
+            let l = x.floor().to_i32()
+            let t = y.floor().to_i32()
+            let over = shade_at(rows, l, t) * (1.0 - fx) + shade_at(rows, l + 1, t) * fx
+            let under = shade_at(rows, l, t + 1) * (1.0 - fx) + shade_at(rows, l + 1, t + 1) * fx
+            let v = over * (1.0 - fy) + under * fy
+            pixels.push((((v - 0.5) * steep + 0.5).max(0.0).min(1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    Bitmap { w: side, h: side, left: 0, top: 0, pixels }
+}

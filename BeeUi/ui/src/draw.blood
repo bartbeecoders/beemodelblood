@@ -1,0 +1,148 @@
+/// The list of shapes: 20 floats each, which the GPU takes as they are. The UI thinks in points, and the
+/// GPU in pixels: here the one becomes the other, on whole pixels, so that edges are sharp at any scale.
+namespace bee_ui
+
+/// How many floats a shape has.
+pub const FLOATS: u64 = 20
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x, y, w, h } }
+/// Its right and bottom edges are outside, so neighbours never both have a point.
+pub fn Rect.has(r: Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+pub fn Rect.meet(r: Rect, o: Rect) -> Rect {
+    let x = r.x.max(o.x)
+    let y = r.y.max(o.y)
+    let right = (r.x + r.w).min(o.x + o.w)
+    let bottom = (r.y + r.h).min(o.y + o.h)
+    Rect { x, y, w: (right - x).max(0.0), h: (bottom - y).max(0.0) }
+}
+pub fn Rect.inset(r: Rect, by: f32) -> Rect { Rect { x: r.x + by, y: r.y + by, w: (r.w - 2.0 * by).max(0.0), h: (r.h - 2.0 * by).max(0.0) } }
+
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+priv fn color_part(rgb: u32, shift: u32) -> f32 { (rgb >> shift & 255).to_f32() / 255.0 }
+priv fn between(a: f32, b: f32, part: f32) -> f32 { a + (b - a) * part }
+
+pub fn Color.hex(rgb: u32) -> Color { Color { r: color_part(rgb, 16), g: color_part(rgb, 8), b: color_part(rgb, 0), a: 1.0 } }
+pub fn Color.fade(c: Color, a: f32) -> Color { Color { a: c.a * a, ..c } }
+/// `part` of the way to another.
+pub fn Color.mix(c: Color, to: Color, part: f32) -> Color {
+    Color { r: between(c.r, to.r, part), g: between(c.g, to.g, part), b: between(c.b, to.b, part), a: between(c.a, to.a, part) }
+}
+
+/// What a shape has besides its place and colour: see `shaders/ui.vert` of the window.
+@derive(Copy)
+priv struct Look { u0: f32 = 0.0, v0: f32 = 0.0, u1: f32 = 0.0, v1: f32 = 0.0, radius: f32 = 0.0, mode: f32 = 0.0, border: f32 = 0.0, soft: f32 = 0.0 }
+
+/// `data` is drawn first, and `top` over it: menus and tips.
+pub struct Draw {
+    pub data: Vec<f32>
+    priv top: Vec<f32>
+    priv over: bool
+    priv clips: Vec<Rect>
+    /// Pixels in a point.
+    pub scale: f32
+}
+
+pub fn Draw.new() -> Draw { Draw { data: [], top: [], over: false, clips: [], scale: 1.0 } }
+pub fn Draw.start(mut d: Draw, screen: Rect) {
+    d.data.clear()
+    d.top.clear()
+    d.over = false
+    d.clips.clear()
+    d.clips.push(screen)
+}
+/// What follows is drawn over all the rest, anywhere on the screen, until `draw_under`.
+priv fn draw_over(mut d: Draw) {
+    d.over = true
+    if !d.clips.is_empty() { d.clips.push(d.clips[0]) }
+}
+priv fn draw_under(mut d: Draw) {
+    d.over = false
+    d.pop_clip()
+}
+priv fn finish_draw(mut d: Draw) {
+    d.data.append_copy(d.top)
+    d.top.clear()
+}
+priv fn nowhere() -> Rect { Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+pub fn Draw.screen(d: Draw) -> Rect { if d.clips.is_empty() { nowhere() } else { d.clips[0] } }
+pub fn Draw.clip(d: Draw) -> Rect { if d.clips.is_empty() { nowhere() } else { d.clips[d.clips.len() - 1] } }
+pub fn Draw.push_clip(mut d: Draw, r: Rect) {
+    let c = d.clip().meet(r)
+    d.clips.push(c)
+}
+/// Everything is counted in other points from here on.
+priv fn stretch_clips(mut d: Draw, k: f32) {
+    for i in 0..d.clips.len() {
+        let c = d.clips[i]
+        d.clips[i] = Rect.new(c.x * k, c.y * k, c.w * k, c.h * k)
+    }
+}
+/// The screen's own stays.
+pub fn Draw.pop_clip(mut d: Draw) { if d.clips.len() > 1 { d.clips.truncate(d.clips.len() - 1) } }
+pub fn Draw.shapes(d: Draw) -> u64 { d.data.len() / FLOATS }
+
+/// The fewest pixels that something so long gets.
+priv fn least(v: f32) -> f32 { if v > 0.0 { 1.0 } else { 0.0 } }
+/// Its edges on whole pixels. A thin one keeps at least one.
+pub fn Draw.pixels(d: Draw, r: Rect) -> Rect {
+    let k = d.scale
+    let x = (r.x * k).round()
+    let y = (r.y * k).round()
+    Rect.new(x, y, (((r.x + r.w) * k).round() - x).max(least(r.w)), (((r.y + r.h) * k).round() - y).max(least(r.h)))
+}
+priv fn push_shape(mut d: Draw, r: Rect, c: Color, l: Look) {
+    let points = d.clip()
+    if points.w <= 0.0 || points.h <= 0.0 || c.a <= 0.0 { return }
+    let k = d.pixels(points)
+    let grow = 1.0 + l.soft
+    let seen = r.x - grow < k.x + k.w && r.y - grow < k.y + k.h && r.x + r.w + grow > k.x && r.y + r.h + grow > k.y
+    // Not "if outside": a rectangle with a NaN in it is never seen.
+    if !seen { return }
+    let all: [f32; 20] = [
+        r.x, r.y, r.w, r.h, l.u0, l.v0, l.u1, l.v1, c.r, c.g, c.b, c.a,
+        k.x, k.y, k.x + k.w, k.y + k.h, l.radius, l.mode, l.border, l.soft,
+    ]
+    if d.over { for f in all { d.top.push(f) } } else { for f in all { d.data.push(f) } }
+}
+pub fn Draw.rect(mut d: Draw, r: Rect, radius: f32, c: Color) { push_shape(mut d, d.pixels(r), c, Look { radius: radius * d.scale }) }
+pub fn Draw.border(mut d: Draw, r: Rect, radius: f32, width: f32, c: Color) { push_shape(mut d, d.pixels(r), c, Look { radius: radius * d.scale, border: (width * d.scale).max(1.0) }) }
+pub fn Draw.shadow(mut d: Draw, r: Rect, radius: f32, soft: f32, c: Color) { push_shape(mut d, d.pixels(r), c, Look { radius: radius * d.scale, soft: soft * d.scale }) }
+pub fn Draw.line(mut d: Draw, ax: f32, ay: f32, bx: f32, by: f32, width: f32, c: Color) {
+    let k = d.scale
+    let u0 = ax * k
+    let v0 = ay * k
+    let u1 = bx * k
+    let v1 = by * k
+    let w = width * k
+    let x = u0.min(u1) - w
+    let y = v0.min(v1) - w
+    push_shape(mut d, Rect.new(x, y, u0.max(u1) + w - x, v0.max(v1) + w - y), c, Look { u0, v0, u1, v1, radius: w * 0.5, mode: 2.0 })
+}
+/// One of the app's images, all of it in `r`.
+pub fn Draw.image(mut d: Draw, which: u32, r: Rect) { push_shape(mut d, d.pixels(r), Color.hex(0xffffff), Look { u1: 1.0, v1: 1.0, mode: 3.0, border: which.to_f32() }) }
+/// Its edges aren't smoothed, so that several beside each other look like one.
+pub fn Draw.triangle(mut d: Draw, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: Color) {
+    let k = d.scale
+    let u0 = ax * k
+    let v0 = ay * k
+    let u1 = bx * k
+    let v1 = by * k
+    let u2 = cx * k
+    let v2 = cy * k
+    let x = u0.min(u1).min(u2)
+    let y = v0.min(v1).min(v2)
+    push_shape(mut d, Rect.new(x, y, u0.max(u1).max(u2) - x, v0.max(v1).max(v2) - y), color, Look { u0, v0, u1, v1, radius: u2, mode: 7.0, border: v2 })
+}
+/// From one colour at its top to another at its bottom.
+pub fn Draw.shade(mut d: Draw, r: Rect, top: Color, bottom: Color) { push_shape(mut d, d.pixels(r), top, Look { u0: bottom.r, v0: bottom.g, u1: bottom.b, v1: bottom.a, mode: 6.0 }) }
+/// Every colour of one hue, from 0 to 1: more colourful to the right, brighter to the top.
+pub fn Draw.tones(mut d: Draw, r: Rect, hue: f32) { push_shape(mut d, d.pixels(r), Color { r: hue, g: 0.0, b: 0.0, a: 1.0 }, Look { u1: 1.0, v1: 1.0, mode: 4.0 }) }
+/// Every hue, from left to right.
+pub fn Draw.hues(mut d: Draw, r: Rect) { push_shape(mut d, d.pixels(r), Color.hex(0xffffff), Look { u1: 1.0, v1: 1.0, mode: 5.0 }) }
+/// A part of the atlas's image. `r` is in pixels already.
+pub fn Draw.glyph(mut d: Draw, r: Rect, u0: f32, v0: f32, u1: f32, v1: f32, c: Color) { push_shape(mut d, r, c, Look { u0, v0, u1, v1, mode: 1.0 }) }

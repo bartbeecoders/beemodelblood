@@ -1,0 +1,469 @@
+/// Fields to type in: text, and numbers that can be dragged as well.
+namespace bee_ui
+
+/// The pointer moves this far before a press on a number is a drag, and not a click to type.
+const SLACK: f32 = 3.0
+
+/// A field for one line. `true` when the text changed: at Enter, Tab, or a press elsewhere; Escape
+/// leaves it as it was. If it is `live`, at each letter. `hint` is shown while it is empty.
+pub fn Ui.field(mut u: Ui, label: str, mut value: str, hint: str, live: bool) -> bool {
+    let r = u.slot(150.0)
+    u.field_in(r, label, mut value, hint, live)
+}
+pub fn Ui.field_in(mut u: Ui, r: Rect, label: str, mut value: str, hint: str, live: bool) -> bool {
+    let id = id_of(u, label)
+    let its = touch(mut u, id, r)
+    if its.hot || its.held { u.cursor = 2 }
+    if wants(mut u, id) || its.hot && u.input.pressed[0] && !is_typing(u, id) { start_typing(mut u, id, value, r) }
+    else if is_typing(u, id) { place_caret(mut u, id, r, its.held) }
+    let before = value.clone()
+    if type_in(mut u, id) is .Some(did) {
+        match did {
+            .Drop => {
+                if live { value = u.typing.was.clone() }
+                u.typing = no_typing()
+            }
+            .Keep | .Next | .Before => {
+                value = u.typing.text.clone()
+                leave_field(mut u, did)
+            }
+            _ => { if live { value = u.typing.text.clone() } }
+        }
+    }
+    let t = u.theme
+    note(mut u, "field", label, value, r)
+    if is_typing(u, id) { draw_typing(mut u, r, hint) }
+    else {
+        u.draw.rect(r, t.radius, if its.hot { t.widget } else { t.field })
+        u.draw.border(r, t.radius, 1.0, t.outline.fade(0.6))
+        let at = Rect.new(r.x + 7.0, r.y, r.w - 14.0, r.h)
+        if value.is_empty() { u.text_fit(at, hint, t.dim.fade(0.8)) } else { u.text_fit(at, value, t.text) }
+    }
+    passed_field(mut u, id)
+    value != before
+}
+
+/// How a number is changed and shown.
+@derive(Copy)
+priv struct Scale { step: f32 = 0.0, low: f32, high: f32, bar: bool = false, digits: u64 = 3, edge: Option<Color> = .None }
+
+/// A number as Blender's: drag it sideways to change it, with Shift for small steps, or click it to
+/// type a number or a sum.
+pub fn Ui.number(mut u: Ui, label: str, mut value: f32, step: f32, low: f32, high: f32) -> bool { u.number_to(label, mut value, step, low, high, 3) }
+/// The same with so many digits after the point.
+pub fn Ui.number_to(mut u: Ui, label: str, mut value: f32, step: f32, low: f32, high: f32, digits: u64) -> bool {
+    let r = u.slot(150.0)
+    change_number(mut u, r, label, mut value, Scale { step, low, high, digits }, "")
+}
+/// In a place of its own, with a colour at its left edge and its unit behind it. Its name isn't shown.
+pub fn Ui.number_in(mut u: Ui, r: Rect, label: str, mut value: f32, unit: str, step: f32, low: f32, high: f32, edge: Color) -> bool {
+    change_number(mut u, r, label, mut value, Scale { step, low, high, edge: .Some(edge) }, unit)
+}
+/// The same for a whole number.
+pub fn Ui.whole(mut u: Ui, label: str, mut value: i32, step: f32, low: i32, high: i32) -> bool {
+    let was = value
+    let v = value.to_f32()
+    u.number_to(label, mut v, step, low.to_f32(), high.to_f32(), 0)
+    value = v.round().to_i32()
+    value != was
+}
+/// The same, which shows how far it is from `low` to `high`.
+pub fn Ui.slider(mut u: Ui, label: str, mut value: f32, low: f32, high: f32) -> bool {
+    let r = u.slot(150.0)
+    change_number(mut u, r, label, mut value, Scale { low, high, bar: true, digits: 2 }, "")
+}
+
+/// Shortest, so that nothing is lost by opening it and closing it again.
+priv fn spelled_out(v: f32) -> str {
+    let s = ""
+    s.push_f32_shortest(v)
+    s.strip_suffix(".0") ?? s
+}
+priv fn drag_number(mut u: Ui, r: Rect, mut value: f32, k: Scale) {
+    let x = u.input.x
+    if (x - u.grab_x).abs() >= SLACK { u.dragged = true }
+    if !u.dragged { return }
+    let step = if !k.bar { k.step } else if r.w > 0.0 { (k.high - k.low) / r.w } else { 0.0 }
+    let before = value
+    u.grab_value += (x - u.grab_x) * if u.input.shift { step * 0.1 } else { step }
+    u.grab_x = x
+    if u.grab_value.is_nan() {
+        // A pointer that is nowhere (NaN) starts the drag again from here.
+        u.grab_value = before
+        if x.is_nan() { u.grab_x = 0.0 }
+    } else { value = u.grab_value.max(k.low).min(k.high) }
+}
+/// What was typed is worked out, and taken if it can be.
+priv fn take_number(mut u: Ui, mut value: f32, k: Scale, did: Did) {
+    let same = u.typing.was == u.typing.text
+    let worked: Option<f64> = if same { .None } else { bee_calc.work_out(u.typing.text) }
+    // Added to 0 it is never -0.
+    if worked is .Some(v) { value = v.max(k.low.to_f64()).min(k.high.to_f64()).to_f32() + 0.0 }
+    // At Enter what can't be worked out stays, to be put right.
+    if worked.is_none() && !same && did == .Keep && u.input.key == ENTER { u.typing.bad = true } else { leave_field(mut u, did) }
+}
+priv fn change_number(mut u: Ui, r: Rect, label: str, mut value: f32, k: Scale, unit: str) -> bool {
+    let id = id_of(u, label)
+    let was_held = u.held == id
+    let before = value
+    let its = touch(mut u, id, r)
+    let was_typing = is_typing(u, id)
+    if wants(mut u, id) || its.clicked && !u.dragged && !was_typing { start_typing(mut u, id, spelled_out(value), r) }
+    else if was_typing { place_caret(mut u, id, r, its.held) }
+    else if its.held {
+        if !was_held {
+            u.grab_value = before
+            u.dragged = false
+        }
+        drag_number(mut u, r, mut value, k)
+    }
+    if type_in(mut u, id) is .Some(did) {
+        match did {
+            .Drop => u.typing = no_typing()
+            .Keep | .Next | .Before => take_number(mut u, mut value, k, did)
+            _ => {}
+        }
+    }
+    let typing = is_typing(u, id)
+    if its.hot || its.held { u.cursor = if typing { 2 } else { 3 } }
+    // Not "-0.000".
+    let v = if value.abs() < 0.0005 { 0.0 } else { value }
+    let text = decimals(v, k.digits)
+    note(mut u, if k.bar { "slider" } else { "number" }, label, text, r)
+    passed_field(mut u, id)
+    if typing { draw_typing(mut u, r, "") } else { draw_number(mut u, r, label, value, v, text, k, unit, its) }
+    value.to_bits() != before.to_bits()
+}
+priv fn draw_number(mut u: Ui, r: Rect, label: str, value: f32, v: f32, text: str, k: Scale, unit: str, its: Touch) {
+    let t = u.theme
+    let lit = its.held && u.dragged && !k.bar
+    draw_ground(mut u, r, t.radius, if lit { t.held } else if its.hot { t.field.mix(t.widget, 0.6) } else { t.field })
+    let ink = if lit { t.bright } else { t.text }
+    let part = if k.bar && k.high > k.low { ((value - k.low) / (k.high - k.low)).max(0.0).min(1.0) } else { 0.0 }
+    if k.bar {
+        u.draw.push_clip(Rect.new(r.x, r.y, r.w * part, r.h))
+        u.draw.rect(r, t.radius, t.accent)
+        u.draw.pop_clip()
+        if part > 0.5 { ink = t.bright }
+    }
+    if k.edge is .Some(edge) {
+        u.draw.rect(Rect.new(r.x, r.y + 2.0, 2.0, r.h - 4.0), 0.0, edge)
+        let short = shortened(u, v, unit, r.w - 10.0)
+        let w = u.text_width(short).min((r.w - 8.0).max(0.0))
+        u.text_fit(Rect.new(r.x + 1.0 + (r.w - w) * 0.5, r.y, w + 1.0, r.h), short, ink)
+        return
+    }
+    let wide = u.text_width(text)
+    u.text_fit(Rect.new(r.x + 8.0, r.y, (r.w - wide - 22.0).max(0.0), r.h), shown(label), ink)
+    // The bar may have got as far as the number.
+    let reached = k.high > k.low && (value - k.low) / (k.high - k.low) * r.w > r.w - wide - 8.0
+    u.text_right(Rect.new(r.x, r.y, r.w - 8.0, r.h), text, if !k.bar { ink } else if reached { t.bright } else { t.text })
+}
+/// As many digits as there is room for, and no zeros at the end.
+priv fn shortened(u: Ui, v: f32, unit: str, room: f32) -> str {
+    let s = ""
+    for less in 0..4 {
+        s = decimals(v, 3 - less)
+        if s.contains(".") { s = s.trim_bytes({ b => b == ' ' }) }
+        while s.contains(".") && (s.ends_with("0") || s.ends_with(".")) {
+            let point = s.ends_with(".")
+            s = s[..s.len() - 1].clone()
+            if point { break }
+        }
+        if s == "-0" { s = "0" }
+        s.push(unit)
+        if u.text_width(s) <= room { break }
+    }
+    s
+}
+
+/// One of a few, as buttons in as many rows as they need, with its name before them. Tab goes to it as to a
+/// field; then the arrow keys, Space or the first letters choose. `needed`: if not, none of them is right too.
+pub fn Ui.pick(mut u: Ui, label: str, left: f32, values: [str], mut at: Option<u64>, needed: bool) -> bool {
+    let id = id_of(u, label)
+    let before = at
+    let high = u.theme.row
+    let r = u.row(high)
+    if wants(mut u, id) { start_typing(mut u, id, "", r) }
+    else if is_typing(u, id) { pick_by_key(mut u, id, r, values, mut at, needed) }
+    let t = u.theme
+    let lit = is_typing(u, id)
+    note(mut u, "pick", label, if at is .Some(i) && i < values.len() { values[i].clone() } else { "" }, r)
+    u.text_fit(Rect.new(r.x + 6.0, r.y, left - 10.0, r.h), shown(label), if lit { t.text } else { t.dim })
+    let x = r.x + left
+    let y = r.y
+    let far = x
+    for i in 0..values.len() {
+        let wide = (u.text_width(values[i]) + 18.0).min(r.w - left).max(0.0)
+        if x > r.x + left && x + wide > r.x + r.w {
+            y = u.row(high).y
+            x = r.x + left
+        }
+        let b = Rect.new(x, y, wide, high)
+        if u.tab_in(b, "${values[i]}##$label", at == .Some(i)) {
+            at = if at == .Some(i) && !needed { .None } else { .Some(i) }
+            u.want = id
+            u.again = true
+        }
+        if lit && at == .Some(i) { u.draw.border(b.inset(-1.5), t.radius + 1.0, 1.5, t.text) }
+        x += wide + 3.0
+        far = far.max(x - 3.0)
+    }
+    // None is chosen: then it is about all of them.
+    if lit && at.is_none() { u.draw.border(Rect.new(r.x + left - 2.5, r.y - 2.0, far - r.x - left + 5.0, y + high - r.y + 4.0), t.radius + 1.0, 1.5, t.text) }
+    passed_field(mut u, id)
+    at != before
+}
+priv fn pick_by_key(mut u: Ui, id: u64, r: Rect, values: [str], mut at: Option<u64>, needed: bool) {
+    let n = values.len()
+    u.typing_at = out_of_lens(u, r)
+    let key = u.input.key
+    let step: u64 = if key == RIGHT { 1 } else if key == LEFT { n } else { 0 }
+    // Letters soon after each other are of one word.
+    if u.letters_id != id || u.now - u.letters_at > 1.0 || step > 0 { begin_letters(mut u, id, "") }
+    for c in u.input.text.lower().chars() {
+        let first = u.letters.is_empty()
+        let more = u.letters.clone()
+        more.push_char(c)
+        let from = if at is .Some(i) { if first { i + 1 } else { i } } else { 0 }
+        let found: Option<u64> = if c == ' ' && first { .None } else { starting_with(values, more, from) }
+        if found.is_some() {
+            at = found
+            begin_letters(mut u, id, more)
+        } else if c == ' ' {
+            step = 1
+            u.letters = ""
+        }
+        // What fits none of them is left out.
+    }
+    // "None of them" is one more place, before the first.
+    if step > 0 && n > 0 {
+        let i = if at is .Some(i) { i + 1 } else { 0 }
+        let to = (i + step) % (n + 1)
+        at = if to > 0 { .Some(to - 1) } else if !needed { .None } else if step == 1 { .Some(0) } else { .Some(n - 1) }
+    }
+    if key < 0xff00 || step > 0 { u.input.key = 0 }
+    u.input.text = ""
+    if type_in(mut u, id) is .Some(did) {
+        match did {
+            .Drop => u.typing = no_typing()
+            .Keep | .Next | .Before => leave_field(mut u, did)
+            _ => {}
+        }
+    }
+}
+priv fn begin_letters(mut u: Ui, id: u64, letters: str) {
+    u.letters = letters.clone()
+    u.letters_id = id
+    u.letters_at = u.now
+}
+/// The first that begins with these letters, looking round from `from`.
+priv fn starting_with(values: [str], letters: str, from: u64) -> Option<u64> {
+    let n = values.len()
+    for k in 0..n {
+        let i = (from + k) % n
+        if values[i].lower().starts_with(letters) { return .Some(i) }
+    }
+    .None
+}
+
+// ---- who is typed in
+priv fn passed_field(mut u: Ui, id: u64) {
+    u.last_field = id
+    if u.first_field == 0 { u.first_field = id }
+}
+/// In a menu Tab goes round.
+priv fn fields_round(mut u: Ui) {
+    let to = if u.hop { u.first_field } else if u.turn { u.last_field } else { 0 }
+    if to != 0 {
+        u.want = to
+        u.again = true
+        u.whole = u.first_field != u.last_field
+    }
+    u.hop = false
+    u.turn = false
+}
+priv fn is_typing(u: Ui, id: u64) -> bool { u.types() && u.typing.id == id }
+/// The field `label` of the panel or menu that is described now is typed in.
+pub fn Ui.types_in(u: Ui, label: str) -> bool { is_typing(u, id_of(u, label)) }
+/// A key that no field has a use for, as Ctrl+S or F3: what is typed should be kept, and the key go on to the app.
+pub fn Ui.passes_on(u: Ui, sym: u32, ctrl: bool) -> bool {
+    if !u.types() || u.has_menu() || u.all_keys { return false }
+    if sym >= 0xffbe && sym <= 0xffc9 { return true }
+    let own = match if sym >= 65 && sym <= 90 { sym + 32 } else { sym } {
+        'a' | 'c' | 'v' | 'x' | 'y' | 'z' => true
+        _ => false
+    }
+    ctrl && sym >= 0x20 && sym < 0x7f && !own
+}
+/// A field has the keys.
+pub fn Ui.types(u: Ui) -> bool { u.typing.id != 0 }
+/// A page that takes every key is shown.
+pub fn Ui.has_page(u: Ui) -> bool { u.all_keys }
+/// The field `label`, of the panel or menu that is described now, is typed in from when it is next shown.
+pub fn Ui.type_into(mut u: Ui, label: str) {
+    let id = id_of(u, label)
+    // With the value as it is now, not with what was typed into it before.
+    if is_typing(u, id) { u.typing = no_typing() }
+    u.want = id
+    u.again = true
+}
+/// The same, with the caret at the end of its text.
+pub fn Ui.type_after(mut u: Ui, label: str) {
+    u.type_into(label)
+    u.whole = false
+}
+/// As if Enter had been pressed in the field, or Escape. It takes a pass.
+pub fn Ui.end_typing(mut u: Ui, keep: bool) { if u.types() { u.input.key = if keep { KEEP } else { ESCAPE } } }
+/// A press here ends the typing.
+pub fn Ui.is_outside(u: Ui, x: f32, y: f32) -> bool { u.types() && !u.typing_at.has(x, y) }
+
+/// Where the caret of a field is.
+@derive(Copy, Eq, Show)
+pub struct Caret { pub field: u64, pub rect: Rect }
+
+/// For an input method to put its window.
+pub fn Ui.caret(u: Ui) -> Option<Caret> { if u.types() { .Some(Caret { field: u.typing.id, rect: u.caret_at }) } else { .None } }
+priv fn wants(mut u: Ui, id: u64) -> bool {
+    if u.want != id && !u.hop { return false }
+    u.want = 0
+    u.hop = false
+    !is_typing(u, id)
+}
+priv fn start_typing(mut u: Ui, id: u64, text: str, r: Rect) {
+    let t = typing_in(id, text)
+    t.before = u.last_field
+    // The only field of a menu, left with Tab, goes on where it was.
+    if !u.whole { t.from = t.at }
+    u.whole = true
+    u.typing = t
+    u.typing_at = out_of_lens(u, r)
+    u.bring_into_view(r)
+    // Whatever this pass was about, it wasn't typed into this one.
+    u.input.key = 0
+    u.input.text = ""
+}
+priv fn leave_field(mut u: Ui, did: Did) {
+    let before = u.typing.before
+    u.typing = no_typing()
+    if did == .Next {
+        u.hop = true
+        u.input.key = 0
+    }
+    if did != .Before { return }
+    if before != 0 {
+        u.want = before
+        u.again = true
+        u.input.key = 0
+    } else if u.in_menu {
+        u.turn = true
+        u.input.key = 0
+    }
+}
+/// What was typed since the last pass goes into the field `id`, if it is the one that is typed in.
+priv fn type_in(mut u: Ui, id: u64) -> Option<Did> {
+    if !is_typing(u, id) { return .None }
+    let list = u.in_menu && u.has_menu() && (u.opened.count > 0 || u.opened.had > 0)
+    u.typing.seen = true
+    let did = take_input(mut u.typing, u.input, list)
+    if did == .Paste { u.pasting = true }
+    if did == .Copy {
+        u.copied = .Some(chosen_of(u.typing).clone())
+        // Ctrl+X takes it away too.
+        if u.input.key == 'x' || u.input.key == 'X' {
+            put_text(mut u.typing, "")
+            return .Some(.Changed)
+        }
+    }
+    .Some(did)
+}
+/// The caret goes where the pointer pressed, and what is dragged over is selected.
+priv fn place_caret(mut u: Ui, id: u64, r: Rect, held: bool) {
+    u.typing_at = out_of_lens(u, r)
+    if !held || u.input.x.is_nan() { return }
+    let x = u.input.x - r.x - 7.0 + u.typing.scroll
+    let at: u64 = 0
+    let best = x.abs()
+    let w: f32 = 0.0
+    let next: u64 = 0
+    while next < u.typing.text.len() {
+        let d = std.text.decode_char(u.typing.text, next)
+        next += d.len
+        w += u.atlas.advance(u.atlas.glyph(d.c), u.theme.size)
+        if (x - w).abs() < best {
+            best = (x - w).abs()
+            at = next
+        }
+    }
+    let pressed = u.input.pressed[0]
+    if pressed && twice_at(u, id) {
+        select_word(mut u.typing, at)
+        u.held = 0
+    } else { caret_to(mut u.typing, at, !pressed || u.input.shift) }
+}
+priv fn draw_typing(mut u: Ui, r: Rect, hint: str) {
+    let t = u.theme
+    u.draw.rect(r, t.radius, t.field)
+    u.draw.border(r, t.radius, 1.0, if u.typing.bad { Color.hex(0xe05a4a) } else { t.accent })
+    let inner = Rect.new(r.x + 5.0, r.y, (r.w - 10.0).max(0.0), r.h)
+    let text = u.typing.text.clone()
+    let mark = u.typing.mark.clone()
+    let left = text[..u.typing.at].clone()
+    let right = text[u.typing.at..].clone()
+    let chosen = range_of(u.typing)
+    let pre = u.text_width(left)
+    let mark_wide = u.text_width(mark)
+    let all = u.text_width(text) + mark_wide
+    // Only as far as it must, and never past the end.
+    let caret = pre + mark_wide
+    let room = (inner.w - 5.0).max(1.0)
+    u.typing.scroll = u.typing.scroll.max(caret - room).min(caret).min((all - room).max(0.0)).max(0.0)
+    let x = inner.x + 2.0 - u.typing.scroll
+    u.draw.push_clip(inner)
+    if chosen.0 != chosen.1 {
+        let a = u.text_width(text[..chosen.0])
+        let b = u.text_width(text[..chosen.1])
+        u.draw.rect(Rect.new(x + a, r.y + 2.0, b - a, r.h - 4.0), 2.0, t.accent.fade(0.7))
+    }
+    if text.is_empty() && mark.is_empty() { u.text_fit(Rect.new(x + 2.0, r.y, inner.w - 6.0, r.h), hint, t.dim.fade(0.8)) }
+    u.text(Rect.new(x, r.y, 0.0, r.h), left, t.text)
+    if !mark.is_empty() {
+        u.text(Rect.new(x + pre, r.y, 0.0, r.h), mark, t.text)
+        u.draw.rect(Rect.new(x + pre, r.y + r.h - 4.0, mark_wide, 1.0), 0.0, t.text)
+    }
+    u.text(Rect.new(x + caret, r.y, 0.0, r.h), right, t.text)
+    let line = Rect.new(x + caret, r.y + 3.0, 1.0, r.h - 6.0)
+    u.caret_at = out_of_lens(u, line)
+    u.draw.rect(line, 0.0, t.text)
+    u.draw.pop_clip()
+}
+priv fn finish_typing(mut u: Ui) {
+    // One that isn't shown any more is as good as dropped.
+    if u.types() && !u.typing.seen {
+        u.typing = no_typing()
+        u.again = true
+    }
+    u.typing.seen = false
+    u.hop = false
+    u.turn = false
+    u.last_field = 0
+    u.first_field = 0
+}
+
+// ---- text from outside
+pub fn Ui.on_text(mut u: Ui, ch: u32) -> bool {
+    if !u.types() { return false }
+    if ch < 0xd800 || ch > 0xdfff && ch < 0x110000 { u.input.text.push_scalar(ch) }
+    true
+}
+pub fn Ui.on_paste(mut u: Ui, text: str) { if u.types() { u.input.text.push(text) } }
+/// From an input method: what it gives, and what it shows meanwhile.
+pub fn Ui.on_compose(mut u: Ui, given: str, mark: str) {
+    if !u.types() { return }
+    u.typing.mark = mark.clone()
+    u.input.text.push(given)
+    u.input.composed = true
+}
+/// The last widget was clicked twice in a row.
+pub fn Ui.twice(u: Ui) -> bool { twice_at(u, u.last_id) }
+priv fn twice_at(u: Ui, id: u64) -> bool { u.input.pressed[0] && id != 0 && u.held == id && u.pressed_id == id && u.pressed_twice }

@@ -1,7 +1,8 @@
 # BeeModel in Blood
 
 [BeeModel](https://github.com/bartbeecoders/beemodelrt), a 3D modeller, rebuilt in [Blood](https://blood-lang.org/).
-So far: a window on Linux (Wayland, Vulkan 1.3) that Blood opens, draws in and gets its input from.
+So far: a window on Linux (Wayland, Vulkan 1.3) that Blood opens, draws in and gets its input from. The interface library
+(`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) is here too, and depends on neither the window nor any C.
 
 ## Build and run
 
