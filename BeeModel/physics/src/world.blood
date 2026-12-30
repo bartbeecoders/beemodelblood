@@ -1,0 +1,575 @@
+/// All things together. Each frame is cut into steps: what touches is found once in each, and pushed apart in several
+/// smaller ones, softly, so that what is in each other comes apart without a jump and a tower stands still.
+namespace bee_physics
+
+// How often in a second what touches is found, at least; and in how many parts each of those steps is.
+const RATE: f32 = 120.0
+const PARTS: u64 = 6
+// How often joints are gone through in each small step: a chain is only as firm as word gets from one end to the other.
+const TIES: u64 = 4
+const TIES_MOST: u64 = 16
+// What hangs from a joint only rests if hardly anything pulls on it, in metres a second squared: at the end of a swing it is
+// slow too.
+const PULLED: f32 = 0.02
+// Nothing bounces that comes slower than this.
+const GENTLE: f32 = 0.5
+const FAST: f32 = 1000.0
+// So far it turns at most in a step: or what is thin would swing through a floor between two looks.
+const ROUND: f32 = 1.0
+
+/// Where something that nothing pushes is led to.
+@derive(Copy) pub struct Led { pub i: u64, pub at: V3, pub q: Quat }
+/// What part of its speed and of its spin a thing keeps in a small step, and whether it is awake.
+@derive(Copy) struct Keep { speed: f32, spin: f32, awake: bool }
+pub struct World {
+    gravity: V3
+    bodies: Vec<Body> = [], contacts: Vec<Contact> = [], ties: Vec<Tie> = []
+    // How often ties are gone through: as often as one thing has joints. What holds what is held by the world.
+    passes: u64 = 4, nail: Option<u64> = .None
+    // Those that a joint keeps from hitting each other. What is carried by something that falls doesn't push that.
+    joined: Vec<(u32, u32)> = [], rides: Vec<(u32, u32)> = []
+    // Something is much heavier than another.
+    uneven: bool = false
+    // Of each thing, while a step is solved: what `Body` has of it waits. `vels` and `wents` have one more at the end that
+    // nothing is: the empty places of a lot name it.
+    movers: Vec<Mover> = [], vels: Vec<Vel> = [], wents: Vec<Went> = [], keeps: Vec<Keep> = []
+    // The contacts in lots of eight and of four; or each alone, which gives the same: for what will bend, and for tests.
+    wide: Wide = Wide.new(), plain: bool = false
+    near: Near = Near {}, pairs: Vec<Pair> = [], finds: Touching = Touching {}
+}
+
+pub fn World.new(gravity: V3) -> World { World { gravity } }
+pub fn World.len(w: World) -> u64 { w.bodies.len() }
+/// Each contact alone, and not in lots of many at once: slower, and the same to the last bit.
+pub fn World.one_by_one(mut w: World, yes: bool) { w.plain = yes }
+/// How many places there are where two things touch.
+pub fn World.touching(w: World) -> u64 { w.contacts.len() }
+/// Its number is how many there were before it.
+pub fn World.add(mut w: World, move t: Thing) -> u64 {
+    w.bodies.push(Body.new(move t))
+    // Whether some are much heavier than others.
+    let low = FAR
+    let high: f32 = 0.0
+    for b in w.bodies {
+        if !b.moves() { continue }
+        low = least(low, b.light)
+        high = most(high, b.light)
+    }
+    w.uneven = high > low * 8.0
+    w.bodies.len() - 1
+}
+priv fn World.is_loose(w: World, i: u64) -> bool { w.bodies[i].moves() || w.bodies[i].held.is_some() }
+/// Holds two of them together as they lie now, before any time has gone by. Its number, or `None` if nothing of it moves.
+pub fn World.join(mut w: World, j: Joint) -> Option<u64> {
+    let b = j.who
+    if b >= w.bodies.len() { return .None }
+    if j.on is .Some(a) {
+        if a >= w.bodies.len() || a == b || (!w.is_loose(b) && !w.is_loose(a)) { return .None }
+    } else if !w.is_loose(b) { return .None }
+    let a: u64 = 0
+    if j.on is .Some(k) {
+        a = k
+        if !j.meet && !has_pair(w.joined, a.to_u32(), b.to_u32()) { w.joined.push((a.to_u32(), b.to_u32())) }
+    } else {
+        if w.nail.is_none() { w.nail = .Some(w.hand(ZERO)) }
+        a = w.nail ?? 0
+    }
+    w.ties.push(Tie.new(j, a, b, w.bodies))
+    let two: [u64; 2] = [a, b]
+    for i in two {
+        if !w.is_loose(i) { continue }
+        w.bodies[i].ties += 1
+        w.passes = std.num.max(w.passes, std.num.min(w.bodies[i].ties.to_u64(), TIES_MOST))
+    }
+    .Some(w.ties.len() - 1)
+}
+/// A place that things can be held by, and that can be led. Nothing hits it.
+pub fn World.hand(mut w: World, at: V3) -> u64 {
+    let n = w.add(Thing { at, form: .Ball(ZERO, 1.0), still: true, friction: 0.0, drag: 0.0, spin_drag: 0.0 })
+    w.bodies[n].bare = true
+    n
+}
+/// It goes where it is led, as if nothing could push it, until it is let go. Before any time has gone by, and before it is joined.
+pub fn World.carry(mut w: World, i: u64) {
+    if !w.bodies[i].moves() { return }
+    w.bodies[i].held = .Some((w.bodies[i].light, w.bodies[i].ease))
+    w.bodies[i].light = 0.0
+    w.bodies[i].ease = FLAT
+    w.bodies[i].now = FLAT
+    w.bodies[i].awake = false
+}
+/// Until it is let go it is carried by that one, and doesn't push it.
+pub fn World.ride(mut w: World, i: u64, on: u64) { w.rides.push((i.to_u32(), on.to_u32())) }
+/// It is there now, and was so long on its way: for what is carried by something that was only just moved itself.
+pub fn World.put(mut w: World, i: u64, at: V3, q: Quat, seconds: f32) {
+    let x = at.plus(q.matrix().of(w.bodies[i].off))
+    if seconds > 0.0 {
+        w.bodies[i].v = x.minus(w.bodies[i].x).times(1.0 / seconds)
+        w.bodies[i].w = w.bodies[i].q.speed_to(q, seconds)
+    }
+    w.bodies[i].x = x
+    w.bodies[i].q = q
+}
+/// From now on it falls, as fast as it was carried last.
+pub fn World.free(mut w: World, i: u64) {
+    let .Some(h) = w.bodies[i].held else { return }
+    w.bodies[i].held = .None
+    w.bodies[i].light = h.0
+    w.bodies[i].ease = h.1
+    w.bodies[i].awake = true
+    w.bodies[i].calm = 0.0
+    w.bodies[i].isle = ALONE
+    let me = i.to_u32()
+    for k in 0..w.rides.len() {
+        let p = w.rides[k]
+        if (p.0 == me || p.1 == me) && !has_pair(w.joined, p.0, p.1) { w.joined.push(p) }
+    }
+    w.rides.retain({ p => p.0 != me && p.1 != me })
+    // It pressed as hard as it had to, being led: as hard it doesn't press now.
+    let by: Vec<bool> = Vec.filled(w.bodies.len(), false)
+    for c in w.contacts { if c.a == me || c.b == me {
+        by[c.a.to_u64()] = w.bodies[c.a.to_u64()].moves()
+        by[c.b.to_u64()] = w.bodies[c.b.to_u64()].moves()
+    } }
+    for k in 0..w.contacts.len() { if by[w.contacts[k].a.to_u64()] || by[w.contacts[k].b.to_u64()] {
+        w.contacts[k].push = 0.0
+        w.contacts[k].rub = [0.0; 2]
+    } }
+    // What rests on it has nothing to rest on any more.
+    let x = w.bodies[i].x
+    let r = w.bodies[i].radius
+    let wake: Vec<u32> = []
+    for k in 0..w.bodies.len() { if w.bodies[k].moves() && !w.bodies[k].awake && w.bodies[k].x.minus(x).length() < (w.bodies[k].radius + r) * 1.05 { wake.push(k.to_u32()) } }
+    w.rouse(wake)
+}
+pub fn World.is_broken(w: World, tie: u64) -> bool { w.ties[tie].broken }
+/// Where it was put is there now, and it is turned so.
+pub fn World.place(w: World, i: u64) -> (V3, Quat) { (w.bodies[i].x.minus(w.bodies[i].q.matrix().of(w.bodies[i].off)), w.bodies[i].q) }
+pub fn World.moves(w: World, i: u64) -> bool { w.bodies[i].moves() }
+pub fn World.speed(w: World, i: u64) -> (V3, V3) { (w.bodies[i].v, w.bodies[i].w) }
+/// It goes so fast from now on, and spins.
+pub fn World.shove(mut w: World, i: u64, v: V3, spin: V3) {
+    if !w.bodies[i].moves() { return }
+    w.bodies[i].v = v
+    w.bodies[i].w = spin
+    w.bodies[i].awake = true
+    w.bodies[i].calm = 0.0
+}
+pub fn World.rests(w: World, i: u64) -> bool { !w.bodies[i].awake }
+/// How deep things are in each other, at most.
+pub fn World.depth(w: World) -> f32 {
+    let deep: f32 = 0.0
+    for c in w.contacts { deep = most(deep, -(c.base + c.rb.minus(c.ra).dot(c.n))) }
+    deep
+}
+
+/// So many seconds go by. `led`: where things that nothing pushes are at the end of them.
+pub fn World.go(mut w: World, seconds: f32, led: [Led]) { w.go_with(seconds, led, { mut t => t.alone() }) }
+/// The same, with many threads that find where things touch.
+pub fn World.go_by_many(mut w: World, seconds: f32, led: [Led]) needs { std.tasks.Tasks } { w.go_with(seconds, led, { mut t => t.by_many() }) }
+/// `look` finds where things touch: `Touching.alone` does it, or `Touching.by_many`, with the same result.
+pub fn World.go_with(mut w: World, seconds: f32, led: [Led], look: (mut Touching) -> ()) {
+    if !(seconds > 0.0) { return }
+    let n = std.num.clamp(std.f32.ceil(seconds * RATE - 1.0e-3), 1.0, 1000.0).to_u64()
+    for i in 0..w.bodies.len() { if !w.bodies[i].moves() {
+        w.bodies[i].v = ZERO
+        w.bodies[i].w = ZERO
+    } }
+    for l in led {
+        if w.bodies[l.i].moves() { continue }
+        let v = l.at.plus(l.q.matrix().of(w.bodies[l.i].off)).minus(w.bodies[l.i].x).times(1.0 / seconds)
+        let s = w.bodies[l.i].q.speed_to(l.q, seconds)
+        w.bodies[l.i].v = if v.length() < 1.0e-6 { ZERO } else { v }
+        w.bodies[l.i].w = if s.length() < 1.0e-6 { ZERO } else { s }
+    }
+    for _ in 0..n { w.step(seconds / n.to_f32(), look) }
+    // Without what rounding did on the way.
+    for l in led { if !w.bodies[l.i].moves() {
+        w.bodies[l.i].q = l.q
+        w.bodies[l.i].x = l.at.plus(l.q.matrix().of(w.bodies[l.i].off))
+    } }
+}
+/// These wake up, and all that rests with them.
+fn World.rouse(mut w: World, wake: Vec<u32>) {
+    if wake.is_empty() { return }
+    let up: Vec<bool> = Vec.filled(w.bodies.len(), false)
+    let isles: Set<u32> = Set.new()
+    for i in wake {
+        up[i.to_u64()] = true
+        let _ = isles.insert(w.bodies[i.to_u64()].isle)
+    }
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].awake || !w.bodies[i].moves() { continue }
+        if !up[i] && (w.bodies[i].isle == ALONE || !isles.contains(w.bodies[i].isle)) { continue }
+        w.bodies[i].wake_up()
+    }
+}
+fn Body.wake_up(mut b: Body) {
+    b.awake = true
+    b.calm = 0.0
+    let m = b.q.matrix()
+    b.now = m.after(b.ease).after(m.flipped())
+    b.gone = ZERO
+    b.from = b.q
+    b.twist = NO_TURN.matrix()
+}
+
+fn World.step(mut w: World, dt: f32, look: (mut Touching) -> ()) {
+    let any = false
+    for b in w.bodies { if b.awake || b.is_led() { any = true } }
+    if !any { return }
+    let h = dt / PARTS.to_f32()
+    for i in 0..w.bodies.len() { if !w.bodies[i].moves() || w.bodies[i].awake { w.bodies[i].ready() } }
+    w.find(dt, look)
+    // As stiff as so small a step can bear: or else small things sink in so far that a tower of them falls over.
+    let weak = soft(0.25 / h, h)
+    let firm = soft(0.25 / h * 2.0, h)
+    // Of joints, twice as much, and many on one light thing shake it to pieces.
+    let tied = soft(0.25 / h, h)
+    let fall = w.gravity.times(h)
+    // From here to the end of the parts, how fast things go is in `vels`: joints get it back first.
+    w.gather(h)
+    if w.plain { weigh(mut w.contacts, w.movers) } else { w.wide.lay(mut w.contacts, w.movers, weak, firm) }
+    for part in 0..PARTS {
+        let odd = part % 2 == 1
+        w.fall_on(fall, dt)
+        if w.plain { warm_one(mut w.vels, w.movers, w.contacts) } else { w.wide.warm(mut w.vels) }
+        if !w.ties.is_empty() {
+            w.publish()
+            for i in 0..w.ties.len() { w.ties[i].begin(mut w.bodies) }
+            w.hold_ties(h, true, tied, odd)
+        }
+        w.solve(h, true, weak, firm, odd, part == 0)
+        w.move_on(h)
+        if !w.ties.is_empty() { w.hold_ties(h, false, tied, !odd) }
+        w.solve(h, false, weak, firm, !odd, true)
+        for i in 0..w.ties.len() { w.ties[i].count() }
+    }
+    if !w.plain {
+        tell4(w.wide.four_spots, mut w.contacts)
+        tell8(w.wide.eight_spots, mut w.contacts)
+    }
+    w.publish()
+    for i in 0..w.ties.len() { w.ties[i].tear(dt) }
+    w.spring(dt)
+    w.hold()
+    for i in 0..w.bodies.len() { w.bodies[i].arrive() }
+    w.rest(dt)
+}
+/// All that is awake falls for a small step, and loses some of its speed: also what can't be pushed, if it was woken.
+fn World.fall_on(mut w: World, fall: V3, dt: f32) {
+    for i in 0..w.keeps.len() {
+        let k = w.keeps[i]
+        if !k.awake { continue }
+        let v = w.vels[i].v.plus(fall).times(k.speed)
+        let s = w.vels[i].w.times(k.spin)
+        let fast = v.length()
+        let round = s.length()
+        if fast > FAST { v = v.times(FAST / fast) }
+        if round * dt > ROUND { s = s.times(ROUND / (round * dt)) }
+        w.vels[i] = vel(v, s)
+    }
+}
+/// Everything goes on for a small step.
+fn World.move_on(mut w: World, h: f32) {
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].awake && !w.bodies[i].is_led() { continue }
+        if w.bodies[i].awake {
+            w.bodies[i].v = w.vels[i].v
+            w.bodies[i].w = w.vels[i].w
+        }
+        w.bodies[i].gone = w.bodies[i].gone.plus(w.bodies[i].v.times(h))
+        w.bodies[i].spin_on(h)
+        // A ball touches with whatever is nearest, and not with the same place all along.
+        if !w.bodies[i].round { w.bodies[i].twist = w.bodies[i].q.after(w.bodies[i].from.undone()).matrix() }
+        if w.bodies[i].awake { w.vels[i].w = w.bodies[i].w }
+        w.wents[i] = Went { gone: w.bodies[i].gone, twist: w.bodies[i].twist }
+    }
+}
+/// At the end of a step. Whatever went wrong with it, it stays somewhere.
+fn Body.arrive(mut b: Body) {
+    if !b.v.is_finite() || !b.w.is_finite() || !b.gone.is_finite() {
+        b.v = ZERO
+        b.w = ZERO
+        b.gone = ZERO
+        b.q = b.from
+    }
+    b.x = b.x.plus(b.gone)
+    b.gone = ZERO
+}
+fn World.hold_ties(mut w: World, h: f32, gives: bool, how: Soft, back: bool) {
+    let n = w.ties.len()
+    for k in 0..w.passes { for i in 0..n { w.ties[if back == (k % 2 == 0) { n - 1 - i } else { i }].solve(mut w.bodies, h, gives, how) } }
+    for i in 0..w.bodies.len() { w.vels[i] = vel(w.bodies[i].v, w.bodies[i].w) }
+}
+/// How fast they go now is known to all again.
+fn World.publish(mut w: World) {
+    for i in 0..w.bodies.len() { if w.bodies[i].awake {
+        w.bodies[i].v = w.vels[i].v
+        w.bodies[i].w = w.vels[i].w
+    } }
+}
+/// What solving needs of each thing, side by side: so it doesn't go through all else that a thing has.
+fn World.gather(mut w: World, h: f32) {
+    w.movers.clear()
+    w.vels.clear()
+    w.wents.clear()
+    w.keeps.clear()
+    // Most things lose as much of their speed as the one before: then it is not worked out again.
+    let drag: f32 = -1.0
+    let spin_drag: f32 = -1.0
+    let keep = Keep { speed: 1.0, spin: 1.0, awake: true }
+    for b in w.bodies {
+        let (light, now) = b.eased()
+        w.movers.push(Mover { light, now })
+        w.vels.push(vel(b.v, b.w))
+        w.wents.push(Went { gone: b.gone, twist: b.twist })
+        if !b.awake {
+            w.keeps.push(Keep { speed: 1.0, spin: 1.0, awake: false })
+            continue
+        }
+        if b.drag != drag || b.spin_drag != spin_drag {
+            drag = b.drag
+            spin_drag = b.spin_drag
+            keep = Keep { speed: power(most(1.0 - drag, 0.0), h), spin: power(most(1.0 - spin_drag, 0.0), h), awake: true }
+        }
+        w.keeps.push(keep)
+    }
+    w.vels.push(vel(ZERO, ZERO))
+    w.wents.push(Went { gone: ZERO, twist: FLAT })
+}
+/// Against sliding first; but last when it settles: while it gives way, it pushes less than it does, and what slides must
+/// not go by that. `moved`: things went on since the gaps were last worked out. From the last one to the first every other
+/// time: or else a tower leans to the side that is always first.
+fn World.solve(mut w: World, h: f32, gives: bool, weak: Soft, firm: Soft, back: bool, moved: bool) {
+    if w.plain {
+        w.solve_plain(h, gives, weak, firm, back, moved)
+        return
+    }
+    if gives { w.wide.rub(mut w.vels, back) }
+    w.wide.part(mut w.vels, moved, w.wents, h, gives, back, false)
+    // What lies on something firm last: a light thing under a heavy one is pressed into that, and not through the floor.
+    if w.uneven { w.wide.part(mut w.vels, false, w.wents, h, gives, false, true) }
+    if !gives {
+        w.wide.part(mut w.vels, false, w.wents, h, false, !back, false)
+        w.wide.rub(mut w.vels, back)
+    }
+}
+fn World.solve_plain(mut w: World, h: f32, gives: bool, weak: Soft, firm: Soft, back: bool, moved: bool) {
+    let n = w.contacts.len()
+    if gives { for i in 0..n { rub_one(mut w.vels, w.movers, mut w.contacts[if back { n - 1 - i } else { i }]) } }
+    for i in 0..n { push_one(mut w.vels, w.movers, mut w.contacts[if back { n - 1 - i } else { i }], w.wents, h, gives, weak, firm, moved) }
+    if w.uneven { for i in 0..n { if w.contacts[i].firm { push_one(mut w.vels, w.movers, mut w.contacts[i], w.wents, h, gives, weak, firm, false) } } }
+    if gives { return }
+    for i in 0..n { push_one(mut w.vels, w.movers, mut w.contacts[if back { i } else { n - 1 - i }], w.wents, h, false, weak, firm, false) }
+    for i in 0..n { rub_one(mut w.vels, w.movers, mut w.contacts[if back { n - 1 - i } else { i }]) }
+}
+
+/// Finds what touches, or will before the next step.
+fn World.find(mut w: World, dt: f32, look: (mut Touching) -> ()) {
+    let pull = w.gravity.length()
+    w.near.all.clear()
+    w.near.kind.clear()
+    // Also what rests moves here: it may be woken.
+    for b in w.bodies {
+        w.near.all.push(b.bounds().grown(b.reach(pull, dt) + (if b.moves() { b.least * 0.05 } else { 0.0 })))
+        w.near.kind.push(if b.bare { 0 } else if b.moves() { 2 } else { 1 })
+    }
+    w.near.pairs(mut w.pairs)
+    w.leave_out_joined()
+    std.mem.swap(mut w.finds.old, mut w.contacts)
+    w.contacts.clear()
+    w.finds.joined = w.joined.clone()
+    w.finds.pull = pull
+    w.finds.dt = dt
+    // What is held by something that moves moves too.
+    let wake: Vec<u32> = []
+    for t in w.ties {
+        if t.broken { continue }
+        if w.is_drawn(t.a, t.b) { wake.push(t.a.to_u32()) }
+        if w.is_drawn(t.b, t.a) { wake.push(t.b.to_u32()) }
+    }
+    let new: Vec<Contact> = []
+    let rounds: u64 = 0
+    loop {
+        let these = w.to_do()
+        std.mem.swap(mut w.finds.bodies, mut w.bodies)
+        look(mut w.finds)
+        std.mem.swap(mut w.finds.bodies, mut w.bodies)
+        rounds += 1
+        w.woken_by(these, mut wake)
+        if rounds == 1 { std.mem.swap(mut new, mut w.finds.made) } else { new.append_copy(w.finds.made) }
+        if wake.is_empty() { break }
+        w.rouse(wake)
+        wake.clear()
+    }
+    w.put_together(move new, rounds)
+}
+/// It rests, and is held by something that doesn't.
+priv fn World.is_drawn(w: World, i: u64, by: u64) -> bool { w.bodies[i].moves() && !w.bodies[i].awake && (w.bodies[by].awake || w.bodies[by].is_led()) }
+/// What a joint holds together doesn't hit each other, and neither do what is carried and what carries it.
+priv fn World.leave_out_joined(mut w: World) {
+    if w.joined.is_empty() && w.rides.is_empty() { return }
+    let apart: Vec<(u32, u32)> = w.rides.clone()
+    for t in w.ties { if !t.broken && !t.j.meet { apart.push((t.a.to_u32(), t.b.to_u32())) } }
+    let known: Set<(u32, u32)> = Set.new()
+    for p in apart { let _ = known.insert(in_order(p.0, p.1)) }
+    w.pairs.retain({ p => !known.contains(in_order(p.a, p.b)) })
+}
+fn in_order(a: u32, b: u32) -> (u32, u32) { if a < b { (a, b) } else { (b, a) } }
+/// The pairs that were not looked at yet and of which one moves: where they lie in all, and themselves for whoever looks.
+priv fn World.to_do(mut w: World) -> Vec<u32> {
+    let these: Vec<u32> = []
+    w.finds.these.clear()
+    w.finds.work = 0
+    for k in 0..w.pairs.len() {
+        let p = w.pairs[k]
+        let a = p.a.to_u64()
+        let b = p.b.to_u64()
+        if p.done || !(w.bodies[a].awake || w.bodies[b].awake || w.bodies[b].is_led()) { continue }
+        these.push(k.to_u32())
+        w.finds.these.push(p)
+        w.finds.work += 1 + w.bodies[a].parts.len() * w.bodies[b].parts.len() / 8
+        w.pairs[k].done = true
+    }
+    these
+}
+/// Who is woken by what was found.
+priv fn World.woken_by(mut w: World, these: Vec<u32>, mut wake: Vec<u32>) {
+    for k in 0..these.len() {
+        let f = w.finds.flags[k]
+        let p = w.pairs[these[k].to_u64()]
+        let a = p.a.to_u64()
+        let b = p.b.to_u64()
+        if f & 8 != 0 { continue }
+        if f & 4 != 0 { w.joined.retain({ q => !((q.0 == p.a && q.1 == p.b) || (q.0 == p.b && q.1 == p.a)) }) }
+        if f & 1 == 0 {
+            if w.bodies[b].is_led() && !w.bodies[a].awake { wake.push(p.a) }
+            continue
+        }
+        let near = f & 2 != 0
+        if !w.bodies[a].awake && w.bodies[b].is_quick(near) { wake.push(p.a) }
+        if w.bodies[b].moves() && !w.bodies[b].awake && w.bodies[a].is_quick(near) { wake.push(p.b) }
+    }
+}
+fn Body.is_quick(b: Body, comes: bool) -> bool { (b.awake && b.calm == 0.0 && comes) || b.is_led() }
+/// What rests on what rests is as it was. Those pairs are in order, and so are the contacts of the last step: so the two are
+/// gone through side by side.
+priv fn World.put_together(mut w: World, move new: Vec<Contact>, rounds: u64) {
+    let kept: Vec<Contact> = []
+    let k: u64 = 0
+    for c in w.finds.old {
+        while k < w.pairs.len() && (w.pairs[k].done || w.pairs[k].a < c.a || (w.pairs[k].a == c.a && w.pairs[k].b < c.b)) { k += 1 }
+        if k == w.pairs.len() { break }
+        if w.pairs[k].a == c.a && w.pairs[k].b == c.b { kept.push(c) }
+    }
+    if rounds > 1 { new.sort_by({ (a: Contact, b: Contact) -> Ordering => if a.a != b.a { a.a.cmp(b.a) } else { a.b.cmp(b.b) } }) }
+    if kept.is_empty() {
+        w.contacts = new
+        return
+    }
+    // Both are in order now, and no pair is in both.
+    let next: u64 = 0
+    for c in kept {
+        while next < new.len() && (new[next].a < c.a || (new[next].a == c.a && new[next].b < c.b)) {
+            w.contacts.push(new[next])
+            next += 1
+        }
+        w.contacts.push(c)
+    }
+    for i in next..new.len() { w.contacts.push(new[i]) }
+}
+
+/// What is thin can swing through a surface that has no thickness, whatever touched it before. But no middle ever gets to
+/// the other side: it stays just above, and goes no further that way.
+fn World.hold(mut w: World) {
+    let back: Vec<(u64, V3, V3)> = []
+    let last = Pair { a: ALONE, b: ALONE, done: false }
+    for c in w.contacts {
+        if c.a == last.a && c.b == last.b { continue }
+        last = Pair { a: c.a, b: c.b, done: false }
+        if !w.bodies[c.b.to_u64()].is_ground() || !w.bodies[c.a.to_u64()].awake { continue }
+        if held_back(w.bodies[c.a.to_u64()], w.bodies[c.b.to_u64()]) is .Some(k) { back.push((c.a.to_u64(), k.0, k.1)) }
+    }
+    for k in back {
+        w.bodies[k.0].gone = k.1
+        w.bodies[k.0].v = w.bodies[k.0].v.plus(k.2)
+    }
+}
+/// How far it may go instead, and how much faster back, if one of its parts went through this ground. Of each of its parts:
+/// what is in the middle of a ring is not a part of it.
+fn held_back(a: Body, b: Body) -> Option<(V3, V3)> {
+    let m = b.q.matrix()
+    let was = b.from.matrix()
+    let now = a.q.matrix()
+    let far: f32 = -1.0
+    let to_go = ZERO
+    let faster = ZERO
+    for p in a.parts {
+        let new = now.of(p.mid)
+        let from = was.back(a.x.plus(p.now).minus(b.x))
+        let to = m.back(a.x.plus(a.gone).plus(new).minus(b.x).minus(b.gone))
+        let .Some(k) = b.parts[0].ground.crossed(from, to) else { continue }
+        let q = from.plus(to.minus(from).times(k.0)).plus(k.1.times(p.least * 0.5))
+        let n = m.of(k.1)
+        let speed = n.dot(a.v.minus(b.v))
+        // The one that is through the farthest says how far it goes back.
+        let deep = q.minus(to).length()
+        if deep > far {
+            far = deep
+            to_go = b.x.plus(b.gone).plus(m.of(q)).minus(new).minus(a.x)
+            faster = n.times(-least(speed, 0.0))
+        }
+    }
+    if far < 0.0 { .None } else { .Some((to_go, faster)) }
+}
+/// What came fast enough goes back as fast as it bounces.
+fn World.spring(mut w: World, dt: f32) {
+    let which: Vec<u64> = []
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if c.bounce <= 0.0 || c.speed > -GENTLE || c.mass == 0.0 { continue }
+        // Also what would land in the same step.
+        let a = c.a.to_u64()
+        let b = c.b.to_u64()
+        let gap = c.base + c.n.dot(w.bodies[b].gone.plus(w.bodies[b].twist.of(c.rb)).minus(w.bodies[a].gone).minus(w.bodies[a].twist.of(c.ra)))
+        if c.most > 0.0 || gap < c.slop - c.speed * dt { which.push(i) }
+    }
+    if which.is_empty() { return }
+    // All at once, and a part of it each time: or else what lands flat would come up askew, from the corner that was first.
+    let on: Vec<f32> = Vec.filled(w.bodies.len(), 0.0)
+    for i in which {
+        on[w.contacts[i].a.to_u64()] += 1.0
+        on[w.contacts[i].b.to_u64()] += 1.0
+    }
+    let news: Vec<f32> = []
+    for _ in 0..80 {
+        news.clear()
+        for i in which {
+            let c = w.contacts[i]
+            let a = c.a.to_u64()
+            let b = c.b.to_u64()
+            let speed = c.n.dot(w.bodies[b].v.plus(w.bodies[b].w.cross(c.rb)).minus(w.bodies[a].v).minus(w.bodies[a].w.cross(c.ra)))
+            let many = if w.bodies[b].moves() { most(on[a], on[b]) } else { on[a] }
+            news.push(most(c.push - c.mass * (speed + c.bounce * c.speed) / many, 0.0))
+        }
+        for k in 0..which.len() {
+            let c = w.contacts[which[k]]
+            w.contacts[which[k]].push = news[k]
+            hit(mut w.bodies, c, c.n.times(news[k] - c.push))
+        }
+    }
+}
+/// Pushes the two of a contact apart by so much.
+fn hit(mut bodies: [Body], c: Contact, f: V3) {
+    let a = c.a.to_u64()
+    let b = c.b.to_u64()
+    if bodies[a].awake {
+        bodies[a].v = bodies[a].v.minus(f.times(bodies[a].light))
+        bodies[a].w = bodies[a].w.minus(bodies[a].now.of(c.ra.cross(f)))
+    }
+    if bodies[b].awake {
+        bodies[b].v = bodies[b].v.plus(f.times(bodies[b].light))
+        bodies[b].w = bodies[b].w.plus(bodies[b].now.of(c.rb.cross(f)))
+    }
+}

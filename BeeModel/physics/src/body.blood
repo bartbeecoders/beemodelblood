@@ -1,0 +1,174 @@
+/// The things of a world: what is put in, and what is known of each.
+namespace bee_physics
+
+/// A ball by its middle and its radius. `Ground` is only for what isn't pushed. `Many`: several balls and hulls that are one thing.
+pub enum Form { Ball(V3, f32), Hull(Hull), Ground(Ground), Many(Vec<Form>) }
+/// What is put into the world. Its form is as it lies there at the beginning, seen from `at`. `still`: nothing pushes it: it
+/// stays, or goes where it is led. `drag`, `spin_drag`: what part of its speed, and of its spin, is lost in a second.
+pub struct Thing { pub at: V3, pub form: Form, pub still: bool = false, pub mass: f32 = 1.0, pub friction: f32 = 0.5, pub bounce: f32 = 0.0, pub drag: f32 = 0.04, pub spin_drag: f32 = 0.1 }
+
+@derive(Copy, Eq) enum Kind { Ball, Hull, Ground }
+/// One of the shapes that a thing has: its middle, seen from that of the thing, at the beginning and as it is turned now.
+/// By its kind it is a ball with the radius `r`, or a hull, or a ground.
+struct Part { mid: V3, now: V3, kind: Kind, r: f32 = 0.0, hull: Hull = Hull {}, ground: Ground = Ground { tiles: [], tree: Tree { nodes: [], order: [] } }, turned: Turned = Turned {}, least: f32 }
+struct Body {
+    // From where it is put to its middle, at the beginning; and where that is now.
+    off: V3, x: V3, q: Quat, v: V3, w: V3
+    // What a push does to it, by how heavy it is and how hard to turn: 0 for what is still. How hard it is to turn, for each
+    // kilogram.
+    light: f32, ease: M3, heft: M3
+    // The same as it is turned now; how far it went in this step, and turned.
+    now: M3, gone: V3, twist: M3, from: Quat
+    parts: Vec<Part>, round: bool, radius: f32, least: f32
+    friction: f32, bounce: f32, drag: f32, spin_drag: f32
+    awake: bool, calm: f32, isle: u32
+    // How many joints it has; and how fast it was when it began to be calm, and spun.
+    ties: u32, was: (V3, V3)
+    // Nothing hits it.
+    bare: bool
+    // It is carried: what a push will do to it once it is let go.
+    held: Option<(f32, M3)>
+}
+const ALONE: u32 = 0xffff_ffff
+
+/// For the next step.
+fn Body.ready(mut b: Body) {
+    let m = b.q.matrix()
+    for i in 0..b.parts.len() { b.parts[i].turn(m) }
+    b.now = m.after(b.ease).after(m.flipped())
+    b.gone = ZERO
+    b.from = b.q
+    b.twist = NO_TURN.matrix()
+}
+fn Part.turn(mut p: Part, m: M3) {
+    p.now = m.of(p.mid)
+    if p.kind == .Hull { p.turned.turn(p.hull, m) }
+}
+/// How fast it goes, all in all: what only turns about its own length is slow, however long it is.
+fn Body.pace(b: Body) -> f32 {
+    let w = b.q.matrix().back(b.w)
+    b.v.length() + 1.6 * std.f32.sqrt(most(w.dot(b.heft.of(w)), 0.0))
+}
+/// Turns on by itself: a thing that isn't round wobbles, as its spin stays and its shape goes round.
+fn Body.spin_on(mut b: Body, h: f32) {
+    if b.light == 0.0 || b.round || b.w.dot(b.w) < 1.0 {
+        b.q = b.q.turned(b.w, h)
+        return
+    }
+    let old = b.q.matrix()
+    let spin = old.of(b.heft.of(old.back(b.w)))
+    // By how it turns half way.
+    let q = b.q.turned(b.spun(b.q.turned(b.w, h * 0.5), spin), h)
+    let n = b.spun(q, spin)
+    // Not with more in it than before.
+    let a = b.w.dot(spin)
+    let c = n.dot(spin)
+    if c > a { n = n.times(a / c) }
+    b.q = q
+    if n.is_finite() { b.w = n }
+}
+fn Body.spun(b: Body, q: Quat, spin: V3) -> V3 { let m = q.matrix(); m.of(b.ease.of(m.back(spin)).times(1.0 / b.light)) }
+fn Body.is_ground(b: Body) -> bool { !b.parts.is_empty() && b.parts[0].kind == .Ground }
+@inline fn Body.moves(b: Body) -> bool { b.light > 0.0 }
+/// What rests is as firm as a wall, until it is woken.
+@inline fn Body.eased(b: Body) -> (f32, M3) { if b.awake { (b.light, b.now) } else { (0.0, FLAT) } }
+@inline fn Body.is_led(b: Body) -> bool { !b.moves() && (!b.v.is(ZERO) || !b.w.is(ZERO)) }
+/// How far it can get in so long, as far as that matters. `pull`: how hard all is pulled down.
+@inline fn Body.reach(b: Body, pull: f32, dt: f32) -> f32 { (b.v.length() + pull * dt * (if b.awake { 1.0 } else { 0.0 })) * dt + least(b.w.length() * b.radius * dt, b.radius * 0.5) }
+fn around(b: Body, p: Part) -> Bounds {
+    let x = b.x.plus(p.now)
+    match p.kind {
+        .Ball => Bounds { low: x, high: x }.grown(p.r)
+        .Hull => p.turned.bounds.moved(x)
+        .Ground => {
+            let m = b.q.matrix()
+            let l = p.ground.bounds()
+            let k = NOTHING
+            for i in 0..8 { k = k.with(m.of(l.corner(i)).plus(x)) }
+            k
+        }
+    }
+}
+fn Body.bounds(b: Body) -> Bounds {
+    let k = NOTHING
+    for p in b.parts {
+        let l = around(b, p)
+        k = k.with(l.low).with(l.high)
+    }
+    k
+}
+
+/// One of its shapes by itself, with how much there is of it and how hard that is to turn.
+priv struct Bit { part: Part, volume: f32, spin: M3 }
+priv fn bit_of(f: Form) -> Option<Bit> {
+    match f {
+        .Ball(m, r) => {
+            let v = 4.18879 * r * r * r
+            let k = 0.4 * r * r * v
+            .Some(Bit { part: Part { mid: m, now: m, kind: .Ball, r, least: r }, volume: v, spin: M3 { x: v3(k, 0.0, 0.0), y: v3(0.0, k, 0.0), z: v3(0.0, 0.0, k) } })
+        }
+        .Hull(h) => {
+            let w = h.weight()
+            let k = h.moved(w.middle)
+            let near = FAR
+            for f in k.faces { near = least(near, f.far) }
+            let radius = k.radius
+            .Some(Bit { part: Part { mid: w.middle, now: w.middle, kind: .Hull, hull: k, least: most(near, radius * 0.01) }, volume: w.volume, spin: w.spin })
+        }
+        _ => .None
+    }
+}
+fn Body.new(move t: Thing) -> Body {
+    let still = t.still
+    let bits: Vec<Bit> = []
+    let form = std.mem.replace(mut t.form, .Many([]))
+    match move form {
+        .Ground(g) => {
+            still = true
+            bits.push(Bit { part: Part { mid: ZERO, now: ZERO, kind: .Ground, ground: g, least: FAR }, volume: 0.0, spin: FLAT })
+        }
+        .Many(l) => for f in l { if bit_of(f) is .Some(b) { bits.push(b) } }
+        f => if bit_of(f) is .Some(b) { bits.push(b) }
+    }
+    if bits.is_empty() { still = true }
+    let volume: f32 = 0.0
+    for b in bits { volume += b.volume }
+    let off = ZERO
+    if bits.len() == 1 { off = bits[0].part.mid } else if volume > 0.0 { for b in bits { off = off.plus(b.part.mid.times(b.volume / volume)) } }
+    let radius: f32 = 0.0
+    let near = FAR
+    for i in 0..bits.len() {
+        let mid = bits[i].part.mid.minus(off)
+        bits[i].part.mid = mid
+        bits[i].part.now = mid
+        let size: f32 = match bits[i].part.kind {
+            .Ball => bits[i].part.r
+            .Hull => bits[i].part.hull.radius
+            .Ground => { let b = bits[i].part.ground.bounds(); most(b.low.length(), b.high.length()) }
+        }
+        radius = most(radius, mid.length() + size)
+        near = least(near, bits[i].part.least)
+    }
+    let round = bits.len() == 1 && bits[0].part.kind == .Ball
+    let mass = most(t.mass, 1.0e-6)
+    let light: f32 = 0.0
+    let ease = FLAT
+    let heft = FLAT
+    if !still && volume > 0.0 {
+        light = 1.0 / mass
+        // What is as thin as a needle spins too easily to be followed: it is taken for a little thicker.
+        let thin: f32 = if round { 0.0 } else { 0.02 * mass * radius * radius }
+        let whole = M3 { x: v3(thin, 0.0, 0.0), y: v3(0.0, thin, 0.0), z: v3(0.0, 0.0, thin) }
+        let k = mass / volume
+        for b in bits {
+            let d = b.part.mid
+            let far = M3 { x: v3(d.dot(d) - d.x * d.x, -d.x * d.y, -d.x * d.z), y: v3(-d.x * d.y, d.dot(d) - d.y * d.y, -d.y * d.z), z: v3(-d.x * d.z, -d.y * d.z, d.dot(d) - d.z * d.z) }
+            whole = whole.plus(b.spin.times(k).plus(far.times(k * b.volume)))
+        }
+        ease = whole.inverse()
+        heft = whole.times(light)
+    }
+    let parts: Vec<Part> = []
+    for b in move bits { parts.push(b.part) }
+    Body { off, x: t.at.plus(off), q: NO_TURN, v: ZERO, w: ZERO, light, ease, heft, now: ease, gone: ZERO, twist: NO_TURN.matrix(), from: NO_TURN, parts, round, radius, least: near, friction: t.friction, bounce: t.bounce, drag: t.drag, spin_drag: t.spin_drag, awake: light > 0.0, calm: 0.0, isle: ALONE, ties: 0, was: (ZERO, ZERO), bare: false, held: .None }
+}

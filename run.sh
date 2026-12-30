@@ -3,6 +3,7 @@
 #
 #   ./run.sh                    BeeModel, in a window, with a few shapes
 #   ./run.sh FILE.bee           the same with a file; an .obj, .stl or .step file is imported
+#   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
 #   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
 #   ./run.sh widgets            the widgets of the interface, in a window
@@ -17,6 +18,7 @@
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
 #   ./run.sh exchange           compare what is read in OBJ, STL and STEP files with what beemodelrt reads (tools/test_exchange.sh)
 #   ./run.sh rendering [quick]  test making pictures in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
+#   ./run.sh physics            compare how things fall with beemodelrt, frame by frame (tools/test_physics.sh)
 set -euo pipefail
 from="$PWD"
 cd "$(dirname "$0")"
@@ -57,6 +59,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
+    falling) build_model; exec build/beemodel falling "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
     window) build; build_model; tools/test_window.sh ;;
@@ -67,5 +70,6 @@ case "$what" in
     modifiers) exec tools/test_modifiers.sh "$@" ;;
     exchange) exec tools/test_exchange.sh "$@" ;;
     rendering) build_model; tools/test_rendering.sh "$@" ;;
+    physics) exec tools/test_physics.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;
 esac

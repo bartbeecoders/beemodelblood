@@ -1,0 +1,529 @@
+/// What falls and hits other things. The numbers of an object always say where it begins; where it is at a later frame
+/// follows from that, and is kept here beside the document: nothing of it is saved, undone or written into an object.
+namespace bee_scene
+
+/// What it is taken for when it hits others. `AUTO`: a ball if it is one, or else what fits tightly around it; and what
+/// others fall on is its mesh, with every hole in it. `MESH`: also what falls keeps its dents, in more pieces that have none.
+/// `CHILDREN`: it and all that hangs on it are one thing.
+pub const RIGIDS: [str; 6] = ["Auto", "Box", "Ball", "Hull", "Mesh", "Children"]
+const AUTO: u64 = 0
+const BOX: u64 = 1
+const BALL: u64 = 2
+const HULL: u64 = 3
+const MESH: u64 = 4
+const CHILDREN: u64 = 5
+/// How an object takes part. The numbers mean what they do in Blender, and begin as they do there.
+@derive(Copy, Eq, Show)
+pub struct Rigid {
+    /// It falls and is pushed; or else others only hit it.
+    pub falls: bool = true
+    /// Its place among `RIGIDS`.
+    pub shape: u64 = 0
+    /// In kilograms.
+    pub mass: f32 = 1.0
+    /// Of two that touch, both are multiplied.
+    pub friction: f32 = 0.5
+    pub bounce: f32 = 0.0
+    /// What part of its speed, and of its spin, it loses in a second.
+    pub drag: f32 = 0.04
+    pub spin_drag: f32 = 0.1
+    /// What falls stays up to this frame, and is let go then. 0: it falls from the first one.
+    pub until: f32 = 0.0
+    /// When it comes apart, and at which frame it does by itself. This version keeps that and doesn't do it.
+    pub breaks: f32 = 0.0
+    pub burst: f32 = 0.0
+}
+priv fn is_from(v: f32, low: f32, high: f32) -> bool { v >= low && v <= high }
+pub fn Rigid.is_sound(r: Rigid) -> bool {
+    r.shape < RIGIDS.len() && is_from(r.mass, 0.001, 1.0e6) && is_from(r.friction, 0.0, 100.0) && is_from(r.bounce, 0.0, 1.0) && is_from(r.drag, 0.0, 1.0) && is_from(r.spin_drag, 0.0, 1.0) &&
+    is_from(r.until, 0.0, 1.0e6) && is_from(r.breaks, 0.0, 1.0e6) && is_from(r.burst, 0.0, 1.0e6)
+}
+/// As a file has it.
+pub fn Rigid.values(r: Rigid) -> Vec<f32> {
+    let v: Vec<f32> = [if r.falls { 1.0 } else { 0.0 }, r.shape.to_f32(), r.mass, r.friction, r.bounce, r.drag, r.spin_drag, r.until, r.breaks, r.burst]
+    while v.len() > 7 && !(v[v.len() - 1] > 0.0) { v.truncate(v.len() - 1) }
+    v
+}
+pub fn Rigid.of(v: [f32]) -> Option<Rigid> {
+    if v.len() < 7 { return .None }
+    let shape: u64 = 0
+    while shape < RIGIDS.len() && v[1] != shape.to_f32() { shape += 1 }
+    let r = Rigid { falls: v[0] != 0.0, shape, mass: v[2], friction: v[3], bounce: v[4], drag: v[5], spin_drag: v[6], until: if v.len() > 7 { v[7] } else { 0.0 }, breaks: if v.len() > 8 { v[8] } else { 0.0 }, burst: if v.len() > 9 { v[9] } else { 0.0 } }
+    if r.is_sound() { .Some(r) } else { .None }
+}
+/// The first and the last frame of the film, how many there are in a second, and which way things fall.
+@derive(Copy, Eq)
+pub struct Span { pub first: i32 = 1, pub last: i32 = 250, pub rate: f32 = 24.0, pub gravity: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -9.81 } }
+priv fn film_of(f: bee_files.File) -> Span {
+    let .Some(s) = f.setup else { return Span {} }
+    let v = s.values
+    if v.len() < 20 || !(v[14] >= 0.0 && v[15] >= v[14] && v[15] <= 1.0e6) || !is_from(v[16], 1.0, 1000.0) { return Span {} }
+    for k in 17..20 { if !(v[k].abs() <= 1000.0) { return Span {} } }
+    Span { first: v[14].to_i32(), last: v[15].to_i32(), rate: v[16], gravity: Vec3.new(v[17], v[18], v[19]) }
+}
+
+// ---- everything that takes part, from the first frame to as far as it was asked for
+/// One that takes part: its place among the objects, its number in the world, and where it lay at the start.
+@derive(Copy) priv struct Faller { i: u64, n: u64, from: Mat4 }
+/// A joint: which number it has in the world, and which of those that fall it goes along with.
+@derive(Copy) priv struct Tied { i: u64, tie: u64, on: Option<u64>, from: Mat4 }
+@derive(Copy) priv struct Lying { at: bee_physics.V3, q: bee_physics.Quat }
+struct Run {
+    world: bee_physics.World
+    falling: Vec<Faller> = []
+    /// Those that go along with something that falls until they are let go.
+    led: Vec<Faller> = []
+    /// Those that are let go later, and after which frame.
+    late: Vec<(u64, i32)> = []
+    ties: Vec<Tied> = []
+    /// Joints that broke, and at which frame.
+    broke: Vec<(u64, i32)> = []
+    /// What hangs on something that takes part, however far up.
+    hangs: Vec<u64> = []
+    /// Where each that falls is, frame by frame.
+    frames: Vec<Vec<Lying>> = []
+}
+struct Falls {
+    run: Option<Run> = .None
+    /// The frame that is shown, from the first one on.
+    now: u64 = 0
+    /// Those that are shown elsewhere than where they begin.
+    shown: Vec<u64> = []
+    /// Meshes that were cut into pieces, by what they are and how many pieces there may be.
+    cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>> = Map.new()
+}
+/// Where all of them are takes no more room than this many numbers: about 280 frames of 50,000 objects.
+const MOST_PLACES: u64 = 14_000_000
+/// In so many pieces at most something is cut that falls: as Auto, and as Mesh.
+const ROUGH: u64 = 32
+const FINE: u64 = 64
+
+priv fn to_v3(v: Vec3) -> bee_physics.V3 { bee_physics.V3 { x: v.x, y: v.y, z: v.z } }
+priv fn origin_of(m: Mat4) -> Vec3 { Vec3.new(m.m[12], m.m[13], m.m[14]) }
+/// Its axes, each one long and at right angles, whatever its scale; mirrored or not they are a turn.
+priv fn turn_only(m: Mat4) -> Mat4 { only_turned(m.parted(Vec3.zero()).turn) }
+/// How it was turned from the one to the other.
+priv fn twist(from: Mat4, to: Mat4) -> bee_physics.Quat {
+    let m = turn_only(to).times(turn_only(from).unturned())
+    bee_physics.Quat.of(to_v3(column(m, 0)), to_v3(column(m, 1)), to_v3(column(m, 2)))
+}
+/// What lay there at the start, once it was carried there.
+priv fn gone_with(from: Mat4, at: bee_physics.V3, q: bee_physics.Quat) -> Mat4 {
+    let r = q.matrix()
+    let m = from
+    for i in 0..3 {
+        let v = r.of(to_v3(column(from, i)))
+        m.m[i * 4] = v.x
+        m.m[i * 4 + 1] = v.y
+        m.m[i * 4 + 2] = v.z
+    }
+    m.m[12] = at.x
+    m.m[13] = at.y
+    m.m[14] = at.z
+    m
+}
+/// By what it is, and not by its place among the meshes: another one may come to that.
+priv fn print_of(m: Mesh, most: u64) -> (u64, u64) {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let add = 0x9e37_79b9_7f4a_7c15u64
+    for p in m.points { for v in [p.x, p.y, p.z] { h = (h ^ v.to_bits().to_u64()).wrapping_mul(add); h ^= h >> 29 } }
+    for s in m.starts { h = (h ^ s.to_u64()).wrapping_mul(add); h ^= h >> 29 }
+    for c in m.corners { h = (h ^ c.to_u64()).wrapping_mul(add); h ^= h >> 29 }
+    (h, most * 0x1_0000_0000 + m.points.len())
+}
+/// All its faces in triangles.
+priv fn in_triangles(m: Mesh) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        let c = m.corners[m.starts[f].to_u64()..m.starts[f + 1].to_u64()]
+        if c.len() == 3 { for i in c { out.push(i) } } else {
+            cut.clear()
+            let _ = m.cut(f, mut cut)
+            for t in cut { for i in t { out.push(c[i.to_u64()]) } }
+        }
+    }
+    out
+}
+/// The points that its faces have.
+priv fn used_points(m: Mesh) -> Vec<Vec3> {
+    let used: Vec<bool> = Vec.filled(m.points.len(), false)
+    for c in m.corners { used[c.to_u64()] = true }
+    [m.points[i] for i in 0..used.len() if used[i]]
+}
+priv fn box_of(points: [Vec3]) -> (Vec3, Vec3) {
+    let low = points[0]
+    let high = points[0]
+    for p in points {
+        low = Vec3.new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+        high = Vec3.new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+    }
+    (low, high)
+}
+/// As round as a ball of a few dozen faces, on every side: also in the middles of its faces.
+priv fn is_ball(mesh: Mesh, m: Mat4, points: [Vec3], middle: Vec3, far: f32) -> bool {
+    if points.len() < 24 { return false }
+    for p in points { if !(m.direction(p).minus(middle).length() > far * 0.99) { return false } }
+    for f in 0..mesh.count() {
+        let c = mesh.corners[mesh.starts[f].to_u64()..mesh.starts[f + 1].to_u64()]
+        let sum = Vec3.zero()
+        for i in c { sum = sum.plus(m.direction(mesh.points[i.to_u64()])) }
+        if !(sum.times(1.0 / c.len().to_f32()).minus(middle).length() > far * 0.93) { return false }
+    }
+    true
+}
+/// Whether each edge has a face on either side, the other way round.
+priv fn holds_water(m: Mesh) -> bool {
+    let sides: Map<(u32, u32), i32> = Map.new()
+    for f in 0..m.count() {
+        let c = m.corners[m.starts[f].to_u64()..m.starts[f + 1].to_u64()]
+        for k in 0..c.len() {
+            let a = c[k]
+            let b = c[(k + 1) % c.len()]
+            let key = if a < b { (a, b) } else { (b, a) }
+            // How often it goes one way, and how often the other.
+            sides.insert(key, (sides.lookup(key) ?? 0) + (if a < b { 1 } else { 1000 }))
+        }
+    }
+    for n in sides.values_view() { if n != 1001 { return false } }
+    true
+}
+priv fn hull_form(points: [Vec3], m: Mat4) -> Option<bee_physics.Form> { if bee_physics.Hull.around([to_v3(m.direction(p)) for p in points]) is .Some(h) { .Some(.Hull(h)) } else { .None } }
+/// The shape of a mesh that lies like `m`, seen from its origin. `None` if there is nothing to hit.
+priv fn form_of(mut cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>>, mesh: Mesh, m: Mat4, shape: u64, falls: bool) -> Option<bee_physics.Form> {
+    if mesh.count() == 0 { return .None }
+    let own = used_points(mesh)
+    let (low, high) = box_of(own)
+    let middle = m.direction(low.plus(high).times(0.5))
+    let far: f32 = 0.0
+    for p in own { far = far.max(m.direction(p).minus(middle).length()) }
+    if !(far > 0.0) || !far.is_finite() { return .None }
+    if shape == BALL || (shape == AUTO && is_ball(mesh, m, own, middle, far)) { return .Some(.Ball(to_v3(middle), far)) }
+    if shape == BOX { return hull_form([Vec3.new(if i & 1 == 0 { low.x } else { high.x }, if i & 2 == 0 { low.y } else { high.y }, if i & 4 == 0 { low.z } else { high.z }) for i in 0..8], m) }
+    if shape == HULL { return hull_form(own, m) }
+    if falls { return dented(mut cuts, mesh, m, own, if shape == MESH { FINE } else { ROUGH }) }
+    // Without dents it is the same, and nothing can get inside it.
+    if shape != MESH && mesh.count() <= 200 && holds_water(mesh) && hull_form(own, m) is .Some(h) && h is .Hull(k) {
+        let a = k.weight().volume
+        let b = (volume(mesh).to_f32() * m.volume()).abs()
+        if (a - b).abs() < a * 1.0e-3 { return .Some(h) }
+    }
+    if bee_physics.Ground.new([to_v3(m.direction(p)) for p in mesh.points], in_triangles(mesh)) is .Some(g) { .Some(.Ground(g)) } else { .None }
+}
+priv fn dented(mut cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>>, mesh: Mesh, m: Mat4, own: [Vec3], most: u64) -> Option<bee_physics.Form> {
+    let key = print_of(mesh, most)
+    if !cuts.contains(key) {
+        if cuts.len() >= 200 { cuts.clear() }
+        cuts.insert(key, bee_physics.pieces([to_v3(p) for p in mesh.points], in_triangles(mesh), most, if most > ROUGH { 0.01 } else { 0.03 }))
+    }
+    let out: Vec<bee_physics.Form> = []
+    for p in cuts.lookup(key) ?? [] { if hull_form([Vec3.new(q.x, q.y, q.z) for q in p], m) is .Some(h) { out.push(h) } }
+    if out.len() > 1 { .Some(.Many(out)) } else { hull_form(own, m) }
+}
+
+// ---- who takes part
+priv fn rigid_of(s: Scene, i: u64) -> Option<Rigid> { if s.is_there(i) && s.objects[i].what == .Mesh { s.objects[i].rigid } else { .None } }
+priv fn falls_itself(s: Scene, i: u64) -> bool { if rigid_of(s, i) is .Some(r) { r.falls } else { false } }
+/// What is let go later is a thing of its own, as a crate that hangs on a hand; and so is all that hangs on that.
+priv fn is_late(s: Scene, i: u64) -> bool { if rigid_of(s, i) is .Some(r) { r.falls && r.until > s.film.first.to_f32() } else { false } }
+/// What it is a part of, if that falls or stays as one with all that hangs on it.
+pub fn Scene.part_of(s: Scene, i: u64) -> Option<u64> {
+    let out: Option<u64> = .None
+    let free = is_late(s, i)
+    for k in s.above(i) {
+        if free { break }
+        if rigid_of(s, k) is .Some(r) && r.shape == CHILDREN { out = .Some(k) }
+        free = is_late(s, k)
+    }
+    out
+}
+priv fn root_of(s: Scene, i: u64) -> u64 { s.part_of(i) ?? i }
+/// Its parts that count: itself first.
+priv fn parts_of(s: Scene, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = [i]
+    for k in s.with_children([i]) { if k != i && s.is_there(k) && s.objects[k].what == .Mesh && s.part_of(k) == .Some(i) && (s.objects[k].visible || s.objects[k].rigid.is_some()) { out.push(k) } }
+    out
+}
+/// What its shape is taken for as a part.
+priv fn own_shape(s: Scene, i: u64) -> u64 { if rigid_of(s, i) is .Some(r) && r.shape != CHILDREN { r.shape } else { AUTO } }
+/// All that takes part.
+pub fn Scene.rigids(s: Scene) -> Vec<u64> { [i for i in 0..s.objects.len() if rigid_of(s, i).is_some() && s.part_of(i).is_none()] }
+/// Something falls when it plays.
+pub fn Scene.has_falls(s: Scene) -> bool {
+    for i in 0..s.objects.len() { if falls_itself(s, i) { return true } }
+    false
+}
+/// Why one that should take part doesn't.
+pub fn Scene.left_out(s: Scene, i: u64) -> Option<str> {
+    let .Some(r) = rigid_of(s, i) else { return .None }
+    let faces: u64 = 0
+    let parts: Vec<u64> = if r.shape == CHILDREN { parts_of(s, i) } else { [i] }
+    for k in parts { faces += s.meshes[s.objects[k].shown].count() }
+    if faces == 0 { return .Some("it has no faces") }
+    if s.objects[i].scale == Vec3.zero() { return .Some("its size is 0") }
+    if !r.falls && s.part_of(i).is_none() { for k in s.above(i) { if falls_itself(s, k) { return .Some("it hangs on something that falls, and goes along with that") } } }
+    .None
+}
+/// Why a joint holds nothing, if it doesn't. `.None` too for what is no joint.
+pub fn Scene.idle(s: Scene, i: u64) -> Option<str> {
+    if s.objects[i].joint.is_empty() || s.objects[i].links.len() < 2 { return .None }
+    if joint_kind(s.objects[i].joint).is_none() { return .Some("this version doesn't know its kind") }
+    let .Some(who) = s.objects[i].links[0] else { return .Some("it is not said what it holds") }
+    let on = s.objects[i].links[1]
+    if on is .Some(o) && !s.is_there(o) { return .Some("what held it is gone") }
+    if on is .Some(o) && s.is_there(who) && root_of(s, o) == root_of(s, who) { return .Some("both are parts of one thing") }
+    if !s.is_there(who) || rigid_of(s, root_of(s, who)).is_none() { return .Some("what it holds takes no part in physics") }
+    let moves = falls_itself(s, root_of(s, who))
+    if on is .Some(o) {
+        if rigid_of(s, root_of(s, o)).is_none() { return .Some("what it is held by takes no part in physics") }
+        if falls_itself(s, root_of(s, o)) { moves = true }
+    }
+    if moves { .None } else { .Some("nothing that it holds falls") }
+}
+/// `[kind, ends, low, high, speed, force, stiff, damp, length, breaks, meet]`
+priv fn joint_kind(v: [f32]) -> Option<bee_physics.Hold> {
+    if v.len() < 11 { return .None }
+    for x in v { if !(x.abs() <= 1.0e9) { return .None } }
+    let k = v[0]
+    if k == 0.0 { .Some(.Fixed) } else if k == 1.0 { .Some(.Point) } else if k == 2.0 { .Some(.Hinge) } else if k == 3.0 { .Some(.Slider) } else if k == 4.0 { .Some(.Spring(v[6].max(0.0), v[7].max(0.0))) } else if k == 5.0 { .Some(.Rope) } else { .None }
+}
+
+// ---- the beginning
+/// Its own shape, and for one with children all that hangs on it.
+priv fn whole_form(mut s: Scene, i: u64, r: Rigid, m: Mat4) -> Option<bee_physics.Form> {
+    if r.shape != CHILDREN { return form_of(mut s.falls.cuts, s.meshes[s.objects[i].shown], m, r.shape, r.falls) }
+    let l: Vec<bee_physics.Form> = []
+    for k in parts_of(s, i) {
+        let p = place_now(s, k)
+        let by = to_v3(origin_of(p).minus(origin_of(m)))
+        let shape = own_shape(s, k)
+        let .Some(f) = form_of(mut s.falls.cuts, s.meshes[s.objects[k].shown], p, shape, true) else { continue }
+        if f is .Many(all) { for one in all { put_form(mut l, one, by) } } else { put_form(mut l, f, by) }
+    }
+    if l.is_empty() { .None } else { .Some(.Many(l)) }
+}
+priv fn put_form(mut l: Vec<bee_physics.Form>, f: bee_physics.Form, by: bee_physics.V3) {
+    match f {
+        .Ball(c, r) => l.push(.Ball(c.plus(by), r))
+        .Hull(h) => l.push(.Hull(h.moved(by.times(-1.0))))
+        _ => {}
+    }
+}
+priv fn thing_as(r: Rigid, m: Mat4, form: bee_physics.Form) -> bee_physics.Thing {
+    bee_physics.Thing { at: to_v3(origin_of(m)), form: form.clone(), still: !r.falls, mass: r.mass, friction: r.friction, bounce: r.bounce, drag: r.drag, spin_drag: r.spin_drag }
+}
+/// `bodies`: the number in the world of each that takes part.
+priv fn put_body(mut s: Scene, mut run: Run, i: u64, mut bodies: Map<u64, u64>) {
+    let .Some(r) = rigid_of(s, i) else { return }
+    if s.left_out(i).is_some() { return }
+    let m = place_now(s, i)
+    if !r.falls && r.shape == CHILDREN {
+        // What stays keeps the mesh of each of its parts: they needn't be one for that.
+        for k in parts_of(s, i) {
+            let p = place_now(s, k)
+            let shape = own_shape(s, k)
+            let .Some(f) = form_of(mut s.falls.cuts, s.meshes[s.objects[k].shown], p, shape, false) else { continue }
+            let n = run.world.add(thing_as(r, p, f))
+            if !bodies.contains(i) { bodies.insert(i, n) }
+        }
+        return
+    }
+    let .Some(f) = whole_form(mut s, i, r, m) else { return }
+    let n = run.world.add(thing_as(r, m, f))
+    bodies.insert(i, n)
+    if !r.falls { return }
+    run.falling.push(Faller { i, n, from: m })
+    if !is_late(s, i) { return }
+    run.world.carry(n)
+    run.late.push((n, r.until.to_i32()))
+}
+priv fn begin(mut s: Scene) -> Run {
+    let g = s.film.gravity
+    let run = Run { world: bee_physics.World.new(to_v3(g)) }
+    let bodies: Map<u64, u64> = Map.new()
+    for i in s.rigids() { put_body(mut s, mut run, i, mut bodies) }
+    // On something that falls it goes along with that, until it is let go.
+    for f in run.falling.clone() {
+        if !is_late(s, f.i) { continue }
+        let rides = false
+        for a in s.above(f.i) {
+            let root = root_of(s, a)
+            if falls_itself(s, root) && bodies.lookup(root) is .Some(b) {
+                rides = true
+                run.world.ride(f.n, b)
+            }
+        }
+        if rides { run.led.push(f) }
+    }
+    for i in 0..s.objects.len() { if s.is_there(i) && !s.objects[i].joint.is_empty() && s.idle(i).is_none() { put_joint(s, mut run, i, bodies) } }
+    for i in 0..s.objects.len() { if s.is_there(i) { for a in s.above(i) { if bodies.contains(a) { run.hangs.push(i); break } } } }
+    run.frames.push(lying_now(run))
+    run
+}
+priv fn put_joint(s: Scene, mut run: Run, i: u64, bodies: Map<u64, u64>) {
+    let v = s.objects[i].joint
+    let .Some(hold) = joint_kind(v) else { return }
+    let .Some(what) = s.objects[i].links[0] else { return }
+    let .Some(who) = bodies.lookup(root_of(s, what)) else { return }
+    let on: Option<u64> = .None
+    let along: Option<u64> = .None
+    if s.objects[i].links[1] is .Some(o) {
+        let root = root_of(s, o)
+        on = bodies.lookup(root)
+        if on.is_none() { return }
+        along = run.falling.find_index({ f => f.i == root })
+    }
+    let place = place_now(s, i)
+    let way = turn_only(place)
+    let at = to_v3(origin_of(place))
+    let to = to_v3(origin_of(place_now(s, what)))
+    let hinge = hold is .Hinge
+    let has_way = hinge || hold is .Slider
+    let k: f32 = if hinge { RAD } else { 1.0 }
+    let j = bee_physics.Joint {
+        hold, who, on, at, axes: bee_physics.M3 { x: to_v3(column(way, 0)), y: to_v3(column(way, 1)), z: to_v3(column(way, 2)) }, to, length: if v[8] > 0.0 { v[8] } else { to.minus(at).length() },
+        ends: v[1] != 0.0 && has_way && v[2] <= v[3], low: v[2] * k, high: v[3] * k, speed: v[4] * k, force: v[5].max(0.0), breaks: v[9].max(0.0), meet: v[10] != 0.0,
+    }
+    if run.world.join(j) is .Some(tie) { run.ties.push(Tied { i, tie, on: along, from: place }) }
+}
+
+// ---- and on from there
+priv fn lying_now(run: Run) -> Vec<Lying> {
+    let out: Vec<Lying> = Vec.with_capacity(run.falling.len())
+    for f in run.falling {
+        let (at, q) = run.world.place(f.n)
+        out.push(Lying { at, q })
+    }
+    out
+}
+/// Up to which frame it is carried; 0 for one that isn't.
+priv fn until_of(run: Run, n: u64) -> i32 {
+    for l in run.late { if l.0 == n { return l.1 } }
+    0
+}
+/// Where one that is carried is at frame `f`: it goes along with the first above it that falls then.
+priv fn along(s: Scene, run: Run, one: Faller, f: i32) -> Option<Mat4> {
+    for a in s.above(one.i) {
+        let root = root_of(s, a)
+        for k in run.falling {
+            if k.i != root || until_of(run, k.n) >= f { continue }
+            let (p, q) = run.world.place(k.n)
+            let .Some(back) = k.from.inverse() else { return .None }
+            return .Some(gone_with(k.from, p, q).times(back).times(one.from))
+        }
+    }
+    .None
+}
+/// Lets it fall for one frame more.
+priv fn go_on(s: Scene, mut run: Run) {
+    let f = s.film.first + run.frames.len().to_i32()
+    let step = 1.0 / s.film.rate
+    let led: Vec<bee_physics.Led> = []
+    for l in run.led {
+        let until = until_of(run, l.n)
+        if f - 1 == until { if along(s, run, l, f - 1) is .Some(m) { run.world.put(l.n, to_v3(origin_of(m)), twist(l.from, m), step) } }
+        if f <= until && along(s, run, l, f) is .Some(m) { led.push(bee_physics.Led { i: l.n, at: to_v3(origin_of(m)), q: twist(l.from, m) }) }
+    }
+    for l in run.late { if f - 1 == l.1 { run.world.free(l.0) } }
+    run.world.go(step, led)
+    run.frames.push(lying_now(run))
+    for t in run.ties { if run.world.is_broken(t.tie) && !run.broke.contains((t.i, f)) {
+        let had = false
+        for b in run.broke { if b.0 == t.i { had = true } }
+        if !had { run.broke.push((t.i, f)) }
+    } }
+}
+/// Everything is where it begins, and what is known of later frames counts no more.
+fn Scene.rewind(mut s: Scene) {
+    s.plays = false
+    s.falls.run = .None
+    s.falls.now = 0
+    put_back(mut s)
+}
+priv fn put_back(mut s: Scene) { for i in std.mem.take(mut s.falls.shown) { s.objects[i].place = place_now(s, i) } }
+/// The frame that is shown.
+pub fn Scene.frame(s: Scene) -> i32 { s.film.first + s.falls.now.to_i32() }
+/// Shows this frame, or as far as it gets in about so many nanoseconds: `true` if it is there. It does one frame at least.
+pub fn Scene.show_frame(mut s: Scene, frame: i32, most: u64) -> bool {
+    if s.is_open() { return true }
+    let want = (std.num.clamp(frame, s.film.first, s.film.last) - s.film.first).to_u64()
+    if want == 0 || !s.has_falls() {
+        s.falls.now = want
+        put_back(mut s)
+        return true
+    }
+    let from = std.perf.now_ns()
+    let run = if std.mem.take(mut s.falls.run) is .Some(r) { move r } else { begin(mut s) }
+    while run.frames.len() <= want && run.frames.len() * run.falling.len() * 7 < MOST_PLACES {
+        go_on(s, mut run)
+        if std.perf.now_ns() - from > most { break }
+    }
+    let there = run.frames.len() > want
+    s.falls.now = std.num.min(want, run.frames.len() - 1)
+    show_run(mut s, run)
+    s.falls.run = .Some(run)
+    there
+}
+priv fn show_run(mut s: Scene, run: Run) {
+    put_back(mut s)
+    if s.falls.now == 0 { return }
+    let frame = s.frame()
+    let now = run.frames[s.falls.now]
+    let went: Set<u64> = Set.new()
+    for k in 0..run.falling.len() {
+        let f = run.falling[k]
+        if until_of(run, f.n) >= frame { continue }
+        s.objects[f.i].place = gone_with(f.from, now[k].at, now[k].q)
+        s.falls.shown.push(f.i)
+        let _ = went.insert(f.i)
+    }
+    // What hangs on those goes along with the nearest one.
+    for i in run.hangs {
+        if went.contains(i) { continue }
+        for a in s.above(i) { if went.contains(a) {
+            if place_now(s, a).inverse() is .Some(back) {
+                s.objects[i].place = s.objects[a].place.times(back).times(place_now(s, i))
+                s.falls.shown.push(i)
+            }
+            break
+        } }
+    }
+    // A joint goes along with what holds it.
+    for t in run.ties { if t.on is .Some(k) {
+        let q = now[k].q
+        let off = to_v3(origin_of(t.from).minus(origin_of(run.falling[k].from)))
+        s.objects[t.i].place = gone_with(t.from, now[k].at.plus(q.matrix().of(off)), q)
+        s.falls.shown.push(t.i)
+    } }
+}
+/// A joint of this scene has broken by the frame that is shown.
+pub fn Scene.is_broken(s: Scene, i: u64) -> bool {
+    let .Some(r) = s.falls.run else { return false }
+    for b in r.broke { if b.0 == i && b.1 <= s.frame() { return true } }
+    false
+}
+/// Those of these that fall begin where they are now: so a heap can be made by letting things fall. How many there were.
+pub fn Scene.begin_here(mut s: Scene, ids: [u64]) -> u64 {
+    let now: Map<u64, Mat4> = Map.new()
+    for i in s.falls.shown { now.insert(i, s.objects[i].place) }
+    let n: u64 = 0
+    for i in s.from_the_top(ids) {
+        if !falls_itself(s, i) { continue }
+        let .Some(m) = now.lookup(i) else { continue }
+        if s.base(i) is .Some(b) && b.inverse() is .Some(back) { m = back.times(m) }
+        // Its size is as before, also where that is mirrored.
+        for k in 0..3 { if s.objects[i].scale.get(k) < 0.0 { for l in 0..3 { m.m[k * 4 + l] = -m.m[k * 4 + l] } } }
+        let stand = m.parted(s.objects[i].turn)
+        s.touch_place(i)
+        s.objects[i].at = stand.at
+        s.objects[i].turn = tidy_turn(stand.turn)
+        if s.objects[i].rigid is .Some(r) { s.objects[i].rigid = .Some(Rigid { until: 0.0, ..r }) }
+        n += 1
+    }
+    n
+}
+/// How it takes part from now on.
+pub fn Scene.set_rigid(mut s: Scene, i: u64, r: Option<Rigid>) {
+    s.touch_place(i)
+    s.objects[i].rigid = r
+}

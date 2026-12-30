@@ -1,0 +1,259 @@
+/// What holds two things together, or one to the world: solved in the same small steps as what touches, and as softly.
+namespace bee_physics
+
+@derive(Copy) pub enum Hold {
+    // As if they were one.
+    Fixed
+    // It turns about one place, any way.
+    Point
+    // It turns about Z of the joint.
+    Hinge
+    // It goes along X of the joint, and doesn't turn.
+    Slider
+    // It is drawn to its length: how hard for each metre, and what that loses for each metre a second.
+    Spring(f32, f32)
+    // No further away than its length.
+    Rope
+}
+/// All of it as things lie at the beginning: it has to be put in before time goes by.
+@derive(Copy) pub struct Joint {
+    pub hold: Hold
+    // What it is about; and what holds that, or the world.
+    pub who: u64, pub on: Option<u64> = .None
+    // Where it is, on what holds; and which way.
+    pub at: V3, pub axes: M3 = AS_IS
+    // Where a spring or a rope is tied to the other one; and how long that is.
+    pub to: V3 = ZERO, pub length: f32 = 1.0
+    // How far a hinge turns, in radians, or a slider goes, if it has ends.
+    pub ends: bool = false, pub low: f32 = 0.0, pub high: f32 = 0.0
+    // How fast it is driven, and how hard at most.
+    pub speed: f32 = 0.0, pub force: f32 = 0.0
+    // It breaks when it is pulled or twisted harder than this; 0 if it never does.
+    pub breaks: f32 = 0.0
+    // The two still hit each other.
+    pub meet: bool = false
+}
+/// How it lies in this small step. `mass`, `place`: of a row along the axis.
+@derive(Copy) struct Lie { ra: V3, rb: V3, gap: V3, hold: M3, stiff: M3, lean: V3, axis: V3, u: V3, v: V3, mass: f32, place: f32 }
+const NO_LIE: Lie = Lie { ra: ZERO, rb: ZERO, gap: ZERO, hold: FLAT, stiff: FLAT, lean: ZERO, axis: ZERO, u: ZERO, v: ZERO, mass: 0.0, place: 0.0 }
+@derive(Copy) struct Tie {
+    j: Joint, a: u64, b: u64
+    // Where it is on both, seen from their middles as they lay at the beginning.
+    la: V3, lb: V3
+    // How hard it pushed in the last small step: holding, against turning, and along or about its axis.
+    push: V3, spin: V3, drive: f32, low: f32, high: f32
+    // All of that in one step.
+    load: V3, wrench: V3
+    // How far it has turned, all turns counted.
+    angle: f32, broken: bool, now: Lie
+}
+
+/// How much one push at these places moves them there.
+fn eased(la: f32, ea: M3, ra: V3, lb: f32, eb: M3, rb: V3) -> M3 { M3 { x: eased_by(la, ea, ra, lb, eb, rb, AS_IS.x), y: eased_by(la, ea, ra, lb, eb, rb, AS_IS.y), z: eased_by(la, ea, ra, lb, eb, rb, AS_IS.z) } }
+fn eased_by(la: f32, ea: M3, ra: V3, lb: f32, eb: M3, rb: V3, e: V3) -> V3 { e.times(la + lb).plus(ea.of(ra.cross(e)).cross(ra)).plus(eb.of(rb.cross(e)).cross(rb)) }
+/// What takes away `d` in the two directions, and nothing along the third.
+fn across_only(k: M3, u: V3, v: V3, d: V3) -> V3 {
+    let uu = u.dot(k.of(u))
+    let uv = u.dot(k.of(v))
+    let vv = v.dot(k.of(v))
+    let x = u.dot(d)
+    let y = v.dot(d)
+    let t = uu * vv - uv * uv
+    if !(t > 1.0e-30) { return ZERO }
+    u.times((vv * x - uv * y) / t).plus(v.times((uu * y - uv * x) / t))
+}
+fn push_both(mut bodies: [Body], t: Tie, f: V3) {
+    let ra = t.now.ra
+    let rb = t.now.rb
+    if bodies[t.a].awake {
+        bodies[t.a].v = bodies[t.a].v.minus(f.times(bodies[t.a].light))
+        bodies[t.a].w = bodies[t.a].w.minus(bodies[t.a].now.of(ra.cross(f)))
+    }
+    if bodies[t.b].awake {
+        bodies[t.b].v = bodies[t.b].v.plus(f.times(bodies[t.b].light))
+        bodies[t.b].w = bodies[t.b].w.plus(bodies[t.b].now.of(rb.cross(f)))
+    }
+}
+fn turn_both(mut bodies: [Body], t: Tie, l: V3) {
+    if bodies[t.a].awake { bodies[t.a].w = bodies[t.a].w.minus(bodies[t.a].now.of(l)) }
+    if bodies[t.b].awake { bodies[t.b].w = bodies[t.b].w.plus(bodies[t.b].now.of(l)) }
+}
+
+fn Joint.is_line(j: Joint) -> bool { match j.hold { .Spring(_, _) | .Rope => true, _ => false } }
+fn Joint.is_hinge(j: Joint) -> bool { match j.hold { .Hinge => true, _ => false } }
+/// `a` holds, and `b` is held.
+fn Tie.new(j: Joint, a: u64, b: u64, bodies: [Body]) -> Tie {
+    let end = if j.is_line() { j.to } else { j.at }
+    Tie { j, a, b, la: j.at.minus(bodies[a].x), lb: end.minus(bodies[b].x), push: ZERO, spin: ZERO, drive: 0.0, low: 0.0, high: 0.0, load: ZERO, wrench: ZERO, angle: 0.0, broken: false, now: NO_LIE }
+}
+fn Tie.drives(t: Tie) -> bool { !t.broken && t.j.force > 0.0 && t.j.speed != 0.0 && (match t.j.hold { .Hinge | .Slider => true, _ => false }) }
+fn Tie.sleeps(t: Tie, bodies: [Body]) -> bool { t.broken || (!bodies[t.a].awake && !bodies[t.b].awake) }
+/// Finds how it lies now, and pushes as it did in the last small step.
+fn Tie.begin(mut t: Tie, mut bodies: [Body]) {
+    if t.sleeps(bodies) { return }
+    t.lie(bodies)
+    let n = t.now
+    // What held it across the axis still does as that turns.
+    match t.j.hold {
+        .Slider => t.push = t.push.minus(n.axis.times(n.axis.dot(t.push)))
+        .Hinge => t.spin = t.spin.minus(n.axis.times(n.axis.dot(t.spin)))
+        _ => {}
+    }
+    let along = n.axis.times(t.drive + t.low - t.high)
+    if t.j.is_hinge() {
+        push_both(mut bodies, t, t.push)
+        turn_both(mut bodies, t, t.spin.plus(along))
+    } else {
+        push_both(mut bodies, t, t.push.plus(along))
+        turn_both(mut bodies, t, t.spin)
+    }
+}
+fn Tie.lie(mut t: Tie, bodies: [Body]) {
+    let xa = bodies[t.a].x
+    let xb = bodies[t.b].x
+    let (la, ea) = bodies[t.a].eased()
+    let (lb, eb) = bodies[t.b].eased()
+    let ma = bodies[t.a].q.matrix()
+    let mb = bodies[t.b].q.matrix()
+    let ra = ma.of(t.la)
+    let rb = mb.of(t.lb)
+    let gap = xb.minus(xa).plus(bodies[t.b].gone.minus(bodies[t.a].gone)).plus(rb.minus(ra))
+    let turns = ea.plus(eb)
+    let n = NO_LIE
+    n.gap = gap
+    n.rb = rb
+    match t.j.hold {
+        .Fixed => {
+            n.hold = eased(la, ea, ra, lb, eb, rb).inverse()
+            n.stiff = turns.inverse()
+            // The turn that carries one to the other, as an axis that is as long as its angle: the one from as they were at first.
+            n.lean = bodies[t.a].q.speed_to(bodies[t.b].q, 1.0)
+        }
+        .Point => n.hold = eased(la, ea, ra, lb, eb, rb).inverse()
+        .Hinge => {
+            n.hold = eased(la, ea, ra, lb, eb, rb).inverse()
+            n.axis = ma.of(t.j.axes.z)
+            n.stiff = turns
+            let z = mb.of(t.j.axes.z)
+            n.lean = n.axis.cross(z)
+            // Upside down there is no telling which way: any will do.
+            if n.lean.length() < 1.0e-3 && n.axis.dot(z) < 0.0 { n.lean = n.axis.aside() }
+            let x = ma.of(t.j.axes.x)
+            let y = mb.of(t.j.axes.x)
+            // Half a turn and a little is not a little less than half a turn back.
+            let raw = angle_of(x.cross(y).dot(n.axis), x.dot(y))
+            t.angle = raw + std.f32.round((t.angle - raw) / 6.2831853) * 6.2831853
+            n.place = t.angle
+            n.mass = 1.0 / most(n.axis.dot(turns.of(n.axis)), 1.0e-30)
+        }
+        .Slider => {
+            ra = ra.plus(gap)
+            n.axis = ma.of(t.j.axes.x)
+            n.hold = eased(la, ea, ra, lb, eb, rb)
+            n.stiff = turns.inverse()
+            n.lean = bodies[t.a].q.speed_to(bodies[t.b].q, 1.0)
+            n.place = n.axis.dot(gap)
+            n.mass = 1.0 / most(n.axis.dot(n.hold.of(n.axis)), 1.0e-30)
+        }
+        .Spring(_, _) | .Rope => {
+            n.axis = gap.unit()
+            n.place = gap.length()
+            n.mass = 1.0 / most(n.axis.dot(eased(la, ea, ra, lb, eb, rb).of(n.axis)), 1.0e-30)
+        }
+    }
+    n.u = n.axis.aside()
+    n.v = n.axis.cross(n.u)
+    n.ra = ra
+    t.now = n
+}
+fn Tie.speed(t: Tie, bodies: [Body]) -> V3 { bodies[t.b].v.plus(bodies[t.b].w.cross(t.now.rb)).minus(bodies[t.a].v).minus(bodies[t.a].w.cross(t.now.ra)) }
+fn Tie.spins(t: Tie, bodies: [Body]) -> V3 { bodies[t.b].w.minus(bodies[t.a].w) }
+/// Along its axis, or about it.
+fn Tie.going(t: Tie, bodies: [Body]) -> f32 { if t.j.is_hinge() { t.now.axis.dot(t.spins(bodies)) } else { t.now.axis.dot(t.speed(bodies)) } }
+fn Tie.give(t: Tie, mut bodies: [Body], f: f32) { if t.j.is_hinge() { turn_both(mut bodies, t, t.now.axis.times(f)) } else { push_both(mut bodies, t, t.now.axis.times(f)) } }
+/// Of a gap that may not become smaller than nothing: what the push has to be.
+fn kept(mass: f32, h: f32, how: Soft, room: f32, speed: f32, old: f32) -> f32 {
+    if room > 0.0 { most(old - mass * 1.0 * (speed + room / h) - 0.0 * old, 0.0) } else { most(old - mass * how.mass * (speed + how.rate * room) - how.keep * old, 0.0) }
+}
+/// `gives`: it takes back what has given way, as `how` says; without that it only stops what still moves.
+fn Tie.solve(mut t: Tie, mut bodies: [Body], h: f32, gives: bool, how: Soft) {
+    if t.sleeps(bodies) { return }
+    let n = t.now
+    let s = if gives { how } else { Soft { rate: 0.0, mass: 1.0, keep: 0.0 } }
+    match t.j.hold {
+        .Hinge | .Slider => t.along(mut bodies, h, s)
+        .Rope => {
+            let new = kept(n.mass, h, s, t.j.length - n.place, -t.going(bodies), t.high)
+            t.give(mut bodies, t.high - new)
+            t.high = new
+        }
+        .Spring(k, c) => {
+            // By how fast it will be, and not by how fast it is: so it can be as stiff as it likes. And that is all of it.
+            if !gives || !(k > 0.0 || c > 0.0) { return }
+            let g = 1.0 / (h * (c + h * k))
+            let f = -(t.going(bodies) + (n.place - t.j.length) * h * k * g + g * t.drive) / (1.0 / n.mass + g)
+            t.give(mut bodies, f)
+            t.drive += f
+        }
+        _ => {}
+    }
+    match t.j.hold {
+        .Fixed | .Slider => {
+            let l = n.stiff.of(t.spins(bodies).plus(n.lean.times(s.rate))).times(-s.mass).minus(t.spin.times(s.keep))
+            turn_both(mut bodies, t, l)
+            t.spin = t.spin.plus(l)
+        }
+        .Hinge => {
+            let l = across_only(n.stiff, n.u, n.v, t.spins(bodies).plus(n.lean.times(s.rate))).times(-s.mass).minus(t.spin.times(s.keep))
+            turn_both(mut bodies, t, l)
+            t.spin = t.spin.plus(l)
+        }
+        _ => {}
+    }
+    match t.j.hold {
+        .Fixed | .Point | .Hinge => {
+            let f = n.hold.of(t.speed(bodies).plus(n.gap.times(s.rate))).times(-s.mass).minus(t.push.times(s.keep))
+            push_both(mut bodies, t, f)
+            t.push = t.push.plus(f)
+        }
+        .Slider => {
+            let f = across_only(n.hold, n.u, n.v, t.speed(bodies).plus(n.gap.times(s.rate))).times(-s.mass).minus(t.push.times(s.keep))
+            push_both(mut bodies, t, f)
+            t.push = t.push.plus(f)
+        }
+        _ => {}
+    }
+}
+/// What drives it, and its ends.
+fn Tie.along(mut t: Tie, mut bodies: [Body], h: f32, s: Soft) {
+    let n = t.now
+    if t.j.force > 0.0 {
+        let hard = t.j.force * h
+        // Not faster than to its end.
+        let want = if t.j.ends { most(least(t.j.speed, most(t.j.high - n.place, 0.0) / h), least(t.j.low - n.place, 0.0) / h) } else { t.j.speed }
+        let new = least(most(t.drive - n.mass * (t.going(bodies) - want), -hard), hard)
+        t.give(mut bodies, new - t.drive)
+        t.drive = new
+    }
+    if !t.j.ends { return }
+    let low = kept(n.mass, h, s, n.place - t.j.low, t.going(bodies), t.low)
+    t.give(mut bodies, low - t.low)
+    t.low = low
+    let high = kept(n.mass, h, s, t.j.high - n.place, -t.going(bodies), t.high)
+    t.give(mut bodies, t.high - high)
+    t.high = high
+}
+/// At the end of a small step.
+fn Tie.count(mut t: Tie) {
+    let along = t.now.axis.times(t.drive + t.low - t.high)
+    t.load = t.load.plus(t.push)
+    t.wrench = t.wrench.plus(t.spin)
+    if t.j.is_hinge() { t.wrench = t.wrench.plus(along) } else { t.load = t.load.plus(along) }
+}
+/// At the end of a step: whether it broke in it.
+fn Tie.tear(mut t: Tie, dt: f32) {
+    if t.broken { return }
+    if t.j.breaks > 0.0 && most(t.load.length(), t.wrench.length()) > t.j.breaks * dt { t.broken = true }
+    t.load = ZERO
+    t.wrench = ZERO
+}

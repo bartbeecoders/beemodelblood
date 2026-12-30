@@ -1,0 +1,270 @@
+/// Which of many boxes meet, of all things at once. Each lies in a cell of a grid by its lowest corner, and they are kept
+/// in the order of the cells: what one can meet then lies in five short runs after it. Only the boxes say what meets, so
+/// what comes out is the same as if each had been held against every other, whatever the cells are.
+namespace bee_physics
+
+// Along x, where those of a row lie one after another, a cell is so many times narrower.
+const FINE: u32 = 4
+// Half of how many cells there are along y and z: what is further out lies in the last one.
+const HALF: f32 = 524288.0
+// A key is the cell along z, then y, then x: so much is one cell further along y, and along z.
+const ROW: u64 = 0x100_0000
+const LAYER: u64 = 0x1000_0000_0000
+// What is known of one next to its key: the cell of its highest corner along x, whether it reaches into the next cell
+// along y and along z, whether it moves, and whether it is small enough to lie in the grid.
+const LOW24: u32 = 0xff_ffff
+const NEXT_Y: u32 = 0x100_0000
+const NEXT_Z: u32 = 0x200_0000
+const MOVES: u32 = 0x400_0000
+const SMALL: u32 = 0x800_0000
+// More large ones than this are asked by a tree.
+const FEW: u64 = 24
+// More boxes than this to look at for each, and most are much smaller than their cell: then cells are as wide as the
+// smaller half is large. More than the second, and cells are of no use: then a tree of all is asked. For so many steps.
+const MANY: u64 = 128
+const FULL: u64 = 400
+const WAIT: u32 = 64
+
+/// Two things of which the boxes meet; and whether it was already seen where they touch.
+@derive(Copy) struct Pair { a: u32, b: u32, done: bool }
+@derive(Copy) struct Cell { key: u64, bounds: Bounds, i: u32, what: u32 }
+struct Near {
+    // The box of each, and what it is: 0 if nothing meets it, 1 if it stays, 2 if it moves.
+    all: Vec<Bounds> = [], kind: Vec<u8> = []
+    // All of them in the order of their cells, as they lay in the last step: they are nearly in order still. How wide a cell is.
+    cells: Vec<Cell> = [], wide: f32 = 0.0
+    // How it is done now: with cells for nearly all, with cells for the smaller half, or with a tree; and for how long.
+    how: u32 = 0, wait: u32 = 0
+    large: Vec<u32> = [], found: Vec<Pair> = [], half: Vec<Pair> = [], first: Vec<u32> = [], second: Vec<u32> = []
+}
+
+/// The cell of a place along one line, of twice `half` cells, with room for `edge` more at both ends. What is further
+/// along is never in an earlier cell, however it is rounded: by that alone nothing that meets is missed.
+@inline(always) fn cell_at(v: f32, per: f32, half: f32, edge: f32) -> u32 { (least(most(v * per + 0.37, edge - half), half - 1.0 - edge) + half).to_u32() }
+/// How large something is, in steps of a quarter of its size at most.
+fn step_of(e: f32) -> u64 { if e > 0.0 { (e.to_bits() >> 21).to_u64() } else { 0 } }
+/// Keeps two of which the boxes meet and one moves at least: the one that moves first, or the lower number of two that do.
+@inline(always) fn meet(a: Cell, b: Cell, mut found: Vec<Pair>) {
+    if (a.what | b.what) & MOVES == 0 || !a.bounds.meets(b.bounds) { return }
+    found.push(if a.what & MOVES != 0 && (b.what & MOVES == 0 || a.i < b.i) { Pair { a: a.i, b: b.i, done: false } } else { Pair { a: b.i, b: a.i, done: false } })
+}
+/// From how many there are of each to where those of each begin.
+fn sums(mut l: Vec<u32>) {
+    let sum: u32 = 0
+    for i in 0..l.len() {
+        let k = l[i]
+        l[i] = sum
+        sum += k
+    }
+}
+const NO_PAIR: Pair = Pair { a: 0, b: 0, done: false }
+
+/// All pairs of which the boxes meet and one moves at least, in order. The one that moves is first; of two that move, the
+/// one with the lower number.
+fn Near.pairs(mut n: Near, mut out: Vec<Pair>) {
+    let many = n.all.len()
+    // Now and then it is tried again with the widest cells.
+    if n.wait > 0 { n.wait -= 1 } else { n.how = 0 }
+    while n.how < 2 {
+        let seen = n.sweep(if n.how == 0 { 32 } else { 2 })
+        if seen <= FULL * many {
+            if seen > MANY * many && n.how == 0 {
+                n.how = 1
+                n.wait = WAIT
+            }
+            break
+        }
+        n.how += 1
+        n.wait = WAIT
+    }
+    out.clear()
+    if n.how == 2 {
+        n.slowly(mut out)
+        return
+    }
+    // Into order: by the second of each, and from that by the first, each time to where so many others come before.
+    n.first.clear()
+    n.second.clear()
+    for _ in 0..many {
+        n.first.push(0)
+        n.second.push(0)
+    }
+    for p in n.found {
+        n.first[p.a.to_u64()] += 1
+        n.second[p.b.to_u64()] += 1
+    }
+    sums(mut n.first)
+    sums(mut n.second)
+    while n.half.len() < n.found.len() { n.half.push(NO_PAIR) }
+    for i in 0..n.found.len() {
+        let p = n.found[i]
+        let k = n.second[p.b.to_u64()]
+        n.half[k.to_u64()] = p
+        n.second[p.b.to_u64()] = k + 1
+        out.push(NO_PAIR)
+    }
+    for i in 0..n.found.len() {
+        let p = n.half[i]
+        let k = n.first[p.a.to_u64()]
+        out[k.to_u64()] = p
+        n.first[p.a.to_u64()] = k + 1
+    }
+}
+/// The same by a tree of all.
+fn Near.slowly(n: Near, mut out: Vec<Pair>) {
+    let tree = Tree.new(n.all)
+    let near: Vec<u32> = []
+    for i in 0..n.all.len() {
+        if n.kind[i] != 2 { continue }
+        near.clear()
+        tree.near(n.all[i], mut near)
+        for k in near {
+            let j = k.to_u64()
+            if j != i && n.kind[j] != 0 && n.all[i].meets(n.all[j]) && !(n.kind[j] == 2 && j < i) { out.push(Pair { a: i.to_u32(), b: k, done: false }) }
+        }
+    }
+    out.sort_unstable_by({ (p: Pair, q: Pair) -> Ordering => if p.a != q.a { p.a.cmp(q.a) } else { p.b.cmp(q.b) } })
+}
+/// How wide cells are to be. A cell is as wide as nearly all that move are large: the few that are much larger are not in
+/// the grid. 0 if nothing moves.
+fn Near.width(n: Near, part: u32) -> f32 {
+    let sizes: [u32; 1024] = [0; 1024]
+    let moving: u32 = 0
+    for i in 0..n.all.len() {
+        if n.kind[i] != 2 { continue }
+        let d = n.all[i].high.minus(n.all[i].low)
+        sizes[std.num.min(step_of(most(most(d.x, d.y), d.z)), 1023)] += 1
+        moving += 1
+    }
+    if moving == 0 { return 0.0 }
+    let top: u64 = 1023
+    while top > 0 && sizes[top] == 0 { top -= 1 }
+    let q = top
+    let over = sizes[top]
+    while q > 0 && over <= moving / part {
+        q -= 1
+        over += sizes[q]
+    }
+    if q < top && sizes[q + 1] > 0 { q += 1 }
+    most(std.f32.from_bits(std.num.min(q + 1, 1019).to_u32() << 21), 1.0e-6)
+}
+/// Leaves in `found` all that meet, in no order, and says how many boxes it looked at: more than `FULL` for each, and it
+/// gave up. All but one in so many of those that move fit in a cell.
+fn Near.sweep(mut n: Near, part: u32) -> u64 {
+    n.found.clear()
+    let wide = n.width(part)
+    if wide == 0.0 { return 0 }
+    // Not a little smaller than it was: or all of them would lie in other cells.
+    if !(n.wide >= wide && n.wide <= wide * 1.3) { n.wide = wide }
+    n.lay()
+    // One after the last, so that no run has to ask where the end is.
+    n.cells.push(Cell { key: 0xffff_ffff_ffff_ffff, bounds: NOTHING, i: 0, what: 0 })
+    let seen = look(n.cells, mut n.found, FULL * n.all.len())
+    let _ = n.cells.try_pop()
+    if seen > FULL * n.all.len() { return seen }
+    n.larger()
+    seen
+}
+/// Each to its cell, and all in the order of those.
+fn Near.lay(mut n: Near) {
+    let many = n.all.len()
+    let per = 1.0 / n.wide
+    let fine = FINE.to_f32() / n.wide
+    if n.cells.len() > many { n.cells.clear() }
+    for i in n.cells.len()..many { n.cells.push(Cell { key: 0, bounds: NOTHING, i: i.to_u32(), what: 0 }) }
+    n.large.clear()
+    for c in 0..many {
+        let i = n.cells[c].i
+        let b = n.all[i.to_u64()]
+        let k = n.kind[i.to_u64()]
+        let lx = cell_at(b.low.x, fine, HALF * 16.0, 4.0)
+        let ly = cell_at(b.low.y, per, HALF, 1.0)
+        let lz = cell_at(b.low.z, per, HALF, 1.0)
+        let hx = cell_at(b.high.x, fine, HALF * 16.0, 4.0)
+        let hy = cell_at(b.high.y, per, HALF, 1.0)
+        let hz = cell_at(b.high.z, per, HALF, 1.0)
+        // In the grid if it reaches into the next cell at most: then all that it meets are in the rows next to its own.
+        let small = k != 0 && hx <= lx + FINE && hy <= ly + 1 && hz <= lz + 1
+        let what = hx | (if hy > ly { NEXT_Y } else { 0 }) | (if hz > lz { NEXT_Z } else { 0 }) | (if k == 2 { MOVES } else { 0 }) | (if small { SMALL } else { 0 })
+        n.cells[c] = Cell { key: (lz.to_u64() << 44) | (ly.to_u64() << 24) | lx.to_u64(), bounds: b, i, what }
+        if k != 0 && !small { n.large.push(i) }
+    }
+    // One by one to its place, which is near: but all at once if they lie all over.
+    let work: u64 = 0
+    for k in 1..many {
+        if n.cells[k - 1].key <= n.cells[k].key { continue }
+        let l = n.cells[k]
+        let j = k
+        while j > 0 && n.cells[j - 1].key > l.key {
+            let before = n.cells[j - 1]
+            n.cells[j] = before
+            j -= 1
+        }
+        n.cells[j] = l
+        work += k - j
+        if work > 8 * many {
+            n.cells.sort_unstable_by({ (a: Cell, b: Cell) -> Ordering => if a.key != b.key { a.key.cmp(b.key) } else { a.i.cmp(b.i) } })
+            break
+        }
+    }
+}
+fn look(cells: [Cell], mut found: Vec<Pair>, full: u64) -> u64 {
+    // The rows that one can reach into, after its own: the next along y, and three in the next layer.
+    let rows: [(u64, u32); 4] = [(ROW, NEXT_Y), (LAYER - ROW, NEXT_Z), (LAYER, NEXT_Z), (LAYER + ROW, NEXT_Y | NEXT_Z)]
+    let from: [u64; 4] = [0; 4]
+    let seen: u64 = 0
+    for k in 0..cells.len() {
+        let a = cells[k]
+        if a.what & SMALL == 0 { continue }
+        if seen > full { break }
+        let at = a.key & LOW24.to_u64()
+        let row = a.key - at
+        let low = at - FINE.to_u64()
+        let high = (a.what & LOW24).to_u64()
+        let i = k + 1
+        while i < cells.len() && cells[i].key <= row + high {
+            seen += 1
+            if cells[i].what & SMALL != 0 { meet(a, cells[i], mut found) }
+            i += 1
+        }
+        for r in 0..4 {
+            if a.what & rows[r].1 != rows[r].1 { continue }
+            let first = row + rows[r].0 + low
+            let last = row + rows[r].0 + high
+            let f = from[r]
+            while cells[f].key < first { f += 1 }
+            from[r] = f
+            while f < cells.len() && cells[f].key <= last {
+                seen += 1
+                if cells[f].what & SMALL != 0 { meet(a, cells[f], mut found) }
+                f += 1
+            }
+        }
+    }
+    seen
+}
+/// What is much larger than the others lies in too many cells: it is held against all, or a tree of them is asked.
+fn Near.larger(mut n: Near) {
+    let large: Vec<Cell> = [Cell { key: 0, bounds: n.all[i.to_u64()], i, what: if n.kind[i.to_u64()] == 2 { MOVES } else { 0 } } for i in n.large]
+    if large.len() <= FEW {
+        for k in 0..large.len() {
+            for b in n.cells { if b.what & SMALL != 0 { meet(large[k], b, mut n.found) } }
+            for j in k + 1..large.len() { meet(large[k], large[j], mut n.found) }
+        }
+        return
+    }
+    let boxes: Vec<Bounds> = [l.bounds for l in large]
+    let tree = Tree.new(boxes)
+    let near: Vec<u32> = []
+    for a in n.cells {
+        if a.what & SMALL == 0 { continue }
+        near.clear()
+        tree.near(a.bounds, mut near)
+        for j in near { meet(a, large[j.to_u64()], mut n.found) }
+    }
+    for k in 0..large.len() {
+        near.clear()
+        tree.near(large[k].bounds, mut near)
+        for j in near { if j.to_u64() > k { meet(large[k], large[j.to_u64()], mut n.found) } }
+    }
+}

@@ -1,0 +1,346 @@
+/// The smallest shape without dents around some points: what a loose thing hits others with.
+namespace bee_physics
+
+/// `far`: how far its plane is from the middle.
+@derive(Copy) pub struct Face { pub normal: V3, pub far: f32, pub first: u32, pub many: u32 }
+/// Its two corners, and the faces beside it.
+@derive(Copy) pub struct Edge { pub a: u32, pub b: u32, pub left: u32, pub right: u32 }
+/// `radius`: from its middle to its farthest corner.
+pub struct Hull { pub points: Vec<V3> = [], pub faces: Vec<Face> = [], pub corners: Vec<u32> = [], pub edges: Vec<Edge> = [], pub radius: f32 = 0.0 }
+
+/// So many corners at most: what has more is made a little simpler.
+const CORNERS: u64 = 128
+/// What a body is, by its shape: where its weight is, how much of it, and how hard it is to turn, for a density of 1.
+@derive(Copy) pub struct Weight { pub middle: V3, pub volume: f32, pub spin: M3 }
+
+@inline fn wide3(p: V3) -> [f64; 3] { [p.x.to_f64(), p.y.to_f64(), p.z.to_f64()] }
+@inline fn slim3(p: [f64; 3]) -> V3 { v3(p[0].to_f32(), p[1].to_f32(), p[2].to_f32()) }
+@inline fn less3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+@inline fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+@inline fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+@inline fn long3(a: [f64; 3]) -> f64 { std.f64.sqrt(dot3(a, a)) }
+@inline fn least64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+@inline fn most64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+@inline fn order64(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+fn unit3(a: [f64; 3]) -> [f64; 3] { let n = long3(a); if n > 1.0e-300 { [a[0] / n, a[1] / n, a[2] / n] } else { [0.0, 0.0, 1.0] } }
+
+// Points on a grid so fine that it doesn't matter, and yet so coarse that which side of a plane they are on is worked out
+// without any rounding. So thin faces and points in one plane can't tear the hull. No sum here is as much as 2 to the 63rd:
+// a place is at most 2 to the 20th from another, what is across two such ways 2 to the 41st, and there are three of them.
+const GRID: f64 = 1048576.0
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+/// `m`: across it, not as long as 1; `out`: the points outside it, of which `best` is the farthest.
+struct Tri { c: [u64; 3], m: [i64; 3], n: [f64; 3], d: f64, gone: bool, out: Vec<u64>, best: u64, most: f64 }
+fn tri(g: [[i64; 3]], a: u64, b: u64, c: u64) -> Tri {
+    let o = g[a]
+    let p = g[b]
+    let q = g[c]
+    let u: [i64; 3] = [p[0] - o[0], p[1] - o[1], p[2] - o[2]]
+    let v: [i64; 3] = [q[0] - o[0], q[1] - o[1], q[2] - o[2]]
+    let m: [i64; 3] = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    let n = unit3([m[0].to_f64(), m[1].to_f64(), m[2].to_f64()])
+    Tri { c: [a, b, c], m, n, d: dot3(n, [o[0].to_f64(), o[1].to_f64(), o[2].to_f64()]), gone: false, out: [], best: 0, most: 0.0 }
+}
+@inline fn is_beyond(g: [[i64; 3]], t: Tri, q: u64) -> bool {
+    let a = g[t.c[0]]
+    let p = g[q]
+    t.m[0] * (p[0] - a[0]) + t.m[1] * (p[1] - a[1]) + t.m[2] * (p[2] - a[2]) > 0
+}
+/// Each point goes with the face that it is farthest outside of; what is outside of none is done with.
+fn give(mut t: Vec<Tri>, from: u64, p: [[f64; 3]], all: [u64], near: f64) {
+    for i in all {
+        let best = NOWHERE
+        let far = near
+        for k in from..t.len() { let d = dot3(t[k].n, p[i]) - t[k].d; if d > far { far = d; best = k } }
+        if best == NOWHERE { continue }
+        t[best].out.push(i)
+        if far > t[best].most { t[best].most = far; t[best].best = i }
+    }
+}
+
+/// `None` if there are no points. What is flat gets some thickness.
+pub fn Hull.around(all: [V3]) -> Option<Hull> { Hull.simple(all, CORNERS) }
+/// With so many corners at most.
+fn Hull.simple(all: [V3], many: u64) -> Option<Hull> {
+    let b = NOTHING
+    for p in all { if !p.is_finite() { return .None }; b = b.with(p) }
+    if all.is_empty() { return .None }
+    let size = b.high.minus(b.low).length()
+    if !(size > 0.0) || !size.is_finite() { return .None }
+    let first = Hull.found(all, size.to_f64(), many)
+    if first.is_some() { return first }
+    // Flat, or a line: as thick as a hundredth of its size, across whatever it lies in.
+    let a = all[0]
+    let to = a
+    for p in all { if p.minus(a).length() > to.minus(a).length() { to = p } }
+    let far = to.minus(a).unit()
+    let off = ZERO
+    for p in all {
+        let d = p.minus(a)
+        let x = d.minus(far.times(d.dot(far)))
+        if x.length() > off.length() { off = x }
+    }
+    let t = size * 0.005
+    let flat = off.length() > size * 1.0e-4
+    let n = if flat { far.cross(off.unit()).unit() } else { far.aside() }
+    let m = far.cross(n).unit()
+    let thick: Vec<V3> = []
+    for p in all {
+        if flat {
+            thick.push(p.plus(n.times(t)))
+            thick.push(p.minus(n.times(t)))
+        } else {
+            thick.push(p.plus(n.times(t)).plus(m.times(t)))
+            thick.push(p.plus(n.times(t)).plus(m.times(-t)))
+            thick.push(p.plus(n.times(-t)).plus(m.times(t)))
+            thick.push(p.plus(n.times(-t)).plus(m.times(-t)))
+        }
+    }
+    let second = Hull.found(thick, size.to_f64(), many)
+    if second.is_some() { return second }
+    let k = b.grown(t)
+    let box8: Vec<V3> = [k.corner(i) for i in 0..8]
+    Hull.found(box8, k.high.minus(k.low).length().to_f64(), CORNERS)
+}
+/// Whichever is farthest by a measure, the first of those, and how far that is: from `a`, from the line along `n`, or from the plane across it.
+fn farthest(p: [[f64; 3]], a: [f64; 3], n: [f64; 3], how: u64) -> (u64, f64) {
+    let i: u64 = 0
+    let m: f64 = -1.0
+    for k in 0..p.len() {
+        let q = less3(p[k], a)
+        let d = if how == 0 { long3(q) } else if how == 1 { long3(cross3(q, n)) } else { std.f64.abs(dot3(n, q)) }
+        if d > m { m = d; i = k }
+    }
+    (i, m)
+}
+/// `None` if they are in one plane, or it can't be told which are.
+fn Hull.found(points: [V3], size: f64, many: u64) -> Option<Hull> {
+    let low = wide3(points[0])
+    for p in points { let q = wide3(p); low = [least64(low[0], q[0]), least64(low[1], q[1]), least64(low[2], q[2])] }
+    let cell = size / GRID
+    let g: Vec<[i64; 3]> = []
+    for p in points {
+        let q = less3(wide3(p), low)
+        g.push([std.f64.round(q[0] / cell).to_i64(), std.f64.round(q[1] / cell).to_i64(), std.f64.round(q[2] / cell).to_i64()])
+    }
+    g.sort_unstable_by({ (a: [i64; 3], b: [i64; 3]) -> Ordering => if a[0] != b[0] { a[0].cmp(b[0]) } else if a[1] != b[1] { a[1].cmp(b[1]) } else { a[2].cmp(b[2]) } })
+    g.dedup()
+    let p: Vec<[f64; 3]> = [[q[0].to_f64(), q[1].to_f64(), q[2].to_f64()] for q in g]
+    // From here on in cells.
+    let near = GRID * 2.0e-6
+    // Four that aren't in one plane to begin with.
+    let a: u64 = 0
+    let (b, db) = farthest(p, p[a], [0.0; 3], 0)
+    if !(db > near) { return .None }
+    let (c, dc) = farthest(p, p[a], unit3(less3(p[b], p[a])), 1)
+    if !(dc > GRID * 1.0e-4) { return .None }
+    let n = unit3(cross3(less3(p[b], p[a]), less3(p[c], p[a])))
+    let (e, de) = farthest(p, p[a], n, 2)
+    if !(de > GRID * 1.0e-4) { return .None }
+    if dot3(n, less3(p[e], p[a])) > 0.0 { let k = b; b = c; c = k }
+    let t: Vec<Tri> = [tri(g, a, b, c), tri(g, a, e, b), tri(g, b, e, c), tri(g, c, e, a)]
+    give(mut t, 0, p, [i for i in 0..p.len() if i != a && i != b && i != c && i != e], near)
+    for _ in 4..many { if !add_corner(mut t, g, p, near) { break } }
+    // Without joining any faces it is a hull in any case.
+    let nears: [f64; 3] = [near * 40.0, near * 2.0, -1.0]
+    for k in nears { if joined_hull(p, t, k) is .Some(h) { return .Some(sized(h, cell, low)) } }
+    .None
+}
+/// The one that sticks out farthest is next. Or none does.
+fn add_corner(mut t: Vec<Tri>, g: [[i64; 3]], p: [[f64; 3]], near: f64) -> bool {
+    let q = NOWHERE
+    let far: f64 = 0.0
+    for k in t { if !k.out.is_empty() && (q == NOWHERE || k.most > far || (k.most == far && k.best < q)) { q = k.best; far = k.most } }
+    if q == NOWHERE { return false }
+    let open: Set<(u64, u64)> = Set.new()
+    let lines: Vec<(u64, u64)> = []
+    let lost: Vec<u64> = []
+    for i in 0..t.len() {
+        if !is_beyond(g, t[i], q) { continue }
+        t[i].gone = true
+        lost.append_copy(t[i].out)
+        let c = t[i].c
+        for k in 0..3 {
+            let e = (c[k], c[(k + 1) % 3])
+            let _ = open.insert(e)
+            lines.push(e)
+        }
+    }
+    t.retain({ k => !k.gone })
+    let from = t.len()
+    for e in lines { if !open.contains((e.1, e.0)) { t.push(tri(g, e.0, e.1, q)) } }
+    lost.retain({ i => i != q })
+    give(mut t, from, p, lost, near)
+    true
+}
+/// From cells to metres.
+fn sized(h: Hull, cell: f64, low: [f64; 3]) -> Hull {
+    let points: Vec<V3> = []
+    for p in h.points { let q = wide3(p); points.push(slim3([q[0] * cell + low[0], q[1] * cell + low[1], q[2] * cell + low[2]])) }
+    let faces: Vec<Face> = []
+    for f in 0..h.faces.len() {
+        let k = h.faces[f]
+        let far = -FAR
+        for i in h.ring(f) { far = most(far, k.normal.dot(points[i.to_u64()])) }
+        faces.push(Face { normal: k.normal, far, first: k.first, many: k.many })
+    }
+    let radius = farthest_of(points)
+    Hull { points, faces, corners: h.corners.clone(), edges: h.edges.clone(), radius }
+}
+fn farthest_of(points: [V3]) -> f32 {
+    let r: f32 = 0.0
+    for p in points { r = most(r, p.length()) }
+    r
+}
+/// Which of the triangles lie in one plane, and the normals of those planes. `None` if something has no neighbour.
+fn planes_of(p: [[f64; 3]], t: Vec<Tri>, beside: Map<(u64, u64), u64>, near: f64) -> Option<(Vec<u64>, Vec<[f64; 3]>)> {
+    let of: Vec<u64> = Vec.filled(t.len(), NOWHERE)
+    // The largest first: a thin one doesn't know well which way it looks.
+    let order: Vec<(f64, u64)> = []
+    for i in 0..t.len() {
+        let x = cross3(less3(p[t[i].c[1]], p[t[i].c[0]]), less3(p[t[i].c[2]], p[t[i].c[0]]))
+        order.push((dot3(x, x), i))
+    }
+    order.sort_by({ (a: (f64, u64), b: (f64, u64)) -> Ordering => match order64(b.0, a.0) { .Equal => a.1.cmp(b.1), k => k } })
+    let planes: Vec<[f64; 3]> = []
+    let work: Vec<u64> = []
+    for o in order {
+        if of[o.1] != NOWHERE { continue }
+        let n = t[o.1].n
+        let d = t[o.1].d
+        let k = planes.len()
+        of[o.1] = k
+        work.push(o.1)
+        while work.try_pop() is .Some(i) {
+            for e in 0..3 {
+                let .Some(j) = beside.lookup((t[i].c[(e + 1) % 3], t[i].c[e])) else { return .None }
+                if of[j] != NOWHERE || !(dot3(n, t[j].n) > 0.0) { continue }
+                let c = t[j].c
+                if std.f64.abs(dot3(n, p[c[0]]) - d) < near && std.f64.abs(dot3(n, p[c[1]]) - d) < near && std.f64.abs(dot3(n, p[c[2]]) - d) < near {
+                    of[j] = k
+                    work.push(j)
+                }
+            }
+        }
+        planes.push(n)
+    }
+    .Some((move of, move planes))
+}
+/// Triangles that lie in one plane become one face.
+fn joined_hull(p: [[f64; 3]], t: Vec<Tri>, near: f64) -> Option<Hull> {
+    let beside: Map<(u64, u64), u64> = Map.new()
+    for i in 0..t.len() { for k in 0..3 { beside.insert((t[i].c[k], t[i].c[(k + 1) % 3]), i) } }
+    let .Some(found) = planes_of(p, t, beside, near) else { return .None }
+    let (of, planes) = move found
+    if planes.len() < 4 { return .None }
+    let h = Hull {}
+    let place: Vec<u32> = Vec.filled(p.len(), 0xffff_ffff)
+    let sides: Map<(u32, u32), u32> = Map.new()
+    // The triangles of each plane, one after the other.
+    let starts: Vec<u64> = Vec.filled(planes.len() + 1, 0)
+    for k in of { starts[k + 1] += 1 }
+    for k in 0..planes.len() { starts[k + 1] += starts[k] }
+    let at = starts.clone()
+    let its: Vec<u64> = Vec.filled(t.len(), 0)
+    for i in 0..t.len() { its[at[of[i]]] = i; at[of[i]] += 1 }
+    for k in 0..planes.len() {
+        let next: Map<u64, u64> = Map.new()
+        let start = NOWHERE
+        for i in its[starts[k]..starts[k + 1]] {
+            for e in 0..3 {
+                let a = t[i].c[e]
+                let b = t[i].c[(e + 1) % 3]
+                let .Some(j) = beside.lookup((b, a)) else { return .None }
+                if of[j] == k { continue }
+                if next.contains(a) { return .None }
+                next.insert(a, b)
+                if a < start { start = a }
+            }
+        }
+        let ring: Vec<u64> = []
+        let i = start
+        loop {
+            ring.push(i)
+            let .Some(j) = next.lookup(i) else { return .None }
+            i = j
+            if i == start { break }
+            if ring.len() > next.len() { return .None }
+        }
+        if ring.len() != next.len() || ring.len() < 3 { return .None }
+        let first = h.corners.len()
+        let far: f64 = -1.7976931348623157e308
+        for i in ring {
+            far = most64(far, dot3(planes[k], p[i]))
+            if place[i] == 0xffff_ffff {
+                place[i] = h.points.len().to_u32()
+                h.points.push(slim3(p[i]))
+            }
+            h.corners.push(place[i])
+        }
+        for j in 0..ring.len() { sides.insert((h.corners[first + j], h.corners[first + (j + 1) % ring.len()]), k.to_u32()) }
+        h.faces.push(Face { normal: slim3(planes[k]), far: far.to_f32(), first: first.to_u32(), many: ring.len().to_u32() })
+    }
+    for k in 0..h.faces.len() {
+        let f = h.faces[k]
+        let first = f.first.to_u64()
+        let many = f.many.to_u64()
+        for j in 0..many {
+            let a = h.corners[first + j]
+            let b = h.corners[first + (j + 1) % many]
+            if a >= b { continue }
+            let .Some(right) = sides.lookup((b, a)) else { return .None }
+            h.edges.push(Edge { a, b, left: k.to_u32(), right })
+        }
+    }
+    h.radius = farthest_of(h.points)
+    .Some(h)
+}
+pub fn Hull.ring(h: Hull, f: u64) -> [u32] { let k = h.faces[f]; h.corners[k.first.to_u64()..(k.first + k.many).to_u64()] }
+/// Seen from another middle.
+pub fn Hull.moved(h: Hull, by: V3) -> Hull {
+    let points: Vec<V3> = [p.minus(by) for p in h.points]
+    let faces: Vec<Face> = [Face { normal: f.normal, far: f.far - f.normal.dot(by), first: f.first, many: f.many } for f in h.faces]
+    let radius = farthest_of(points)
+    Hull { points, faces, corners: h.corners.clone(), edges: h.edges.clone(), radius }
+}
+/// How large its surface is.
+fn Hull.surface(h: Hull) -> f32 {
+    let all: f32 = 0.0
+    for f in 0..h.faces.len() {
+        let c = h.ring(f)
+        let o = h.points[c[0].to_u64()]
+        let one: f32 = 0.0
+        for i in 2..c.len() { one += h.points[c[i - 1].to_u64()].minus(o).cross(h.points[c[i].to_u64()].minus(o)).length() * 0.5 }
+        all += one
+    }
+    all
+}
+/// As if it were full of one stuff.
+pub fn Hull.weight(h: Hull) -> Weight {
+    let base = wide3(h.points[0])
+    let volume: f64 = 0.0
+    let middle: [f64; 3] = [0.0; 3]
+    let c: [f64; 9] = [0.0; 9]
+    for f in 0..h.faces.len() {
+        let r = h.ring(f)
+        for k in 1..r.len() - 1 {
+            let a = less3(wide3(h.points[r[0].to_u64()]), base)
+            let b = less3(wide3(h.points[r[k].to_u64()]), base)
+            let e = less3(wide3(h.points[r[k + 1].to_u64()]), base)
+            let v = dot3(a, cross3(b, e))
+            volume += v / 6.0
+            let s: [f64; 3] = [a[0] + b[0] + e[0], a[1] + b[1] + e[1], a[2] + b[2] + e[2]]
+            for i in 0..3 {
+                middle[i] += v / 24.0 * s[i]
+                for j in 0..3 { c[i * 3 + j] += v / 120.0 * (s[i] * s[j] + a[i] * a[j] + b[i] * b[j] + e[i] * e[j]) }
+            }
+        }
+    }
+    if !(volume > 0.0) { return Weight { middle: ZERO, volume: 0.0, spin: FLAT } }
+    for i in 0..3 { middle[i] /= volume }
+    for i in 0..3 { for j in 0..3 { c[i * 3 + j] -= volume * middle[i] * middle[j] } }
+    let all = c[0] + c[4] + c[8]
+    let m: [f32; 9] = [0.0; 9]
+    for i in 0..9 { m[i] = ((if i % 4 == 0 { all } else { 0.0 }) - c[i]).to_f32() }
+    Weight { middle: slim3([middle[0] + base[0], middle[1] + base[1], middle[2] + base[2]]), volume: volume.to_f32(), spin: M3 { x: v3(m[0], m[1], m[2]), y: v3(m[3], m[4], m[5]), z: v3(m[6], m[7], m[8]) } }
+}

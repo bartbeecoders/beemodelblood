@@ -1,0 +1,209 @@
+/// Where two things touch, and the contacts of that: of a part of all pairs, by one hand, or of all of them by many.
+namespace bee_physics
+
+// Slower than this, in metres a second, for so many seconds, and it rests.
+const SLOW: f32 = 0.05
+const CALM: f32 = 0.4
+
+/// Two parts. `d`: from the middle of the first to that of the second; `turn`: how the second is turned.
+fn met(a: Part, b: Part, turn: Quat, d: V3, margin: f32, mut out: Vec<Hit>, mut w: Work) {
+    let slop = least(a.least, b.least) * 0.01
+    match a.kind {
+        .Ball => match b.kind {
+            .Ball => balls(a.r, b.r, d, margin, mut out)
+            .Hull => ball_hull(a.r, b.hull, b.turned, d, margin, mut out, mut w)
+            .Ground => on_ground(a, b, turn, d, margin, slop, mut out, mut w)
+        }
+        .Hull => match b.kind {
+            .Ball => {
+                ball_hull(b.r, a.hull, a.turned, d.times(-1.0), margin, mut out, mut w)
+                for i in 0..out.len() {
+                    let k = out[i]
+                    let new = Hit { normal: k.normal.times(-1.0), at: d.plus(k.normal.times(b.r)), gap: k.gap }
+                    out[i] = new
+                }
+            }
+            .Hull => hulls(a.hull, a.turned, b.hull, b.turned, d, margin, slop, mut out, mut w)
+            .Ground => on_ground(a, b, turn, d, margin, slop, mut out, mut w)
+        }
+        .Ground => {}
+    }
+}
+fn on_ground(a: Part, b: Part, turn: Quat, d: V3, margin: f32, slop: f32, mut out: Vec<Hit>, mut w: Work) {
+    let m = turn.matrix()
+    let l = if a.kind == .Ball { Bounds { low: ZERO, high: ZERO }.grown(a.r) } else { a.turned.bounds }
+    let mid = m.back(l.low.plus(l.high).times(0.5).minus(d))
+    let k = l.high.minus(l.low).times(0.5)
+    let half = v3(wide_along(m.x, k), wide_along(m.y, k), wide_along(m.z, k))
+    let near = std.mem.replace(mut w.tiles, [])
+    near.clear()
+    b.ground.tree.near(Bounds { low: mid.minus(half), high: mid.plus(half) }.grown(margin), mut near)
+    near.sort_unstable()
+    if a.kind == .Ball { ball_ground(a.r, b.ground, near, m, d, margin, mut out) } else { hull_ground(a.hull, a.turned, b.ground, near, m, d, margin, slop, mut out, mut w) }
+    w.tiles = near
+    gathered(mut out, mut w)
+}
+fn wide_along(r: V3, half: V3) -> f32 { std.f32.abs(r.x) * half.x + std.f32.abs(r.y) * half.y + std.f32.abs(r.z) * half.z }
+fn touch(a: Body, b: Body, margin: f32, mut out: Vec<Hit>, mut w: Work) {
+    let d = b.x.minus(a.x)
+    if a.parts.len() == 1 && b.parts.len() == 1 {
+        met(a.parts[0], b.parts[0], b.q, d, margin, mut out, mut w)
+        return
+    }
+    let theirs = std.mem.replace(mut w.boxes, [])
+    let one = std.mem.replace(mut w.part, [])
+    theirs.clear()
+    for p in b.parts { theirs.push(around(b, p)) }
+    for p in a.parts {
+        let mine = around(a, p).grown(margin)
+        for k in 0..theirs.len() {
+            if !mine.meets(theirs[k]) { continue }
+            one.clear()
+            met(p, b.parts[k], b.q, d.plus(b.parts[k].now).minus(p.now), margin, mut one, mut w)
+            for h in one { out.push(Hit { normal: h.normal, at: h.at.plus(p.now), gap: h.gap }) }
+        }
+    }
+    w.boxes = theirs
+    w.part = one
+    // What lies on several of its parts lies on them as on one.
+    gathered(mut out, mut w)
+}
+/// One of them comes towards the other where they touch. Only that wakes: what lies beside it may roll on a little.
+fn comes(a: Body, b: Body, hits: [Hit], pull: f32, dt: f32) -> bool {
+    let slack = pull * dt * dt + least(a.least, b.least) * 0.002
+    for k in hits {
+        let ra = k.at.minus(k.normal.times(k.gap))
+        let rb = k.at.minus(b.x.minus(a.x))
+        let speed = -k.normal.dot(b.v.plus(b.w.cross(rb)).minus(a.v).minus(a.w.cross(ra)))
+        if speed > SLOW * least(least(a.radius, b.radius) * 4.0, 1.0) && speed * dt + slack > k.gap { return true }
+    }
+    false
+}
+/// `turn`: how the first is turned.
+fn contact(a: Body, b: Body, pair: Pair, turn: M3, k: Hit, mut old: [Contact]) -> Contact {
+    let n = k.normal
+    let ra = k.at.minus(n.times(k.gap))
+    let rb = k.at.minus(b.x.minus(a.x))
+    let t = n.aside()
+    let s = n.cross(t)
+    let low = least(a.least, b.least)
+    let local = turn.back(ra)
+    let speed = n.dot(b.v.plus(b.w.cross(rb)).minus(a.v).minus(a.w.cross(ra)))
+    let c = Contact { a: pair.a, b: pair.b, n, t, s, ra, rb, local, base: k.gap - n.dot(rb.minus(ra)), gap: 0.0, mass: 0.0, slide: [0.0; 4], push: 0.0, rub: [0.0; 2], most: 0.0, speed, friction: a.friction * b.friction, bounce: a.bounce * b.bounce, slop: least(low * 0.01, 0.002), firm: !b.moves() }
+    // The one that was there in the last step goes on pushing as it did.
+    let best = old.len()
+    let far = low * low * 0.04
+    for i in 0..old.len() {
+        let d = old[i].local.minus(local)
+        if old[i].push > 0.0 && old[i].n.dot(n) > 0.9 && d.dot(d) < far {
+            far = d.dot(d)
+            best = i
+        }
+    }
+    if best < old.len() {
+        let o = old[best]
+        c.push = o.push
+        let f = o.t.times(o.rub[0]).plus(o.s.times(o.rub[1]))
+        c.rub = [f.dot(t), f.dot(s)]
+        old[best].push = 0.0
+    }
+    c
+}
+
+/// What one part of the pairs gives, and room to work in: kept from step to step. `flags`: of each pair whether it touches
+/// (1), whether one comes towards the other (2), and whether the two, of which the joint broke, are out of each other (4).
+struct Mine { made: Vec<Contact> = [], flags: Vec<u8> = [], one: Vec<Hit> = [], olds: Vec<Contact> = [], work: Work = Work {} }
+@inline(always) fn before(c: Contact, p: Pair) -> bool { c.a < p.a || (c.a == p.a && c.b < p.b) }
+fn has_pair(l: [(u32, u32)], a: u32, b: u32) -> bool { for p in l { if (p.0 == a && p.1 == b) || (p.0 == b && p.1 == a) { return true } }; false }
+/// `old`: the contacts of the last step, in the order of the pairs. `joined`: those that a joint held together.
+fn make(bodies: [Body], pairs: [Pair], old: [Contact], joined: [(u32, u32)], pull: f32, dt: f32, mut m: Mine) {
+    m.made.clear()
+    m.flags.clear()
+    if pairs.is_empty() { return }
+    let at: u64 = 0
+    let end = old.len()
+    while at < end { let mid = (at + end) / 2; if before(old[mid], pairs[0]) { at = mid + 1 } else { end = mid } }
+    for p in pairs {
+        let a = bodies[p.a.to_u64()]
+        let b = bodies[p.b.to_u64()]
+        // Where one end hits, the other comes down twice as fast.
+        let swing: f32 = if b.is_ground() { b.v.minus(a.v).length() * dt } else { 0.0 }
+        let margin = a.reach(pull, dt) + b.reach(pull, dt) + swing + least(a.least, b.least) * 0.05
+        m.one.clear()
+        touch(a, b, margin, mut m.one, mut m.work)
+        let flag: u8 = 0
+        if !joined.is_empty() && has_pair(joined, p.a, p.b) {
+            // Two whose joint broke first have to come out of each other.
+            let deep = false
+            for h in m.one { if h.gap < -0.05 * least(a.least, b.least) { deep = true } }
+            if deep {
+                m.flags.push(8)
+                continue
+            }
+            flag = 4
+        }
+        if m.one.is_empty() {
+            m.flags.push(flag)
+            continue
+        }
+        m.flags.push(flag | (if comes(a, b, m.one, pull, dt) { 3 } else { 1 }))
+        while at < old.len() && before(old[at], p) { at += 1 }
+        m.olds.clear()
+        while at < old.len() && old[at].a == p.a && old[at].b == p.b {
+            m.olds.push(old[at])
+            at += 1
+        }
+        let turn = a.q.matrix()
+        for i in 0..m.one.len() {
+            let c = contact(a, b, p, turn, m.one[i], mut m.olds)
+            m.made.push(c)
+        }
+    }
+}
+/// What finding where things touch needs and fills, kept from step to step.
+pub struct Touching {
+    bodies: Vec<Body> = []
+    // The pairs to look at now, and the contacts of the last step.
+    these: Vec<Pair> = [], old: Vec<Contact> = [], joined: Vec<(u32, u32)> = []
+    pull: f32 = 0.0, dt: f32 = 0.0, work: u64 = 0
+    lots: Vec<Mine> = []
+    made: Vec<Contact> = [], flags: Vec<u8> = []
+}
+/// By whoever calls it alone.
+pub fn Touching.alone(mut t: Touching) {
+    if t.lots.is_empty() { t.lots.push(Mine {}) }
+    make(t.bodies, t.these, t.old, t.joined, t.pull, t.dt, mut t.lots[0])
+    t.gather_from(1)
+}
+/// By many threads: the pairs are cut into small lots, whoever is free takes the next, and what they found is put one after
+/// the other in the order of the pairs. So it is the same with any number of them.
+pub fn Touching.by_many(mut t: Touching) needs { std.tasks.Tasks } {
+    let hands = std.num.min(std.tasks.Tasks.width(), 16)
+    // A few pairs are done before anyone else is awake.
+    if hands < 2 || t.work < 240 {
+        t.alone()
+        return
+    }
+    let lot = t.these.len() / (hands * 8) + 1
+    let n = (t.these.len() + lot - 1) / lot
+    while t.lots.len() < n { t.lots.push(Mine {}) }
+    let bodies: [Body] = t.bodies
+    let these: [Pair] = t.these
+    let old: [Contact] = t.old
+    let joined: [(u32, u32)] = t.joined
+    let pull = t.pull
+    let dt = t.dt
+    std.tasks.par_for_chunks_mut(mut t.lots[0..n], 1) { i, mut m =>
+        let from = i * lot
+        make(bodies, these[from..std.num.min(from + lot, these.len())], old, joined, pull, dt, mut m[0])
+    }
+    t.gather_from(n)
+}
+fn Touching.gather_from(mut t: Touching, n: u64) {
+    t.made.clear()
+    t.flags.clear()
+    for i in 0..n {
+        t.made.append_copy(t.lots[i].made)
+        t.flags.append_copy(t.lots[i].flags)
+    }
+}

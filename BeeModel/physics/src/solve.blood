@@ -1,0 +1,247 @@
+/// What solving goes through many times in a step: one contact after the other, and in lots of eight and of four at once.
+/// Both give the same to the last bit: pairs that share no thing that moves can be pushed apart in any order.
+namespace bee_physics
+
+/// What pushing apart reads comes first, then what holds against sliding, then what is read once in a step.
+@derive(Copy) struct Contact {
+    a: u32, b: u32, n: V3, ra: V3, rb: V3, mass: f32
+    // How far apart they are there, as they were moved last: worked out once after each move, and not in each pass.
+    gap: f32
+    // How hard it pushed: apart, and against sliding.
+    push: f32, most: f32, slop: f32, firm: bool
+    t: V3, s: V3, slide: [f32; 4], rub: [f32; 2], friction: f32
+    // Where it is on the first one, as that lies at the beginning: by this it is found again in the next step.
+    local: V3, base: f32, speed: f32, bounce: f32
+}
+/// What a push does to a thing while a step is solved, and no more. What rests or stays has no lightness here.
+@derive(Copy) struct Mover { light: f32, now: M3 }
+/// How fast a thing goes and turns. Eight numbers: two rows of four.
+@derive(Copy) struct Vel { v: V3, v0: f32, w: V3, w0: f32 }
+@inline(always) fn vel(v: V3, w: V3) -> Vel { Vel { v, v0: 0.0, w, w0: 0.0 } }
+/// How far it went in this step, and turned.
+@derive(Copy) struct Went { gone: V3, twist: M3 }
+/// How a contact gives way: by how much of a gap it takes back in a second, and how much softer that makes it.
+@derive(Copy) struct Soft { rate: f32, mass: f32, keep: f32 }
+fn soft(hertz: f32, h: f32) -> Soft {
+    let o = 6.2831853 * hertz
+    let a = 20.0 + h * o
+    let b = h * o * a
+    let c = 1.0 / (1.0 + b)
+    Soft { rate: o / a, mass: b * c, keep: c }
+}
+
+const NONE: u32 = 0xffff_ffff
+const NO_CONTACT: Contact = Contact { a: 0, b: 0, n: ZERO, ra: ZERO, rb: ZERO, mass: 0.0, gap: 0.0, push: 0.0, most: 0.0, slop: 0.0, firm: false, t: ZERO, s: ZERO, slide: [0.0, 0.0, 0.0, 0.0], rub: [0.0, 0.0], friction: 0.0, local: ZERO, base: 0.0, speed: 0.0, bounce: 0.0 }
+
+// One by one.
+
+@inline(always) fn strike(mut vels: [Vel], movers: [Mover], c: Contact, f: V3) {
+    let i = c.a.to_u64()
+    let j = c.b.to_u64()
+    let a = movers[i]
+    if a.light != 0.0 { let m = vels[i]; vels[i] = vel(m.v.minus(f.times(a.light)), m.w.minus(a.now.of(c.ra.cross(f)))) }
+    let b = movers[j]
+    if b.light != 0.0 { let m = vels[j]; vels[j] = vel(m.v.plus(f.times(b.light)), m.w.plus(b.now.of(c.rb.cross(f)))) }
+}
+/// How hard the two of each contact are to push there.
+fn weigh(mut contacts: [Contact], movers: [Mover]) {
+    for i in 0..contacts.len() {
+        let c = contacts[i]
+        let a = movers[c.a.to_u64()]
+        let b = movers[c.b.to_u64()]
+        let l = a.light + b.light
+        if l == 0.0 { contacts[i].mass = 0.0; contacts[i].slide = [0.0, 0.0, 0.0, 0.0]; continue }
+        let rat = c.ra.cross(c.t)
+        let rbt = c.rb.cross(c.t)
+        let ras = c.ra.cross(c.s)
+        let rbs = c.rb.cross(c.s)
+        let ran = c.ra.cross(c.n)
+        let rbn = c.rb.cross(c.n)
+        let tt = l + (rat.dot(a.now.of(rat)) + rbt.dot(b.now.of(rbt)))
+        let ss = l + (ras.dot(a.now.of(ras)) + rbs.dot(b.now.of(rbs)))
+        let ts = rat.dot(a.now.of(ras)) + rbt.dot(b.now.of(rbs))
+        let d = 1.0 / most(tt * ss - ts * ts, 1.0e-30)
+        contacts[i].mass = 1.0 / (l + (ran.dot(a.now.of(ran)) + rbn.dot(b.now.of(rbn))))
+        contacts[i].slide = [ss * d, tt * d, -ts * d, 1.0 / (most(tt, ss) + std.f32.abs(ts))]
+    }
+}
+fn warm_one(mut vels: [Vel], movers: [Mover], contacts: [Contact]) {
+    for c in contacts {
+        if c.push == 0.0 && c.rub[0] == 0.0 && c.rub[1] == 0.0 { continue }
+        strike(mut vels, movers, c, c.n.times(c.push).plus(c.t.times(c.rub[0])).plus(c.s.times(c.rub[1])))
+    }
+}
+fn push_one(mut vels: [Vel], movers: [Mover], mut c: Contact, wents: [Went], h: f32, gives: bool, weak: Soft, firm: Soft, moved: bool) {
+    if c.mass == 0.0 { return }
+    let i = c.a.to_u64()
+    let j = c.b.to_u64()
+    if moved { let a = wents[i]; let b = wents[j]; c.gap = c.base + c.n.dot(b.gone.plus(b.twist.of(c.rb)).minus(a.gone).minus(a.twist.of(c.ra))) }
+    let a = vels[i]
+    let b = vels[j]
+    let bias: f32 = 0.0
+    let mass: f32 = 1.0
+    let keep: f32 = 0.0
+    if c.gap > 0.0 { bias = c.gap / h } else if gives { let s = if c.firm { firm } else { weak }; bias = most(s.rate * least(c.gap + c.slop, 0.0), -3.0); mass = s.mass; keep = s.keep }
+    let speed = c.n.dot(b.v.plus(b.w.cross(c.rb)).minus(a.v).minus(a.w.cross(c.ra)))
+    let new = most(c.push - c.mass * mass * (speed + bias) - keep * c.push, 0.0)
+    let f = c.n.times(new - c.push)
+    c.push = new
+    c.most = most(c.most, new)
+    strike(mut vels, movers, c, f)
+}
+fn rub_one(mut vels: [Vel], movers: [Mover], mut c: Contact) {
+    if c.mass == 0.0 { return }
+    let a = vels[c.a.to_u64()]
+    let b = vels[c.b.to_u64()]
+    let limit = c.friction * c.push
+    let x1: f32 = 0.0
+    let y1: f32 = 0.0
+    if limit > 0.0 {
+        let d = b.v.plus(b.w.cross(c.rb)).minus(a.v).minus(a.w.cross(c.ra))
+        let x = d.dot(c.t)
+        let y = d.dot(c.s)
+        x1 = c.rub[0] - (c.slide[0] * x + c.slide[2] * y)
+        y1 = c.rub[1] - (c.slide[2] * x + c.slide[1] * y)
+        if x1 * x1 + y1 * y1 > limit * limit {
+            x1 = c.rub[0] - c.slide[3] * x
+            y1 = c.rub[1] - c.slide[3] * y
+            let long = std.f32.sqrt(x1 * x1 + y1 * y1)
+            if long > limit { let k = limit / long; x1 = x1 * k; y1 = y1 * k }
+        }
+    }
+    let f = c.t.times(x1 - c.rub[0]).plus(c.s.times(y1 - c.rub[1]))
+    c.rub = [x1, y1]
+    strike(mut vels, movers, c, f)
+}
+
+// In lots.
+
+@derive(Copy) struct Bunch { first: u32, count: u32, a: u32, b: u32 }
+@derive(Copy) struct Go { four: bool, first: u32, second: u32 }
+struct Wide {
+    order: Vec<Go>, levels: Vec<u64>
+    fours: Vec<Lot4>, four_spots: Vec<Spot4>, eights: Vec<Lot8>, eight_spots: Vec<Spot8>
+    next: Vec<u32>, sets: Vec<Bunch>, packs: Vec<[u32; 16]>, fills: Vec<u8>, mine: Vec<Vec<u32>>, skip: Vec<Vec<u32>>
+}
+fn Wide.new() -> Wide { Wide { order: [], levels: [], fours: [], four_spots: [], eights: [], eight_spots: [], next: [], sets: [], packs: [], fills: [], mine: [[], [], [], []], skip: [[], [], [], []] } }
+
+/// The first of these that has room, from `p` on; or how many there are.
+fn roomy(mut skip: Vec<u32>, p: u64) -> u64 {
+    let r = p
+    while r < skip.len() && skip[r].to_u64() != r { r = skip[r].to_u64() }
+    let q = p
+    while q < skip.len() && skip[q].to_u64() != q { let t = skip[q].to_u64(); skip[q] = r.to_u32(); q = t }
+    r
+}
+/// Puts a set in the first lot for sets of its size that has room, after all that has one of its things.
+fn Wide.place(mut w: Wide, s: Bunch, ma: bool, mb: bool) {
+    let na: u32 = if ma { w.next[s.a.to_u64()] } else { 0 }
+    let nb: u32 = if mb { w.next[s.b.to_u64()] } else { 0 }
+    let after = if na > nb { na } else { nb }
+    let size = s.count.to_u64() - 1
+    let from: u64 = 0
+    let end = w.mine[size].len()
+    while from < end { let mid = (from + end) / 2; if w.mine[size][mid] < after { from = mid + 1 } else { end = mid } }
+    let p = roomy(mut w.skip[size], from)
+    if p == w.mine[size].len() {
+        let k = w.packs.len().to_u32()
+        w.mine[size].push(k)
+        w.skip[size].push(p.to_u32())
+        w.packs.push([NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE])
+        w.fills.push(0)
+    }
+    let lot = w.mine[size][p].to_u64()
+    let at = w.fills[lot].to_u64()
+    w.packs[lot][at] = w.sets.len().to_u32()
+    w.sets.push(s)
+    w.fills[lot] = (at + 1).to_u8()
+    if at + 1 == 16 { w.skip[size][p] = p.to_u32() + 1 }
+    if ma { w.next[s.a.to_u64()] = lot.to_u32() + 1 }
+    if mb { w.next[s.b.to_u64()] = lot.to_u32() + 1 }
+}
+/// Makes the lots of this step.
+fn Wide.lay(mut w: Wide, mut contacts: [Contact], movers: [Mover], weak: Soft, firm: Soft) {
+    w.order.clear(); w.fours.clear(); w.four_spots.clear(); w.eights.clear(); w.eight_spots.clear(); w.sets.clear(); w.packs.clear(); w.fills.clear(); w.levels.clear()
+    for k in 0..4 { w.mine[k].clear(); w.skip[k].clear() }
+    w.next.clear()
+    for k in 0..movers.len() { w.next.push(0) }
+    let i: u64 = 0
+    while i < contacts.len() {
+        let a = contacts[i].a
+        let b = contacts[i].b
+        let j = i + 1
+        while j < contacts.len() && contacts[j].a == a && contacts[j].b == b { j += 1 }
+        let ma = movers[a.to_u64()].light != 0.0
+        let mb = movers[b.to_u64()].light != 0.0
+        if ma || mb {
+            let k = i
+            while k < j { let n = if j - k < 4 { j - k } else { 4 }; w.place(Bunch { first: k.to_u32(), count: n.to_u32(), a, b }, ma, mb); k += n }
+        } else { for k in i..j { contacts[k].mass = 0.0; contacts[k].slide = [0.0, 0.0, 0.0, 0.0] } }
+        i = j
+    }
+    // Level by level.
+    for k in 0..w.next.len() { w.next[k] = 0 }
+    for i in 0..w.packs.len() {
+        let fill = w.fills[i].to_u64()
+        let level: u32 = 0
+        let rows: u32 = 0
+        for k in 0..fill {
+            let s = w.sets[w.packs[i][k].to_u64()]
+            if s.count > rows { rows = s.count }
+            if movers[s.a.to_u64()].light != 0.0 { let l = w.next[s.a.to_u64()]; if l > level { level = l } }
+            if movers[s.b.to_u64()].light != 0.0 { let l = w.next[s.b.to_u64()]; if l > level { level = l } }
+        }
+        for k in 0..fill {
+            let s = w.sets[w.packs[i][k].to_u64()]
+            if movers[s.a.to_u64()].light != 0.0 { w.next[s.a.to_u64()] = level + 1 }
+            if movers[s.b.to_u64()].light != 0.0 { w.next[s.b.to_u64()] = level + 1 }
+        }
+        let kind: u64 = if fill <= 4 { 0 } else if fill <= 8 { 1 } else { 2 }
+        w.levels.push((level.to_u64() << 37) | (kind << 35) | ((4 - rows.to_u64()) << 32) | i)
+    }
+    w.levels.sort()
+    let none = movers.len().to_u32()
+    let empty = Bunch { first: 0, count: 0, a: none, b: none }
+    let open: u64 = 0xffff_ffff_ffff_ffff
+    for at in 0..w.levels.len() {
+        let key = w.levels[at]
+        let i = key & 0xffff_ffff
+        let fill = w.fills[i].to_u64()
+        let kind = key >> 35
+        let sets: [Bunch; 16] = [empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty]
+        for k in 0..fill { sets[k] = w.sets[w.packs[i][k].to_u64()] }
+        if fill > 8 {
+            let which = w.eights.len().to_u32()
+            let _ = fill8(mut w.eights, mut w.eight_spots, sets[0..8], mut contacts, movers, weak, firm)
+            let _ = fill8(mut w.eights, mut w.eight_spots, sets[8..16], mut contacts, movers, weak, firm)
+            w.order.push(Go { four: false, first: which, second: which + 1 })
+            open = 0xffff_ffff_ffff_ffff
+            continue
+        }
+        let four = fill <= 4
+        let which = if four { w.fours.len().to_u32() } else { w.eights.len().to_u32() }
+        if four { let _ = fill4(mut w.fours, mut w.four_spots, sets[0..4], mut contacts, movers, weak, firm) } else { let _ = fill8(mut w.eights, mut w.eight_spots, sets[0..8], mut contacts, movers, weak, firm) }
+        if open == kind { let last = w.order.len() - 1; w.order[last].second = which; open = 0xffff_ffff_ffff_ffff } else { w.order.push(Go { four, first: which, second: NONE }); open = kind }
+    }
+}
+fn Wide.warm(mut w: Wide, mut vels: [Vel]) {
+    for g in w.order {
+        if g.four { warm4(w.fours[g.first.to_u64()], w.four_spots, mut vels) } else { warm8(w.eights[g.first.to_u64()], w.eight_spots, mut vels) }
+        if g.second != NONE { if g.four { warm4(w.fours[g.second.to_u64()], w.four_spots, mut vels) } else { warm8(w.eights[g.second.to_u64()], w.eight_spots, mut vels) } }
+    }
+}
+fn Wide.part(mut w: Wide, mut vels: [Vel], moved: bool, wents: [Went], h: f32, gives: bool, back: bool, firm: bool) {
+    let n = w.order.len()
+    for k in 0..n {
+        let g = w.order[if back { n - 1 - k } else { k }]
+        if g.four { parts4(w.fours, mut w.four_spots, g.first, g.second, mut vels, moved, wents, h, gives, back, firm) }
+        else { parts8(w.eights, mut w.eight_spots, g.first, g.second, mut vels, moved, wents, h, gives, back, firm) }
+    }
+}
+fn Wide.rub(mut w: Wide, mut vels: [Vel], back: bool) {
+    let n = w.order.len()
+    for k in 0..n {
+        let g = w.order[if back { n - 1 - k } else { k }]
+        if g.four { rubs4(w.fours, mut w.four_spots, g.first, g.second, mut vels, back) } else { rubs8(w.eights, mut w.eight_spots, g.first, g.second, mut vels, back) }
+    }
+}
