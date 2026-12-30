@@ -126,9 +126,10 @@ def make(to):
 
 def read(line):
     words, _, said = line.partition("#")
+    words, _, places = words.partition("@")
     w = list(map(int, words.split())); at = 1 + w[0] * 3
     points = [value(b) for b in w[1:at]]
-    return points, w[at:], said.strip()
+    return points, w[at:], said.strip(), [value(int(b)) for b in places.split()]
 NAMES = {0: "Mirror", 1: "Array", 2: "Solidify", 3: "Subdivision", 4: "Bevel", 5: "Boolean", 6: "Decimate", 7: "Remesh", 9: "Smooth by angle"}
 def past(w, at):
     at += 1 + w[at] * 3; n = w[at]; at += 1
@@ -142,16 +143,20 @@ def stack_of(line):
 def compare(given, one, two):
     given, one, two = (open(p).read().splitlines() for p in (given, one, two))
     if not len(given) == len(one) == len(two): sys.exit("not the same number of lines: %d %d %d" % (len(given), len(one), len(two)))
-    same = near = 0; far = 0.0; bad = []
+    same = near = other = 0; far = 0.0; bad = []
     for i, (g, a, b) in enumerate(zip(given, one, two)):
         if a.split() == b.split(): same += 1; continue
-        try: (p, f, s), (q, h, t) = read(a), read(b)
+        try: (p, f, s, u), (q, h, t, v) = read(a), read(b)
         except ValueError: bad.append((i, "not to be read")); continue
         if f != h or s != t or len(p) != len(q): bad.append((i, "points %d %d, words %d %d, %r %r" % (len(p) // 3, len(q) // 3, len(f), len(h), s, t))); continue
         size = max([1.0] + [abs(v) for v in p]); off = max(abs(x - y) for x, y in zip(p, q)) / size if p else 0.0
+        if len(u) != len(v): bad.append((i, "%d and %d corners have a place in a picture" % (len(u) // 2, len(v) // 2))); continue
+        # Where all faces are as they were and only points moved, ours leaves pictures at their corners; beemodelrt cuts them anew.
+        if max((abs(x - y) / max(1.0, abs(x)) for x, y in zip(u, v)), default=0.0) > 1.0e-3: other += 1
         if off <= 1.0e-5: near += 1; far = max(far, off)
         else: bad.append((i, "a point is off by %g" % off))
     print("%d the same to the last bit, %d as good as (off by %.1e at most), %d not" % (same, near, far, len(bad)))
     for i, w in bad[:30]: print("  %d %s: %s" % (i, stack_of(given[i]), w))
-    if bad: sys.exit(1)
+    print("%d with a picture that lies elsewhere (%d may)" % (other, len(given) // 50))
+    if bad or other > len(given) // 50: sys.exit(1)
 if __name__ == "__main__": make(sys.argv[2]) if sys.argv[1] == "make" else compare(*sys.argv[2:5])
