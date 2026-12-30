@@ -1,0 +1,642 @@
+/// Surfaces as CAD programs have them: a place for each two numbers, and the numbers for a place.
+namespace bee_step
+
+const HALF: f64 = 1.5707963267948966
+/// B-splines both ways; the points go on along V first.
+@derive(Eq)
+struct Net { degrees: [u64; 2], counts: [u64; 2], points: Vec<[f64; 4]>, us: Vec<f64>, vs: Vec<f64> }
+@derive(Eq)
+enum Skin {
+    Plane { f: Axes }
+    Cylinder { f: Axes, r: f64 }
+    /// Its radius at 0, and how much more that is for each step along its axis.
+    Cone { f: Axes, r: f64, k: f64 }
+    Ball { f: Axes, r: f64 }
+    /// `inner`: of one that goes through its axis, the part on the far side of that.
+    Ring { f: Axes, big: f64, small: f64, inner: bool }
+    Free(Net)
+    Along { c: Curve, d: [f64; 3] }
+    /// What turns around Z.
+    Spun { c: Curve, f: Axes }
+    /// As far from another.
+    Off { of: Skin, by: f64 }
+}
+/// Numbers at which all of a surface is one place: which of the two, the number, whether it is the upper end, and the place.
+@derive(Copy)
+struct Pole { way: u64, at: f64, up: bool, p: [f64; 3] }
+@derive(Copy)
+struct Seed { uv: [f64; 2], p: [f64; 3] }
+/// What is worked out once for a surface.
+struct Sheet {
+    skin: Skin
+    /// After how much it is where it was, both ways.
+    period: [Option<f64>; 2] = [.None, .None]
+    range: [Option<(f64, f64)>; 2]
+    poles: Vec<Pole> = []
+    /// Places on it to begin a search from.
+    seeds: Vec<Seed> = []
+    size: f64
+}
+
+/// How far its points are from the middle of all.
+fn Net.reach(n: Net) -> f64 {
+    let m: f64 = 0.0
+    for p in n.points { m = m.max(long(flat(p))) }
+    m
+}
+fn Net.range(n: Net, way: u64) -> (f64, f64) { if way == 0 { (n.us[n.degrees[0]], n.us[n.counts[0]]) } else { (n.vs[n.degrees[1]], n.vs[n.counts[1]]) } }
+fn Net.at(n: Net, u: f64, v: f64) -> [f64; 3] {
+    let p = n.degrees[0]
+    let q = n.degrees[1]
+    let (a, b) = n.range(0)
+    let (c, d) = n.range(1)
+    let u = u.max(a).min(b)
+    let v = v.max(c).min(d)
+    let i = span(n.us, p, n.counts[0], u)
+    let j = span(n.vs, q, n.counts[1], v)
+    let rows: [[f64; 4]; 26] = [[0.0, 0.0, 0.0, 0.0]; 26]
+    let row: [[f64; 4]; 26] = [[0.0, 0.0, 0.0, 0.0]; 26]
+    for r in 0..=p {
+        let first = (i - p + r) * n.counts[1] + j - q
+        for k in 0..=q { row[k] = n.points[first + k] }
+        rows[r] = blend(mut row, n.vs, q, j, v)
+    }
+    flat(blend(mut rows, n.us, p, i, u))
+}
+priv fn round_at(f: Axes, u: f64, x: f64, z: f64) -> [f64; 3] { plus(plus(plus(NOWHERE, f.x, u.cos() * x), f.y, u.sin() * x), f.z, z) }
+fn Skin.at(s: Skin, u: f64, v: f64) -> [f64; 3] {
+    match s {
+        .Plane { f } => f.at(u, v, 0.0)
+        .Cylinder { f, r } => f.at(r * u.cos(), r * u.sin(), v)
+        .Cone { f, r, k } => {
+            let r = r + k * v
+            f.at(r * u.cos(), r * u.sin(), v)
+        }
+        .Ball { f, r } => {
+            let c = r * v.cos()
+            f.at(c * u.cos(), c * u.sin(), r * v.sin())
+        }
+        .Ring { f, big, small, .. } => {
+            let c = big + small * v.cos()
+            f.at(c * u.cos(), c * u.sin(), small * v.sin())
+        }
+        .Free(n) => n.at(u, v)
+        .Along { c, d } => plus(c.at(u), d, v)
+        .Spun { c, f } => {
+            let p = f.of(c.at(v))
+            let s = u.sin()
+            let k = u.cos()
+            f.at(p[0] * k - p[1] * s, p[0] * s + p[1] * k, p[2])
+        }
+        .Off { of, by } => plus(of.at(u, v), of.normal(u, v, [.None, .None]), by)
+    }
+}
+priv fn wide(r: Option<(f64, f64)>) -> f64 { if r is .Some(p) && p.1 > p.0 { p.1 - p.0 } else { 1.0 } }
+priv fn held(x: f64, r: Option<(f64, f64)>) -> f64 { if r is .Some(p) { x.max(p.0).min(p.1) } else { x } }
+/// Where it looks, by a small step both ways, inside where it is.
+fn Skin.slope(s: Skin, u: f64, v: f64, h: f64, a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> Option<[f64; 3]> {
+    let hu = h * wide(a)
+    let hv = h * wide(b)
+    let du = minus(s.at(held(u + hu, a), v), s.at(held(u - hu, a), v))
+    let dv = minus(s.at(u, held(v + hv, b)), s.at(u, held(v - hv, b)))
+    let n = cross(du, dv)
+    if long(n) > long(du) * long(dv) * 1.0e-6 && long(du) > 1.0e-13 && long(dv) > 1.0e-13 { unit(n) } else { .None }
+}
+priv fn into(x: f64, r: Option<(f64, f64)>, k: f64) -> f64 { if r is .Some(p) { x + ((p.0 + p.1) * 0.5 - x) * k } else { x } }
+/// Where it looks, by itself. `range`: where it ends.
+fn Skin.normal(s: Skin, u: f64, v: f64, range: [Option<(f64, f64)>; 2]) -> [f64; 3] {
+    match s {
+        .Plane { f } => return f.z
+        .Cylinder { f, .. } => return round_at(f, u, 1.0, 0.0)
+        .Cone { f, r, k } => {
+            let l = (1.0 + k * k).sqrt()
+            let side = if r + k * v < -1.0e-9 * (r.abs() + (k * v).abs()) { -1.0 } else { 1.0 }
+            return round_at(f, u, side / l, 0.0 - side * k / l)
+        }
+        .Ball { f, .. } => return round_at(f, u, v.cos(), v.sin())
+        .Ring { f, big, small, .. } => {
+            let side = if big + small * v.cos() < 0.0 { -1.0 } else { 1.0 }
+            return round_at(f, u, side * v.cos(), side * v.sin())
+        }
+        _ => {}
+    }
+    let own = s.ends()
+    let a = if own[0].is_some() { own[0] } else { range[0] }
+    let b = if own[1].is_some() { own[1] } else { range[1] }
+    if s.slope(u, v, 1.0e-5, a, b) is .Some(n) { return n }
+    // All of it is one place here: a little further in, then.
+    let inward: [f64; 4] = [1.0e-4, 1.0e-3, 1.0e-2, 0.1]
+    for k in inward { if s.slope(into(u, a, k), into(v, b, k), 1.0e-5, a, b) is .Some(n) { return n } }
+    [0.0, 0.0, 1.0]
+}
+fn Skin.ends(s: Skin) -> [Option<(f64, f64)>; 2] {
+    match s {
+        .Free(n) => [.Some(n.range(0)), .Some(n.range(1))]
+        .Along { c, .. } => [c.ends(), .None]
+        .Spun { c, .. } => [.None, c.ends()]
+        .Off { of, .. } => of.ends()
+        _ => [.None, .None]
+    }
+}
+fn Skin.is_plane(s: Skin) -> bool { s is .Plane { .. } }
+
+/// Of these places seen from `o` the one that is farthest from there, or from the line along `x` through it.
+priv fn farthest(points: [[f64; 4]], o: [f64; 3], x: Option<[f64; 3]>) -> [f64; 3] {
+    let best = NOWHERE
+    let most: f64 = 0.0
+    for p in points {
+        let q = minus(flat(p), o)
+        let l = long(if x is .Some(x) { cross(q, x) } else { q })
+        if l > most {
+            most = l
+            best = q
+        }
+    }
+    best
+}
+/// The plane that all points lie in, and `along` too.
+priv fn plane_of(points: [[f64; 4]], along: Option<[f64; 3]>, size: f64) -> Option<Axes> {
+    if points.is_empty() { return .None }
+    let o = flat(points[0])
+    let x = unit(if along is .Some(d) { d } else { farthest(points, o, .None) })?
+    let n = unit(cross(x, unit(farthest(points, o, .Some(x)))?))?
+    for p in points { if !(dot(minus(flat(p), o), n).abs() <= size * 1.0e-9) { return .None } }
+    .Some(Axes.new(o, n, x))
+}
+priv fn is_same_way(a: [f64; 3], b: [f64; 3]) -> bool {
+    let c = cross(a, b)
+    c[0].abs() < 1.0e-9 && c[1].abs() < 1.0e-9 && c[2].abs() < 1.0e-9
+}
+priv fn simple(s: Skin, size: f64) -> Option<Skin> {
+    let near = size * 1.0e-9
+    match s {
+        .Spun { c, f } => {
+            if c is .Round { f: c, a, b } {
+                if !((a - b).abs() <= near) || dot(c.z, f.z).abs() > 1.0e-9 { return .None }
+                let p = f.of(c.o)
+                let l = (p[0] * p[0] + p[1] * p[1]).sqrt()
+                let g = Axes { o: f.at(0.0, 0.0, p[2]), ..f }
+                // It has to lie in a plane with the axis.
+                if l <= near { return .Some(.Ball { f: g, r: a }) }
+                return if dot(c.z, minus(c.o, g.o)).abs() <= l * 1.0e-9 { .Some(.Ring { f: g, big: l, small: a, inner: false }) } else { .None }
+            }
+            if c is .Line { o, d } {
+                let p = f.of(o)
+                let q = f.of(plus(f.o, d, 1.0))
+                let l = (p[0] * p[0] + p[1] * p[1]).sqrt()
+                let w = (q[0] * q[0] + q[1] * q[1]).sqrt()
+                let g = Axes { o: f.at(0.0, 0.0, p[2]), ..f }
+                if w <= long(d) * 1.0e-9 { return if l > near { .Some(.Cylinder { f: g, r: l }) } else { .None } }
+                if (p[0] * q[1] - p[1] * q[0]).abs() > w * near.max(l * 1.0e-9) { return .None }
+                if q[2].abs() <= long(d) * 1.0e-9 { return .Some(.Plane { f: g }) }
+                let r = if l > 0.0 { (p[0] * q[0] + p[1] * q[1]) / l } else { w }
+                return .Some(.Cone { f: g, r: l, k: r / q[2] })
+            }
+            .None
+        }
+        .Along { c, d } => match c {
+            .Round { f: c, a, b } => if (a - b).abs() <= near && unit(d) is .Some(d) && is_same_way(d, c.z) { .Some(.Cylinder { f: c, r: a }) } else { .None }
+            .Line { o, d: e } => if unit(cross(e, d)) is .Some(n) { .Some(.Plane { f: Axes.new(o, n, e) }) } else { .None }
+            // What goes along its own plane is flat, and so can a spline be.
+            .Free(c) => if plane_of(c.points, .Some(d), size) is .Some(f) { .Some(.Plane { f }) } else { .None }
+            _ => .None
+        }
+        .Free(n) => if plane_of(n.points, .None, size) is .Some(f) { .Some(.Plane { f }) } else { .None }
+        _ => .None
+    }
+}
+/// Where two that are the same look, at a place that isn't on the axis; a line has numbers of any size.
+priv fn scale_of(s: Skin, size: f64) -> f64 {
+    match s {
+        .Spun { c, .. } => if c is .Line { d, .. } { size / long(d).max(1.0e-300) } else { 1.0 }
+        .Along { d, .. } => size / long(d).max(1.0e-300)
+        _ => 1.0
+    }
+}
+/// The same as something simpler, if it is that, and whether that looks the other way by itself: a circle that turns can be a
+/// ball or a ring, a line a cylinder, a cone or a plane.
+priv fn simpler(move s: Skin, size: f64) -> (Skin, bool) {
+    let .Some(new) = simple(s, size) else { return (s, false) }
+    let ends = s.ends()
+    // A flat one looks where most of it does: it can fold over itself.
+    if new is .Plane { f } && ends[0] is .Some(u) {
+        let v = ends[1] ?? (0.0, 1.0)
+        let sum: f64 = 0.0
+        for k in 0u64..256 {
+            let i = (k % 16).to_f64()
+            let j = (k / 16).to_f64()
+            let u0 = u.0 + (u.1 - u.0) * i / 16.0
+            let u1 = u.0 + (u.1 - u.0) * (i + 1.0) / 16.0
+            let v0 = v.0 + (v.1 - v.0) * j / 16.0
+            let v1 = v.0 + (v.1 - v.0) * (j + 1.0) / 16.0
+            sum += dot(cross(minus(s.at(u1, v1), s.at(u0, v0)), minus(s.at(u0, v1), s.at(u1, v0))), f.z)
+        }
+        return (new, sum < 0.0)
+    }
+    let sheet = Sheet.new(new, size)
+    let tries: [(f64, f64); 3] = [(0.3, 0.37), (1.1, 1.3), (0.7, 2.9)]
+    for t in tries {
+        let u = t.0
+        let v = t.1 * scale_of(s, size)
+        let p = s.at(u, v)
+        let q = sheet.of(p, .None)
+        if far(sheet.at(q[0], q[1]), p) > size * 1.0e-7 { continue }
+        let k = dot(s.normal(u, v, [.None, .None]), sheet.normal(q[0], q[1]))
+        if k.abs() > 0.9 { return (sheet.skin.clone(), k < 0.0) }
+    }
+    (s, false)
+}
+priv fn radius_in(f: Axes, p: [f64; 3]) -> f64 {
+    let q = f.of(p)
+    (q[0] * q[0] + q[1] * q[1]).sqrt()
+}
+/// Where a circle meets the axis: the part of it that is meant lies between.
+priv fn meets(c: Curve, f: Axes, size: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let h = TAU / 720.0
+    for i in 0u64..720 {
+        let t = TAU * i.to_f64() / 720.0
+        let b = radius_in(f, c.at(t))
+        if !(b <= radius_in(f, c.at(t - h)) && b < radius_in(f, c.at(t + h))) { continue }
+        let s = h
+        for _ in 0..60 {
+            let now = radius_in(f, c.at(t))
+            if radius_in(f, c.at(t - s)) < now { t -= s } else if radius_in(f, c.at(t + s)) < now { t += s } else { s *= 0.5 }
+        }
+        if radius_in(f, c.at(t)) <= size * 1.0e-7 { out.push(t) }
+    }
+    out
+}
+priv fn is_one(l: [[f64; 3]], near: f64) -> bool {
+    for p in l { if !(far(l[0], p) <= near) { return false } }
+    true
+}
+priv fn are_same(a: [[f64; 3]], b: [[f64; 3]], near: f64) -> bool {
+    for i in 0..a.len() { if !(far(a[i], b[i]) <= near) { return false } }
+    true
+}
+fn Sheet.new(move skin: Skin, size: f64) -> Sheet {
+    let s = Sheet { range: skin.ends(), skin, size }
+    let round: Option<f64> = .Some(TAU)
+    let poles: Vec<Pole> = []
+    match s.skin {
+        .Cylinder { .. } => s.period = [round, .None]
+        .Cone { f, r, k } => {
+            if k != 0.0 {
+                let v = 0.0 - r / k
+                poles.push(Pole { way: 1, at: v, up: k < 0.0, p: f.at(0.0, 0.0, v) })
+            }
+            s.period = [round, .None]
+        }
+        .Ball { f, r } => {
+            poles.push(Pole { way: 1, at: HALF, up: true, p: f.at(0.0, 0.0, r) })
+            poles.push(Pole { way: 1, at: 0.0 - HALF, up: false, p: f.at(0.0, 0.0, 0.0 - r) })
+            s.period = [round, .None]
+        }
+        .Ring { f, big, small, inner } => {
+            if big <= small && small > 0.0 {
+                let v = (0.0 - big / small).acos()
+                let low = if inner { v } else { 0.0 - v }
+                let high = if inner { TAU - v } else { v }
+                poles.push(Pole { way: 1, at: high, up: true, p: f.at(0.0, 0.0, small * high.sin()) })
+                poles.push(Pole { way: 1, at: low, up: false, p: f.at(0.0, 0.0, small * low.sin()) })
+                s.period = [round, .None]
+            } else { s.period = [round, round] }
+        }
+        .Along { c, .. } => {
+            let p = c.period()
+            s.period = [p, .None]
+        }
+        .Spun { c, f } => {
+            let ends: Vec<(f64, bool)> = []
+            if c is .Round { .. } { for t in meets(c, f, size) { ends.push((t, false)) } }
+            if c.ends() is .Some(r) {
+                ends.push((r.0, false))
+                ends.push((r.1, true))
+            }
+            for e in ends {
+                let p = c.at(e.0)
+                if radius_in(f, p) <= size * 1.0e-7 { poles.push(Pole { way: 1, at: e.0, up: e.1, p: f.at(0.0, 0.0, f.of(p)[2]) }) }
+            }
+            if c is .Line { o, d } {
+                // It is a cone, or a plane, with its tip where the line meets the axis.
+                let p = f.of(o)
+                let q = f.of(plus(f.o, d, 1.0))
+                let w = q[0] * q[0] + q[1] * q[1]
+                if w > 0.0 {
+                    let t = 0.0 - (p[0] * q[0] + p[1] * q[1]) / w
+                    let at = plus(o, d, t)
+                    if radius_in(f, at) <= size * 1.0e-7 { poles.push(Pole { way: 1, at: t, up: t > 0.0, p: f.at(0.0, 0.0, f.of(at)[2]) }) }
+                }
+            }
+            let p = c.period()
+            s.period = [round, p]
+        }
+        .Free(_) | .Off { .. } => if s.range[0] is .Some(u) && s.range[1] is .Some(v) {
+            let near = size * 1.0e-6
+            let sides: [Vec<[f64; 3]>; 4] = [[], [], [], []]
+            for i in 0u64..=16 {
+                let t = i.to_f64() / 16.0
+                sides[0].push(s.skin.at(u.0, v.0 + (v.1 - v.0) * t))
+                sides[1].push(s.skin.at(u.1, v.0 + (v.1 - v.0) * t))
+                sides[2].push(s.skin.at(u.0 + (u.1 - u.0) * t, v.0))
+                sides[3].push(s.skin.at(u.0 + (u.1 - u.0) * t, v.1))
+            }
+            let a: Option<f64> = if are_same(sides[0], sides[1], near) && !is_one(sides[0], near) { .Some(u.1 - u.0) } else { .None }
+            let b: Option<f64> = if are_same(sides[2], sides[3], near) && !is_one(sides[2], near) { .Some(v.1 - v.0) } else { .None }
+            let at: [f64; 4] = [u.0, u.1, v.0, v.1]
+            for k in 0..4 { if is_one(sides[k], near) { poles.push(Pole { way: k / 2, at: at[k], up: k % 2 == 1, p: sides[k][0] }) } }
+            s.period = [a, b]
+        }
+        .Plane { .. } => {}
+    }
+    s.poles = poles
+    let (m, n): (u64, u64) = match s.skin {
+        .Free(n) => (std.num.clamp(n.counts[0] * 2, 8, 80), std.num.clamp(n.counts[1] * 2, 8, 80))
+        .Off { .. } => (40, 40)
+        _ => (0, 0)
+    }
+    if m > 0 { s.seeds = s.seeded(m, n) }
+    s
+}
+fn Sheet.seeded(s: Sheet, m: u64, n: u64) -> Vec<Seed> {
+    let out: Vec<Seed> = []
+    if s.range[0] is .Some(a) && s.range[1] is .Some(b) { for i in 0..=m { for j in 0..=n {
+        let u = a.0 + (a.1 - a.0) * i.to_f64() / m.to_f64()
+        let v = b.0 + (b.1 - b.0) * j.to_f64() / n.to_f64()
+        out.push(Seed { uv: [u, v], p: s.skin.at(u, v) })
+    } } }
+    out
+}
+/// With a number that goes on past where it closes.
+fn Sheet.wrapped(s: Sheet, x: f64, way: u64) -> f64 { if s.period[way] is .Some(p) && s.range[way] is .Some(r) { x - ((x - r.0) / p).floor() * p } else { x } }
+fn Sheet.at(s: Sheet, u: f64, v: f64) -> [f64; 3] { s.skin.at(s.wrapped(u, 0), s.wrapped(v, 1)) }
+fn Sheet.normal(s: Sheet, u: f64, v: f64) -> [f64; 3] { s.skin.normal(s.wrapped(u, 0), s.wrapped(v, 1), s.range) }
+/// The pole that this place is at.
+fn Sheet.pole(s: Sheet, p: [f64; 3]) -> Option<Pole> {
+    for q in s.poles { if far(q.p, p) <= s.size * 1.0e-6 { return .Some(q) } }
+    .None
+}
+priv fn turn_of(x: f64, y: f64, near: Option<[f64; 2]>) -> f64 { if x == 0.0 && y == 0.0 { if near is .Some(n) { n[0] } else { 0.0 } } else { y.atan2(x) } }
+/// The two numbers of a place on it. `near`: those of a place beside it.
+fn Sheet.of(s: Sheet, p: [f64; 3], near: Option<[f64; 2]>) -> [f64; 2] {
+    match s.skin {
+        .Plane { f } => {
+            let q = f.of(p)
+            [q[0], q[1]]
+        }
+        .Cylinder { f, .. } => {
+            let q = f.of(p)
+            [turn_of(q[0], q[1], near), q[2]]
+        }
+        .Cone { f, r, k } => {
+            let q = f.of(p)
+            // Past its tip it is on the other side.
+            let back = r + k * q[2] < -1.0e-9 * (r.abs() + (k * q[2]).abs())
+            [if back { turn_of(0.0 - q[0], 0.0 - q[1], near) } else { turn_of(q[0], q[1], near) }, q[2]]
+        }
+        .Ball { f, .. } => {
+            let q = f.of(p)
+            [turn_of(q[0], q[1], near), q[2].atan2((q[0] * q[0] + q[1] * q[1]).sqrt())]
+        }
+        .Ring { f, big, inner, .. } => {
+            let q = f.of(p)
+            let l = (q[0] * q[0] + q[1] * q[1]).sqrt()
+            if inner { [turn_of(0.0 - q[0], 0.0 - q[1], near), q[2].atan2(0.0 - l - big)] } else { [turn_of(q[0], q[1], near), q[2].atan2(l - big)] }
+        }
+        .Along { c, d } => {
+            if c is .Line { o, d: e } && unit(d).is_some() { return pair(minus(p, o), e, d) }
+            let best = s.closer(p, near ?? s.along(c, d, p))
+            if near.is_some() && far(s.at(best[0], best[1]), p) > s.size * 1.0e-6 { s.closer(p, s.along(c, d, p)) } else { best }
+        }
+        .Spun { c, f } => {
+            // As if it were turned back onto what turns.
+            let q = f.of(p)
+            let r = (q[0] * q[0] + q[1] * q[1]).sqrt()
+            let v = turned_from(c, f, q[2], r, near, s.size)
+            let a = f.of(c.at(v))
+            let u = if r <= s.size * 1.0e-9 || (a[0] == 0.0 && a[1] == 0.0) { if near is .Some(n) { n[0] } else { 0.0 } } else { q[1].atan2(q[0]) - a[1].atan2(a[0]) }
+            [u, v]
+        }
+        .Free(_) => s.searched(p, near)
+        .Off { of, .. } => if s.seeds.is_empty() { s.closer(p, Sheet.new(of.clone(), s.size).of(p, near)) } else { s.searched(p, near) }
+    }
+}
+/// Where on a curve that turns about the axis of `f` a place is that lies at `z` and `r` from the axis.
+priv fn turned_from(c: Curve, f: Axes, z: f64, r: f64, near: Option<[f64; 2]>, size: f64) -> f64 {
+    if c is .Line { o, d } {
+        let p = f.of(o)
+        let q = f.of(plus(f.o, d, 1.0))
+        if q[2].abs() > long(d) * 1.0e-9 { return (z - p[2]) / q[2] }
+        // Across the axis: by how far from it.
+        let w = q[0] * q[0] + q[1] * q[1]
+        if !(w > 0.0) { return 0.0 }
+        let m = p[0] * q[0] + p[1] * q[1]
+        let e = (m * m - w * (p[0] * p[0] + p[1] * p[1] - r * r)).max(0.0).sqrt()
+        let s = (0.0 - m + e) / w
+        let t = (0.0 - m - e) / w
+        return if near is .Some(n) { if (t - n[1]).abs() < (s - n[1]).abs() { t } else { s } } else if t.abs() < s.abs() { t } else { s }
+    }
+    let (a, b) = c.range() ?? (-10.0, 10.0)
+    let from: Option<f64> = if near is .Some(n) { .Some(n[1]) } else { .None }
+    least({ (t: f64) -> f64 =>
+        let q = f.of(c.at(t))
+        let d = (q[0] * q[0] + q[1] * q[1]).sqrt() - r
+        (d * d + (q[2] - z) * (q[2] - z)).sqrt()
+    }, a, b, from, size)
+}
+/// The nearest place on one that has places to begin from.
+fn Sheet.searched(s: Sheet, p: [f64; 3], near: Option<[f64; 2]>) -> [f64; 2] {
+    if near is .Some(n) {
+        let g = s.closer(p, [s.wrapped(n[0], 0), s.wrapped(n[1], 1)])
+        if far(s.at(g[0], g[1]), p) <= s.size * 1.0e-6 { return g }
+    }
+    // From the nearest few, as the nearest one can lie across a fold.
+    let order: Vec<(f64, [f64; 2])> = []
+    for q in s.seeds {
+        let d = far(q.p, p)
+        if order.len() == 4 && !(d < order[3].0) { continue }
+        let i = order.len()
+        order.push((d, q.uv))
+        while i > 0 && order[i - 1].0 > d {
+            let was = order[i - 1]
+            order[i] = was
+            i -= 1
+        }
+        order[i] = (d, q.uv)
+        if order.len() > 4 { order.truncate(4) }
+    }
+    let best: [f64; 2] = [0.0, 0.0]
+    let off = std.f64.INFINITY
+    for o in order {
+        let g = s.closer(p, o.1)
+        let d = far(s.at(g[0], g[1]), p)
+        if d < off {
+            off = d
+            best = g
+        }
+        if off <= s.size * 1.0e-8 { break }
+    }
+    best
+}
+/// The numbers of a place on what a curve is when it is swept along `d`.
+fn Sheet.along(s: Sheet, c: Curve, d: [f64; 3], p: [f64; 3]) -> [f64; 2] {
+    let u: f64 = 0.0
+    if unit(d) is .Some(way) {
+        let (a, b) = c.range() ?? (-10.0, 10.0)
+        u = least({ (t: f64) -> f64 =>
+            let e = minus(p, c.at(t))
+            long(plus(e, way, 0.0 - dot(e, way)))
+        }, a, b, .None, s.size)
+    }
+    let l = dot(d, d)
+    [u, if l > 0.0 { dot(minus(p, c.at(u)), d) / l } else { 0.0 }]
+}
+/// Inside where it ends, unless it closes.
+fn Sheet.hold(s: Sheet, x: f64, way: u64) -> f64 { if s.period[way].is_none() { held(x, s.range[way]) } else { x } }
+fn Sheet.step(s: Sheet, x: f64, h: f64, way: u64) -> f64 { if s.hold(x + h, way) >= x + h * 0.5 { h } else { 0.0 - h } }
+/// Step by step to the nearest place on it, as Gauss and Newton did.
+fn Sheet.closer(s: Sheet, p: [f64; 3], from: [f64; 2]) -> [f64; 2] {
+    let hu = wide(s.range[0]) * 1.0e-6
+    let hv = wide(s.range[1]) * 1.0e-6
+    let u = from[0]
+    let v = from[1]
+    let now = far(s.at(u, v), p)
+    for _ in 0..40 {
+        if now <= s.size * 1.0e-12 { break }
+        let a = s.step(u, hu, 0)
+        let b = s.step(v, hv, 1)
+        let q = s.at(u, v)
+        let g = pair(minus(p, q), minus(s.at(u + a, v), q), minus(s.at(u, v + b), q))
+        let su = g[0] * a
+        let sv = g[1] * b
+        let better = false
+        for _ in 0..12 {
+            let x = s.hold(u + su, 0)
+            let y = s.hold(v + sv, 1)
+            let d = far(s.at(x, y), p)
+            if d < now {
+                better = now - d > now * 1.0e-9
+                u = x
+                v = y
+                now = d
+                break
+            }
+            su *= 0.5
+            sv *= 0.5
+        }
+        if !better { break }
+    }
+    [u, v]
+}
+priv fn even(low: f64, high: f64, n: u64) -> Vec<f64> { [low + (high - low) * i.to_f64() / n.to_f64() for i in 0..=n] }
+/// Where it isn't one smooth piece, one way.
+priv fn breaks_of(s: Skin, way: u64) -> Vec<f64> {
+    match s {
+        .Free(n) => if way == 0 { n.us.clone() } else { n.vs.clone() }
+        .Along { c, .. } | .Spun { c, .. } => c.breaks()
+        .Off { of, .. } => if of is .Free(n) { if way == 0 { n.us.clone() } else { n.vs.clone() } } else { [] }
+        _ => []
+    }
+}
+/// The lines that it is divided by, one way, from `low` to `high`. `a`, `b`: how far it goes the other way.
+fn Sheet.lines(s: Sheet, way: u64, low: f64, high: f64, a: f64, b: f64, g: Grain) -> Vec<f64> {
+    if !(high > low) { return [low, low + 1.0] }
+    let radius: Option<f64> = .None
+    match s.skin {
+        .Plane { .. } => return [low, high]
+        .Cylinder { r, .. } => {
+            if way == 1 { return [low, high] }
+            radius = .Some(r)
+        }
+        .Cone { r, k, .. } => {
+            if way == 1 { return [low, high] }
+            radius = .Some((r + k * a).abs().max((r + k * b).abs()))
+        }
+        .Along { .. } => if way == 1 { return [low, high] }
+        .Ball { r, .. } => radius = .Some(r)
+        .Ring { big, small, .. } => radius = .Some(if way == 0 { big + small } else { small })
+        .Spun { c, f } => if way == 0 { radius = .Some(radius_in(f, c.at(a)).max(radius_in(f, c.at(b))).max(radius_in(f, c.at((a + b) * 0.5)))) }
+        _ => {}
+    }
+    if radius is .Some(r) { return even(low, high, g.parts(high - low, r)) }
+    let stops = breaks_of(s.skin, way)
+    if s.period[way] is .Some(p) { stops = repeated(stops, p, 2) }
+    // What it goes along, on five places the other way.
+    let places: [f64; 5] = [0.02, 0.25, 0.5, 0.75, 0.98]
+    let l = steps({ (i: u64, t: f64) -> [f64; 3] => if way == 0 { s.at(t, a + (b - a) * places[i]) } else { s.at(a + (b - a) * places[i], t) } }, 5, low, high, stops, g)
+    // More than this help nobody.
+    while l.len() > 1200 { l = every_other(l) }
+    l
+}
+priv fn every_other(l: [f64]) -> Vec<f64> { [l[i] for i in 0..l.len() if i % 2 == 0 || i + 1 == l.len()] }
+
+/// `e` as so much of `a` and so much of `b`, as well as it can be.
+priv fn pair(e: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 2] {
+    let aa = dot(a, a)
+    let ab = dot(a, b)
+    let bb = dot(b, b)
+    let ae = dot(a, e)
+    let be = dot(b, e)
+    let k = aa * bb - ab * ab
+    if k > aa * bb * 1.0e-14 { return [(ae * bb - be * ab) / k, (be * aa - ae * ab) / k] }
+    if aa >= bb && aa > 0.0 { [ae / aa, 0.0] } else if bb > 0.0 { [0.0, be / bb] } else { [0.0, 0.0] }
+}
+priv fn finer(f: f64 -> f64, a: f64, b: f64, at: f64, step: f64) -> (f64, f64) {
+    // Past an end it would still be at that end, but look another way.
+    let t = at.max(a).min(b)
+    let s = step
+    let now = f(t)
+    for _ in 0..200 {
+        if s <= (b - a).abs() * 1.0e-13 { break }
+        let l = (t - s).max(a).min(b)
+        let h = (t + s).max(a).min(b)
+        let x = f(l)
+        let y = f(h)
+        if x < now {
+            t = l
+            now = x
+        } else if y < now {
+            t = h
+            now = y
+        } else {
+            // By a parabola through the three, and then closer.
+            let w = x - 2.0 * now + y
+            if w > 0.0 {
+                let q = (t + 0.5 * s * (x - y) / w).max(a).min(b)
+                let v = f(q)
+                if v < now {
+                    t = q
+                    now = v
+                }
+            }
+            s *= 0.3
+        }
+    }
+    (t, now)
+}
+/// Where `f` is least from `a` to `b`. `near`: about where that was a little before.
+priv fn least(f: f64 -> f64, a: f64, b: f64, near: Option<f64>, size: f64) -> f64 {
+    if near is .Some(n) {
+        let (t, d) = finer(f, a, b, n, (b - a) * 0.01)
+        if d <= size * 1.0e-6 { return t }
+    }
+    let best = a
+    let low = std.f64.INFINITY
+    for i in 0u64..=200 {
+        let t = a + (b - a) * i.to_f64() / 200.0
+        let v = f(t)
+        if v < low {
+            low = v
+            best = t
+        }
+    }
+    let (t, _) = finer(f, a, b, best, (b - a) / 200.0)
+    if t.is_finite() { t } else { best }
+}
+/// Whether its numbers fit each other.
+fn Net.is_whole(n: Net) -> bool {
+    if n.counts[0] == 0 || n.points.len() != n.counts[0] * n.counts[1] || !fits(n.us, n.degrees[0], n.counts[0]) || !fits(n.vs, n.degrees[1], n.counts[1]) { return false }
+    for p in n.points { if !sound([p[0], p[1], p[2]]) || !(p[3] > 0.0) || !p[3].is_finite() { return false } }
+    true
+}

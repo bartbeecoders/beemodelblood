@@ -1,0 +1,103 @@
+/// STL: triangles that know nothing of each other, in bytes or in words. Corners at the same place are one point here.
+namespace bee_exchange
+
+/// Finds the point at a place: a table with room, in which a place has its slot or the next free one.
+priv struct Weld { points: Vec<[f32; 3]>, slots: Vec<u32> }
+priv fn Weld.new() -> Weld { Weld { points: [], slots: Vec.filled(1024, NO) } }
+priv fn place_hash(p: [f32; 3]) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15
+    for v in p {
+        h = (h ^ v.to_bits().to_u64()).wrapping_mul(0xff51_afd7_ed55_8ccd)
+        h = h ^ h >> 32
+    }
+    h
+}
+/// Where a place is in the table, or could be.
+priv fn seat(w: Weld, p: [f32; 3]) -> u64 {
+    // There are four times as many as points at first, and twice as many at least; each time a power of two.
+    let mask = w.slots.len() - 1
+    let at = place_hash(p) & mask
+    while w.slots[at] != NO && w.points[w.slots[at].to_u64()] != p { at = (at + 1) & mask }
+    at
+}
+priv fn Weld.find(mut w: Weld, place: [f32; 3]) -> u32 {
+    // -0 is where 0 is.
+    let p: [f32; 3] = [place[0] + 0.0, place[1] + 0.0, place[2] + 0.0]
+    if w.points.len() >= w.slots.len() / 2 {
+        w.slots = Vec.filled(w.slots.len() * 4, NO)
+        for i in 0..w.points.len() {
+            let at = seat(w, w.points[i])
+            w.slots[at] = i.to_u32()
+        }
+    }
+    let at = seat(w, p)
+    if w.slots[at] == NO {
+        w.slots[at] = w.points.len().to_u32()
+        w.points.push(p)
+    }
+    w.slots[at]
+}
+
+priv struct Welded { name: str, weld: Weld, starts: Vec<u32>, corners: Vec<u32> }
+priv fn Welded.new(name: str) -> Welded { Welded { name: name.clone(), weld: Weld.new(), starts: [0], corners: [] } }
+priv fn add(mut o: Welded, f: [[f32; 3]], mut lost: Vec<str>) {
+    for p in f { if !sound(p) {
+        lose(mut lost, "faces with corners that aren't numbers")
+        return
+    } }
+    let c: Vec<u32> = Vec.with_capacity(f.len())
+    for p in f { c.push(o.weld.find(p)) }
+    if !close(mut o.starts, mut o.corners, c) { lose(mut lost, "faces without an area") }
+}
+priv fn finish(move o: Welded, mut parts: Vec<Part>) {
+    if o.corners.is_empty() { return }
+    let Welded { name, weld, starts, corners } = move o
+    let Weld { points, .. } = move weld
+    parts.push(Part { name, points, starts, corners })
+}
+
+/// `called`: the name of an object that has none in the file.
+pub fn read_stl(data: [u8], called: str) -> Result<Found, str> {
+    let lost: Vec<str> = []
+    let parts: Vec<Part> = []
+    let count = if data.len() >= 84 { std.bytes.load_u32_le(data, 80).to_u64() } else { 0u64 }
+    let size = count * 50 + 84
+    let text = unmarked(data)
+    let at: u64 = 0
+    while at < text.len() && (is_space(text[at]) || text[at] == '\n') { at += 1 }
+    let (l, _) = line(text[at..std.num.min(at + 80, text.len())])
+    let (first, _) = word(l)
+    // Some that are in bytes begin with "solid" too; their size tells.
+    if data.len() != size && alike(first, "solid") {
+        let now = Welded.new(called)
+        let face: Vec<[f32; 3]> = []
+        while at < text.len() {
+            let (l, _) = line(text[at..])
+            at = after_line(text, at + l.len())
+            let (what, args) = word(l)
+            if alike(what, "vertex") { face.push(three(args)) }
+            else if alike(what, "endloop") {
+                add(mut now, face, mut lost)
+                face.clear()
+            } else if alike(what, "solid") {
+                let old = std.mem.replace(mut now, Welded.new(if trim(args).is_empty() { called } else { name(args) }))
+                finish(move old, mut parts)
+            }
+        }
+        if !face.is_empty() { lose(mut lost, "a face at its end, which was cut off") }
+        finish(move now, mut parts)
+    } else {
+        if count == 0 { return .Err("it isn't an STL file") }
+        if size > data.len() { return .Err("it was cut off, or isn't an STL file") }
+        let now = Welded.new(called)
+        for i in 0..count {
+            let t = 84 + i * 50 + 12
+            add(mut now, [corner_at(data, t), corner_at(data, t + 12), corner_at(data, t + 24)], mut lost)
+        }
+        finish(move now, mut parts)
+    }
+    if parts.is_empty() { return .Err("there are no faces in it") }
+    .Ok(Found { parts, lost })
+}
+priv fn corner_at(d: [u8], at: u64) -> [f32; 3] { [real_at(d, at), real_at(d, at + 4), real_at(d, at + 8)] }
+priv fn real_at(d: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(d, at)) }

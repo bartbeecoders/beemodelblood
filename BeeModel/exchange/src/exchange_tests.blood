@@ -1,0 +1,142 @@
+/// The tests of beemodelrt's BeeModel/exchange_test for these files, and more about damaged ones, since no proof stands behind this.
+namespace bee_exchange
+
+const A: [f32; 3] = [0.0, 0.0, 0.0]
+const B: [f32; 3] = [1.0, 0.0, 0.0]
+const C: [f32; 3] = [0.0, 1.0, 0.0]
+const D: [f32; 3] = [0.0, 0.0, 1.0]
+
+priv fn stl(all: [[[f32; 3]; 3]]) -> Vec<u8> {
+    let d = std.bytes.of_str("solid but in bytes")
+    while d.len() < 80 { d.push(0) }
+    d.push_u32_le(all.len().to_u32())
+    for t in all {
+        for _ in 0..12 { d.push(0) }
+        for p in t { for v in p { d.push_u32_le(v.to_bits()) } }
+        d.push(0)
+        d.push(0)
+    }
+    d
+}
+priv fn obj(text: str) -> Result<Found, str> { read_obj(std.bytes.of_str(text), "file") }
+priv fn found(move r: Result<Found, str>) -> Found { match move r { .Ok(f) => f, .Err(_) => Found { parts: [] } } }
+
+test "an OBJ is read" {
+    let f = found(obj("# x\nmtllib a b.mtl\r\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n\no First one\nusemtl Red\ns 1\nf 1/1/1 2/2/1 3//1 -1\no Second\nusemtl Blue\nf 2 3 \\\n 4\nf 1 2 9\nf 1 1 2\nvt 0 0\nl 1 2\nusemtl Red\n"))
+    assert f.libraries == ["a b.mtl"] && f.parts.len() == 2
+    let a = f.parts[0]
+    assert a.name == "First one" && a.materials == ["Red"] && a.smooth && a.starts == [0, 4] && a.corners == [0, 1, 2, 3] && a.map.len() == 4
+    let b = f.parts[1]
+    assert b.name == "Second" && b.materials == ["Blue"] && b.points == [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]] && b.starts == [0, 3] && b.map.is_empty()
+    assert f.lost == ["faces with fewer than three corners", "lines and loose points", "faces with corners that aren't there"]
+}
+test "where corners are in a picture" {
+    // One that isn't there, or that it doesn't say, is 0.
+    let m = found(obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nvt 0.25 0.5\nvt 2 -1 0\nvt 1\nf 1/1 2/2/1 2/3 3/-1\nf 1 2 3/9"))
+    assert m.parts[0].map == [[0.25, 0.5], [2.0, -1.0], [1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+}
+test "a face may come before its points, and what holds no face is refused" {
+    let f = found(obj("f 1 2 3\nv 1e0 +2.5 -3.\nv .5E-1 0 0\nv 7 8 9"))
+    assert f.parts[0].name == "file" && f.parts[0].points == [[1.0, 2.5, -3.0], [0.05, 0.0, 0.0], [7.0, 8.0, 9.0]]
+    for bad in ["", "hello", "v 0 0 0", "v 0 0 0\nf 1 1 1", "v 0 x 0\nv 1 1 1\nv 2 2 2\nf 1 2 3", "f 0 1 2", "\\", "f 99999999999999999999 1 2"] { assert obj(bad).is_err() }
+}
+test "an OBJ says what holds from there on" {
+    let t = "\u{feff}v 0 0 0\rv 1 0 0\rv 1 1 0\ro A\\\rusemtl red\rs 1\rf 1 2 3\rusemtl blue\rs off\rf 1 2 3\ro B\rf 1 \\\r2 3"
+    for text in [t.clone(), t.replace("\r", "\r\n")] {
+        let f = found(obj(text))
+        assert f.parts.len() == 2 && f.lost.is_empty()
+        assert f.parts[0].name == "A\\" && f.parts[0].materials == ["red", "blue"] && f.parts[0].smooth && f.parts[0].slots == [0, 1] && f.parts[0].flat == [false, true]
+        assert f.parts[1].name == "B" && f.parts[1].materials == ["blue"] && !f.parts[1].smooth && f.parts[1].slots.is_empty() && f.parts[1].flat.is_empty()
+    }
+}
+test "numbers are exact" {
+    assert number(std.bytes.of_str("3.4028235e38")) == std.f32.MAX && number(std.bytes.of_str("1e-45")).to_bits() == 1
+    assert number(std.bytes.of_str("0.1")) == 0.1 && number(std.bytes.of_str("-0")).to_bits() == 0x8000_0000 && number(std.bytes.of_str("123456789012345678901234567890")) == 1.2345679e29
+    for bad in ["", "-", "x", "1x", "1e", "1e+", ".", "1..2", "nan"] { assert number(std.bytes.of_str(bad)).is_nan() }
+    // Every kind of number that is written is the same when it is read.
+    let r = std.rand.seeded(7)
+    for _ in 0..5000 {
+        let v = std.f32.from_bits(r.next().to_u32())
+        if !v.is_finite() { continue }
+        let s = "$v"
+        assert number(std.bytes.of_str(s)).to_bits() == v.to_bits()
+    }
+}
+test "an STL is read, in bytes and in words" {
+    let all: Vec<[[f32; 3]; 3]> = [[A, C, B], [A, B, D], [B, C, D], [C, A, [-0.0, 0.0, 1.0]]]
+    let f = found(read_stl(stl(all), "file"))
+    assert f.parts.len() == 1 && f.parts[0].points.len() == 4 && f.parts[0].starts == [0, 3, 6, 9, 12]
+    let text = ""
+    for n in ["One", ""] {
+        text.push("solid $n\n")
+        for t in all {
+            text.push("  facet normal 0 0 0\n\touter loop\n")
+            for v in t { text.push("VERTEX ${v[0]} ${v[1]} ${v[2]}\n") }
+            text.push("endloop\nendfacet\n")
+        }
+        text.push("endsolid\n")
+    }
+    let g = found(read_stl(std.bytes.of_str(text), "file"))
+    assert g.parts.len() == 2 && g.parts[0].name == "One" && g.parts[1].name == "file"
+    for p in g.parts { assert p.points == f.parts[0].points && p.corners == f.parts[0].corners }
+    let d = stl(all)
+    for i in 0..d.len() { assert read_stl(d[..i], "x").is_err() }
+    let h = found(read_stl(stl([[A, B, B], [A, B, C], [A, B, [std.f32.NAN, 0.0, 0.0]]]), "x"))
+    assert h.parts[0].starts.len() == 2 && h.lost.len() == 2
+}
+test "many points are welded" {
+    let all: Vec<[[f32; 3]; 3]> = []
+    for i in 0..60 { for k in 0..60 {
+        let x = i.to_f32() * 0.1
+        let y = k.to_f32() * 0.1
+        all.push([[x, y, 0.0], [x + 1.0, y, 0.0], [x + 1.0, y + 1.0, 0.0]])
+    } }
+    let f = found(read_stl(stl(all), "x"))
+    let p = f.parts[0]
+    let seen: Set<(u32, u32)> = Set.new()
+    for q in p.points { assert seen.insert((q[0].to_bits(), q[1].to_bits())) }
+    for i in 0..all.len() { for k in 0..3 { assert p.points[p.corners[i * 3 + k].to_u64()] == all[i][k] } }
+}
+test "colours are read" {
+    let c = read_colors(std.bytes.of_str("Kd 1 1 1\nnewmtl A b\nKa 1 1 1\nKd 0.5 0.25 2\nnewmtl C\nKd 0.5\nmap_Kd x.png\nPr 0.25\nPm 7\nnewmtl D\nPm 1\nKe 2 0 0\nd 0.5"))
+    assert c.all.len() == 3 && c.pictures == ["C"]
+    assert c.all[0].0 == "A b" && c.all[0].1 == Paint { color: [0.5, 0.25, 1.0] }
+    assert c.all[1].1 == Paint { color: [0.5, 0.5, 0.5], roughness: .Some(0.25) }
+    assert c.all[2].1 == Paint { metallic: .Some(1.0), glow: [2.0, 0.0, 0.0], alpha: 0.5 }
+}
+priv fn is_sound(f: Found) -> bool {
+    for p in f.parts {
+        let n = p.starts.len() - 1
+        if p.starts[0] != 0 || p.starts[n].to_u64() != p.corners.len() || n == 0 { return false }
+        for i in 0..n { if p.starts[i + 1] < p.starts[i] + 3 { return false } }
+        for c in p.corners { if c.to_u64() >= p.points.len() { return false } }
+        for q in p.points { if !sound(q) { return false } }
+        if p.materials.is_empty() || !(p.map.is_empty() || p.map.len() == p.corners.len()) || !(p.slots.is_empty() || p.slots.len() == n) || !(p.flat.is_empty() || p.flat.len() == n) { return false }
+        for s in p.slots { if s.to_u64() >= p.materials.len() { return false } }
+    }
+    true
+}
+test "damage does no harm" {
+    let r = std.rand.seeded(88172645)
+    let text = std.bytes.of_str("mtllib a.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\no A\nusemtl R\ns 1\nf 1/1/1 2/2/1 3//1 -1\no B\nf 2 3 \\\n 4\nnewmtl x\nKd 1 1 1\n")
+    let words = std.bytes.of_str("solid a\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 1\nendloop\nendsolid\n")
+    let whole = stl([[A, C, B], [A, B, D], [B, C, D], [C, A, D]])
+    let odd: [u8; 9] = [' ', '\n', '\\', '-', '/', '9', 'e', 255, 0]
+    let read: u64 = 0
+    for i in 0..12000 {
+        let d = if i % 3 == 0 { text.clone() } else if i % 3 == 1 { whole.clone() } else { words.clone() }
+        for _ in 0..r.below(6) {
+            let k = r.below(d.len())
+            let o = r.below(10)
+            d[k] = if o < 9 { odd[o] } else { r.below(256).to_u8() }
+        }
+        if r.below(4) == 0 { d.truncate(r.below(d.len())) }
+        for f in [read_obj(d, "x"), read_stl(d, "x")] { if f is .Ok(g) {
+            assert is_sound(g)
+            read += 1
+        } }
+        let _ = read_colors(d)
+    }
+    // Many are still read, and many are refused.
+    assert read > 3000 && read < 20000
+}

@@ -1,0 +1,317 @@
+/// Lines and curves in space, as CAD programs have them: a place for each number along them.
+namespace bee_step
+
+const TAU: f64 = 6.283185307179586
+priv const NOWHERE: [f64; 3] = [0.0, 0.0, 0.0]
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+/// `a`, and `k` times `b`.
+priv fn plus(a: [f64; 3], b: [f64; 3], k: f64) -> [f64; 3] { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k] }
+priv fn minus(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { plus(a, b, -1.0) }
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn long(a: [f64; 3]) -> f64 { dot(a, a).sqrt() }
+priv fn far(a: [f64; 3], b: [f64; 3]) -> f64 { long(minus(a, b)) }
+priv fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = long(a)
+    if l > 1.0e-300 && l.is_finite() { .Some([a[0] / l, a[1] / l, a[2] / l]) } else { .None }
+}
+priv fn sound(a: [f64; 3]) -> bool { a[0].is_finite() && a[1].is_finite() && a[2].is_finite() }
+priv fn halfway(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { plus(plus(NOWHERE, a, 0.5), b, 0.5) }
+
+/// A place with three axes, at right angles and one long.
+@derive(Copy, Eq)
+struct Axes { o: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3] }
+priv fn across_of(x: [f64; 3], z: [f64; 3]) -> Option<[f64; 3]> {
+    let f = plus(x, z, 0.0 - dot(x, z))
+    if long(f) > 1.0e-9 * long(x) { unit(f) } else { .None }
+}
+/// `x`: about where it is.
+fn Axes.new(o: [f64; 3], z: [f64; 3], x: [f64; 3]) -> Axes {
+    let up = unit(z) ?? [0.0, 0.0, 1.0]
+    let other: [f64; 3] = if up[0].abs() < 0.7 { [1.0, 0.0, 0.0] } else if up[1].abs() < 0.7 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    let x = across_of(x, up) ?? across_of(other, up) ?? [1.0, 0.0, 0.0]
+    Axes { o, x, y: cross(up, x), z: up }
+}
+fn Axes.at(f: Axes, x: f64, y: f64, z: f64) -> [f64; 3] { plus(plus(plus(f.o, f.x, x), f.y, y), f.z, z) }
+fn Axes.of(f: Axes, p: [f64; 3]) -> [f64; 3] {
+    let d = minus(p, f.o)
+    [dot(d, f.x), dot(d, f.y), dot(d, f.z)]
+}
+/// By columns.
+fn Axes.matrix(f: Axes) -> [f64; 16] { [f.x[0], f.x[1], f.x[2], 0.0, f.y[0], f.y[1], f.y[2], 0.0, f.z[0], f.z[1], f.z[2], 0.0, f.o[0], f.o[1], f.o[2], 1.0] }
+
+/// The highest degree that is read; `blend` has room for one point more.
+const MOST: u64 = 25
+/// B-splines. The points are multiplied by their weights, which come last.
+@derive(Eq)
+struct Spline { degree: u64, points: Vec<[f64; 4]>, knots: Vec<f64> }
+/// The part of the knots that `t` is in, for `n` points.
+priv fn span(knots: [f64], degree: u64, n: u64, t: f64) -> u64 {
+    let a: u64 = 0
+    let b = knots.len()
+    while a < b {
+        let m = (a + b) / 2
+        if knots[m] <= t { a = m + 1 } else { b = m }
+    }
+    std.num.max(std.num.min(if a > 0 { a - 1 } else { 0 }, n - 1), degree)
+}
+/// De Boor's way. `d`: the points that count there, the first `degree + 1` of them; `k`: of which part.
+priv fn blend(mut d: [[f64; 4]; 26], knots: [f64], degree: u64, k: u64, t: f64) -> [f64; 4] {
+    for r in 1..=degree {
+        let j = degree
+        while j >= r {
+            let i = j + k - degree
+            let low = knots[i]
+            let w = knots[i + 1 + degree - r] - low
+            let a = if w > 0.0 { (t - low) / w } else { 0.0 }
+            let p = d[j - 1]
+            let q = d[j]
+            d[j] = [p[0] + (q[0] - p[0]) * a, p[1] + (q[1] - p[1]) * a, p[2] + (q[2] - p[2]) * a, p[3] + (q[3] - p[3]) * a]
+            j -= 1
+        }
+    }
+    d[degree]
+}
+priv fn flat(p: [f64; 4]) -> [f64; 3] { if p[3] != 0.0 { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] } else { [p[0], p[1], p[2]] } }
+/// Whether these can be the knots of so many points.
+priv fn fits(knots: [f64], degree: u64, n: u64) -> bool {
+    if degree < 1 || degree > MOST || n <= degree || knots.len() != n + degree + 1 { return false }
+    for i in 0..knots.len() { if !knots[i].is_finite() || (i > 0 && knots[i] < knots[i - 1]) { return false } }
+    knots[degree] < knots[n]
+}
+fn Spline.range(s: Spline) -> (f64, f64) { (s.knots[s.degree], s.knots[s.points.len()]) }
+fn Spline.at(s: Spline, t: f64) -> [f64; 3] {
+    let (low, high) = s.range()
+    let t = t.max(low).min(high)
+    let k = span(s.knots, s.degree, s.points.len(), t)
+    let d: [[f64; 4]; 26] = [[0.0, 0.0, 0.0, 0.0]; 26]
+    for i in 0..=s.degree { d[i] = s.points[k - s.degree + i] }
+    flat(blend(mut d, s.knots, s.degree, k, t))
+}
+
+@derive(Eq)
+enum Curve {
+    Line { o: [f64; 3], d: [f64; 3] }
+    /// Counterclockwise around Z.
+    Round { f: Axes, a: f64, b: f64 }
+    Hyper { f: Axes, a: f64, b: f64 }
+    Para { f: Axes, k: f64 }
+    Free(Spline)
+}
+fn Curve.is_line(c: Curve) -> bool { c is .Line { .. } }
+fn Curve.at(c: Curve, t: f64) -> [f64; 3] {
+    match c {
+        .Line { o, d } => plus(o, d, t)
+        .Round { f, a, b } => f.at(a * t.cos(), b * t.sin(), 0.0)
+        .Hyper { f, a, b } => {
+            let t = t.max(-300.0).min(300.0)
+            let e = t.exp() * 0.5
+            let i = (0.0 - t).exp() * 0.5
+            f.at(a * (e + i), b * (e - i), 0.0)
+        }
+        .Para { f, k } => f.at(k * t * t, 2.0 * k * t, 0.0)
+        .Free(s) => s.at(t)
+    }
+}
+/// From where to where it goes, if it has ends.
+fn Curve.range(c: Curve) -> Option<(f64, f64)> { match c { .Round { .. } => .Some((0.0, TAU)), .Free(s) => .Some(s.range()), _ => .None } }
+/// The same, of a spline only.
+fn Curve.ends(c: Curve) -> Option<(f64, f64)> { if c is .Free(s) { .Some(s.range()) } else { .None } }
+/// After how much it is where it was.
+fn Curve.period(c: Curve) -> Option<f64> {
+    match c {
+        .Round { .. } => .Some(TAU)
+        .Free(s) => {
+            let (a, b) = s.range()
+            let p = s.at(a)
+            let size: f64 = 0.0
+            for x in s.points { size = size.max(far(flat(x), p)) }
+            if far(p, s.at(b)) <= size * 1.0e-6 { .Some(b - a) } else { .None }
+        }
+        _ => .None
+    }
+}
+/// Where it isn't one smooth piece.
+fn Curve.breaks(c: Curve) -> Vec<f64> { if c is .Free(s) { s.knots.clone() } else { [] } }
+/// What is nearest to `p` on it.
+fn Curve.nearest(c: Curve, p: [f64; 3]) -> f64 {
+    match c {
+        .Line { o, d } => {
+            let l = dot(d, d)
+            if l > 0.0 { dot(minus(p, o), d) / l } else { 0.0 }
+        }
+        .Round { f, a, b } => {
+            let q = f.of(p)
+            let x = q[0]
+            let y = q[1]
+            let t = if a > 0.0 && b > 0.0 { (y / b).atan2(x / a) } else { 0.0 }
+            if a != b { for _ in 0..8 {
+                let s = t.sin()
+                let c = t.cos()
+                let dx = a * c - x
+                let dy = b * s - y
+                let g = dy * b * c - dx * a * s
+                let h = a * a * s * s + b * b * c * c - dx * a * c - dy * b * s
+                if h > 0.0 { t -= g / h }
+            } }
+            if t < 0.0 { t + TAU } else { t }
+        }
+        .Hyper { f, b, .. } => {
+            let y = f.of(p)[1]
+            let v = if b != 0.0 { y / b } else { 0.0 }
+            if v < 0.0 { 0.0 - ((v * v + 1.0).sqrt() - v).ln() } else { (v + (v * v + 1.0).sqrt()).ln() }
+        }
+        .Para { f, k } => if k != 0.0 { f.of(p)[1] / (2.0 * k) } else { 0.0 }
+        .Free(s) => nearest_on(s, p)
+    }
+}
+priv fn nearest_on(s: Spline, p: [f64; 3]) -> f64 {
+    let (low, high) = s.range()
+    let n = std.num.max(std.num.min(s.points.len() * 4, 4000), 8)
+    let best = low
+    let near = std.f64.INFINITY
+    // At places in each part between two knots, as these can be of any length.
+    let last = low
+    let each = std.num.max(n / std.num.max(s.points.len() - s.degree, 1), 4)
+    for i in 0..=s.knots.len() {
+        let k = (if i < s.knots.len() { s.knots[i] } else { high }).max(low).min(high)
+        if k > last {
+            for j in 0..=each {
+                let t = last + (k - last) * j.to_f64() / each.to_f64()
+                let d = far(s.at(t), p)
+                if d < near {
+                    near = d
+                    best = t
+                }
+            }
+            last = k
+        }
+    }
+    let step = (high - low) / n.to_f64()
+    // Down to where it is nearest.
+    for _ in 0..60 {
+        let a = (best - step).max(low)
+        let b = (best + step).min(high)
+        let da = far(s.at(a), p)
+        let db = far(s.at(b), p)
+        if da < near {
+            near = da
+            best = a
+        } else if db < near {
+            near = db
+            best = b
+        } else { step *= 0.5 }
+        if step <= (high - low) * 1.0e-13 { break }
+    }
+    best
+}
+
+/// How fine what is round becomes: the largest angle between two parts, and how far a part may be beside it.
+@derive(Copy, Eq)
+struct Grain { angle: f64, off: f64 }
+/// Into how many parts an arc goes.
+fn Grain.parts(g: Grain, sweep: f64, radius: f64) -> u64 {
+    let by = if radius > g.off { 2.0 * (1.0 - g.off / radius).max(-1.0).min(1.0).acos() } else { g.angle }
+    let a = g.angle.min(by).max(0.004)
+    (sweep.abs() / a - 1.0e-6).ceil().max(1.0).min(4000.0).to_u64()
+}
+/// Whether it goes on straight enough between two places. `m`: a place between them.
+priv fn is_straight(a: [f64; 3], m: [f64; 3], b: [f64; 3], g: Grain) -> bool {
+    let d = minus(m, a)
+    let e = minus(b, m)
+    let l = long(d)
+    let k = long(e)
+    let w = long(cross(d, e))
+    if l + k <= g.off * 0.05 { return true }
+    let base = far(a, b)
+    let off = if base > (l + k) * 1.0e-3 { w / base } else { l.max(k) }
+    off <= g.off && dot(d, e) > 0.0 && w <= (g.angle * 0.5).sin() * l * k
+}
+@derive(Copy)
+struct Todo { a: f64, b: f64, deep: u32 }
+/// Numbers from `from` to `to`, both with them, so that each of the `many` ways that `at` gives is straight enough between
+/// each two. `stops`: where to begin a new part.
+priv fn steps(at: (u64, f64) -> [f64; 3], many: u64, from: f64, to: f64, stops: [f64], g: Grain) -> Vec<f64> {
+    let low = from.min(to)
+    let high = from.max(to)
+    let near = (high - low) * 1.0e-9
+    let first: Vec<f64> = [low]
+    for s in stops { if s > low + near && s < high - near && s > first[first.len() - 1] + near { first.push(s) } }
+    first.push(high)
+    let out: Vec<f64> = [low]
+    for i in 1..first.len() {
+        let todo: Vec<Todo> = [Todo { a: first[i - 1], b: first[i], deep: 0 }]
+        while todo.try_pop() is .Some(t) {
+            let m = (t.a + t.b) * 0.5
+            // One look at its middle could miss a bend like an S.
+            let fine = true
+            if t.deep < 9 { for k in 0..many {
+                let p = at(k, t.a)
+                let x = at(k, t.a + (t.b - t.a) * 0.25)
+                let y = at(k, m)
+                let z = at(k, t.a + (t.b - t.a) * 0.75)
+                let q = at(k, t.b)
+                if !(is_straight(p, y, q, g) && is_straight(p, x, y, g) && is_straight(y, z, q, g)) {
+                    fine = false
+                    break
+                }
+            } }
+            if fine { out.push(t.b) } else {
+                todo.push(Todo { a: m, b: t.b, deep: t.deep + 1 })
+                todo.push(Todo { a: t.a, b: m, deep: t.deep + 1 })
+            }
+        }
+    }
+    if from > to { out.reverse() }
+    out
+}
+/// What is worked out once to go along a curve from one place on it to another, from which number to which.
+@derive(Copy)
+struct Along { from: f64, to: f64, low: f64, period: Option<f64> }
+/// `on`: the way of the curve. The same place twice: all around. `None`: straight.
+fn Curve.way(c: Curve, a: [f64; 3], b: [f64; 3], on: bool) -> Option<Along> {
+    if c.is_line() { return .None }
+    let s = c.nearest(a)
+    let e = c.nearest(b)
+    let same = far(a, b) <= 1.0e-12 + long(a) * 1.0e-12
+    let low = if c.range() is .Some(r) { r.0 } else { 0.0 }
+    let period = c.period()
+    if period is .Some(p) {
+        let d = if on { e - s } else { s - e }
+        d = d - (d / p).floor() * p
+        if same { d = p }
+        .Some(Along { from: s, to: if on { s + d } else { s - d }, low, period })
+    } else if same { .None } else { .Some(Along { from: s, to: e, low, period }) }
+}
+/// With a number that goes on past where it closes.
+fn Along.inside(w: Along, t: f64) -> f64 { if w.period is .Some(p) { t - ((t - w.low) / p).floor() * p } else { t } }
+fn Curve.go(c: Curve, w: Along, t: f64) -> [f64; 3] { c.at(if c is .Free(_) { w.inside(t) } else { t }) }
+/// So far along the way between two places on it, from 0 to 1.
+fn Curve.part(c: Curve, a: [f64; 3], b: [f64; 3], on: bool, k: f64) -> [f64; 3] {
+    if c.way(a, b, on) is .Some(w) { c.go(w, w.from + (w.to - w.from) * k) } else { plus(plus(NOWHERE, a, 1.0 - k), b, k) }
+}
+/// Halfway from one to the other.
+fn Curve.middle(c: Curve, a: [f64; 3], b: [f64; 3], on: bool) -> [f64; 3] { if c.way(a, b, on) is .Some(w) { c.go(w, (w.from + w.to) * 0.5) } else { halfway(a, b) } }
+/// The places from `a` to `b` on it, both with them.
+fn Curve.path(c: Curve, a: [f64; 3], b: [f64; 3], on: bool, g: Grain) -> Vec<[f64; 3]> {
+    let .Some(w) = c.way(a, b, on) else { return [a, b] }
+    let out: Vec<[f64; 3]> = []
+    if c is .Round { a, b, .. } {
+        let n = g.parts(w.to - w.from, a.max(b))
+        for i in 0..=n { out.push(c.at(w.from + (w.to - w.from) * i.to_f64() / n.to_f64())) }
+    } else {
+        let stops = c.breaks()
+        if w.period is .Some(p) { stops = repeated(stops, p, 1) }
+        for t in steps({ (_i: u64, t: f64) -> [f64; 3] => c.at(w.inside(t)) }, 1, w.from, w.to, stops, g) { out.push(c.at(w.inside(t))) }
+    }
+    if out.len() < 2 { return [a, b] }
+    // It begins and ends where its corners are.
+    out[0] = a
+    out[out.len() - 1] = b
+    out
+}
+/// These, and the same so many times around before and after.
+priv fn repeated(l: [f64], period: f64, times: i64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for k in -times..=times { for s in l { out.push(s + period * k.to_f64()) } }
+    out
+}

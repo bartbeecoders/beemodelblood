@@ -3,6 +3,28 @@
 /// used without the mouse. What it needs of a disk comes from other threads (`disk.blood`).
 namespace bee_shell
 
+/// Something to choose beside the file, such as a scale.
+pub struct Choice {
+    pub label: str
+    pub values: Vec<str>
+    /// Which of them.
+    pub at: u64 = 0
+    pub about: str
+}
+/// What the page is opened for.
+pub struct Asks {
+    /// What the button says, as in "Open".
+    pub verb: str
+    /// What the files are, as in "scene", and how they end, as in ".bee".
+    pub what: str
+    pub ends: Vec<str>
+    /// A file to write, not one to read.
+    pub saving: bool = false
+    /// Their backups can be shown: they have a 1 at their end.
+    pub backups: bool = true
+    pub choices: Vec<Choice> = []
+}
+
 /// What became of it.
 @derive(Eq)
 pub enum Picked { No, Yes(str), Left }
@@ -30,6 +52,10 @@ pub struct Browser {
     priv verb: str = ""
     priv what: str = ""
     priv sort: Sort
+    /// The user wants to see backups, where there are any; and whether there can be.
+    priv backups: bool = false
+    priv has_backups: bool = true
+    priv choices: Vec<Choice> = []
     priv home: str = ""
     priv by: By = .Name
     /// The largest, the newest or the last letter first.
@@ -118,8 +144,7 @@ priv fn seed_of(s: str) -> u64 {
 }
 priv fn count_of(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
 
-/// `end`: how the files end, as in ".bee".
-pub fn Browser.new(end: str) -> Browser { Browser { sort: Sort { end: end.clone() } } }
+pub fn Browser.new() -> Browser { Browser { sort: Sort { ends: [] } } }
 pub fn Browser.is_open(b: Browser) -> bool { b.on }
 /// It asks for a file to save as, not for one to open.
 pub fn Browser.saves(b: Browser) -> bool { b.saving }
@@ -128,11 +153,18 @@ priv fn next_id(mut b: Browser) -> u64 {
     b.last
 }
 
+/// What is chosen beside the file: the place of each value.
+pub fn Browser.chosen(b: Browser) -> Vec<u64> { [c.at for c in b.choices] }
 /// `name`: what it may be saved as, or the one to mark. `recent`: files that were used lately.
-pub fn Browser.open(mut b: Browser, mut u: bee_ui.Ui, saving: bool, verb: str, what: str, home: str, folder: str, name: str, recent: [str]) {
+pub fn Browser.open(mut b: Browser, mut u: bee_ui.Ui, move asks: Asks, home: str, folder: str, name: str, recent: [str]) {
+    let Asks { verb, what, ends, saving, backups, choices } = move asks
     b.saving = saving
-    b.verb = verb.clone()
-    b.what = what.clone()
+    b.verb = verb
+    b.what = what
+    b.sort.ends = ends
+    b.sort.backups = backups && b.backups
+    b.has_backups = backups
+    b.choices = choices
     b.home = home.clone()
     b.name = if saving { name.clone() } else { "" }
     b.own_name = b.name.clone()
@@ -303,7 +335,7 @@ priv fn meaning(mut b: Browser, text: str) -> Option<(str, There)> {
     let p = typed(b, text)
     if b.looked is .Some(l) && l.asked == p { return if l.there is .Some(t) { .Some((l.means.clone(), t)) } else { .None } }
     let id = next_id(mut b)
-    b.wants.push(Ask.Look { id, path: p.clone(), how: Way { end: b.sort.end.clone(), saving: b.saving, folders: true } })
+    b.wants.push(Ask.Look { id, path: p.clone(), how: Way { ends: b.sort.ends.clone(), saving: b.saving, folders: true } })
     b.looked = .Some(Looked { id, asked: p, means: "", there: .None })
     .None
 }
@@ -367,7 +399,7 @@ priv fn follow(mut b: Browser, text: str) -> Picked {
 /// A file was chosen, to save as: first it is found out whether there is one.
 priv fn choose(mut b: Browser, f: str) {
     let id = next_id(mut b)
-    b.wants.push(Ask.Look { id, path: f.clone(), how: Way { end: b.sort.end.clone(), saving: true, folders: false } })
+    b.wants.push(Ask.Look { id, path: f.clone(), how: Way { ends: b.sort.ends.clone(), saving: true, folders: false } })
     b.taking = .Some(Looked { id, asked: f.clone(), means: "", there: .None })
 }
 priv fn settle_on(mut b: Browser, f: str, there: There) -> Picked {
@@ -484,10 +516,11 @@ priv fn order_of(a: Rank, c: Rank, best: bool, down: bool) -> Ordering {
     match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
 }
 /// How well an entry fits what is searched; `None` if it doesn't. Its name is the end of its way; both in small letters.
-priv fn fit(text: str, words: [str], way: str, end: str) -> Option<u64> {
+priv fn fit(text: str, words: [str], way: str, ends: [str]) -> Option<u64> {
     if words.is_empty() { return .Some(3) }
     let base = name_of(way)
-    if base == text || base == "$text$end" { return .Some(0) }
+    if base == text { return .Some(0) }
+    for e in ends { if base == "$text$e" { return .Some(0) } }
     if base.starts_with(text) { return .Some(1) }
     if base.contains(text) { return .Some(2) }
     let any = false
@@ -519,7 +552,7 @@ priv fn arrange(mut b: Browser) {
             let fits: u64 = 1
             if of == .Ahead { if ahead is .Some((_, start)) && !way.starts_with(start) { continue } }
             else if !path {
-                let .Some(f) = fit(text, words, way, b.sort.end) else { continue }
+                let .Some(f) = fit(text, words, way, b.sort.ends) else { continue }
                 fits = f
             }
             // Folders have no size of their own.
@@ -592,7 +625,8 @@ pub fn Browser.show(mut b: Browser, mut u: bee_ui.Ui, r: bee_ui.Rect) -> Picked 
     let t = u.theme
     let top = r.y + 66.0
     let foot: f32 = 40.0
-    let low = (r.h - 66.0 - foot).max(1.0)
+    let more: f32 = if b.choices.is_empty() { 0.0 } else { 33.0 }
+    let low = (r.h - 66.0 - foot - more).max(1.0)
     let side: f32 = if r.w < 420.0 { 0.0 } else { (r.w * 0.24).max(150.0).min(260.0) }
     head(mut b, mut u, bee_ui.Rect.new(r.x, r.y, r.w, 33.0))
     tools(mut b, mut u, bee_ui.Rect.new(r.x, r.y + 33.0, r.w, 33.0), side <= 0.0)
@@ -601,7 +635,11 @@ pub fn Browser.show(mut b: Browser, mut u: bee_ui.Ui, r: bee_ui.Rect) -> Picked 
     u.draw.rect(bee_ui.Rect.new(r.x, top - 1.0, r.w, 1.0), 0.0, t.outline)
     u.draw.rect(bee_ui.Rect.new(r.x + side, top, 1.0, low), 0.0, t.outline)
     u.draw.rect(bee_ui.Rect.new(r.x, top + low, r.w, 1.0), 0.0, t.outline)
-    bottom(mut b, mut u, bee_ui.Rect.new(r.x, top + low + 1.0, r.w, foot - 1.0), mut picked)
+    if more > 0.0 {
+        choose_more(mut b, mut u, bee_ui.Rect.new(r.x, top + low + 1.0, r.w, more - 1.0))
+        u.draw.rect(bee_ui.Rect.new(r.x, top + low + more, r.w, 1.0), 0.0, t.outline)
+    }
+    bottom(mut b, mut u, bee_ui.Rect.new(r.x, top + low + more + 1.0, r.w, foot - 1.0), mut picked)
     questions(mut b, mut u, mut picked)
     b.had_menu = u.has_menu()
     if !b.on { u.again = true }
@@ -820,8 +858,9 @@ priv fn tools(mut b: Browser, mut u: bee_ui.Ui, r: bee_ui.Rect, narrow: bool) {
             b.sort.hidden = !b.sort.hidden
             read_again(mut b)
         }
-        if u.item_if("Backups (${b.sort.end}1)", "", true, b.sort.backups) {
+        if b.has_backups && u.item_if("Backups (${b.sort.ends[0]}1)", "", true, b.sort.backups) {
             b.sort.backups = !b.sort.backups
+            b.backups = b.sort.backups
             read_again(mut b)
         }
         u.end_menu()
@@ -955,7 +994,7 @@ priv fn middle(mut b: Browser, mut u: bee_ui.Ui, r: bee_ui.Rect, mut picked: Pic
         let says = if !b.why.is_empty() { b.why.clone() }
             else if b.walking != 0 && !b.walk_over { "Searching…" }
             else if !find.is_empty() { "Nothing ${if b.inside { "in here or below" } else { "in this folder" }} has \"$find\" in its name" }
-            else { "There are no folders or ${b.sort.end} files here" }
+            else { "There are no folders or ${std.text.join(b.sort.ends, ", ")} files here" }
         let s = u.row(t.row)
         u.text_fit(s, says, t.dim)
         u.mark(says, s)
@@ -1041,6 +1080,28 @@ priv fn columns(mut b: Browser, mut u: bee_ui.Ui, head: bee_ui.Rect, x: f32, nam
         }
     }
     u.end_spot()
+}
+/// What else there is to choose.
+priv fn choose_more(mut b: Browser, mut u: bee_ui.Ui, r: bee_ui.Rect) {
+    u.bar("browser choose", r)
+    u.space(4.0)
+    let ink = u.theme.dim
+    for c in mut b.choices {
+        u.space(6.0)
+        if r.w >= 520.0 {
+            let s = u.slot(u.text_width(c.label) + 6.0)
+            u.text_fit(s, c.label, ink)
+        }
+        if u.chooser(c.label, c.values[c.at]) {
+            u.group(c.about)
+            for i in 0..c.values.len() { if u.item_if(c.values[i], "", true, i == c.at) {
+                c.at = i
+                u.again = true
+            } }
+            u.end_menu()
+        }
+    }
+    u.end_panel()
 }
 priv fn bottom(mut b: Browser, mut u: bee_ui.Ui, r: bee_ui.Rect, mut picked: Picked) {
     let t = u.theme
