@@ -18,6 +18,19 @@ pub trait App {
     fn layout(a: Self) -> str;
     /// What `layout` gave once. The file may have been damaged since.
     fn restore(mut a: Self, text: str);
+    /// What the window is called; "" for what it was opened as.
+    fn title(_a: Self) -> str { "" }
+    /// Someone closes the window. `false` keeps it open, as for a question first.
+    fn close(mut _a: Self, mut _u: bee_ui.Ui) -> bool { true }
+    /// Lines for the file with what the user prefers, and one of those back: `false` if it isn't the app's.
+    fn preferences(_a: Self) -> str { "" }
+    fn prefer(mut _a: Self, _line: str) -> bool { false }
+    /// What it wants of a disk: each only once. Asked after every pass.
+    fn wants(mut _a: Self) -> Vec<Ask> { [] }
+    /// What came of that.
+    fn hear(mut _a: Self, move _t: Told, mut _u: bee_ui.Ui) {}
+    /// Something is being written: it must not end before that is done.
+    fn holds(_a: Self) -> bool { false }
 }
 
 /// Why it ended, if not because someone wanted that.
@@ -39,6 +52,9 @@ priv struct Runner {
     zoom: f32
     /// Fonts that were read, or tried.
     tried: Set<str>
+    /// So many wishes about disks have no answer yet.
+    due: u64
+    title: str
 }
 
 /// More passes than this for one frame are never needed: a menu needs one to open, one to be measured, and one to
@@ -203,8 +219,47 @@ priv fn draw<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, unde
     drawn
 }
 
+/// Hands on what the app wants of disks, and tells it what came of that. `true` if there was an answer.
+priv fn trade<A: App>(mut r: Runner, d: Desk, mut app: A) -> bool {
+    let any = false
+    while d.told.try_recv().ok() is .Some(t) { any = true; tell(mut r, mut app, move t) }
+    send(mut r, d, mut app)
+    any
+}
+priv fn send<A: App>(mut r: Runner, d: Desk, mut app: A) {
+    for a in move app.wants() {
+        match a {
+            .Halt { id } => { end_up_to(d.halted, id); continue }
+            .Drop { id } => { end_up_to(d.dropped, id); continue }
+            // A new one ends those before it.
+            .Walk { id, .. } => end_up_to(d.halted, id - 1)
+            _ => {}
+        }
+        r.due += 1
+        let _ = d.asks.send(move a)
+    }
+}
+priv fn tell<A: App>(mut r: Runner, mut app: A, move t: Told) {
+    // A walk gives more than one.
+    if !(t is .Found { over, .. } && !over) { r.due -= 1 }
+    app.hear(move t, mut r.ui)
+}
+/// Until nothing is awaited from a disk any more, for so many seconds at most: for a script, and at the end.
+priv fn settle<A: App>(mut r: Runner, d: Desk, mut win: bee_window.Window, mut app: A, most: u64) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } {
+    let until = std.sys.Clock.now() + most * 1_000_000_000
+    loop {
+        send(mut r, d, mut app)
+        let now = std.sys.Clock.now()
+        if r.due == 0 || now >= until { break }
+        if (d.told.recv_timeout(until - now)).ok() is .Some(t) {
+            tell(mut r, mut app, move t)
+            pass(mut r, mut win, mut app)
+        }
+    }
+}
+
 /// In a window, until it is closed or the app is done.
-priv fn live<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, under: (mut A, f32) -> ()) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+priv fn live<A: App>(mut r: Runner, d: Desk, mut win: bee_window.Window, mut app: A, under: (mut A, f32) -> ()) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
     let dirty = true
     let wait: i32 = 0
     // When the UI asked to be shown again, as for a tip.
@@ -217,15 +272,19 @@ priv fn live<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, unde
         while win.next_event() is .Some(e) {
             if e is .Close {
                 if r.ui.types() { finish_field(mut r, mut win, mut app) }
-                return
+                if app.close(mut r.ui) { return }
+                dirty = true
+                continue
             }
             // The app and the UI count in points.
             let z = r.ui.zoom
             take(mut r, mut win, mut app, if e is .Move { x, y } { bee_window.Event.Move { x: x / z, y: y / z } } else { e })
             dirty = true
         }
+        if trade(mut r, d, mut app) { dirty = true }
         if bee_window.told_to_end() {
             if r.ui.types() { finish_field(mut r, mut win, mut app) }
+            if app.holds() { settle(mut r, d, mut win, mut app, 20) }
             return
         }
         if due is .Some(d) && now(r) >= d {
@@ -233,11 +292,18 @@ priv fn live<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, unde
             due = .None
         }
         if app.done() { return }
+        let title = app.title()
+        if title != r.title {
+            win.title(title)
+            r.title = title
+        }
         wait = -1
         if (dirty || app.busy()) && win.frame_ready() {
             match draw(mut r, mut win, mut app, under) {
                 .Yes => {
                     dirty = false
+                    // A pass can want something new.
+                    send(mut r, d, mut app)
                     due = if r.ui.wake is .Some(s) { .Some(now(r) + s.to_f64()) } else { .None }
                     win.cursor(r.ui.cursor)
                     tell_field(r, mut win)
@@ -261,7 +327,7 @@ priv fn live<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, unde
 /// Keeps what changed, but not at each frame of a drag, and at most once a second. Gives when it is to be asked again.
 priv fn keep_soon<A: App>(mut r: Runner, app: A) -> Option<f64> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let down = r.ui.input.down
-    if down[0] || down[1] || down[2] || (app.layout() == r.layout.text && preferences_of(r) == r.preferences.text) { return .None }
+    if down[0] || down[1] || down[2] || (app.layout() == r.layout.text && preferences_of(r, app) == r.preferences.text) { return .None }
     let next = r.kept_at + 1.0
     if now(r) < next { return .Some(next) }
     keep(mut r, app)
@@ -269,17 +335,17 @@ priv fn keep_soon<A: App>(mut r: Runner, app: A) -> Option<f64> needs { std.sys.
 }
 priv fn keep<A: App>(mut r: Runner, app: A) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     write_kept(mut r.layout, app.layout())
-    let p = preferences_of(r)
+    let p = preferences_of(r, app)
     write_kept(mut r.preferences, p)
     r.kept_at = now(r)
 }
-priv fn preferences_of(r: Runner) -> str {
-    let out = "$PREFERENCES\ntheme ${r.ui.theme_name()}\naccent ${r.ui.accent_name()}\nsize ${r.ui.size_name()}\n"
+priv fn preferences_of<A: App>(r: Runner, app: A) -> str {
+    let out = "$PREFERENCES\ntheme ${r.ui.theme_name()}\naccent ${r.ui.accent_name()}\nsize ${r.ui.size_name()}\n${app.preferences()}"
     for l in r.unknown { out.push("$l\n") }
     out
 }
 /// Reads what the user prefers.
-priv fn prefer(mut r: Runner) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn prefer<A: App>(mut r: Runner, mut app: A) needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(text) = read_kept(r.preferences) else { return }
     let lines = text.lines()
     // Of another version, or damaged: then what comes with the program holds.
@@ -295,7 +361,7 @@ priv fn prefer(mut r: Runner) needs { std.sys.Fs, std.sys.Stdio } {
             "theme" => { let _ = r.ui.set_theme(value); true }
             "accent" => r.ui.set_accent(value)
             "size" => { let _ = r.ui.set_size(value); true }
-            _ => false
+            _ => app.prefer(l)
         }
         if !known && !l.is_empty() && l.len() < 1000 && r.unknown.len() < 200 { r.unknown.push(l.clone()) }
     }
@@ -341,14 +407,24 @@ priv fn first_font() -> Option<bee_text.Font> needs { bee_window.Shim, std.sys.F
 
 /// Runs the app as the command line says. Gives the exit status.
 /// `folder` is the app's own among the user's configuration.
-pub fn run<A: App>(title: str, folder: str, mut app: A) -> u8 needs { bee_window.Shim, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    run_over(title, folder, std.os.args(), mut app, { (mut _a: A, _scale: f32) -> () => {} })
+pub fn run<A: App>(title: str, folder: str, mut app: A) -> u8 needs { bee_window.Shim, bee_window.Waker, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let office = Office.new()
+    defer office.close()
+    let d = office.desk()
+    scope {
+        let hands = fork { serve(d) }
+        let code = run_over(title, folder, std.os.args(), d, mut app, { (mut _a: A, _scale: f32) -> () => {} })
+        std.tasks.Task.join_ok(move hands)
+        code
+    }
 }
 /// The same for an app with content of its own under the UI, such as a 3D view (`bee_gpu.h` of the window).
 /// `under` runs before each frame is drawn, and gets how many pixels are in a point. `args` is the command line
-/// without what the app took for itself.
-pub fn run_over<A: App>(title: str, folder: str, args: [str], mut app: A, under: (mut A, f32) -> ()) -> u8 needs { bee_window.Shim, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    try {
+/// without what the app took for itself. `d` is the desk of an `Office` that `serve` works at on another thread: see `run`. That
+/// isn't done here, as what may run on several threads can't be given a `under` with C of the app's.
+pub fn run_over<A: App>(title: str, folder: str, args: [str], d: Desk, mut app: A, under: (mut A, f32) -> ()) -> u8 needs { bee_window.Shim, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let stuck = false
+    let code: u8 = try {
         let o = options_of(args)?
         let .Some(font) = first_font() else { fail Stopped { why: "the font is broken" } }
         let scripted = o.script.is_some()
@@ -360,14 +436,18 @@ pub fn run_over<A: App>(title: str, folder: str, args: [str], mut app: A, under:
         let r = Runner {
             ui: bee_ui.Ui.new(bee_text.Atlas.new(move font, 512)), stats: Stats {}, start: std.sys.Clock.now(), skip: 0.0,
             layout: Kept { file: layout, text: "", shared: false }, preferences: Kept { file: likes, text: "", shared: true },
-            kept_at: -1.0, unknown: [], zoom: 1.0, tried: Set.new(),
+            kept_at: -1.0, unknown: [], zoom: 1.0, tried: Set.new(), due: 0, title: title.clone(),
         }
         if read_kept(r.layout) is .Some(text) { app.restore(text) }
-        prefer(mut r)
+        prefer(mut r, mut app)
         r.layout.text = app.layout()
-        r.preferences.text = preferences_of(r)
-        let end = if o.script is .Some(s) { try script(mut r, mut win, mut app, s, under) } else { try live(mut r, mut win, mut app, under) }
+        r.preferences.text = preferences_of(r, app)
+        let end = if o.script is .Some(s) { try script(mut r, d, mut win, mut app, s, under) } else { try live(mut r, d, mut win, mut app, under) }
         keep(mut r, app)
+        end_up_to(d.halted, std.u64.MAX)
+        // Those that a disk holds for ever would hold us too.
+        settle(mut r, d, mut win, mut app, 1)
+        stuck = r.due > 0
         end?
         0
     } catch {
@@ -378,6 +458,9 @@ pub fn run_over<A: App>(title: str, folder: str, args: [str], mut app: A, under:
         bee_window.OpenError.NoGpu => no_window(title, .NoGpu)
         bee_window.OpenError.Again => no_window(title, .Again)
     }
+    std.sync.Channel.close(d.asks)
+    if stuck { std.os.exit(code) }
+    code
 }
 priv fn no_window(title: str, e: bee_window.OpenError) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("$title: ${e.text()}")

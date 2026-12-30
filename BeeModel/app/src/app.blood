@@ -8,41 +8,36 @@ const SIDE: f32 = 250.0
 enum Drag { None, Orbit, Pan, Zoom }
 
 struct Model {
-    scene: bee_scene.Scene
+    doc: Doc
+    files: bee_shell.Files
     view: bee_view.View
     /// The GPU can't show it.
     blind: bool
-    camera: bee_scene.Camera
     shading: bee_view.Shading
     grid: bool
     /// Where the scene is in the window, in points.
     at: bee_ui.Rect
-    /// All of the scene has to be shown once it is known how large the view is.
-    fit: bool
     /// The pointer.
     x: f32
     y: f32
     drag: Drag
-    quit: bool
 }
 
-fn Model.new(move scene: bee_scene.Scene) -> Model {
-    let camera = scene.camera ?? bee_scene.Camera.new()
-    let fit = scene.camera.is_none()
-    Model { scene, view: bee_view.View.new(), blind: false, camera, shading: .Material, grid: true, at: bee_ui.Rect.new(0.0, 0.0, 1.0, 1.0), fit, x: 0.0, y: 0.0, drag: .None, quit: false }
+fn Model.new(move doc: Doc, move files: bee_shell.Files) -> Model {
+    Model { doc, files, view: bee_view.View.new(), blind: false, shading: .Material, grid: true, at: bee_ui.Rect.new(0.0, 0.0, 1.0, 1.0), x: 0.0, y: 0.0, drag: .None }
 }
 /// Shows all of it, or only what is chosen.
 fn Model.frame(mut m: Model, only: Option<u64>) {
-    let (middle, radius) = m.scene.ball(only)
-    m.camera.frame(middle, radius, m.at.w / m.at.h.max(1.0))
+    let (middle, radius) = m.doc.scene.ball(only)
+    m.doc.camera.frame(middle, radius, m.at.w / m.at.h.max(1.0))
 }
 /// Along an axis, as from the front.
 fn Model.look_along(mut m: Model, yaw: f32, pitch: f32) {
-    m.camera.yaw = yaw
-    m.camera.pitch = pitch
+    m.doc.camera.yaw = yaw
+    m.doc.camera.pitch = pitch
 }
 fn Model.choose(mut m: Model, i: u64) {
-    m.scene.chosen = if m.scene.chosen == .Some(i) { .None } else { .Some(i) }
+    m.doc.scene.chosen = if m.doc.scene.chosen == .Some(i) { .None } else { .Some(i) }
     m.view.changed()
 }
 /// Before each frame: the GPU gets what the view shows now. `scale`: pixels in a point.
@@ -52,24 +47,40 @@ fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim } {
         m.blind = true
         return
     }
-    for k in m.scene.take_stale() { m.view.renew(k) }
+    if m.doc.other {
+        m.view.forget()
+        m.view.changed()
+        m.doc.other = false
+    }
+    for k in m.doc.scene.take_stale() { m.view.renew(k) }
     let r = m.at
-    let one = bee_view.Shown { camera: m.camera, x: (r.x * scale).round(), y: (r.y * scale).round(), w: (r.w * scale).round(), h: (r.h * scale).round(), shading: m.shading }
-    m.view.show(m.scene, [one], m.grid, scale)
+    let one = bee_view.Shown { camera: m.doc.camera, x: (r.x * scale).round(), y: (r.y * scale).round(), w: (r.w * scale).round(), h: (r.h * scale).round(), shading: m.shading }
+    m.view.show(m.doc.scene, [one], m.grid, scale)
 }
 
+const COMMANDS: [(str, str); 5] = [("New", "Ctrl+N"), ("Open…", "Ctrl+O"), ("Save", "Ctrl+S"), ("Save as…", "Ctrl+Shift+S"), ("Quit", "Ctrl+Q")]
+priv fn command(mut m: Model, mut u: bee_ui.Ui, name: str) {
+    m.drag = .None
+    match name {
+        "New" => m.files.start_anew(mut u, mut m.doc)
+        "Open…" => m.files.open(mut u, mut m.doc, .None)
+        "Save" => m.files.save(mut u, mut m.doc)
+        "Save as…" => m.files.save_as(mut u, mut m.doc)
+        _ => m.files.leave(mut u, mut m.doc)
+    }
+}
 priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
     if u.menu("File") {
-        if u.item("Quit", "Ctrl+Q") { m.quit = true }
+        for c in COMMANDS { if u.item(c.0, c.1) { command(mut m, mut u, c.0) } }
         u.end_menu()
     }
     if u.menu("View") {
         if u.item("Show all", "Home") { m.frame(.None) }
-        if u.item_if("Show selected", "Numpad .", m.scene.chosen.is_some(), false) { m.frame(m.scene.chosen) }
+        if u.item_if("Show selected", "Numpad .", m.doc.scene.chosen.is_some(), false) { m.frame(m.doc.scene.chosen) }
         if u.item("Front", "Numpad 1") { m.look_along(-90.0, 0.0) }
         if u.item("Right", "Numpad 3") { m.look_along(0.0, 0.0) }
         if u.item("Top", "Numpad 7") { m.look_along(-90.0, 90.0) }
-        if u.item_if("Perspective", "Numpad 5", true, !m.camera.flat) { m.camera.flat = !m.camera.flat }
+        if u.item_if("Perspective", "Numpad 5", true, !m.doc.camera.flat) { m.doc.camera.flat = !m.doc.camera.flat }
         if u.item_if("Grid", "", true, m.grid) { m.grid = !m.grid }
         u.end_menu()
     }
@@ -82,16 +93,17 @@ priv fn side(mut m: Model, mut u: bee_ui.Ui, s: bee_shell.Stats) {
         if u.tab("Material", m.shading == .Material) { m.shading = .Material }
     }
     if u.section("Objects") {
-        for i in 0..m.scene.objects.len() {
-            let name = m.scene.objects[i].name.clone()
-            let on = m.scene.chosen == .Some(i)
+        for i in 0..m.doc.scene.objects.len() {
+            let name = m.doc.scene.objects[i].name.clone()
+            let on = m.doc.scene.chosen == .Some(i)
             // Two of one name are two widgets all the same.
             let high = u.theme.row
             let r = u.row(high)
-            let open = m.scene.objects[i].visible
+            let open = m.doc.scene.objects[i].visible
             if u.choice_in(bee_ui.Rect.new(r.x, r.y, (r.w - 26.0).max(0.0), r.h), "$name##$i", on) { m.choose(i) }
             if u.eye_in(bee_ui.Rect.new(r.x + r.w - 22.0, r.y, 20.0, r.h), "Show $name##$i", open) {
-                m.scene.objects[i].visible = !open
+                m.doc.scene.objects[i].visible = !open
+                m.doc.changed()
                 m.view.changed()
             }
             u.tip("Shows or hides it")
@@ -104,12 +116,20 @@ priv fn side(mut m: Model, mut u: bee_ui.Ui, s: bee_shell.Stats) {
         u.fact("Graphics card", "${std.text.fmt_f32_fixed_ties_even(s.gpu, 2)} ms")
     }
 }
+/// In the bar, after the menus: which file it is, and what was done.
+priv fn named(m: Model, mut u: bee_ui.Ui, wide: f32) {
+    let x: f32 = 110.0
+    let half = ((wide - x) * 0.5).max(0.0)
+    u.text_fit(bee_ui.Rect.new(x, 0.0, (half - 8.0).max(0.0), BAR), m.files.label(m.doc), u.theme.text)
+    let ink = if m.doc.bad { u.theme.accent } else { u.theme.dim }
+    u.text_fit(bee_ui.Rect.new(x + half, 0.0, (half - 8.0).max(0.0), BAR), m.doc.said, ink)
+}
 /// What is written over the scene.
 priv fn over(m: Model, mut u: bee_ui.Ui) {
     let r = m.at
     u.draw.push_clip(r)
     let w = (r.w - 120.0).max(0.0)
-    let name = if m.camera.flat { "Orthographic" } else { "Perspective" }
+    let name = if m.doc.camera.flat { "Orthographic" } else { "Perspective" }
     u.text_fit(bee_ui.Rect.new(r.x + 12.0, r.y + 6.0, w, 18.0), name, u.theme.text)
     let y = r.y + 22.0
     if m.blind {
@@ -117,8 +137,8 @@ priv fn over(m: Model, mut u: bee_ui.Ui) {
     } else if m.view.left_out > 0 {
         u.text_fit(bee_ui.Rect.new(r.x + 12.0, y, w, 18.0), "Not all is shown: there is no room on the graphics card", u.theme.text)
     }
-    if !m.scene.missing.is_empty() {
-        u.text_fit(bee_ui.Rect.new(r.x + 12.0, r.y + r.h - 24.0, (r.w - 24.0).max(0.0), 18.0), "Not shown yet: ${std.text.join(m.scene.missing, ", ")}", u.theme.text)
+    if !m.doc.scene.missing.is_empty() {
+        u.text_fit(bee_ui.Rect.new(r.x + 12.0, r.y + r.h - 24.0, (r.w - 24.0).max(0.0), 18.0), "Not shown yet: ${std.text.join(m.doc.scene.missing, ", ")}", u.theme.text)
     }
     axes(m, mut u)
     u.draw.pop_clip()
@@ -127,7 +147,7 @@ priv fn over(m: Model, mut u: bee_ui.Ui) {
 priv fn axes(m: Model, mut u: bee_ui.Ui) {
     let r = m.at
     if r.w < 200.0 || r.h < 160.0 { return }
-    let a = m.camera.axes()
+    let a = m.doc.camera.axes()
     let x = r.x + r.w - 52.0
     let y = r.y + 52.0
     let right: [f32; 3] = [a.right.x, a.right.y, a.right.z]
@@ -151,21 +171,30 @@ priv fn axes(m: Model, mut u: bee_ui.Ui) {
 impl bee_shell.App for Model {
     fn pass(mut m: Self, mut u: bee_ui.Ui, s: bee_shell.Stats) {
         let c = u.draw.clip()
+        if m.files.browser.is_open() {
+            m.files.page(mut u, mut m.doc, bee_ui.Rect.new(0.0, 0.0, c.w, c.h))
+            m.files.questions(mut u, mut m.doc)
+            return
+        }
         let wide = SIDE.min(c.w * 0.5)
         m.at = bee_ui.Rect.new(0.0, BAR, (c.w - wide).max(1.0), (c.h - BAR).max(1.0))
-        if m.fit {
+        if m.doc.fit {
             m.frame(.None)
-            m.fit = false
+            m.doc.fit = false
         }
         u.bar("top", bee_ui.Rect.new(0.0, 0.0, c.w, BAR))
         menus(mut m, mut u)
+        named(m, mut u, c.w)
         u.end_panel()
         over(m, mut u)
         u.panel("side", bee_ui.Rect.new(m.at.w, BAR, wide, m.at.h))
         side(mut m, mut u, s)
         u.end_panel()
+        m.files.questions(mut u, mut m.doc)
     }
     fn event(mut m: Self, e: bee_window.Event, mut u: bee_ui.Ui) {
+        // There is no view to turn behind the page.
+        if m.files.browser.is_open() { return }
         match e {
             .Button { which, down, mods } => {
                 if !down { m.drag = .None } else if m.drag == .None && which != 1 {
@@ -179,20 +208,30 @@ impl bee_shell.App for Model {
                 m.x = x
                 m.y = y
                 match m.drag {
-                    .Orbit => m.camera.orbit(dx, dy)
-                    .Pan => m.camera.pan(dx, dy, m.at.h)
-                    .Zoom => m.camera.zoom(-dy * 0.05)
+                    .Orbit => m.doc.camera.orbit(dx, dy)
+                    .Pan => m.doc.camera.pan(dx, dy, m.at.h)
+                    .Zoom => m.doc.camera.zoom(-dy * 0.05)
                     .None => {}
                 }
             }
-            .Scroll { x, .. } => m.camera.zoom(-x / 15.0)
+            .Scroll { x, .. } => m.doc.camera.zoom(-x / 15.0)
             .Leave => m.drag = .None
             .Key { sym, down, mods } => if down { key(mut m, mut u, sym, mods) }
             _ => {}
         }
     }
     fn busy(_m: Self) -> bool { false }
-    fn done(m: Self) -> bool { m.quit }
+    fn done(m: Self) -> bool { m.files.quit }
+    fn title(m: Self) -> str { m.files.title(m.doc) }
+    fn close(mut m: Self, mut u: bee_ui.Ui) -> bool {
+        m.files.leave(mut u, mut m.doc)
+        m.files.quit
+    }
+    fn preferences(m: Self) -> str { m.files.write() }
+    fn prefer(mut m: Self, line: str) -> bool { m.files.read(line) }
+    fn wants(mut m: Self) -> Vec<bee_shell.Ask> { m.files.take_wants() }
+    fn hear(mut m: Self, move t: bee_shell.Told, mut u: bee_ui.Ui) { m.files.hear(mut u, mut m.doc, move t) }
+    fn holds(m: Self) -> bool { m.files.is_saving() }
     fn layout(_m: Self) -> str { "" }
     fn restore(mut _m: Self, _text: str) {}
 }
@@ -200,7 +239,12 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
     if sym == bee_ui.ESCAPE {
         u.let_go()
         m.drag = .None
-    } else if sym == 0x71 && mods == bee_window.CTRL { m.quit = true }
+    } else if mods == bee_window.CTRL && sym == 0x71 { command(mut m, mut u, "Quit") }
+    else if mods == bee_window.CTRL && sym == 0x6e { command(mut m, mut u, "New") }
+    else if mods == bee_window.CTRL && sym == 0x6f { command(mut m, mut u, "Open…") }
+    else if mods == bee_window.CTRL && sym == 0x73 { command(mut m, mut u, "Save") }
+    // With Shift the key is a capital; a script may say either.
+    else if mods == bee_window.CTRL | bee_window.SHIFT && (sym == 0x53 || sym == 0x73) { command(mut m, mut u, "Save as…") }
     else if sym == bee_ui.HOME { m.frame(.None) }
     else {
         // With Ctrl from the other side.
@@ -209,38 +253,39 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
             0xffb1 => m.look_along(if other { 90.0 } else { -90.0 }, 0.0)
             0xffb3 => m.look_along(if other { 180.0 } else { 0.0 }, 0.0)
             0xffb7 => m.look_along(-90.0, if other { -90.0 } else { 90.0 })
-            0xffb5 => m.camera.flat = !m.camera.flat
-            0xffae => if m.scene.chosen.is_some() { m.frame(m.scene.chosen) }
+            0xffb5 => m.doc.camera.flat = !m.doc.camera.flat
+            0xffae => if m.doc.scene.chosen.is_some() { m.frame(m.doc.scene.chosen) }
             _ => {}
         }
     }
 }
 
-/// The scene in a file; or why there is none.
-priv fn read_scene(path: str) -> Result<bee_scene.Scene, str> needs { std.sys.Fs } {
-    let .Some(data) = (try std.sys.Fs.read(path)).ok() else { return .Err("$path can't be read") }
-    match (try bee_files.read(data)) {
-        .Ok(f) => .Ok(bee_scene.Scene.of(f))
-        .Err(w) => .Err("$path: ${w.says()}")
-    }
-}
 /// What `main` does with the command line: a file may come first.
-fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    let path: Option<str> = if !args.is_empty() && !args[0].starts_with("--") { .Some(args[0].clone()) } else { .None }
+    let path: Option<str> = if !args.is_empty() && !args[0].starts_with("--") { .Some(bee_shell.whole_path(args[0])) } else { .None }
     let rest = args.slice(if path.is_some() { 1 } else { 0 }, args.len())
-    let read: Result<bee_scene.Scene, str> = if path is .Some(p) { read_scene(p) } else { .Ok(bee_scene.Scene.sample()) }
-    match move read {
-        .Ok(scene) => {
-            let m = Model.new(move scene)
-            bee_shell.run_over("BeeModel", "beemodel-blood", rest, mut m, { (mut a: Model, scale: f32) -> () => a.show(scale) })
+    let m = Model.new(Doc.new(bee_scene.sample_file()), new_files(bee_shell.home_folder()))
+    if path is .Some(p) {
+        let why: Option<str> = match bee_shell.read_file(p) {
+            .Ok(l) => match m.files.start_with(mut m.doc, p, l) { .Ok(_) => .None, .Err(w) => .Some(w.clone()) }
+            .Err(w) => .Some(w.clone())
         }
-        .Err(why) => {
-            std.sys.Stdio.eprintln("BeeModel: $why")
-            1
+        if why is .Some(w) {
+            std.sys.Stdio.eprintln("BeeModel: $p can't be opened: $w")
+            return 1
         }
+    }
+    let office = bee_shell.Office.new()
+    defer office.close()
+    let d = office.desk()
+    scope {
+        let hands = fork { bee_shell.serve(d) }
+        let code = bee_shell.run_over("BeeModel", "beemodel-blood", rest, d, mut m, { (mut a: Model, scale: f32) -> () => a.show(scale) })
+        std.tasks.Task.join_ok(move hands)
+        code
     }
 }
 pub fn main() -> u8 {
-    provide { std.sys.Host, bee_window.Shim, bee_view.Shim } { start() }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, bee_window.Waker, bee_window.Shim, bee_view.Shim } { start() }
 }

@@ -1,0 +1,131 @@
+/// On a real disk, in a folder of their own.
+namespace bee_shell
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+priv fn text_of(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((try std.sys.Fs.read(path)).ok() ?? []) }
+priv fn new_write(path: str, data: str) -> Write {
+    Write { path: path.clone(), data: bytes(data), rules: [Rule { start: bytes("OK"), why: "" }, Rule { start: [], why: "not ours" }] }
+}
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+priv fn set_mode(path: str, mode: u32) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+priv fn why_of(move w: Wrote) -> str {
+    match w {
+        .Done { .. } => "done"
+        .Changed => "changed"
+        .Failed(why) => why.clone()
+    }
+}
+priv fn names(folder: str, s: Sort) -> Vec<str> needs { std.sys.Fs } {
+    let l = (list(folder, s)).ok() ?? []
+    [e.name.clone() for e in l]
+}
+priv fn bees() -> Sort { Sort { end: ".bee" } }
+
+test "a file is written whole, and the one before it is kept" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bee_disk")?
+        defer dir.close_quiet()
+        let at = "${dir.path()}/x.bee"
+        let office = Office.new()
+        defer office.close()
+        let d = office.desk()
+        let first: Option<Stamp> = .None
+        if write_file(d, 1, new_write(at, "OK one")) is .Done { stamp, kept } && kept { first = stamp }
+        assert text_of(at) == "OK one" && kind_of("${at}1") == .None
+        // As it was left: it may be replaced, and keeps who may read it.
+        let was = stamp_of(at)
+        assert was == first && was.is_some()
+        set_mode(at, 0o600)?
+        let two = new_write(at, "OK two")
+        two.only = .Some(was)
+        assert why_of(write_file(d, 2, two)) == "done"
+        assert text_of(at) == "OK two" && text_of("${at}1") == "OK one"
+        assert stat(at) is .Some(s) && s.mode & 0o777 == 0o600
+        // Another program was there since: nothing happens.
+        let three = new_write(at, "OK three")
+        three.only = .Some(was)
+        assert why_of(write_file(d, 3, three)) == "changed"
+        three.only = .Some(.None)
+        assert why_of(write_file(d, 3, three)) == "changed"
+        assert text_of(at) == "OK two" && text_of("${at}1") == "OK one"
+        // Nobody waits for it any more.
+        end_up_to(d.dropped, 4)
+        assert why_of(write_file(d, 4, new_write(at, "OK four"))) == "it was stopped"
+        assert text_of(at) == "OK two"
+        // Nothing of all that is left lying about.
+        assert list(dir.path(), Sort { end: "", backups: true, hidden: true }) is .Ok(l) && l.len() == 2
+    }
+}
+test "what isn't ours isn't written over" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bee_disk")?
+        defer dir.close_quiet()
+        let at = dir.path().clone()
+        let office = Office.new()
+        defer office.close()
+        let d = office.desk()
+        put("$at/other", "hello")?
+        assert why_of(write_file(d, 1, new_write("$at/other", "OK"))) == "not ours" && text_of("$at/other") == "hello"
+        // An empty one holds nothing.
+        put("$at/empty", "")?
+        assert why_of(write_file(d, 1, new_write("$at/empty", "OK"))) == "done"
+        // An old one that isn't ours stays too.
+        put("$at/a", "OK 1")?
+        put("$at/a1", "hello")?
+        assert write_file(d, 1, new_write("$at/a", "OK 2")) is .Done { kept, .. } && !kept
+        assert text_of("$at/a") == "OK 2" && text_of("$at/a1") == "hello"
+        // By another name it is the same file; and a link stays one.
+        std.sys.Fs.symlink("$at/a", "$at/link")?
+        let w = new_write("$at/link", "OK 3")
+        w.never = .Some("$at/a")
+        assert why_of(write_file(d, 1, w)).starts_with("it holds more") && text_of("$at/a") == "OK 2"
+        w.never = .None
+        assert why_of(write_file(d, 1, w)) == "done"
+        assert text_of("$at/a") == "OK 3" && std.sys.Fs.lstat("$at/link")?.kind == .Symlink
+        std.sys.Fs.symlink("$at/nowhere", "$at/loose")?
+        assert why_of(write_file(d, 1, new_write("$at/loose", "OK"))).starts_with("it is a link")
+        set_mode("$at/a", 0o400)?
+        assert why_of(write_file(d, 1, new_write("$at/a", "OK 4"))) == "it may only be read"
+        assert why_of(write_file(d, 1, new_write(at, "OK"))) == "it isn't a file"
+        assert why_of(write_file(d, 1, new_write("$at/none/x", "OK"))) != "done"
+        assert read_file(at) is .Err(_) && read_file("$at/none") is .Err(_) && read_file("/dev/null") is .Err(_)
+    }
+}
+test "what is in a folder, and what a path means" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bee_disk")?
+        defer dir.close_quiet()
+        let at = dir.path().clone()
+        std.sys.Fs.create_dir("$at/sub")?
+        std.sys.Fs.create_dir("$at/.dark")?
+        for n in ["a.bee", "a.bee1", "B.BEE", "c.txt", ".d.bee", "sub/deep.bee"] { put("$at/$n", "x")? }
+        let plain = names(at, bees())
+        plain.sort()
+        assert plain == ["B.BEE", "a.bee", "sub"]
+        let all = names(at, Sort { end: ".bee", backups: true, hidden: true })
+        all.sort()
+        assert all == [".d.bee", ".dark", "B.BEE", "a.bee", "a.bee1", "sub"]
+        assert list("$at/none", bees()) is .Err(_)
+        let open = Way { end: ".bee", saving: false, folders: true }
+        assert look("$at/a", open) == ("$at/a.bee", There.File)
+        assert look("$at/sub", open) == ("$at/sub", There.Folder)
+        assert look("$at/none", open).1 == .Nothing
+        let save = Way { end: ".bee", saving: true, folders: false }
+        assert look("$at/new", save) == ("$at/new.bee", There.Nothing)
+        assert look("$at/none/new", save).1 == .NoFolder
+        assert whole_path("$at/sub/../a.bee") == "$at/a.bee" && whole_path("x.bee").ends_with("/x.bee") && whole_path("x.bee").starts_with("/")
+    }
+}
+test "paths, sizes and times in words" {
+    assert name_of("/a/b.bee") == "b.bee" && folder_of("/a/b.bee") == "/a" && folder_of("/a") == "/" && tidy("/a/./b/../c/") == "/a/c"
+    assert short("/home/z/Models", "/home/z") == "~/Models" && short("/home/zed", "/home/z") == "/home/zed" && short("/home/z", "/home/z") == "~"
+    assert is_in("/a/b", "/a") && is_in("/a", "/a") && !is_in("/ab", "/a") && is_in("/x", "/")
+    assert size_text(12) == "12 B" && size_text(169024) == "169 kB" && size_text(2_500_000) == "2.5 MB"
+    let s: i64 = 1_000_000_000
+    assert ago(0, 5 * s) == "just now" && ago(9 * s, 0) == "just now" && ago(0, 7200 * s) == "2 hours ago" && ago(0, 86400 * s) == "1 day ago"
+    assert sort_key("part 2") < sort_key("Part 10") && sort_key("a") < sort_key("B")
+}

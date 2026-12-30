@@ -56,7 +56,7 @@ wait $app_pid || fail "it ended with an error"
 echo "ok: Ctrl+Q closes it"
 # BeeModel in the same way, where a drag in the 3D view turns the model.
 "$model" --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
-there() { swaymsg -t get_tree | grep -q '"BeeModel"'; }
+there() { swaymsg -t get_tree | grep -q ' - BeeModel"'; }
 soon there; sleep 2
 grim build/model_window.png
 build/pointer 1400 900  move 400 400 down move 450 420 move 520 430 up  wait 500
@@ -67,3 +67,16 @@ wtype -M ctrl -s 100 -k q -s 100 -m ctrl
 soon gone
 wait $app_pid || fail "BeeModel ended with an error"
 echo "ok: a model in a window, and a drag turns it"
+# Saved from the window, where other threads work with the disk.
+"$model" --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
+soon there; sleep 2
+wtype -M ctrl -s 100 -k s -s 100 -m ctrl; sleep 1
+grim build/files_window.png
+wtype -s 100 "$run/saved" -s 100 -k Return
+soon test -s "$run/saved.bee"
+soon grep -q "^recent $run/saved.bee" "$run/model_preferences"
+swaymsg -t get_tree | grep -q '"saved.bee - BeeModel"' || fail "the window hasn't the name of the file"
+wtype -M ctrl -s 100 -k q -s 100 -m ctrl
+soon gone
+wait $app_pid || fail "BeeModel ended with an error after a save"
+echo "ok: a scene is saved from the window"
