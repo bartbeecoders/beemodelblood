@@ -1,0 +1,445 @@
+/// The result of a boolean from the pieces that stay, with as few polygons as it can.
+namespace bee_scene
+
+/// Pieces of one face that are joined to polygons.
+const JOINED: u64 = 3000
+/// A face with more corners than this isn't looked through for places where it has no width.
+const NECKS: u64 = 4096
+
+/// Faces while they are put together, and which face of the two meshes each was: the second one's after the first's.
+priv struct Loops { starts: Vec<u32> = [0], corners: Vec<u32> = [], of: Vec<u32> = [] }
+priv fn loop_face(l: Loops, f: u64) -> [u32] { l.corners[l.starts[f].to_u64()..l.starts[f + 1].to_u64()] }
+priv fn add_loop(mut l: Loops, c: [u32], of: u32) {
+    for v in c { l.corners.push(v) }
+    l.starts.push(l.corners.len().to_u32())
+    l.of.push(of)
+}
+/// A number for the corners from the lowest on, one way or the other.
+priv fn number_of(c: [u32], back: bool) -> u64 {
+    let n = c.len()
+    let s: u64 = 0
+    for i in 1..n { if c[i] < c[s] { s = i } }
+    let h = 0xcbf2_9ce4_8422_2325u64 ^ n
+    for k in 0..n { h = (h ^ c[if back { (s + n - k) % n } else { (s + k) % n }].to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h >> 1
+}
+priv fn is_reverse(p: [u32], q: [u32]) -> bool {
+    if p.len() != q.len() { return false }
+    let n = q.len()
+    for j in 0..n {
+        if q[j] != p[0] { continue }
+        for k in 0..n { if q[(j + n - k) % n] != p[k] { return false } }
+        return true
+    }
+    false
+}
+/// Two faces with the same corners the other way round enclose nothing.
+priv fn drop_pairs(mut l: Loops) {
+    let n = l.of.len()
+    let t = table(n)
+    let gone: Vec<bool> = Vec.filled(n, false)
+    let any = false
+    for f in 0..n {
+        let g = value_in(t, number_of(loop_face(l, f), true))
+        if g != NIL && !gone[g.to_u64()] && is_reverse(loop_face(l, f), loop_face(l, g.to_u64())) {
+            gone[f] = true
+            gone[g.to_u64()] = true
+            any = true
+            continue
+        }
+        let (at, _) = slot_in(mut t, number_of(loop_face(l, f), false))
+        t.values[at] = f.to_u32()
+    }
+    if !any { return }
+    let new = Loops {}
+    for f in 0..n { if !gone[f] { add_loop(mut new, loop_face(l, f), l.of[f]) } }
+    l = new
+}
+
+/// 1: it stays, 2: it stays, turned over, 0: it goes.
+priv fn stays_as(a: Attempt, s: Two, i: u64) -> u8 {
+    let inside = a.inside[a.part[i].to_u64()]
+    let second = is_second(a, a.pieces[i].of)
+    if s.sheet && s.way != .Union && second { return 0 }
+    match s.way {
+        .Union => if inside { 0 } else { 1 }
+        .Intersection => if inside { 1 } else { 0 }
+        .Difference => if !second { if inside { 0 } else { 1 } } else if inside { 2 } else { 0 }
+    }
+}
+priv fn put_together(mut a: Attempt, s: Two) -> (Mesh, Vec<u32>) fails { Stuck } {
+    let whole: Vec<u8> = Vec.filled(a.tris, 0)
+    for i in 0..a.pieces.len() {
+        let t = a.pieces[i].of.to_u64()
+        if (a.solid && a.many[t]) || a.ts[t] != a.ts[t + 1] { continue }
+        whole[t] = stays_as(a, s, i)
+    }
+    let faces_x = s.x.count()
+    let done: Vec<bool> = Vec.filled(faces_x + s.y.count(), false)
+    let l = Loops {}
+    for g in 0..done.len() {
+        let second = g >= faces_x
+        let f = if second { g - faces_x } else { g }
+        let from = if second { s.ty.first[f].to_u64() + a.tris_x } else { s.tx.first[f].to_u64() }
+        let to = if second { s.ty.first[f + 1].to_u64() + a.tris_x } else { s.tx.first[f + 1].to_u64() }
+        if from == to || whole[from] == 0 { continue }
+        let same = true
+        for t in from..to { if whole[t] != whole[from] { same = false } }
+        if !same { continue }
+        done[g] = true
+        // Corners that became one are one.
+        let n: Vec<u32> = []
+        for v in (if second { face(s.y, f) } else { face(s.x, f) }) {
+            let k = a.same[v.to_u64() + (if second { a.points_x } else { 0u64 })]
+            if n.is_empty() || n[n.len() - 1] != k { n.push(k) }
+        }
+        while n.len() > 1 && n[0] == n[n.len() - 1] { n.truncate(n.len() - 1) }
+        if n.len() < 3 { continue }
+        if whole[from] == 2 { n.reverse() }
+        add_loop(mut l, n, g.to_u32())
+    }
+    for i in 0..a.pieces.len() {
+        let f = a.pieces[i]
+        let g = a.face[f.of.to_u64()].to_u64() + (if is_second(a, f.of) { faces_x } else { 0u64 })
+        if done[g] { continue }
+        match stays_as(a, s, i) {
+            0 => {}
+            1 => add_loop(mut l, f.v, g.to_u32())
+            _ => add_loop(mut l, [f.v[2], f.v[1], f.v[0]], g.to_u32())
+        }
+    }
+    drop_pairs(mut l)
+    if !(a.solid && part_edges(mut a, mut l)?) {
+        join_loops(a, s, mut l, done)
+        straighten(a, mut l)
+        part_necks(a, mut l)
+    }
+    pack(a, s, l)
+}
+/// One use of an edge: whether it goes the other way, at which corner, and to which point.
+@derive(Copy)
+priv struct Used { edge: u64, back: bool, at: u32, to: u32 }
+/// An edge that is used more than once each way: each two faces more get a corner of their own on it.
+priv fn part_edges(mut a: Attempt, mut l: Loops) -> bool fails { Stuck } {
+    let uses: Vec<Used> = Vec.with_capacity(l.corners.len())
+    for f in 0..l.of.len() {
+        let from = l.starts[f].to_u64()
+        let to = l.starts[f + 1].to_u64()
+        for i in from..to {
+            let u = l.corners[i]
+            let v = l.corners[if i + 1 == to { from } else { i + 1 }]
+            uses.push(Used { edge: edge_key(u, v), back: u > v, at: i.to_u32(), to: v })
+        }
+    }
+    uses.sort_by({ (p: Used, q: Used) -> Ordering => if p.edge != q.edge { p.edge.cmp(q.edge) } else if p.back != q.back { if q.back { .Less } else { .Greater } } else { p.at.cmp(q.at) } })
+    let extra: Vec<u32> = Vec.filled(l.corners.len(), NIL)
+    let any = false
+    let i: u64 = 0
+    while i < uses.len() {
+        let j = i
+        let ahead: u64 = 0
+        while j < uses.len() && uses[j].edge == uses[i].edge {
+            if !uses[j].back { ahead += 1 }
+            j += 1
+        }
+        if j - i > 2 {
+            if ahead * 2 != j - i { fail Stuck {} }
+            for k in 1..ahead {
+                let p = place_of_point(a, l.corners[uses[i].at.to_u64()])
+                let q = place_of_point(a, uses[i].to)
+                let g = k.to_f64() / ahead.to_f64()
+                let id = (a.points + a.places.len()).to_u32()
+                a.places.push([p[0] + (q[0] - p[0]) * g, p[1] + (q[1] - p[1]) * g, p[2] + (q[2] - p[2]) * g])
+                extra[uses[i + k].at.to_u64()] = id
+                extra[uses[i + ahead + k].at.to_u64()] = id
+                any = true
+            }
+        }
+        i = j
+    }
+    if !any { return false }
+    let new = Loops {}
+    let c: Vec<u32> = []
+    for f in 0..l.of.len() {
+        c.clear()
+        for k in l.starts[f].to_u64()..l.starts[f + 1].to_u64() {
+            c.push(l.corners[k])
+            if extra[k] != NIL { c.push(extra[k]) }
+        }
+        add_loop(mut new, c, l.of[f])
+    }
+    l = new
+    true
+}
+/// Pieces of the same flat face become as few polygons as they can without one going around another.
+priv fn join_loops(a: Attempt, s: Two, mut l: Loops, done: Vec<bool>) {
+    let order: Vec<u64> = []
+    let out = Loops {}
+    for f in 0..l.of.len() { if done[l.of[f].to_u64()] { add_loop(mut out, loop_face(l, f), l.of[f]) } else { order.push(directed(l.of[f], f.to_u32())) } }
+    std.slice.sort_u64(mut order.slice_mut(0, order.len()))
+    let these: Vec<[u32; 3]> = []
+    let i: u64 = 0
+    while i < order.len() {
+        let g = (order[i] >> 32).to_u32()
+        these.clear()
+        while i < order.len() && (order[i] >> 32).to_u32() == g {
+            let c = loop_face(l, order[i] & 0xffff_ffff)
+            these.push([c[0], c[1], c[2]])
+            i += 1
+        }
+        if these.len() > 1 && these.len() <= JOINED && is_plane(a, s, g.to_u64()) { grow_loops(these, mut out, g) } else { for t in these { add_loop(mut out, t, g) } }
+    }
+    l = out
+}
+/// Polygons from triangles that lie in one plane: each grows by a neighbour as long as it stays one simple ring.
+priv fn grow_loops(all: Vec<[u32; 3]>, mut out: Loops, of: u32) {
+    let t = table(all.len() * 3)
+    for i in 0..all.len() { for k in 0..3 {
+        let (at, there) = slot_in(mut t, directed(all[i][k], all[i][(k + 1) % 3]))
+        // Where it lies on itself it stays as it is.
+        if there {
+            for v in all { add_loop(mut out, v, of) }
+            return
+        }
+        t.values[at] = i.to_u32()
+    } }
+    let used: Vec<bool> = Vec.filled(all.len(), false)
+    for seed in 0..all.len() {
+        if used[seed] { continue }
+        used[seed] = true
+        let ring: Vec<u32> = [all[seed][0], all[seed][1], all[seed][2]]
+        // Once around without a change, and it is done.
+        let i: u64 = 0
+        let idle: u64 = 0
+        while idle < ring.len() {
+            let n = ring.len()
+            i %= n
+            let p = ring[i]
+            let q = ring[(i + 1) % n]
+            let o = value_in(t, directed(q, p))
+            if o == NIL || used[o.to_u64()] {
+                i += 1
+                idle += 1
+                continue
+            }
+            let v = all[o.to_u64()]
+            let c = if v[0] != p && v[0] != q { v[0] } else if v[1] != p && v[1] != q { v[1] } else { v[2] }
+            if n > 3 && ring[(i + 2) % n] == c { let _ = ring.try_remove((i + 1) % n) } else if n > 3 && ring[(i + n - 1) % n] == c { let _ = ring.try_remove(i) } else if ring.contains(c) {
+                i += 1
+                idle += 1
+                continue
+            } else { put_at(mut ring, i + 1, c) }
+            used[o.to_u64()] = true
+            idle = 0
+        }
+        add_loop(mut out, ring, of)
+    }
+}
+priv fn put_at(mut l: Vec<u32>, i: u64, v: u32) {
+    l.push(v)
+    let k = l.len() - 1
+    while k > i {
+        l[k] = l[k - 1]
+        k -= 1
+    }
+    l[k] = v
+}
+/// A new point that only two faces have, and in line with those beside it, was where a face was cut in triangles.
+priv fn straighten(a: Attempt, mut l: Loops) {
+    let all = a.points + a.places.len()
+    let uses: Vec<u32> = Vec.filled(all, 0)
+    for v in l.corners { uses[v.to_u64()] += 1 }
+    let goes: Vec<bool> = Vec.filled(all, false)
+    // Of each two that meet there, what is left: a face keeps three corners.
+    let left: Vec<u64> = []
+    for f in 0..l.of.len() { left.push(loop_face(l, f).len()) }
+    let first: Vec<u32> = Vec.filled(all, NIL)
+    for f in 0..l.of.len() {
+        let c = loop_face(l, f)
+        let n = c.len()
+        for i in 0..n {
+            let v = c[i].to_u64()
+            if v < a.points || uses[v] != 2 { continue }
+            if first[v] == NIL {
+                first[v] = f.to_u32()
+                continue
+            }
+            let g = first[v].to_u64()
+            let last = c[(i + n - 1) % n]
+            let next = c[(i + 1) % n]
+            let o = place_of_point(a, last)
+            let d = sub3(place_of_point(a, next), o)
+            let w = sub3(place_of_point(a, c[i]), o)
+            let x = cross3(d, w)
+            let t = a.cell * 0.125
+            if g == f || left[f] <= 3 || left[g] <= 3 || !(dot3(d, w) > 0.0 && dot3(d, w) < dot3(d, d) && dot3(x, x) <= t * t * dot3(d, d)) { continue }
+            // The other has the same two beside it.
+            let e = loop_face(l, g)
+            for k in 0..e.len() {
+                if e[k] != c[i] { continue }
+                if e[(k + 1) % e.len()] == last && e[(k + e.len() - 1) % e.len()] == next {
+                    goes[v] = true
+                    left[f] -= 1
+                    left[g] -= 1
+                }
+                break
+            }
+        }
+    }
+    let new = Loops {}
+    let c: Vec<u32> = []
+    for f in 0..l.of.len() {
+        c.clear()
+        for v in loop_face(l, f) { if !goes[v.to_u64()] { c.push(v) } }
+        add_loop(mut new, c, l.of[f])
+    }
+    l = new
+}
+
+// ---- walls without height
+
+/// Where on an edge a place is, if it is on it but for rounding; or below 0.
+priv fn on_edge(q: [f64; 3], o: [f64; 3], d: [f64; 3], l: f64, t: f64) -> f64 {
+    let w = sub3(q, o)
+    let s = dot3(w, d)
+    if s < 0.0 || s > l { return -1.0 }
+    let x = cross3(d, w)
+    if dot3(x, x) <= t * t * l { s } else { -1.0 }
+}
+/// Where an edge of a face goes back along another edge of it: which edge that is, and what goes in there.
+priv fn neck_of(a: Attempt, c: [u32]) -> Option<(u64, Vec<u32>)> {
+    let n = c.len()
+    if n < 5 || n > NECKS { return .None }
+    let p: Vec<[f64; 3]> = Vec.with_capacity(n)
+    for v in c { p.push(place_of_point(a, v)) }
+    // Only what lies on it but for rounding: faces near it bend if they get corners that are off it.
+    let t = a.cell * 0.002
+    for i in 0..n {
+        let next = (i + 1) % n
+        let d = sub3(p[next], p[i])
+        let l = dot3(d, d)
+        // Corners in the same place as its ends are of slivers that a cut leaves, and those are no part of a wall.
+        let far = a.cell * 8.0 * l.sqrt()
+        if !(l > far * 2.0) { continue }
+        for j in 0..n {
+            let k = (j + 1) % n
+            if j == i || dot3(sub3(p[k], p[j]), d) >= 0.0 { continue }
+            let s = on_edge(p[j], p[i], d, l, t)
+            let e = on_edge(p[k], p[i], d, l, t)
+            if s < 0.0 || e < 0.0 || !(s - e > far) { continue }
+            let new: Vec<u32> = []
+            let close = false
+            for z in 0..2 {
+                let v = if z == 0 { c[k] } else { c[j] }
+                let at = if z == 0 { e } else { s }
+                if v == c[i] || v == c[next] { continue }
+                new.push(v)
+                if !(at > far && l - at > far) { close = true }
+            }
+            if !new.is_empty() && !close { return .Some((i, new)) }
+        }
+    }
+    .None
+}
+priv struct Ring { c: Vec<u32>, of: u32 }
+/// Where two flat sides of the solids lie on each other a wall can be left that has no height for a part of it: it becomes
+/// two, and what is beside it there gets their corners.
+priv fn part_necks(a: Attempt, mut l: Loops) {
+    let list: Vec<u64> = []
+    for f in 0..l.of.len() { if neck_of(a, loop_face(l, f)).is_some() { list.push(f) } }
+    if list.is_empty() { return }
+    let all: Vec<Ring> = []
+    for f in 0..l.of.len() { all.push(Ring { c: loop_face(l, f).to_vec(), of: l.of[f] }) }
+    let left = list.len() * 8
+    while list.try_pop() is .Some(f) {
+        if left == 0 { break }
+        left -= 1
+        let .Some(it) = neck_of(a, all[f].c) else { continue }
+        let i = it.0
+        let new = it.1.clone()
+        let p = all[f].c[i]
+        let q = all[f].c[(i + 1) % all[f].c.len()]
+        let g = NONE
+        let k: u64 = 0
+        for h in 0..all.len() {
+            let n = all[h].c.len()
+            for j in 0..n { if all[h].c[j] == q && all[h].c[(j + 1) % n] == p {
+                g = h
+                k = j
+            } }
+        }
+        // One that would touch itself there stays as it is.
+        if g == NONE || g == f { continue }
+        let touches = false
+        for v in new { if all[g].c.contains(v) { touches = true } }
+        if touches { continue }
+        for v in new { put_at(mut all[g].c, k + 1, v) }
+        for j in 0..new.len() { put_at(mut all[f].c, i + 1, new[new.len() - 1 - j]) }
+        // Each time it comes back to a corner that is a ring; there and back is nothing.
+        let c = std.mem.replace(mut all[f].c, [])
+        let of = all[f].of
+        let path: Vec<u32> = []
+        let rings: Vec<Vec<u32>> = []
+        for v in c {
+            for at in 0..path.len() {
+                if path[at] != v { continue }
+                if path.len() - at > 2 { rings.push(path.slice(at, path.len())) }
+                path.truncate(at)
+                break
+            }
+            path.push(v)
+        }
+        if path.len() > 2 { rings.push(path) }
+        for n in 0..rings.len() {
+            if n == 0 {
+                all[f].c = rings[0].clone()
+                list.push(f)
+            } else {
+                all.push(Ring { c: rings[n].clone(), of })
+                list.push(all.len() - 1)
+            }
+        }
+    }
+    let out = Loops {}
+    for r in all { if r.c.len() > 2 { add_loop(mut out, r.c, r.of) } }
+    l = out
+}
+
+/// All triangles of a face look the same way.
+priv fn is_plane(a: Attempt, s: Two, g: u64) -> bool {
+    let second = g >= s.x.count()
+    let from = if second { s.ty.first[g - s.x.count()].to_u64() + a.tris_x } else { s.tx.first[g].to_u64() }
+    let to = if second { s.ty.first[g - s.x.count() + 1].to_u64() + a.tris_x } else { s.tx.first[g + 1].to_u64() }
+    let any = false
+    let first: [f64; 3] = [0.0; 3]
+    for t in from..to {
+        let v = a.tri[t]
+        let o = place_of_point(a, v[0])
+        let n = cross3(sub3(place_of_point(a, v[1]), o), sub3(place_of_point(a, v[2]), o))
+        let l = dot3(n, n).sqrt()
+        if !(l > a.cell * a.cell * 64.0) { continue }
+        n = [n[0] / l, n[1] / l, n[2] / l]
+        if any { if dot3(first, n) < 0.99999 { return false } } else {
+            first = n
+            any = true
+        }
+    }
+    true
+}
+priv fn pack(a: Attempt, s: Two, l: Loops) -> (Mesh, Vec<u32>) {
+    let new: Vec<u32> = Vec.filled(a.points + a.places.len(), NIL)
+    for v in l.corners { new[v.to_u64()] = 0 }
+    let points: Vec<Vec3> = []
+    for i in 0..new.len() {
+        if new[i] == NIL { continue }
+        new[i] = points.len().to_u32()
+        // What stays, stays where it was, also if it was turned a hair.
+        if i < a.points_x { points.push(s.x.points[i]) } else if i < a.points { points.push(a.own[i - a.points_x]) } else {
+            let p = a.places[i - a.points]
+            points.push(Vec3.new((p[0] / a.more[0]).to_f32(), (p[1] / a.more[1]).to_f32(), (p[2] / a.more[2]).to_f32()))
+        }
+    }
+    let corners: Vec<u32> = Vec.with_capacity(l.corners.len())
+    for v in l.corners { corners.push(new[v.to_u64()]) }
+    (Mesh { points, starts: l.starts.clone(), corners }, l.of.clone())
+}

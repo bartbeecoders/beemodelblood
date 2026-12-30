@@ -1,0 +1,173 @@
+/// The solid pass of the booleans. Only the exact signs decide what connects to what, and rounding only where it lies: so
+/// the result is closed whatever the places are (the idea is J. Smith's, "Towards robust inexact geometric computation", as
+/// in Manifold).
+///
+///  1. Each vertex is inside the other mesh some number of times. Along an edge that goes up or down by one at each
+///     crossing.
+///  2. So it is kept some number of times. An edge keeps what is between crossings up and crossings down, the same for both
+///     its triangles.
+///  3. What a triangle keeps of its edges and its segments make loops, which are filled whatever their shape (`fill.blood`).
+namespace bee_scene
+
+/// Whether what is kept of the first (or second) is inside the other.
+priv fn keeps_inside(way: Way, second: bool) -> bool { way == .Intersection || (way == .Difference && second) }
+/// Whether point `p` goes into the other mesh, along its edge as triangle `t` does.
+priv fn enters(a: Attempt, into: Vec<bool>, p: u64, t: u32) -> bool fails { Stuck } {
+    let e = a.on[p][0]
+    let times: u64 = 0
+    let r = false
+    for k in 0..3 { if a.te[t.to_u64()][k] == e {
+        times += 1
+        r = into[p] == (a.tri[t.to_u64()][k] == a.ev[e.to_u64()][0])
+    } }
+    if times != 1 { fail Stuck {} }
+    r
+}
+/// The top of what hangs together, and how much more often `v` is inside than that.
+priv fn top_of(mut up: Vec<u32>, mut more: Vec<i32>, v: u32) -> (u32, i32) {
+    let r = v
+    let sum: i32 = 0
+    while up[r.to_u64()] != r {
+        sum += more[r.to_u64()]
+        r = up[r.to_u64()]
+    }
+    let i = v
+    let left = sum
+    while i != r && up[i.to_u64()] != r {
+        let n = up[i.to_u64()]
+        let o = more[i.to_u64()]
+        up[i.to_u64()] = r
+        more[i.to_u64()] = left
+        left -= o
+        i = n
+    }
+    (r, sum)
+}
+/// How often each vertex is kept, with one ray for all that hang together.
+priv fn kept_points(mut a: Attempt, way: Way, into: Vec<bool>) -> Vec<i32> fails { Stuck } {
+    let up = sets(a.points)
+    let more: Vec<i32> = Vec.filled(a.points, 0)
+    for e in 0..a.ev.len() {
+        let (x, xm) = top_of(mut up, mut more, a.ev[e][0])
+        let (y, ym) = top_of(mut up, mut more, a.ev[e][1])
+        let crossed: i32 = 0
+        for i in a.ep[e]..a.ep[e + 1] { crossed += if into[a.ep_of[i.to_u64()].to_u64()] { 1 } else { -1 } }
+        if x == y {
+            if ym - xm != crossed { fail Stuck {} }
+            continue
+        }
+        up[x.to_u64()] = y
+        more[x.to_u64()] = ym - crossed - xm
+    }
+    let found: Vec<Option<i32>> = Vec.filled(a.points, .None)
+    let kept: Vec<i32> = Vec.with_capacity(a.points)
+    for i in 0..a.points {
+        let (r, m) = top_of(mut up, mut more, i.to_u32())
+        let n: i32 = 0
+        if found[r.to_u64()] is .Some(k) { n = k } else {
+            a.ray = scaled_at(a, r)
+            let _ = shoot(mut a, if r.to_u64() < a.points_x { 1 } else { 0 })?
+            n = a.winds
+            found[r.to_u64()] = .Some(n)
+        }
+        kept.push(if keeps_inside(way, i >= a.points_x) { n + m } else { 1 - n - m })
+    }
+    kept
+}
+/// What is kept of each edge, from its lower vertex on; and where those of each edge begin.
+priv fn kept_edges(a: Attempt, way: Way, into: Vec<bool>, kept: Vec<i32>) -> (Vec<[u32; 2]>, Vec<u32>) fails { Stuck } {
+    let halves: Vec<[u32; 2]> = []
+    let from: Vec<u32> = [0]
+    let starts: Vec<u32> = []
+    let ends: Vec<u32> = []
+    for e in 0..a.ev.len() {
+        let low = a.ev[e][0]
+        let high = a.ev[e][1]
+        let kl = kept[low.to_u64()]
+        let kh = kept[high.to_u64()]
+        let o = a.vd[low.to_u64()]
+        let d = sub3(a.vd[high.to_u64()], o)
+        let l: Vec<(f64, u32)> = []
+        for i in a.ep[e]..a.ep[e + 1] {
+            let p = a.ep_of[i.to_u64()]
+            l.push((dot3(sub3(a.places[p.to_u64()], o), d), p))
+        }
+        if l.is_empty() { for _ in 0..kl.abs() { halves.push(if kl > 0 { [low, high] } else { [high, low] }) } } else {
+            l.sort_by({ (p: (f64, u32), q: (f64, u32)) -> Ordering => match order_of(p.0, q.0) { .Equal => p.1.cmp(q.1), k => k } })
+            let inner = keeps_inside(way, low.to_u64() >= a.points_x)
+            starts.clear()
+            ends.clear()
+            for _ in 0..kl.abs() { if kl > 0 { starts.push(low) } else { ends.push(low) } }
+            for p in l { if into[p.1.to_u64()] == inner { starts.push(p.1 + a.points.to_u32()) } else { ends.push(p.1 + a.points.to_u32()) } }
+            for _ in 0..kh.abs() { if kh > 0 { ends.push(high) } else { starts.push(high) } }
+            if starts.len() != ends.len() { fail Stuck {} }
+            for i in 0..starts.len() { halves.push([starts[i], ends[i]]) }
+        }
+        from.push(halves.len().to_u32())
+    }
+    (halves, from)
+}
+/// The segments, with what is kept at their left. They come in twos: the first one's triangle, then the second's.
+priv fn kept_lines(a: Attempt, way: Way, into: Vec<bool>) -> Vec<[u32; 2]> fails { Stuck } {
+    let lines: Vec<[u32; 2]> = Vec.filled(a.segments.len(), [0; 2])
+    let next = a.ts.clone()
+    for i in 0..a.segments.len() / 2 {
+        let p = a.segments[i * 2]
+        let q = a.segments[i * 2 + 1]
+        let first: [bool; 2] = [false, false]
+        for k in 0..2 {
+            let g = p[1 + k].to_u64() - a.points
+            let of_first = a.ev[a.on[g][0].to_u64()][0].to_u64() < a.points_x
+            first[k] = enters(a, into, g, if of_first { p[0] } else { q[0] })? != of_first
+        }
+        if first[0] == first[1] { fail Stuck {} }
+        let d: [u32; 2] = if first[0] { [p[1], p[2]] } else { [p[2], p[1]] }
+        let back: [u32; 2] = [d[1], d[0]]
+        lines[next[p[0].to_u64()].to_u64()] = if keeps_inside(way, false) { d } else { back }
+        next[p[0].to_u64()] += 1
+        lines[next[q[0].to_u64()].to_u64()] = if keeps_inside(way, true) { back } else { d }
+        next[q[0].to_u64()] += 1
+    }
+    lines
+}
+priv fn solids(mut a: Attempt, way: Way) fails { Stuck } {
+    let np = a.places.len()
+    a.same = sets(a.points + np)
+    sort_segments(mut a)
+    let into: Vec<bool> = Vec.with_capacity(np)
+    for p in 0..np {
+        let f = a.tri[a.through[p].to_u64()]
+        let s = side_at(mut a, f[0], f[1], f[2], a.ev[a.on[p][0].to_u64()][0])
+        if s == 0 { fail Stuck {} }
+        into.push(s < 0)
+    }
+    sort_points(mut a)
+    let kept = kept_points(mut a, way, into)?
+    let (halves, from) = kept_edges(a, way, into, kept)?
+    let lines = kept_lines(a, way, into)?
+    a.many = Vec.filled(a.tris, false)
+    let fill = Fill {}
+    for t in 0..a.tris {
+        let v = a.tri[t]
+        if a.ts[t] == a.ts[t + 1] {
+            let k = kept[v[0].to_u64()]
+            a.many[t] = k != 1
+            for _ in 0..k.abs() { if k > 0 { add_shard(mut a, v[0], v[1], v[2], t.to_u32()) } else { add_shard(mut a, v[0], v[2], v[1], t.to_u32()) } }
+            continue
+        }
+        fill.edges = lines.slice(a.ts[t].to_u64(), a.ts[t + 1].to_u64())
+        for k in 0..3 {
+            let e = a.te[t][k].to_u64()
+            for i in from[e]..from[e + 1] {
+                let h = halves[i.to_u64()]
+                fill.edges.push(if v[k] == a.ev[e][0] { h } else { [h[1], h[0]] })
+            }
+        }
+        fill_triangle(mut fill, a, t)?
+        for f in fill.out { add_shard(mut a, f[0], f[1], f[2], t.to_u32()) }
+    }
+    // All of it is kept: one part for the first one's, one for the second's.
+    a.part = Vec.with_capacity(a.pieces.len())
+    for f in a.pieces { a.part.push(if f.of.to_u64() >= a.tris_x { 1 } else { 0 }) }
+    a.inside = [keeps_inside(way, false), keeps_inside(way, true)]
+}
