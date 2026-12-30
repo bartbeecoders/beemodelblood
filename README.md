@@ -5,6 +5,8 @@ So far: a 3D view that shows and turns the models of a .bee file, and an app of 
 split and join. The interface library (`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) depends on neither the window nor
 any C; `BeeUi/shell` runs an app on it, in a window or from a script.
 
+[Docs/plan.html](Docs/plan.html) is the plan: what is built, what is still to port, and what is new, such as opening Rhino files.
+
 ## Build and run
 
     sudo tools/deps_ubuntu.sh             # Ubuntu 24.04; "test" after it adds what the window test needs
