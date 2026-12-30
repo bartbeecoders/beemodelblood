@@ -1,0 +1,312 @@
+/// The picture that is made of the scene: starting it, looking at it while it grows, how it is to be, and saving it.
+namespace beemodel
+
+const RENDER_COMMANDS: [bee_commands.Command; 6] = [
+    bee_commands.Command { id: "render.start", label: "Render picture", args: "", about: "makes a picture of the scene as it is now, through its camera, or else as the view shows it" },
+    bee_commands.Command { id: "render.stop", label: "Stop rendering", args: "", about: "what there is of the picture stays" },
+    bee_commands.Command { id: "render.show", label: "Show picture", args: "", about: "the last picture, or the scene again" },
+    bee_commands.Command { id: "render.fit", label: "Whole picture", args: "", about: "all of it in sight" },
+    bee_commands.Command { id: "render.save", label: "Save picture", args: "path:text! replace:flag", about: "writes it to a PNG file" },
+    bee_commands.Command { id: "render.told", label: "About the picture", args: "", about: "for scripts" },
+]
+const RENDER_KEYS: [(str, str); 2] = [("F12", "render.start"), ("F11", "render.show")]
+
+struct Render {
+    /// It is shown in place of the scene.
+    open: bool = false
+    /// The number of the last picture that was asked for; 0 for none.
+    id: u64 = 0
+    /// For the thread that makes them: orders, and up to which picture they are over.
+    orders: Vec<Order> = []
+    ended: u64 = 0
+    /// What the board said last, and a picture that the GPU hasn't yet.
+    now: Progress = Progress {}
+    fresh: Option<bee_render.Picture> = .None
+    /// How large what is shown is, in pixels, and how large the picture itself is.
+    size: Option<(u32, u32)> = .None
+    whole: [u32; 2] = [0, 0]
+    /// What it was last developed by.
+    tone: bee_scene.Tone = bee_scene.Tone {}
+    clean: bool = true
+    /// How often that was asked for, and how often it was done.
+    turn: u64 = 0
+    turned: u64 = 0
+    /// Pixels of the screen for one of the picture; 0: as large as fits. And where its middle is, from that of the area.
+    zoom: f32 = 0.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    drags: bool = false
+    /// Where it is on the page, in points; and pixels in a point.
+    at: bee_ui.Rect = bee_ui.Rect.new(0.0, 0.0, 1.0, 1.0)
+    scale: f32 = 1.0
+    /// Where to save it, and whether that was asked for; and a file that is there already, which another press replaces.
+    path: str = ""
+    saves: bool = false
+    there: str = ""
+    /// What came of that.
+    said: str = ""
+}
+/// It is asked for, and isn't whole yet.
+fn Render.works(r: Render) -> bool { r.id > r.ended && !(r.now.id == r.id && r.now.is_over()) }
+/// Something that a script waits for.
+fn Render.waits(r: Render) -> bool { r.saves || r.turn != r.turned || (r.id > 0 && !(r.now.id == r.id && r.now.is_over())) }
+/// Between here and the thread that makes pictures.
+fn Render.carry(mut r: Render, t: Tray, setup: bee_scene.Setup) -> Option<Result<str, str>> {
+    if r.ended > 0 { end_pictures(t.ended, r.ended) }
+    // The same light by another film, if that was changed.
+    if r.id > 0 && (setup.tone != r.tone || setup.denoise != r.clean) {
+        r.tone = setup.tone.clone()
+        r.clean = setup.denoise
+        r.turn += 1
+        r.orders.push(Order.Develop { turn: r.turn, tone: r.tone.clone(), clean: r.clean })
+    }
+    for o in move std.mem.replace(mut r.orders, []) { let _ = t.orders.send(move o) }
+    let (now, turned, picture, saved) = t.board.with { mut b => (b.now, b.turn, std.mem.take(mut b.picture), std.mem.take(mut b.saved)) }
+    r.now = now
+    r.turned = turned
+    // One from before belongs to a scene that may be another.
+    if picture is .Some(p) && now.id == r.id {
+        r.size = .Some((p.w, p.h))
+        r.fresh = picture
+    }
+    if saved.is_some() { r.saves = false }
+    saved
+}
+fn Render.told(r: Render) -> str {
+    if r.id == 0 { return "F12 makes a picture of the scene" }
+    let p = r.now
+    if p.id != r.id || p.stage == .Begins { return "Getting ready" }
+    let time = if p.seconds < 60.0 { "${std.text.fmt_f32_fixed_ties_even(p.seconds, 1)} s" } else { "${p.seconds.to_u32() / 60} min ${p.seconds.to_u32() % 60} s" }
+    let how = match p.stage { .Cleans => ", taking out the grain", .Stopped => ", stopped", _ => "" }
+    "${r.whole[0]} × ${r.whole[1]}    ${p.rays} of ${p.of} samples, $time$how${if p.lit { "    No lights in the scene: lit as in a studio" } else { "" }}"
+}
+/// Where the picture is on the page, in points.
+priv fn place_of(r: Render) -> Option<bee_ui.Rect> {
+    let .Some(s) = r.size else { return .None }
+    let w = s.0.to_f32()
+    let h = s.1.to_f32()
+    let k = if r.zoom > 0.0 { r.zoom / r.scale } else { (r.at.w / w).min(r.at.h / h).min(1.0 / r.scale) }
+    .Some(bee_ui.Rect.new(r.at.x + (r.at.w - w * k) * 0.5 + r.x, r.at.y + (r.at.h - h * k) * 0.5 + r.y, w * k, h * k))
+}
+/// Before a frame is drawn: the GPU gets what is new of it.
+fn Render.show(mut r: Render, scale: f32) -> bool needs { bee_window.Shim } {
+    r.scale = scale
+    let .Some(p) = std.mem.take(mut r.fresh) else { return true }
+    let good = bee_window.image(0, p.rgb, p.w, p.h) == .Yes
+    if !good { r.size = .None }
+    good
+}
+/// The wheel: larger about the pointer, or smaller.
+priv fn zoom_picture(mut r: Render, x: f32, y: f32, steps: f32) {
+    if place_of(r) is .Some(p) && r.size is .Some(s) {
+        let was = p.w / s.0.to_f32() * r.scale
+        let now = (was * (1.2f32).pow(steps)).max(0.02).min(64.0)
+        let k = now / was
+        let mx = r.at.x + r.at.w * 0.5
+        let my = r.at.y + r.at.h * 0.5
+        r.x = x - mx - (x - mx - r.x) * k
+        r.y = y - my - (y - my - r.y) * k
+        r.zoom = now
+    }
+}
+priv fn fit_picture(mut r: Render) {
+    r.zoom = 0.0
+    r.x = 0.0
+    r.y = 0.0
+}
+
+/// One of `RENDER_COMMANDS`; `None` if it is none.
+fn render_order(mut m: Model, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = RENDER_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match RENDER_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    let r: Result<str, str> = match id {
+        "render.start" => start_picture(mut m)
+        "render.stop" => if m.render.works() {
+            m.render.ended = m.render.id
+            .Ok("Stopped: what there is of it can be saved")
+        } else { .Err("nothing is being rendered") }
+        "render.show" => {
+            m.render.open = !m.render.open
+            .Ok("")
+        }
+        "render.fit" => {
+            fit_picture(mut m.render)
+            .Ok("")
+        }
+        "render.told" => .Ok("${m.render.told()}    ${m.render.said}")
+        _ => save_picture(mut m, g.text("path") ?? "", g.flag("replace") == .Some(true))
+    }
+    .Some(r)
+}
+priv fn start_picture(mut m: Model) -> Result<str, str> {
+    m.end_all()
+    let s = m.doc.ed.scene.setup.clone()
+    // The one before stops.
+    m.render.ended = m.render.id
+    m.render.id += 1
+    m.render.orders.push(Order.Make { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera })
+    m.render.whole = [s.width, s.height]
+    m.render.tone = s.tone.clone()
+    m.render.clean = s.denoise
+    m.render.size = .None
+    m.render.fresh = .None
+    m.render.there = ""
+    m.render.said = ""
+    m.render.open = true
+    fit_picture(mut m.render)
+    .Ok("Rendering ${s.width} × ${s.height} with up to ${s.samples} samples, as ${s.tone.film.name()}")
+}
+priv fn save_picture(mut m: Model, path: str, replace: bool) -> Result<str, str> {
+    if m.render.id == 0 || m.render.now.id != m.render.id || m.render.now.rays == 0 { return .Err("there is no picture yet: F12 makes one") }
+    let p = path.trim().clone()
+    if p.is_empty() { return .Err("say to which file") }
+    if !std.text.lower(p).ends_with(".png") { p = "$p.png" }
+    if p == "~" || p.starts_with("~/") { p = "${m.home}${p[1..]}" }
+    m.render.orders.push(Order.Save { path: p, replace })
+    m.render.saves = true
+    .Ok("")
+}
+/// What came of saving one.
+fn hear_saved(mut m: Model, r: Result<str, str>) {
+    m.render.there = ""
+    match r {
+        .Ok(t) => {
+            m.render.said = t.clone()
+            m.doc.ed.say(t, false)
+        }
+        .Err(why) => {
+            m.render.said = why.clone()
+            if why.ends_with("is there already") { m.render.there = m.render.path.clone() }
+            m.doc.ed.say(why, true)
+        }
+    }
+}
+
+/// In place of the scene: the picture, and beside it how it is made.
+fn render_page(mut m: Model, mut u: bee_ui.Ui, all: bee_ui.Rect) {
+    let wide = SIDE.min(all.w * 0.5)
+    let r = bee_ui.Rect.new(0.0, BAR, (all.w - wide).max(1.0), (all.h - BAR).max(1.0))
+    m.render.at = r
+    u.draw.push_clip(r)
+    u.draw.rect(r, 0.0, bee_ui.Color.hex(0x202020))
+    if place_of(m.render) is .Some(p) { u.draw.image(0, p) } else { u.text_middle(r, m.render.told(), u.theme.dim) }
+    if m.render.works() && m.render.now.id == m.render.id {
+        let k = m.render.now.rays.to_f32() / std.num.max(m.render.now.of, 1).to_f32()
+        u.draw.rect(bee_ui.Rect.new(r.x, r.y + r.h - 3.0, r.w * k, 3.0), 0.0, u.theme.accent)
+    }
+    u.draw.pop_clip()
+    u.bar("picture", bee_ui.Rect.new(0.0, 0.0, all.w, BAR))
+    let order = ""
+    if bar_button(mut u, "Back", "To the scene: the picture goes on meanwhile. Esc") { order = "render.show" }
+    if m.render.works() {
+        if bar_button(mut u, "Stop", "Ends it: what there is stays") { order = "render.stop" }
+    } else if bar_button(mut u, "Render", "Makes a picture of the scene as it is now: F12") { order = "render.start" }
+    if m.render.size.is_some() && bar_button(mut u, "Fit", "All of it in sight: Home. The wheel zooms, and a drag moves it") { order = "render.fit" }
+    let x: f32 = 220.0
+    let line = if m.doc.ed.bad { m.doc.ed.said.clone() } else { "${m.render.told()}    ${m.render.said}" }
+    u.text_fit(bee_ui.Rect.new(x, 0.0, (all.w - x - 8.0).max(0.0), BAR), line, if m.doc.ed.bad { u.theme.accent } else { u.theme.dim })
+    u.end_panel()
+    u.panel("picture side", bee_ui.Rect.new(r.w, BAR, wide, r.h))
+    picture_settings(mut m, mut u)
+    if u.section("Save") {
+        if m.render.path.is_empty() { m.render.path = "${if m.files.path is .Some(p) { if p.ends_with(".bee") { p[..p.len() - 4].clone() } else { p.clone() } } else { "${m.home}/Untitled" }}.png" }
+        let path = m.render.path.clone()
+        if u.field("File", mut path, "", false) {
+            m.render.path = path
+            m.render.there = ""
+        }
+        let again = !m.render.there.is_empty() && m.render.there == m.render.path
+        if again { u.told("That file is there already.") }
+        if u.button(if again { "Replace it" } else { "Save picture" }) && save_picture(mut m, m.render.path.clone(), again) is .Err(why) { m.doc.ed.say(why, true) }
+        u.tip("Writes it as PNG, as large as it was made")
+    }
+    u.end_panel()
+    end_step(mut m, mut u)
+    if !order.is_empty() { let _ = m.run(u, order) }
+}
+priv fn bar_button(mut u: bee_ui.Ui, label: str, tip: str) -> bool {
+    let wide = u.text_width(label) + 20.0
+    let hit = u.button_in(u.slot(wide), label)
+    u.tip(tip)
+    hit
+}
+/// How pictures are made: a part of the scene, with undo.
+priv fn picture_settings(mut m: Model, mut u: bee_ui.Ui) {
+    let s = m.doc.ed.scene.setup.clone()
+    if u.section("Size") {
+        let w = s.width.to_i32()
+        let h = s.height.to_i32()
+        u.split(2)
+        if u.whole("Width", mut w, 1.0, 4, 8192) { s.width = w.to_u32() }
+        if u.whole("Height", mut h, 1.0, 4, 8192) { s.height = h.to_u32() }
+        if u.chooser("Size", "Set the longer side") {
+            for t in bee_ops.SIZES { if u.item(t.0, "${t.1}") && bee_ops.sized(mut s, t.1.to_f64() / std.num.max(s.width, s.height).to_f64()) is .Err(why) { m.doc.ed.say(why, true) } }
+            u.end_menu()
+        }
+    }
+    if u.section("Quality") {
+        let rays = s.samples.to_i32()
+        let bounces = s.bounces.to_i32()
+        if u.whole("Samples", mut rays, 1.0, 1, 65536) { s.samples = rays.to_u32() }
+        u.tip("Rays for each pixel: more is smoother, and takes longer")
+        let _ = u.number_to("Grain", mut s.noise, 0.001, 0.0, 1.0, 4)
+        u.tip("Where there is less grain than this no more rays are sent; 0: everywhere as many")
+        if u.whole("Bounces", mut bounces, 0.1, 0, 64) { s.bounces = bounces.to_u32() }
+        u.tip("How often light is thrown on. Glass needs some")
+        let _ = u.checkbox("Take out the grain", mut s.denoise)
+        u.tip("What is left of it at the end")
+    }
+    if u.section("Colours") {
+        let _ = u.number("Exposure", mut s.tone.exposure, 0.02, -20.0, 20.0)
+        u.tip("Each step is twice as bright")
+        if u.named_chooser("Film", s.tone.film.name()) {
+            for i in 0..bee_scene.FILMS.len() { if bee_scene.film_at(i) is .Some(f) && u.item_if(bee_scene.FILMS[i], "", true, f == s.tone.film) {
+                s.tone.film = f
+                if !f.takes(s.tone.look) { s.tone.look = 0 }
+            } }
+            u.end_menu()
+        }
+        u.tip("How bright light becomes a picture. AgX: as film does. Standard: colours as given, and too much light is cut off")
+        if u.named_chooser("Look", bee_scene.TONES[std.num.min(s.tone.look, bee_scene.TONES.len() - 1)]) {
+            for i in 0..bee_scene.TONES.len() { if s.tone.film.takes(i) && u.item_if(bee_scene.TONES[i], "", true, i == s.tone.look) { s.tone.look = i } }
+            u.end_menu()
+        }
+        let _ = u.number("Gamma", mut s.tone.gamma, 0.01, 0.01, 5.0)
+    }
+    if u.section("Light all around") {
+        let _ = u.color("Sky", mut s.sky)
+        let _ = u.number("Strength", mut s.strength, 0.01, 0.0, 1.0e6)
+    }
+    if s != m.doc.ed.scene.setup && m.doc.ed.scene.set_up(move s) { m.tweak = "Picture settings" }
+}
+/// An event on the page that no widget took. `false`: it is for the rest of the app.
+fn render_event(mut m: Model, e: bee_window.Event, mut u: bee_ui.Ui) -> bool {
+    match e {
+        .Button { which, down, .. } => m.render.drags = down && which != 1 && m.render.at.has(m.x, m.y)
+        .Move { x, y } => {
+            if m.render.drags && m.render.size.is_some() {
+                // Where it is now is where it is moved from.
+                if m.render.zoom == 0.0 { zoom_picture(mut m.render, m.x, m.y, 0.0) }
+                m.render.x += x - m.x
+                m.render.y += y - m.y
+            }
+            m.point(x, y)
+        }
+        .Scroll { x, .. } => zoom_picture(mut m.render, m.x, m.y, -x / 15.0)
+        .Leave => m.render.drags = false
+        .Key { sym, down, mods } => {
+            if !down { return true }
+            let c = bee_commands.chord(sym, mods)
+            match c {
+                "Escape" => m.render.open = false
+                "Home" => fit_picture(mut m.render)
+                "F12" | "F11" | "ctrl+Z" | "ctrl+shift+Z" | "ctrl+Y" | "ctrl+S" | "ctrl+shift+S" | "ctrl+Q" => return false
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let _ = u
+    true
+}

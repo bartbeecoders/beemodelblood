@@ -66,7 +66,7 @@ differs build/model_window.png build/model_turned.png || fail "a drag in the win
 echo "ok: a model in a window, and a drag turns it"
 # The active one, moved with G and the pointer, until a click; then undone, so that nothing has to be saved.
 build/pointer 1400 900  move 400 700  wait 1500 & pointer_pid=$!
-sleep 1; wtype -k g; wait $pointer_pid
+sleep 1; wtype -s 100 -k g -s 100; wait $pointer_pid
 build/pointer 1400 900  move 400 700 move 450 650 move 520 600  wait 200 down up  wait 500
 sleep 1; grim build/model_moved.png
 differs build/model_turned.png build/model_moved.png || fail "G and the pointer did not move the model"
@@ -88,3 +88,14 @@ wtype -M ctrl -s 100 -k q -s 100 -m ctrl
 soon gone
 wait $app_pid || fail "BeeModel ended with an error after a save"
 echo "ok: a scene is saved from the window"
+# A picture grows in the window by itself, and closing it doesn't wait for the rest.
+"$model" --still --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
+soon there; sleep 2
+wtype -s 100 -k F12 -s 100; sleep 3
+grim build/picture_window.png; sleep 3; grim build/picture_grows.png
+[[ "$(colours build/picture_window.png 1000x560+10+140)" -gt 2000 ]] || fail "F12 shows no picture"
+differs build/picture_window.png build/picture_grows.png || fail "the picture doesn't grow by itself"
+wtype -M ctrl -s 100 -k q -s 100 -m ctrl
+soon gone
+wait $app_pid || fail "BeeModel ended with an error while it rendered"
+echo "ok: a picture grows in the window"

@@ -12,6 +12,9 @@ enum Drag { None, Orbit, Pan, Zoom, Press { x: f32, y: f32, alt: bool }, Box { x
 struct Model {
     doc: Doc
     files: bee_shell.Files
+    render: Render
+    /// The user's own folder.
+    home: str
     view: bee_view.View
     /// The GPU can't show it.
     blind: bool
@@ -26,7 +29,7 @@ struct Model {
 }
 
 fn Model.new(move doc: Doc, move files: bee_shell.Files) -> Model {
-    Model { doc, files, view: bee_view.View.new(), blind: false, at: bee_ui.Rect.new(0.0, 0.0, 1.0, 1.0), x: 0.0, y: 0.0, drag: .None, tweak: "Edit" }
+    Model { doc, files, render: Render {}, home: "", view: bee_view.View.new(), blind: false, at: bee_ui.Rect.new(0.0, 0.0, 1.0, 1.0), x: 0.0, y: 0.0, drag: .None, tweak: "Edit" }
 }
 /// The pointer goes there, in points of the window.
 fn Model.point(mut m: Model, x: f32, y: f32) {
@@ -38,6 +41,14 @@ fn Model.point(mut m: Model, x: f32, y: f32) {
 fn Model.run(mut m: Model, u: bee_ui.Ui, order: str) -> Result<str, str> {
     m.point(u.input.x, u.input.y)
     m.drag = .None
+    if render_order(mut m, order) is .Some(r) {
+        match r {
+            // What a script asks for isn't news to the user.
+            .Ok(t) => if !order.starts_with("render.told") { m.doc.ed.say(t, false) }
+            .Err(t) => m.doc.ed.say(t, true)
+        }
+        return r
+    }
     m.view.changed()
     m.doc.ed.run(order)
 }
@@ -48,7 +59,8 @@ fn Model.end_all(mut m: Model) {
     m.drag = .None
 }
 /// Before each frame: the GPU gets what the view shows now. `scale`: pixels in a point.
-fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim } {
+fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim, bee_window.Shim } {
+    if !m.render.show(scale) { m.doc.ed.say("The graphics card has no room to show the picture; it can be saved", true) }
     if m.blind { return }
     if !m.view.open() {
         m.blind = true
@@ -63,7 +75,9 @@ fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim } {
     for k in m.doc.ed.scene.take_stale() { m.view.renew(k) }
     let r = m.at
     let one = bee_view.Shown { camera: m.doc.ed.camera, x: (r.x * scale).round(), y: (r.y * scale).round(), w: (r.w * scale).round(), h: (r.h * scale).round(), shading: m.doc.ed.shading }
-    m.view.show(m.doc.ed.scene, [one], m.doc.ed.grid, scale)
+    // Behind the page of a picture there is nothing to draw.
+    let views: Vec<bee_view.Shown> = if m.render.open { [] } else { [one] }
+    m.view.show(m.doc.ed.scene, views, m.doc.ed.grid, scale)
 }
 
 const COMMANDS: [(str, str); 5] = [("New", "Ctrl+N"), ("Open…", "Ctrl+O"), ("Save", "Ctrl+S"), ("Save as…", "Ctrl+Shift+S"), ("Quit", "Ctrl+Q")]
@@ -102,6 +116,11 @@ priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
     }
     if u.menu("Object") {
         of_object(mut m, mut u)
+        u.end_menu()
+    }
+    if u.menu("Render") {
+        for c in RENDER_COMMANDS[..3] { if u.item_if(c.label, bee_commands.key_for(RENDER_KEYS, c.id), c.id != "render.stop" || m.render.works(), false) { let _ = m.run(u, c.id) }
+            u.tip(c.about) }
         u.end_menu()
     }
     if u.menu("View") {
@@ -157,7 +176,7 @@ priv fn side(mut m: Model, mut u: bee_ui.Ui, s: bee_shell.Stats) {
 const HOW: str = "Middle button, or Alt and the left one: turn    With Shift: pan    Wheel: zoom"
 /// In the bar, after the menus: which file it is, and what was done.
 priv fn named(m: Model, mut u: bee_ui.Ui, wide: f32) {
-    let x: f32 = 330.0
+    let x: f32 = 385.0
     let half = ((wide - x) * 0.5).max(0.0)
     u.text_fit(bee_ui.Rect.new(x, 0.0, (half - 8.0).max(0.0), BAR), m.files.label(m.doc), u.theme.text)
     let ink = if m.doc.ed.bad { u.theme.accent } else { u.theme.dim }
@@ -224,6 +243,11 @@ impl bee_shell.App for Model {
             m.files.questions(mut u, mut m.doc)
             return
         }
+        if m.render.open {
+            render_page(mut m, mut u, c)
+            m.files.questions(mut u, mut m.doc)
+            return
+        }
         let wide = SIDE.min(c.w * 0.5)
         m.at = bee_ui.Rect.new(0.0, BAR, (c.w - wide).max(1.0), (c.h - BAR).max(1.0))
         m.doc.ed.w = m.at.w
@@ -247,17 +271,12 @@ impl bee_shell.App for Model {
             of_object(mut m, mut u)
             u.end_menu()
         }
-        // What was dragged or typed in a panel is one step, once it is done.
-        if !u.holds() && !u.types() && m.doc.ed.transform.is_none() && m.doc.ed.scene.is_open() {
-            m.doc.ed.end_open(m.tweak)
-            m.view.changed()
-            u.again = true
-        }
+        end_step(mut m, mut u)
         m.files.questions(mut u, mut m.doc)
     }
     fn event(mut m: Self, e: bee_window.Event, mut u: bee_ui.Ui) {
         // There is no view to work in behind the page.
-        if m.files.browser.is_open() { return }
+        if m.files.browser.is_open() || (m.render.open && render_event(mut m, e, mut u)) { return }
         match e {
             .Button { which, down, mods } => button(mut m, mut u, which, down, mods)
             .Move { x, y } => {
@@ -308,10 +327,20 @@ impl bee_shell.App for Model {
     fn wants(mut m: Self) -> Vec<bee_shell.Ask> { m.files.take_wants() }
     fn hear(mut m: Self, move t: bee_shell.Told, mut u: bee_ui.Ui) { m.files.hear(mut u, mut m.doc, move t) }
     fn holds(m: Self) -> bool { m.files.is_saving() }
+    fn works(m: Self) -> bool { m.render.waits() }
     fn layout(_m: Self) -> str { "" }
     fn restore(mut _m: Self, _text: str) {}
 }
 const OBJECT: str = "object"
+/// What was dragged or typed in a panel is one step, once it is done.
+fn end_step(mut m: Model, mut u: bee_ui.Ui) {
+    if u.holds() || u.types() || m.doc.ed.transform.is_some() || !m.doc.ed.scene.is_open() { return }
+    m.doc.ed.end_open(m.tweak)
+    m.view.changed()
+    u.again = true
+}
+/// Between the app and the threads that work for it.
+fn Model.carry(mut m: Model, t: Tray) { if m.render.carry(t, m.doc.ed.scene.setup) is .Some(r) { hear_saved(mut m, r) } }
 /// So far the pointer goes before a press is a drag.
 const NEAR: f32 = 4.0
 priv fn button(mut m: Model, mut u: bee_ui.Ui, which: i32, down: bool, mods: i32) {
@@ -383,6 +412,7 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
         "ctrl+O" => command(mut m, mut u, "Open…")
         "ctrl+S" => command(mut m, mut u, "Save")
         "ctrl+shift+S" => command(mut m, mut u, "Save as…")
+        "F12" | "F11" => { let _ = m.run(u, bee_commands.order_for(RENDER_KEYS, c) ?? "") }
         _ => if bee_commands.order_for(bee_ops.KEYS, c) is .Some(o) { let _ = m.run(u, o) }
     }
 }
@@ -391,8 +421,14 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
 fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     let path: Option<str> = if !args.is_empty() && !args[0].starts_with("--") { .Some(bee_shell.whole_path(args[0])) } else { .None }
-    let rest = args.slice(if path.is_some() { 1 } else { 0 }, args.len())
-    let m = Model.new(Doc.new(bee_scene.sample_file()), new_files(bee_shell.home_folder()))
+    // A scene to make a picture of, with lights and a camera.
+    let still = !args.is_empty() && args[0] == "--still"
+    let rest = args.slice(if path.is_some() || still { 1 } else { 0 }, args.len())
+    let m = Model.new(Doc.new(if still { bee_scene.still_file() } else { bee_scene.sample_file() }), new_files(bee_shell.home_folder()))
+    m.home = bee_shell.home_folder()
+    let darkroom = Darkroom.new()
+    defer darkroom.close()
+    let t = darkroom.tray()
     if path is .Some(p) {
         let why: Option<str> = match bee_shell.read_file(p) {
             .Ok(l) => match m.files.start_with(mut m.doc, p, l) { .Ok(_) => .None, .Err(w) => .Some(w.clone()) }
@@ -408,8 +444,11 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     let d = office.desk()
     scope {
         let hands = fork { bee_shell.serve(d) }
-        let code = bee_shell.run_over("BeeModel", "beemodel-blood", rest, d, mut m, { (mut a: Model, scale: f32) -> () => a.show(scale) })
+        let printer = fork { develop_pictures(t) }
+        let code = bee_shell.run_over("BeeModel", "beemodel-blood", rest, d, mut m, { (mut a: Model, scale: f32) -> () => a.show(scale) }, { (mut a: Model) -> () => a.carry(t) })
+        t.shut()
         std.tasks.Task.join_ok(move hands)
+        std.tasks.Task.join_ok(move printer)
         code
     }
 }
