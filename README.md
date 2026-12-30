@@ -36,8 +36,16 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 
 `BeeModel/scene` has the meshes, places and cameras, `BeeModel/view` gives them to the GPU, and `BeeModel/app` is the window.
 The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag with the middle button to turn, with Shift to pan and with
-Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines. Not yet: pictures and nodes on them, sketches,
-animation by keys, light from the lights, and the view that follows rays.
+Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines. Not yet: nodes on materials, sketches,
+and animation by keys.
+
+Materials can have a picture (PNG or JPEG) by which their colour is multiplied, with holes where it is clear. It lies by the mesh's own map, as a box,
+flat, or around a ball, as the file says. `./run.sh crates` opens a sample, which is an OBJ file with its pictures in `BeeModel/exchange/samples`.
+A picture can't be put on something here yet.
+
+Shading, at the top of the panel at the side, has Wire, Solid, Material and Rendered. Rendered shows the scene in its own light: lamps, things that glow, the
+sky, shadows, mirrors and glass. It gets finer while nothing changes, as fine as the panel says for F12. The graphics card has to know Vulkan's ray
+queries (`VK_KHR_ray_query`); with another one it looks as Material does, and the view says so.
 
 ## Selecting, moving and undo
 
@@ -58,8 +66,9 @@ G, R and S work on what is selected. E extrudes, I insets, Ctrl+B bevels and Ctr
 cuts and a second click ends the slide. F fills, J connects, Shift+D duplicates, P separates, X and M have menus to delete, dissolve and merge. The Mesh menu, which is
 under the right button too, has the rest: sharp edges, creases, flat and smooth faces, and which way faces look.
 
-Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand. Places
-in a picture, seams and bone weights that came with a file stay when points move; an edit that makes other faces drops them, and says so.
+Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand. Seams and
+bone weights that came with a file stay when points move; an edit that makes other faces drops them, and says so. Places in a picture go on over
+new faces, and through the modifiers; only Decimate and Remesh make a mesh without them, as in beemodelrt.
 
 ## Modifiers
 
@@ -81,7 +90,7 @@ you watch; Escape or F12 goes back to the model, and F11 shows the last one agai
 how many rays each point gets, taking noise out, brightness, colours and the light all around: they belong to the scene, so undo and Save cover
 them. Save there writes a PNG. `./run.sh render` starts with a scene that has lights, glass and metal.
 
-`BeeModel/render` follows the rays, on all cores and without the graphics card. Not yet: a photograph as the light all around, pictures and nodes on
+`BeeModel/render` follows the rays, on all cores and without the graphics card. Not yet: a photograph as the light all around, nodes on
 materials, and films. A light or a camera can't be added here yet, but one that came with a file is used.
 `./run.sh rendering` makes the same pictures here and in beemodelrt and compares them, which needs `rustc` and a checkout of beemodelrt beside
 this one; `./run.sh rendering quick` tests the rest.
@@ -114,7 +123,7 @@ a slow one doesn't stop the window. `./run.sh saving` tests it.
 ## Importing
 
 File, Import… adds the objects of an OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
-faces, colours from the OBJ's .mtl file, and where each corner is in a picture, which this version keeps but doesn't show. At the bottom
+faces, and the colours and pictures (PNG and JPEG) that the OBJ's .mtl file names, if they are beside it. The pictures become part of the scene, and of the file when it is saved. At the bottom
 of the page one chooses which axis is up and a scale, as one unit is a metre here. What isn't taken over is listed.
 
 STEP files (.step, .stp) have solids with exact curves and surfaces. They become meshes, in the size that the file says, with the

@@ -48,6 +48,27 @@ has "No lights in the scene"; has "nothing is being rendered"
 cmp -s "$tmp/a.ppm" "$tmp/c.ppm" || fail "the picture isn't there any more"
 ! cmp -s "$tmp/a.ppm" "$tmp/b.ppm" || fail "Escape doesn't lead back to the scene"
 echo "ok: a scene without lights and camera, and the way back"
+
+# A view follows light on the graphics card, where that can, and shows what F12 makes.
+crates="$PWD/BeeModel/exchange/samples/crates.obj"
+said="$(do_it "$crates" --size 650x428 --do "run select.none; run view.grid; run render.set width=400 height=400 samples=100 bounces=4; run view.shading kind=Rendered; bench 2; dump; bench 160; shot view.ppm; key F12; run render.save path=~/view.png; dump")"
+if grep -q "can't follow light" <<<"$said"; then echo "left out: this graphics card can't follow light"; else
+    python3 -I - "$tmp/view.ppm" "$tmp/view.png" <<'P'
+import sys, zlib, struct
+d = open(sys.argv[1], 'rb').read()[-650 * 428 * 3:]
+e = open(sys.argv[2], 'rb').read(); at = 8; z = b''
+while at < len(e):
+    n, k = struct.unpack('>I4s', e[at:at + 8]); z += e[at + 8:at + 8 + n] if k == b'IDAT' else b''; at += 12 + n
+z = zlib.decompress(z); total = 0; many = 0
+for y in range(120, 390):
+    r = z[y * 1201 + 1:(y + 1) * 1201]; last = [0, 0, 0]
+    for x in range(1200):
+        last[x % 3] = (last[x % 3] + r[x]) & 255
+        if x >= 90 * 3 and x < 390 * 3: total += abs(last[x % 3] - d[((y + 28) * 650) * 3 + x]); many += 1
+assert total / many < 4, f'{total / many} of 255 off on average'
+print(f'ok: a rendered view shows what F12 makes: {total / many:.2f} of 255 off on average')
+P
+fi
 [[ "${1:-}" != quick ]] || exit 0
 
 rt="$(realpath "${1:-../beemodelrt}")"
@@ -66,7 +87,17 @@ rustc --edition 2024 -O BeeModel/render_interop/rattle/picture.rs "${libs[@]}" -
 "$tmp/blood" still "$tmp/calm.bee" 480 270 128 0.03 1
 do_it --do "run render.set width=480 height=270 samples=32 film=Filmic look=\"High Contrast\" exposure=0.5; key ctrl+s; type ~/studio; key Enter; title" >/dev/null
 do_it --still --do "run render.set width=270 height=480 samples=32 film=Standard gamma=1.2 sky=0.5,0.1,0.1 strength=2 bounces=2 denoise=false; key ctrl+s; type ~/red; key Enter; title" >/dev/null
-for f in grain calm studio red; do
+# Pictures on things: by a map, and with holes, before something that glows.
+python3 -I - "$tmp" <<'P'
+import sys, zlib, struct
+def part(k, b): return struct.pack('>I', len(b)) + k + b + struct.pack('>I', zlib.crc32(k + b))
+rows = b''.join(b'\0' + b''.join(bytes([230, 90, 40, 255] if (x // 8 + y // 8) & 1 else [240, 235, 220, 60 if x > 32 else 255]) for x in range(64)) for y in range(64))
+open(sys.argv[1] + '/dots.png', 'wb').write(b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', 64, 64, 8, 6, 0, 0, 0)) + part(b'IDAT', zlib.compress(rows)) + part(b'IEND', b''))
+open(sys.argv[1] + '/dots.mtl', 'w').write('newmtl dots\nKd 1 1 1\nmap_Kd dots.png\nnewmtl glow\nKd 0 0 0\nKe 6 5 4\nmap_Kd dots.png\n')
+open(sys.argv[1] + '/dots.obj', 'w').write('mtllib dots.mtl\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl dots\no Wall\nv 0 0 0\nv 2 0 0\nv 2 2 0\nv 0 2 0\nf 1/1 2/2 3/3 4/4\no Floor\nv -2 0 -2\nv 4 0 -2\nv 4 0 3\nv -2 0 3\nf 5 8 7 6\no Glow\nusemtl glow\nv -1 0.1 1\nv -0.5 0.1 1\nv -0.5 1 1\nv -1 1 1\nf 9/1 10/2 11/3 12/4\n')
+P
+do_it dots.obj --do "run view.all; run render.set width=480 height=270 samples=32 denoise=false; key ctrl+s; type ~/dots; key Enter; title" >/dev/null
+for f in grain calm studio red dots; do
     a="$("$tmp/blood" "$tmp/$f.bee" "$tmp/a.ppm" 2>&1)"; b="$("$tmp/rattle" "$tmp/$f.bee" "$tmp/b.ppm" 2>&1)"
     python3 -I - "$tmp/a.ppm" "$tmp/b.ppm" "$f: $a here, $b in beemodelrt" <<'P'
 import sys

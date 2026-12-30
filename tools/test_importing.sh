@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 samples="$PWD/BeeModel/step/samples"
+crates="$PWD/BeeModel/exchange/samples"
 model="$PWD/build/beemodel"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME
@@ -56,6 +57,24 @@ said="$(do_it two.bee --do "run scene.list; title; click File; click Import…; 
 has '"Block" at=1.000,-1.500,0.500'; has '"flat" at=1000.000,0.000,2000.000'; hasnt "* two.bee"
 for w in red blue; do grep -qa "$w" two.bee || fail "the name $w isn't in the file"; done
 echo "ok: from the command line, and saved"
+
+# Pictures that lie beside it come with it, and are in the scene that is saved.
+said="$(do_it "$crates/crates.obj" --size 900x600 --do "dump; run select.none; run view.all; shot a.ppm; key ctrl+s; type ~/crates; key Enter; title")"
+hasnt 'item "Close"'; has "crates.bee - BeeModel"
+do_it crates.bee --size 900x600 --do "run view.all; shot b.ppm" >/dev/null
+python3 -I - a.ppm b.ppm <<'P' || fail "the pictures aren't there, or not after saving"
+import sys
+def view(p):
+    d = open(p, 'rb').read(); w, h = 900, 600; d = d[-w * h * 3:]
+    return [d[(y * w + x) * 3:(y * w + x) * 3 + 3] for y in range(60, h - 30) for x in range(100, 640)]
+a, b = view(sys.argv[1]), view(sys.argv[2])
+wood = sum(1 for p in a if p[0] > p[2] + 40 and p[0] > 80); many = len(set(a))
+assert wood > 3000 and many > 3000, (wood, many)
+off = sum(1 for p, q in zip(a, b) if max(abs(i - j) for i, j in zip(p, q)) > 3); assert off < 50, off
+P
+mkdir alone; cp "$crates"/crates.{obj,mtl} "$crates/tiles.png" alone/; printf 'no picture' > alone/lattice.png
+said="$(do_it alone/crates.obj --do "dump")"; has 'item "Close"'; has '"Show crates"'
+echo "ok: pictures on things, also from the saved scene"
 
 # STEP: in metres, whatever the file is in, as fine as chosen; and parts that are there twice have one mesh.
 cp "$samples/every_kind.step" "All kinds.STEP"
