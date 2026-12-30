@@ -19,6 +19,17 @@ pub struct Editor {
     pub w: f32 = 1.0
     pub h: f32 = 1.0
     pub transform: Option<Transform> = .None
+    /// In edit mode: what is behind other parts is shown and selected too.
+    pub through: bool = false
+    /// What clicks select, for the next mesh that is edited.
+    priv picks: bee_scene.Level = .Vertex
+    /// The edges of the mesh in edit mode, and which mesh that was.
+    pub net: bee_scene.Topo
+    priv net_of: (u64, u64)
+    /// Where a loop cut would be.
+    priv ring: Vec<(bee_scene.Vec3, bee_scene.Vec3)> = []
+    /// The mesh lost something that came with the file.
+    priv lost: bool = false
     /// It moved since the objects were put in their places.
     priv behind: bool = false
     /// What was done last, or why it wasn't.
@@ -26,13 +37,15 @@ pub struct Editor {
     pub bad: bool = false
 }
 
-pub fn Editor.new(move scene: bee_scene.Scene) -> Editor { Editor { camera: scene.camera ?? bee_scene.Camera.new(), scene, history: bee_scene.History.new() } }
+pub fn Editor.new(move scene: bee_scene.Scene) -> Editor { Editor { camera: scene.camera ?? bee_scene.Camera.new(), scene, history: bee_scene.History.new(), net: bee_scene.Mesh.empty().topo(), net_of: (0, 0) } }
 /// Another scene in place of this one.
 pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
     e.camera = scene.camera ?? bee_scene.Camera.new()
     e.scene = scene
     e.history.anew()
     e.transform = .None
+    e.net_of = (0, 0)
+    e.ring = []
     e.behind = false
 }
 pub fn Editor.sight(e: Editor) -> bee_scene.Sight { e.camera.sight(e.w, e.h) }
@@ -49,6 +62,7 @@ pub fn Editor.keep(mut e: Editor, name: str) -> Result<bool, str> {
     let c = e.scene.commit(name)
     let any = c.is_some()
     e.history.push(move c)
+    e.history.sweep(mut e.scene)
     .Ok(any)
 }
 /// What a panel changed is a step too, once it is done.
@@ -71,7 +85,9 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
     let g = match COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
     if e.transform.is_some() { return .Err("finish or cancel the move first") }
     e.end_open("Edit")
+    if id.starts_with("mesh.") { return on_mesh(mut e, id, COMMANDS[k].label, g) }
     if id.starts_with("object.") || id.starts_with("select.") {
+        if e.is_editing() { return .Err("that is for whole objects: Tab leaves edit mode") }
         if id == "object.duplicate_move" || id == "object.duplicate_linked_move" { return copy_and_move(mut e, id == "object.duplicate_linked_move") }
         let r = change(mut e.scene, id, g)
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
@@ -109,6 +125,11 @@ priv fn look(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> 
     match id {
         "view.all" => e.frame(.None)
         "view.selected" => {
+            if e.edited() is .Some(i) {
+                let .Some(b) = e.chosen().ball(e.scene.meshes[e.scene.objects[i].mesh], e.net, e.scene.objects[i].place) else { return .Err(NOTHING) }
+                e.camera.frame(b.0, b.1, e.w / e.h.max(1.0))
+                return .Ok("")
+            }
             let ids = e.scene.selected()
             if ids.is_empty() { return .Err("nothing is selected") }
             e.frame(.Some(ids))
@@ -160,8 +181,12 @@ pub fn Editor.rename(mut e: Editor, i: u64, name: str) {
 
 // ---- the pointer
 /// Selects what is under it with all of its group, or nothing. `extend` adds it, or takes it away if it was active already.
-/// `part`: without its group.
+/// `part`: without its group; in edit mode, the whole loop.
 pub fn Editor.click(mut e: Editor, extend: bool, part: bool) {
+    if e.edited() is .Some(i) {
+        click_mesh(mut e, i, extend, part)
+        return
+    }
     let .Some(i) = e.scene.under(e.sight(), e.x, e.y, e.shading == .Wireframe) else {
         if !extend { let _ = e.run("select.none") }
         return
@@ -178,6 +203,11 @@ pub fn Editor.choose(mut e: Editor, i: u64, ids: [u64], extend: bool) {
         return
     }
     let one = if shown.contains(i) { i } else { shown[0] }
+    // Another one in the list ends edit mode.
+    if e.scene.editing is .Some(k) && k != one {
+        e.picks = e.level()
+        e.scene.set_editing(.None)
+    }
     let all = true
     for k in shown { if !e.scene.objects[k].selected { all = false } }
     let had = if e.scene.active is .Some(a) { shown.contains(a) } else { false }
@@ -194,6 +224,10 @@ pub fn Editor.choose(mut e: Editor, i: u64, ids: [u64], extend: bool) {
 /// By a box from there to the pointer: 0 selects only what is in it, 1 adds that, 2 takes it away.
 pub fn Editor.box_select(mut e: Editor, x: f32, y: f32, how: u64) {
     e.end_open("Edit")
+    if e.edited() is .Some(i) {
+        box_mesh(mut e, i, x, y, how)
+        return
+    }
     let found = e.scene.within(e.camera, e.w, e.h, (x.min(e.x), y.min(e.y)), (x.max(e.x), y.max(e.y)))
     let ids = [k for k in e.scene.whole(found) if e.scene.objects[k].visible && !e.scene.objects[k].locked]
     let had = if e.scene.active is .Some(a) { ids.contains(a) } else { false }
@@ -204,12 +238,21 @@ pub fn Editor.box_select(mut e: Editor, x: f32, y: f32, how: u64) {
 }
 
 // ---- what follows the pointer
+/// What is under the pointer is selected, unless it is already; what is empty changes nothing.
+pub fn Editor.take_here(mut e: Editor) {
+    if e.edited() is .Some(i) {
+        // What is under the pointer comes along, unless all of it is chosen already.
+        let c = e.chosen()
+        if e.lens(i).pick(e.scene.meshes[e.scene.objects[i].mesh], e.net, c.level, e.x, e.y, NEAR, e.sees_through()) is .Some(p) && !c.has(p) { e.click(false, false) }
+    } else if e.scene.under(e.sight(), e.x, e.y, e.shading == .Wireframe) is .Some(i) && !e.scene.objects[i].selected { e.click(false, false) }
+}
 /// A drag begins here: what isn't selected yet is first, and then it follows the pointer.
 pub fn Editor.grab(mut e: Editor, way: Way) {
-    if e.scene.under(e.sight(), e.x, e.y, e.shading == .Wireframe) is .Some(i) && !e.scene.objects[i].selected { e.click(false, false) }
+    e.take_here()
     if e.start(way) is .Err(why) { e.say(why, true) }
 }
 pub fn Editor.start(mut e: Editor, way: Way) -> Result<str, str> {
+    if e.is_editing() { return begin(mut e, "", way) }
     e.end_open("Edit")
     let ids = e.scene.selected()
     if ids.is_empty() { return .Err("nothing is selected") }
@@ -245,8 +288,10 @@ pub fn Editor.settle(mut e: Editor) {
     e.behind = false
     let eye = e.sight()
     if std.mem.take(mut e.transform) is .Some(t) {
-        t.apply(mut e.scene, eye)
-        e.scene.settle(false)
+        if t.way == .Ring { e.seek(mut t, false) } else {
+            t.apply(mut e.scene, eye)
+            e.scene.settle(false)
+        }
         e.transform = .Some(t)
     }
 }
@@ -282,17 +327,22 @@ pub fn Editor.transform_key(mut e: Editor, chord: str) {
 pub fn Editor.finish(mut e: Editor, keep: bool) {
     e.settle()
     let .Some(t) = std.mem.take(mut e.transform) else { return }
+    if t.way == .Ring {
+        end_ring(mut e, t, keep)
+        return
+    }
     e.say("", false)
-    if !keep {
+    // Nothing moved: a step would only be in the way.
+    if !keep || t.is_nothing() {
         e.scene.roll_back()
         return
     }
     let keyed: u64 = 0
     for i in e.scene.selected() { if e.scene.objects[i].keyed { keyed += 1 } }
-    match e.keep(t.way.name()) {
+    match e.keep(t.name) {
         .Ok(any) => {
             if any && t.joins { e.history.join() }
-            if any && keyed > 0 { e.say(KEYED, false) }
+            if any && t.part.is_some() { if e.lost { e.say(LOST, false) } } else if any && keyed > 0 { e.say(KEYED, false) }
         }
         .Err(why) => e.say(why, true)
     }

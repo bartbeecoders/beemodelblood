@@ -1,9 +1,13 @@
 /// Moving, turning and scaling that follows the pointer, with Blender's keys.
 namespace bee_ops
 
+/// `Inset`: along ways of their own, how far and how high. `Bevel`: how wide, along such ways. `Slide`: from one side to the
+/// other, -1 to 1. `Ring`: the pointer chooses an edge to cut across.
 @derive(Copy, Eq, Show)
-pub enum Way { Move, Rotate, Scale }
-pub fn Way.name(w: Way) -> str { match w { .Move => "Move", .Rotate => "Rotate", .Scale => "Scale" } }
+pub enum Way { Move, Rotate, Scale, Inset, Bevel, Slide, Ring }
+pub fn Way.name(w: Way) -> str { match w { .Move => "Move", .Rotate => "Rotate", .Scale => "Scale", .Inset => "Inset", .Bevel => "Bevel", .Slide | .Ring => "Loop cut" } }
+/// Those three that can take each other's place, and have axes.
+priv fn Way.is_free(w: Way) -> bool { w == .Move || w == .Rotate || w == .Scale }
 /// Along one axis, or along the other two.
 @derive(Copy, Eq, Show)
 pub enum Lock { None, Axis(u64), Plane(u64) }
@@ -12,8 +16,17 @@ pub enum Lock { None, Axis(u64), Plane(u64) }
 @derive(Copy)
 priv struct Item { id: u64, was: bee_scene.Stand, own: bee_scene.Stand }
 
+/// Points of the mesh in edit mode: from where they go, or which way each. `to`: the object's place, and `back` from there.
+priv struct Part { object: u64, to: bee_scene.Mat4, back: bee_scene.Mat4, was: Vec<(u32, bee_scene.Vec3)> = [], slid: Vec<bee_scene.Slid> = [] }
+
 pub struct Transform {
     pub way: Way
+    /// What it is called: as its way, unless something was made first.
+    pub name: str
+    /// Faces across a bevel, or cuts.
+    pub count: u64 = 1
+    /// The edge that is cut across.
+    pub edge: Option<u32> = .None
     pub lock: Lock = .None
     /// Along each object's own axes, not the scene's.
     pub own: bool = false
@@ -22,16 +35,22 @@ pub struct Transform {
     pub ctrl: bool = false
     /// It belongs with the step before it: they are undone as one.
     pub joins: bool = false
-    priv items: Vec<Item>
+    priv items: Vec<Item> = []
+    /// What follows the pointer in place of whole objects.
+    priv part: Option<Part> = .None
+    /// The edge that a cut slides on, from its one end to the other.
+    priv line: Option<(bee_scene.Vec3, bee_scene.Vec3)> = .None
+    /// Axes that are neither the scene's nor the object's: the last one is out of the surface.
+    priv frame: Option<[bee_scene.Vec3; 3]> = .None
     /// Whose axes the pointer follows, if they are their own.
-    priv lead: u64
+    priv lead: u64 = 0
     priv start: (f32, f32)
     /// The pointer; and where it would be if Shift hadn't slowed it.
     priv real: (f32, f32)
     priv slow: (f32, f32)
     /// Degrees around the middle so far.
     priv swept: f32 = 0.0
-    priv typed: Vec<str>
+    priv typed: Vec<str> = ["", "", ""]
     priv field: u64 = 0
     /// The last good value: metres, degrees (in x) or factors.
     priv value: bee_scene.Vec3
@@ -48,11 +67,66 @@ pub fn Transform.new(way: Way, s: bee_scene.Scene, ids: [u64], x: f32, y: f32) -
         if s.active == .Some(i) { lead = items.len() }
         items.push(Item { id: i, was: s.stand(i), own: s.objects[i].own() })
     }
-    Transform { way, middle: s.middle(ids), items, lead, start: (x, y), real: (x, y), slow: (x, y), typed: ["", "", ""], value: rest(way) }
+    Transform { items, lead, ..plain_transform(way, s.middle(ids), x, y) }
+}
+priv fn plain_transform(way: Way, middle: bee_scene.Vec3, x: f32, y: f32) -> Transform { Transform { way, name: way.name(), middle, start: (x, y), real: (x, y), slow: (x, y), value: rest(way) } }
+/// Some points of the mesh in edit mode, about their middle. `None` if its object squashes it flat.
+priv fn point_transform(way: Way, s: bee_scene.Scene, i: u64, points: [u32], x: f32, y: f32) -> Option<Transform> {
+    let to = s.objects[i].place
+    let .Some(back) = to.inverse() else { return .None }
+    let was: Vec<(u32, bee_scene.Vec3)> = [(p, s.meshes[s.objects[i].mesh].point_at(p)) for p in points]
+    let t = plain_transform(way, middle_of(to, [w.1 for w in was]), x, y)
+    t.part = .Some(Part { object: i, to, back, was })
+    .Some(t)
+}
+/// Points with ways of their own.
+priv fn slide_transform(way: Way, s: bee_scene.Scene, i: u64, move slid: Vec<bee_scene.Slid>, count: u64, x: f32, y: f32) -> Option<Transform> {
+    let to = s.objects[i].place
+    let .Some(back) = to.inverse() else { return .None }
+    let t = plain_transform(way, middle_of(to, [l.from for l in slid]), x, y)
+    t.part = .Some(Part { object: i, to, back })
+    t.count = count
+    t.anew(move slid)
+    .Some(t)
+}
+priv fn middle_of(to: bee_scene.Mat4, points: [bee_scene.Vec3]) -> bee_scene.Vec3 {
+    let out = bee_scene.Vec3.zero()
+    for p in points { out = out.plus(to.point(p).times(1.0 / points.len().to_f32())) }
+    out
+}
+/// The same with other points: the mesh was made anew.
+pub fn Transform.anew(mut t: Transform, move slid: Vec<bee_scene.Slid>) {
+    let .Some(p) = std.mem.take(mut t.part) else { return }
+    if t.way == .Slide && !slid.is_empty() {
+        t.middle = p.to.point(slid[0].from)
+        t.line = .Some((t.middle.plus(slid[0].up), t.middle.plus(slid[0].along)))
+    }
+    p.slid = slid
+    t.part = .Some(p)
+}
+/// It starts along this direction, until another axis is chosen.
+pub fn Transform.along(mut t: Transform, z: bee_scene.Vec3) {
+    let x = (if z.z.abs() < 0.9 { bee_scene.Vec3.axis(2) } else { bee_scene.Vec3.axis(1) }).cross(z).unit()
+    t.frame = .Some([x, z.cross(x), z])
+    t.lock = .Axis(2)
+    t.own = true
+}
+/// From here on the pointer counts from where it is, and what was typed is gone.
+pub fn Transform.centre_it(mut t: Transform) {
+    t.start = t.real
+    t.slow = t.real
+    t.typed = ["", "", ""]
+}
+/// Nothing is different from before it. What was made first stays, also where it is.
+pub fn Transform.is_nothing(t: Transform) -> bool {
+    if t.way == .Bevel { return !(t.value.x > 0.0) }
+    t.part.is_some() && t.name == t.way.name() && t.way.is_free() && t.value == rest(t.way)
 }
 /// Another way, from the start again: what the first one did is dropped.
 pub fn Transform.become(mut t: Transform, way: Way) {
-    if way == t.way { return }
+    if way == t.way || !t.way.is_free() { return }
+    if t.name == t.way.name() { t.name = way.name() }
+    t.frame = .None
     t.way = way
     t.lock = .None
     t.own = false
@@ -66,7 +140,8 @@ pub fn Transform.become(mut t: Transform, way: Way) {
 priv fn is_typed(t: Transform) -> bool { !t.typed[0].is_empty() || !t.typed[1].is_empty() || !t.typed[2].is_empty() }
 /// Which of X, Y and Z the first, second and third number are.
 priv fn fields(t: Transform) -> Vec<u64> {
-    if t.way == .Rotate { return [0] }
+    if t.way == .Inset { return [0, 1] }
+    if t.way == .Rotate || !t.way.is_free() { return [0] }
     match t.lock {
         .None => [0, 1, 2]
         .Axis(a) => [a]
@@ -76,7 +151,14 @@ priv fn fields(t: Transform) -> Vec<u64> {
 priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
 /// `key`: as in a table of keys, without Ctrl and the like.
 pub fn Transform.key(mut t: Transform, key: str, shift: bool) {
+    if t.way == .Ring { return }
     for a in 0..3 { if key == AXES[a] {
+        if !t.way.is_free() { return }
+        if t.frame.is_some() {
+            t.frame = .None
+            t.lock = .None
+            t.own = false
+        }
         // Once the scene's axis, twice the object's own, and a third time none.
         let want: Lock = if shift && t.way != .Rotate { .Plane(a) } else { .Axis(a) }
         if t.lock != want {
@@ -129,7 +211,10 @@ pub fn Transform.centre(t: Transform, eye: bee_scene.Sight) -> (f32, f32) { eye.
 /// The direction of an axis: the scene's, or this item's own.
 priv fn axis(t: Transform, item: u64, a: u64) -> bee_scene.Vec3 {
     let v = bee_scene.Vec3.axis(a)
-    if !t.own || item >= t.items.len() { return v }
+    if !t.own { return v }
+    if t.frame is .Some(f) { return f[a] }
+    if t.part is .Some(p) { return p.to.direction(v).unit() }
+    if item >= t.items.len() { return v }
     bee_scene.Stand { at: bee_scene.Vec3.zero(), turn: t.items[item].was.turn, scale: rest(.Scale) }.place().direction(v)
 }
 /// The axes that it moves along, for the view to show.
@@ -211,8 +296,27 @@ priv fn pointed(t: Transform, eye: bee_scene.Sight) -> Option<bee_scene.Vec3> {
             for i in fields(t) { out = out.with(i, k) }
             .Some(out)
         }
+        .Inset => {
+            // Toward the middle it gets thicker; from the middle itself every way is outward, so there any way does that.
+            let from = apart(t.start, c)
+            let by = if from < 60.0 { apart(t.slow, t.start) } else { (from - apart(t.slow, c)).max(0.0) }
+            .Some(bee_scene.Vec3.new(by * eye.size_at(t.middle), 0.0, 0.0))
+        }
+        // Any way makes it wider.
+        .Bevel => .Some(bee_scene.Vec3.new(apart(t.slow, t.start) * eye.size_at(t.middle), 0.0, 0.0))
+        .Slide => {
+            let .Some(l) = t.line else { return .None }
+            let .Some(a) = eye.pixel(l.0) else { return .None }
+            let .Some(b) = eye.pixel(l.1) else { return .None }
+            let dx = b.0 - a.0
+            let dy = b.1 - a.1
+            let long = (dx * dx + dy * dy).max(400.0)
+            .Some(bee_scene.Vec3.new((((t.slow.0 - t.start.0) * dx + (t.slow.1 - t.start.1) * dy) * 2.0 / long).max(-1.0).min(1.0), 0.0, 0.0))
+        }
+        .Ring => .Some(bee_scene.Vec3.zero())
     }
 }
+priv fn apart(a: (f32, f32), b: (f32, f32)) -> f32 { ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt() }
 /// While a sum isn't finished, as far as it can be worked out.
 priv fn sum_of(text: str) -> Option<f32> {
     let n = text.len()
@@ -234,13 +338,20 @@ priv fn wanted(t: Transform, eye: bee_scene.Sight) -> bee_scene.Vec3 {
     let .Some(v) = pointed(t, eye) else { return t.value }
     if !(v.length() < 1.0e6) { return t.value }
     if !t.ctrl { return v }
-    let step: f32 = match t.way { .Move => if t.shift { 0.1 } else { 1.0 }, .Rotate => if t.shift { 1.0 } else { 5.0 }, .Scale => if t.shift { 0.01 } else { 0.1 } }
+    let step: f32 = match t.way { .Move => if t.shift { 0.1 } else { 1.0 }, .Rotate => if t.shift { 1.0 } else { 5.0 }, .Scale | .Inset | .Bevel | .Slide | .Ring => if t.shift { 0.01 } else { 0.1 } }
     bee_scene.Vec3.new(snapped(v.x, step), snapped(v.y, step), snapped(v.z, step))
 }
 priv fn snapped(v: f32, step: f32) -> f32 { (v / step).round() * step }
 /// Puts the objects where the pointer, or what was typed, says: from where they were, each time.
 pub fn Transform.apply(mut t: Transform, mut s: bee_scene.Scene, eye: bee_scene.Sight) {
     t.value = wanted(t, eye)
+    if t.way == .Bevel { t.value.x = t.value.x.max(0.0) }
+    if t.way == .Slide { t.value.x = t.value.x.max(-1.0).min(1.0) }
+    if t.part is .Some(p) {
+        let to = if p.slid.is_empty() { places_of(t, p, eye) } else if t.way == .Slide { slid_across(p.slid, p.back, t.value.x) } else { slid_to(p.slid, p.back, t.value.x, t.value.y) }
+        s.move_points(p.object, to)
+        return
+    }
     let v = t.value
     for k in 0..t.items.len() {
         let i = t.items[k]
@@ -259,21 +370,66 @@ pub fn Transform.apply(mut t: Transform, mut s: bee_scene.Scene, eye: bee_scene.
                 bee_scene.Stand { at: i.was.at.plus(by), ..i.was }
             }
             .Rotate => turned(i.was, bee_scene.Mat4.turned(if t.lock is .Axis(a) { axis(t, k, a) } else { eye.axes.back.times(-1.0) }, v.x), t.middle)
-            .Scale => scaled(i.was, v, t.own, t.middle)
+            _ => scaled(i.was, v, t.own, t.middle)
         })
     }
 }
+/// Where the points of a mesh go. What doesn't move stays exactly where it was.
+priv fn places_of(t: Transform, p: Part, eye: bee_scene.Sight) -> Vec<(u32, bee_scene.Vec3)> {
+    let v = t.value
+    if v == rest(t.way) { return p.was.clone() }
+    let axes: [bee_scene.Vec3; 3] = [axis(t, 0, 0), axis(t, 0, 1), axis(t, 0, 2)]
+    match t.way {
+        .Move => {
+            let by = if t.lock == .None { v } else { axes[0].times(v.x).plus(axes[1].times(v.y)).plus(axes[2].times(v.z)) }
+            let d = p.back.direction(by)
+            [(w.0, w.1.plus(d)) for w in p.was]
+        }
+        .Rotate => turned_points(p.was, p.to, p.back, bee_scene.Mat4.turned(if t.lock is .Axis(a) { axes[a] } else { eye.axes.back.times(-1.0) }, v.x), t.middle)
+        _ => scaled_points(p.was, p.to, p.back, axes, v, t.middle)
+    }
+}
+priv fn turned_points(was: [(u32, bee_scene.Vec3)], to: bee_scene.Mat4, back: bee_scene.Mat4, r: bee_scene.Mat4, middle: bee_scene.Vec3) -> Vec<(u32, bee_scene.Vec3)> { [(w.0, back.point(middle.plus(r.direction(to.point(w.1).minus(middle))))) for w in was] }
+priv fn scaled_points(was: [(u32, bee_scene.Vec3)], to: bee_scene.Mat4, back: bee_scene.Mat4, axes: [bee_scene.Vec3; 3], by: bee_scene.Vec3, middle: bee_scene.Vec3) -> Vec<(u32, bee_scene.Vec3)> {
+    let out: Vec<(u32, bee_scene.Vec3)> = Vec.with_capacity(was.len())
+    for w in was {
+        let away = to.point(w.1).minus(middle)
+        let at = middle
+        for i in 0..3 { at = at.plus(axes[i].times(away.dot(axes[i]) * by.get(i))) }
+        out.push((w.0, back.point(at)))
+    }
+    out
+}
+priv fn slid_to(slid: [bee_scene.Slid], back: bee_scene.Mat4, along: f32, up: f32) -> Vec<(u32, bee_scene.Vec3)> { [(l.point, l.from.plus(back.direction(l.along.times(along.min(l.most)).plus(l.up.times(up))))) for l in slid] }
+/// From the middle, 0, to one side at 1 or to the other at -1, but never quite there.
+priv fn slid_across(slid: [bee_scene.Slid], back: bee_scene.Mat4, by: f32) -> Vec<(u32, bee_scene.Vec3)> { slid_to(slid, back, by.max(0.0).min(0.999), (-by).max(0.0).min(0.999)) }
+priv fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
 /// Not "-0.00".
 priv fn plain(v: f32, least: f32, digits: u64) -> str { std.text.fmt_f32_fixed_ties_even(if v.abs() < least { 0.0 } else { v }, digits) }
 /// What it does now, in words.
 pub fn Transform.says(t: Transform) -> str {
-    let out = t.way.name()
+    let out = t.name.clone()
+    match t.way {
+        .Ring => return "$out, ${counted(t.count, "cut")}"
+        .Bevel => out.push(", ${counted(t.count, "segment")}")
+        .Slide => out.push(", ${counted(t.count, "cut")}")
+        .Rotate | .Scale => if t.name != t.way.name() { out.push(", ${t.way.name().lower()}") }
+        _ => {}
+    }
     if t.way == .Rotate { out.push(if t.typed[0].is_empty() { "  ${plain(t.value.x, 0.005, 2)}°" } else { "  [${t.typed[0]}|]°" }) } else {
         let f = fields(t)
         for i in 0..f.len() {
-            let name = AXES[f[i]]
+            let name = match t.way { .Inset => ["Thickness", "Depth"][i], .Bevel => "Width", .Slide => "To the side", _ => if t.frame.is_some() { "" } else { AXES[f[i]] } }
             out.push(if is_typed(t) && i == t.field { "  $name [${t.typed[i]}|]" } else { "  $name ${plain(t.value.get(f[i]), 0.0005, 3)}" })
         }
+    }
+    if t.way == .Bevel && t.part is .Some(p) { for l in p.slid { if l.most < t.value.x {
+        out.push("   narrower where there is no room")
+        break
+    } } }
+    if t.frame.is_some() {
+        out.push("   out of the surface; X, Y or Z: another way")
+        return out
     }
     let whose = if t.own { "own" } else { "the scene's" }
     match t.lock {

@@ -10,6 +10,7 @@ extern service Shim {
     fn grid(on: u32) -> () = "bee_view_grid"
     fn scene(objects: [f32], runs: [u32], balls: [f32], nets: [u32]) -> i32 = "bee_view_scene"
     fn camera(camera: [f32], line: f32) -> i32 = "bee_view_camera"
+    fn edit(how: [f32], points: [u32], lines: [u32], tints: [u32], dots: [u32]) -> i32 = "bee_view_edit"
 }
 
 /// A view: its camera, and where it is in the window, in pixels.
@@ -34,9 +35,11 @@ pub struct View {
     priv sent: bool
     /// Pieces that the GPU had no room for.
     pub left_out: u64
+    /// What is drawn over the mesh in edit mode: its place, whether all of it shows, and how wide lines are.
+    priv edit: Option<([f32; 16], bool, f32)>
 }
 
-pub fn View.new() -> View { View { loaded: [], known: Set.new(), next: 0, free: [], sent: false, left_out: 0 } }
+pub fn View.new() -> View { View { loaded: [], known: Set.new(), next: 0, free: [], sent: false, left_out: 0, edit: .None } }
 /// `false` if the GPU can't. A window must be open.
 pub fn View.open(mut _v: View) -> bool needs { Shim } { Shim.open() != 0 }
 /// Something else is chosen, shown or hidden.
@@ -78,6 +81,61 @@ pub fn View.show(mut v: View, s: bee_scene.Scene, views: [Shown], grid: bool, sc
     if v.sent { return }
     v.sent = send(mut v, s)
 }
+/// Draws the edges, vertices and what is chosen over the mesh in edit mode, from the next frame on; nothing without it.
+/// `t`: its edges. `through`: also what is hidden. Call it before `show`.
+pub fn View.edit(mut v: View, s: bee_scene.Scene, t: bee_scene.Topo, through: bool, scale: f32) needs { Shim } {
+    let .Some(i) = s.editing else {
+        if v.edit.is_some() { let _ = Shim.edit([], [], [], [], []) }
+        v.edit = .None
+        return
+    }
+    if s.objects[i].chosen is .Some(c) {
+        let key = (s.objects[i].place.m, through, scale)
+        if v.sent && v.edit == .Some(key) { return }
+        v.edit = .Some(key)
+        overlay(s.meshes[s.objects[i].mesh], t, c, s.objects[i].place, through, scale)
+    }
+}
+/// As `edit.glsl` reads it.
+priv fn overlay(m: bee_scene.Mesh, t: bee_scene.Topo, c: bee_scene.Chosen, to: bee_scene.Mat4, through: bool, scale: f32) needs { Shim } {
+    let n = m.point_count()
+    let on = c.points(m, t)
+    let points: Vec<u32> = Vec.with_capacity(n * 4)
+    for p in 0..n { push_point(m.point_at(p.to_u32()), on[p], mut points) }
+    // The chosen ones last, over the others.
+    let lit = c.edges(m, t)
+    let told = m.told(t)
+    let lines: Vec<u32> = Vec.with_capacity(lit.len() * 2)
+    for last in [false, true] { for e in 0..lit.len() { if lit[e] == last {
+        let ends = t.edge(e.to_u32())
+        lines.push(ends[0] | (if told[e].0 { 0x4000_0000u32 } else { 0u32 }))
+        lines.push(ends[1] | (if told[e].1 { 0x4000_0000u32 } else { 0u32 }) | (if last { 0x8000_0000u32 } else { 0u32 }))
+    } } }
+    let faces = c.faces(m, t)
+    let tints: Vec<u32> = []
+    let dots: Vec<u32> = []
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..faces.len() {
+        if faces[f] {
+            let _ = m.cut(f, mut cut)
+            for k in cut { for corner in k { tints.push(m.corner(f, corner)) } }
+        }
+        // A dot in its middle, to click on.
+        if c.level == .Face && through {
+            dots.push((points.len() / 4).to_u32())
+            push_point(m.middle_of(f), faces[f], mut points)
+        }
+    }
+    if c.level == .Vertex { for last in [false, true] { for p in 0..n { if on[p] == last { dots.push(p.to_u32()) } } } }
+    let level: f32 = match c.level { .Vertex => 0.0, .Edge => 1.0, .Face => 2.0 }
+    let r = to.m
+    let how: [f32; 15] = [r[0], r[4], r[8], r[12], r[1], r[5], r[9], r[13], r[2], r[6], r[10], r[14], level, scale, if through { 1.0 } else { 0.0 }]
+    let _ = Shim.edit(how, points, lines, tints, dots)
+}
+priv fn push_point(p: bee_scene.Vec3, on: bool, mut out: Vec<u32>) {
+    for f in [p.x, p.y, p.z] { out.push(f.to_bits()) }
+    out.push(if on { 1 } else { 0 })
+}
 /// 44 floats, as `common.glsl` reads them.
 priv fn push_camera(s: Shown, scale: f32, mut out: Vec<f32>) {
     let c = s.camera
@@ -109,7 +167,9 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     for i in 0..s.objects.len() {
         let o = s.objects[i]
         if !o.is_there() || !o.visible || o.what != .Mesh || o.shown >= s.meshes.len() || o.looks.is_empty() { continue }
-        let how = (if o.selected { 1u32 } else { 0u32 }) | (if edges[i] { 2u32 } else { 0u32 })
+        // The one in edit mode has its edges and faces drawn over it: a line around it would hide them.
+        let edited = s.editing == .Some(i)
+        let how = (if o.selected && !edited { 1u32 } else { 0u32 }) | (if edges[i] && !edited { 2u32 } else { 0u32 })
         load(mut v, s, o.shown, o.smooth)
         for l in v.loaded {
             if l.mesh != o.shown || l.smooth != o.smooth || !l.fits { continue }
