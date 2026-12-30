@@ -1,0 +1,128 @@
+namespace bee_scene
+
+/// How far from each other two places are.
+priv fn apart(a: Vec3, b: Vec3) -> f32 { a.minus(b).length() }
+/// One face, on the ground.
+priv fn polygon(p: [(f32, f32)]) -> Mesh {
+    let s = bee_files.Shape {}
+    s.starts = [0, p.len().to_u32()]
+    for i in 0..p.len() {
+        s.points.push([p[i].0, p[i].1, 0.0])
+        s.corners.push(i.to_u32())
+    }
+    Mesh.from_shape(s) ?? Mesh.empty()
+}
+/// The areas of the triangles that it is cut in: together, and the least of them. Counterclockwise is above 0.
+priv fn cut_areas(m: Mesh) -> (f32, f32) {
+    let cut: Vec<[u32; 3]> = []
+    if !m.cut(0, mut cut) || cut.len() + 2 != m.corners.len() { return (-1.0, -1.0) }
+    let sum: f32 = 0.0
+    let least: f32 = 1.0e9
+    for t in cut {
+        let a = m.points[t[0].to_u64()]
+        let v = m.points[t[1].to_u64()].minus(a).cross(m.points[t[2].to_u64()].minus(a)).z * 0.5
+        sum += v
+        least = least.min(v)
+    }
+    (sum, least)
+}
+
+test "a face with dents is cut without overlap" {
+    let (sum, least) = cut_areas(polygon([(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (3.0, 4.0), (3.0, 1.0), (1.0, 1.0), (1.0, 4.0), (0.0, 4.0)]))
+    assert (sum - 10.0).abs() < 1.0e-4 && least >= 0.0
+    // Stars with more and more points, the first corner in a dent.
+    for n in 3..40 {
+        let p: Vec<(f32, f32)> = []
+        let want: f32 = 0.0
+        for i in 0..n * 2 {
+            let (s, c) = (std.f32.TAU * i.to_f32() / (n * 2).to_f32()).sin_cos()
+            let r: f32 = if i % 2 == 0 { 0.4 } else { 1.0 }
+            p.push((c * r, s * r))
+        }
+        for i in 0..p.len() {
+            let q = p[(i + 1) % p.len()]
+            want += (p[i].0 * q.1 - p[i].1 * q.0) * 0.5
+        }
+        let (all, worst) = cut_areas(polygon(p))
+        assert (all - want).abs() < 1.0e-4 && worst >= 0.0
+    }
+}
+test "corners in line, and a face that crosses itself" {
+    let (sum, least) = cut_areas(polygon([(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]))
+    assert (sum - 4.0).abs() < 1.0e-5 && least > 0.0
+    let m = polygon([(0.0, 0.0), (2.0, 2.0), (2.0, 0.0), (0.0, 2.0), (-1.0, 1.0)])
+    let cut: Vec<[u32; 3]> = []
+    let _ = m.cut(0, mut cut)
+    assert cut.len() == 3
+}
+test "shapes are closed and look outwards" {
+    for m in [Mesh.cube(2.0), Mesh.sphere(1.0, 16, 8), Mesh.cylinder(12, 1.0), Mesh.cylinder(12, 0.0), Mesh.torus(1.0, 0.3, 24, 8)] {
+        for smooth in [false, true] {
+            let all = m.pieces(smooth)
+            assert all.len() == 1
+            // Points, edges and faces of something closed: 2 without a hole, 0 with one.
+            let hole = m.point_count() == 24 * 8
+            assert m.point_count() + m.count() == all[0].lines.len() / 2 + (if hole { 0u64 } else { 2u64 })
+            // What it holds, by its triangles: above 0 if they look outwards.
+            let volume: f32 = 0.0
+            let t = all[0].triangles
+            for i in 0..t.len() / 3 { volume += at(all[0], t[i * 3]).dot(at(all[0], t[i * 3 + 1]).cross(at(all[0], t[i * 3 + 2]))) / 6.0 }
+            assert volume > 0.5
+        }
+    }
+}
+priv fn at(p: Piece, i: u32) -> Vec3 {
+    let k = i.to_u64() * 4
+    Vec3.new(std.f32.from_bits(p.vertices[k]), std.f32.from_bits(p.vertices[k + 1]), std.f32.from_bits(p.vertices[k + 2]))
+}
+test "a damaged shape is refused" {
+    let s = bee_files.Shape { points: [[0.0, 0.0, 0.0]], starts: [0, 3], corners: [0, 0, 1] }
+    assert Mesh.from_shape(s).is_none()
+    s.corners = [0, 0, 0]
+    assert Mesh.from_shape(s).is_some()
+    s.starts = [0, 2, 3]
+    assert Mesh.from_shape(s).is_none()
+}
+test "folded normals" {
+    assert folded(Vec3.new(0.0, 0.0, 1.0)) == 0
+    assert folded(Vec3.new(1.0, 0.0, 0.0)) == 32767
+    assert folded(Vec3.new(0.0, -1.0, 0.0)) == (0x8001u32 << 16)
+    assert folded(Vec3.new(0.0, 0.0, -1.0)) == (32767u32 | 32767u32 << 16)
+}
+test "an inverse undoes" {
+    let m = Mat4.placed(Vec3.new(1.0, -2.0, 3.0), Vec3.new(30.0, 40.0, 50.0), Vec3.new(1.0, 2.0, 0.5))
+    let p = Vec3.new(0.3, 0.7, -1.1)
+    let .Some(i) = m.inverse() else { assert false
+        return }
+    assert apart(i.point(m.point(p)), p) < 1.0e-4
+    let c = Camera.new().view_projection(1.5)
+    let .Some(j) = c.inverse() else { assert false
+        return }
+    assert apart(j.point(c.point(p)), p) < 1.0e-3
+    assert Mat4.placed(p, p, Vec3.new(1.0, 0.0, 1.0)).inverse().is_none()
+}
+test "the target is in the middle, whatever the view did" {
+    let c = Camera.new()
+    for flat in [false, true] {
+        c.flat = flat
+        c.orbit(33.0, -21.0)
+        c.pan(50.0, 20.0, 700.0)
+        c.zoom(3.0)
+        let p = c.view_projection(1.6).point(c.target)
+        assert p.x.abs() < 1.0e-4 && p.y.abs() < 1.0e-4 && p.z > 0.0 && p.z < 1.0
+    }
+    c.zoom(1.0e6)
+    assert c.distance >= NEAREST
+    c.zoom(-1.0e6)
+    assert c.distance <= FARTHEST
+}
+test "a child is where its parent takes it" {
+    let f = bee_files.File { shapes: [bee_files.Shape { points: [[0.0, 0.0, 0.0]], starts: [0] }] }
+    let fix: [f32; 12] = [1.0, 0.0, 0.0, 5.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    f.things.push(bee_files.Thing { name: "parent", shape: 0, turn: [0.0, 0.0, 90.0] })
+    f.things.push(bee_files.Thing { name: "child", shape: 0, at: [1.0, 0.0, 0.0], parent: .Some(bee_files.Parent { thing: 0, fix }) })
+    assert apart(Scene.of(f).objects[1].place.point(Vec3.zero()), Vec3.new(0.0, 6.0, 0.0)) < 1.0e-4
+    // On each other, in a circle: it ends.
+    f.things[0].parent = .Some(bee_files.Parent { thing: 1, fix })
+    assert Scene.of(f).objects.len() == 2
+}
