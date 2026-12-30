@@ -1,0 +1,314 @@
+/// Fewer faces for the same shape: edges become points, the ones that change the least first (Garland and Heckbert).
+namespace bee_scene
+
+/// The faces as triangles.
+priv fn triangles_of(m: Mesh) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.with_capacity(m.corners.len())
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        let c = face(m, f)
+        if c.len() == 3 {
+            out.push([c[0], c[1], c[2]])
+            continue
+        }
+        let _ = m.cut(f, mut cut)
+        for t in cut { out.push([c[t[0].to_u64()], c[t[1].to_u64()], c[t[2].to_u64()]]) }
+    }
+    // Two faces that share three corners in a row may both be cut from the first to the last: that edge would then have
+    // four triangles, and none may have more than two. The other way across is taken.
+    let uses = table(out.len() * 3 / 2 + 8)
+    for t in out { for k in 0..3 { count_edge(mut uses, t[k], t[(k + 1) % 3]) } }
+    let from: u64 = 0
+    for f in 0..m.count() {
+        let n = face(m, f).len() - 2
+        for i in from..from + n { for k in 0..3 {
+            let u = out[i][k]
+            let v = out[i][(k + 1) % 3]
+            let a = out[i][(k + 2) % 3]
+            if counted(uses, u, v) <= 2 { continue }
+            // The triangle of the same face on the other side of it.
+            for j in from..from + n { for q in 0..3 {
+                if j == i || out[j][q] != v || out[j][(q + 1) % 3] != u { continue }
+                let b = out[j][(q + 2) % 3]
+                if a == b || counted(uses, a, b) > 0 || out[i][k] != u || out[i][(k + 1) % 3] != v { continue }
+                out[i] = [a, u, b]
+                out[j] = [b, v, a]
+                count_edge(mut uses, a, b)
+                let (at, _) = slot_in(mut uses, edge_key(u, v))
+                uses.values[at] -= 2
+            } }
+        } }
+        from += n
+    }
+    out
+}
+/// What each of those is made of, and whether it is flat, as one number; or empty, if they are all the same.
+priv fn makings_of(m: Mesh) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if m.slots.is_empty() && m.flat.is_empty() { return out }
+    for f in 0..m.count() { for _ in 2..face(m, f).len() { out.push(slot_of(m, f).to_u32() << 1 | (if m.is_flat(f) { 1u32 } else { 0u32 })) } }
+    out
+}
+priv fn set_makings(mut m: Mesh, of: Vec<u32>) {
+    if of.is_empty() { return }
+    let flat: Vec<bool> = Vec.with_capacity(of.len())
+    m.slots.clear()
+    for k in of {
+        m.slots.push((k >> 1).to_u16())
+        flat.push(k & 1 != 0)
+    }
+    set_flat(mut m, move flat)
+}
+
+/// How far a point is from planes, squared and added up: x A x - 2 b x + c. A as xx xy xz yy yz zz.
+@derive(Copy)
+priv struct Off { a: [f64; 6] = [0.0; 6], b: [f64; 3] = [0.0; 3], c: f64 = 0.0 }
+priv fn plane_off(n: [f64; 3], p: [f64; 3], w: f64) -> Off {
+    let d = dot3(n, p)
+    Off { a: [n[0] * n[0] * w, n[0] * n[1] * w, n[0] * n[2] * w, n[1] * n[1] * w, n[1] * n[2] * w, n[2] * n[2] * w], b: [n[0] * d * w, n[1] * d * w, n[2] * d * w], c: d * d * w }
+}
+priv fn add_off(p: Off, q: Off) -> Off {
+    let r = p
+    for i in 0..6 { r.a[i] += q.a[i] }
+    for i in 0..3 { r.b[i] += q.b[i] }
+    r.c += q.c
+    r
+}
+priv fn off_at(o: Off, x: [f64; 3]) -> f64 {
+    let a = o.a
+    let r: [f64; 3] = [a[0] * x[0] + a[1] * x[1] + a[2] * x[2], a[1] * x[0] + a[3] * x[1] + a[4] * x[2], a[2] * x[0] + a[4] * x[1] + a[5] * x[2]]
+    (dot3(r, x) - 2.0 * dot3(o.b, x) + o.c).max(0.0)
+}
+
+/// An edge to take away, for what that costs. It is out of date once a point of it has changed: `when` is how often the
+/// two had.
+@derive(Copy)
+priv struct Next { cost: f64, u: u32, v: u32, when: u32, to: [f64; 3] }
+/// The least one first, and always in the same order.
+priv fn before(a: Next, b: Next) -> bool { if a.cost != b.cost { a.cost < b.cost } else if a.u != b.u { a.u < b.u } else { a.v < b.v } }
+priv fn push_next(mut h: Vec<Next>, x: Next) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !before(x, h[up]) { break }
+        h[i] = h[up]
+        i = up
+    }
+    h[i] = x
+}
+priv fn pop_next(mut h: Vec<Next>) -> Option<Next> {
+    let n = h.len()
+    if n == 0 { return .None }
+    let first = h[0]
+    let x = h[n - 1]
+    h.truncate(n - 1)
+    if n == 1 { return .Some(first) }
+    let i: u64 = 0
+    loop {
+        let k = i * 2 + 1
+        if k >= n - 1 { break }
+        if k + 1 < n - 1 && before(h[k + 1], h[k]) { k += 1 }
+        if !before(h[k], x) { break }
+        h[i] = h[k]
+        i = k
+    }
+    h[i] = x
+    .Some(first)
+}
+
+priv struct Less {
+    at: Vec<[f64; 3]>
+    off: Vec<Off>
+    tri: Vec<[u32; 3]>
+    gone: Vec<bool>
+    /// The triangles of each point.
+    of: Vec<Vec<u32>>
+    times: Vec<u32>
+    /// Points that stay, and those of an open edge.
+    fixed: Vec<bool>
+    edge: Vec<bool>
+    heap: Vec<Next> = []
+}
+priv fn has3(t: [u32; 3], v: u32) -> bool { t[0] == v || t[1] == v || t[2] == v }
+/// The points around one.
+priv fn around_of(l: Less, v: u32, mut out: Vec<u32>) {
+    out.clear()
+    for t in l.of[v.to_u64()] { for i in l.tri[t.to_u64()] { if i != v && !out.contains(i) { out.push(i) } } }
+}
+priv fn offer(mut l: Less, one: u32, two: u32) {
+    let u = std.num.min(one, two)
+    let v = std.num.max(one, two)
+    if l.fixed[u.to_u64()] || l.fixed[v.to_u64()] { return }
+    let a = l.at[u.to_u64()]
+    let b = l.at[v.to_u64()]
+    let q = add_off(l.off[u.to_u64()], l.off[v.to_u64()])
+    let d = sub3(b, a)
+    let long = dot3(d, d)
+    let mid: [f64; 3] = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5]
+    let to = mid
+    let cost = off_at(q, mid)
+    for k in 0..2 {
+        let p = if k == 0 { a } else { b }
+        let c = off_at(q, p)
+        if c < cost {
+            to = p
+            cost = c
+        }
+    }
+    // The best place of all, unless it is far off, as where all is nearly flat.
+    if solve3([[q.a[0], q.a[1], q.a[2]], [q.a[1], q.a[3], q.a[4]], [q.a[2], q.a[4], q.a[5]]], q.b) is .Some(p) {
+        let e = sub3(p, mid)
+        let c = off_at(q, p)
+        if c < cost && dot3(e, e) <= long * 4.0 {
+            to = p
+            cost = c
+        }
+    }
+    // Where nothing costs anything the short ones go first.
+    push_next(mut l.heap, Next { cost: cost + long * long * 1.0e-9, u, v, when: l.times[u.to_u64()] + l.times[v.to_u64()], to })
+}
+/// Would a face around `v` turn over, or lose its area, with `v` at `to`? Those with `other` go.
+priv fn turns_over(l: Less, v: u32, other: u32, to: [f64; 3]) -> bool {
+    for t in l.of[v.to_u64()] {
+        let c = l.tri[t.to_u64()]
+        if has3(c, other) { continue }
+        let p: [[f64; 3]; 3] = [l.at[c[0].to_u64()], l.at[c[1].to_u64()], l.at[c[2].to_u64()]]
+        let a = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]))
+        for i in 0..3 { if c[i] == v { p[i] = to } }
+        let b = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]))
+        if dot3(a, b) < 0.2 * (dot3(a, a) * dot3(b, b)).sqrt() || dot3(b, b) <= dot3(a, a) * 1.0e-12 { return true }
+    }
+    false
+}
+/// As if a wall stood on the edge from `u` to `v` of a triangle with the third corner `w`: it keeps its line.
+priv fn wall_on(mut l: Less, u: u32, v: u32, w: u32) {
+    let a = l.at[u.to_u64()]
+    let d = sub3(l.at[v.to_u64()], a)
+    let n = cross3(d, cross3(d, sub3(l.at[w.to_u64()], a)))
+    let s = dot3(n, n).sqrt()
+    if !(s > 0.0) { return }
+    let q = plane_off([n[0] / s, n[1] / s, n[2] / s], a, dot3(d, d) * 10.0)
+    for k in 0..2 {
+        let i = (if k == 0 { u } else { v }).to_u64()
+        l.off[i] = add_off(l.off[i], q)
+    }
+}
+/// With about this part of its triangles. What is closed stays closed.
+priv fn decimate(m: Mesh, ratio: f32) -> Mesh {
+    if ratio >= 1.0 { return m.clone() }
+    let tri = triangles_of(m)
+    let count = tri.len()
+    let want = (count.to_f64() * ratio.to_f64()).to_u64()
+    let n = m.points.len()
+    let at: Vec<[f64; 3]> = Vec.with_capacity(n)
+    for p in m.points { at.push(wide_of(p)) }
+    let l = Less { at, off: Vec.filled(n, Off {}), tri: move tri, gone: Vec.filled(count, false), of: Vec.filled(n, []), times: Vec.filled(n, 0), fixed: Vec.filled(n, false), edge: Vec.filled(n, false) }
+    let uses = table(count * 3 / 2 + 8)
+    for t in 0..count {
+        let c = l.tri[t]
+        let p = l.at[c[0].to_u64()]
+        let x = cross3(sub3(l.at[c[1].to_u64()], p), sub3(l.at[c[2].to_u64()], p))
+        let a = dot3(x, x).sqrt()
+        for k in 0..3 {
+            let i = c[k].to_u64()
+            l.of[i].push(t.to_u32())
+            if a > 0.0 { l.off[i] = add_off(l.off[i], plane_off([x[0] / a, x[1] / a, x[2] / a], p, a)) }
+            count_edge(mut uses, c[k], c[(k + 1) % 3])
+        }
+    }
+    for t in 0..count {
+        let c = l.tri[t]
+        for k in 0..3 {
+            let u = c[k]
+            let v = c[(k + 1) % 3]
+            let many = counted(uses, u, v)
+            if many == 1 {
+                l.edge[u.to_u64()] = true
+                l.edge[v.to_u64()] = true
+                wall_on(mut l, u, v, c[(k + 2) % 3])
+            } else if many != 2 {
+                // Where more than two faces meet, all stays.
+                l.fixed[u.to_u64()] = true
+                l.fixed[v.to_u64()] = true
+            }
+        }
+    }
+    // Where two materials meet stays a line too.
+    let part = makings_of(m)
+    if !part.is_empty() {
+        let met = table(count * 3 / 2 + 8)
+        for t in 0..count {
+            let c = l.tri[t]
+            for k in 0..3 {
+                let (at, there) = slot_in(mut met, edge_key(c[k], c[(k + 1) % 3]))
+                if !there { met.values[at] = part[t] } else if met.values[at] != part[t] { wall_on(mut l, c[k], c[(k + 1) % 3], c[(k + 2) % 3]) }
+            }
+        }
+    }
+    for t in 0..count {
+        let c = l.tri[t]
+        for k in 0..3 {
+            let v = c[(k + 1) % 3]
+            if c[k] < v || counted(uses, c[k], v) == 1 { offer(mut l, c[k], v) }
+        }
+    }
+    take_edges(mut l, count, std.num.max(want, 4))
+    let new: Vec<u32> = Vec.filled(n, NIL)
+    let out = Mesh.empty()
+    let of: Vec<u32> = []
+    for t in 0..count {
+        if l.gone[t] { continue }
+        if !part.is_empty() { of.push(part[t]) }
+        for i in l.tri[t] {
+            let k = i.to_u64()
+            if new[k] == NIL {
+                new[k] = out.points.len().to_u32()
+                out.points.push(if l.times[k] == 0 { m.points[k] } else { Vec3.new(l.at[k][0].to_f32(), l.at[k][1].to_f32(), l.at[k][2].to_f32()) })
+            }
+            out.corners.push(new[k])
+        }
+        out.starts.push(out.corners.len().to_u32())
+    }
+    set_makings(mut out, of)
+    out
+}
+/// Takes one edge after another away, until there are only so many triangles.
+priv fn take_edges(mut l: Less, count: u64, want: u64) {
+    let left = count
+    let ru: Vec<u32> = []
+    let rv: Vec<u32> = []
+    while left > want {
+        let .Some(x) = pop_next(mut l.heap) else { break }
+        let u = x.u.to_u64()
+        let v = x.v.to_u64()
+        if l.times[u] + l.times[v] != x.when || l.of[u].is_empty() || l.of[v].is_empty() { continue }
+        let these: Vec<u32> = []
+        for t in l.of[u] { if has3(l.tri[t.to_u64()], x.v) { these.push(t) } }
+        if these.is_empty() || these.len() > 2 || (these.len() == 2 && l.edge[u] && l.edge[v]) { continue }
+        // The two may have no neighbours in common but those across the faces that go: else two sheets would become one.
+        around_of(l, x.u, mut ru)
+        around_of(l, x.v, mut rv)
+        let both: u64 = 0
+        for i in ru { if rv.contains(i) { both += 1 } }
+        if both != these.len() { continue }
+        // A closed shape of four faces is the least.
+        if these.len() == 2 && ru.len() == 3 && rv.len() == 3 { continue }
+        if turns_over(l, x.u, x.v, x.to) || turns_over(l, x.v, x.u, x.to) { continue }
+        for t in these {
+            l.gone[t.to_u64()] = true
+            left -= 1
+            for i in l.tri[t.to_u64()] { l.of[i.to_u64()].retain({ o => o != t }) }
+        }
+        let moved = std.mem.replace(mut l.of[v], [])
+        for t in moved { for k in 0..3 { if l.tri[t.to_u64()][k] == x.v { l.tri[t.to_u64()][k] = x.u } } }
+        l.of[u].append_copy(moved)
+        l.at[u] = x.to
+        l.off[u] = add_off(l.off[u], l.off[v])
+        l.edge[u] = l.edge[u] || l.edge[v]
+        l.times[u] += 1
+        l.times[v] += 1
+        around_of(l, x.u, mut ru)
+        for i in ru { offer(mut l, x.u, i) }
+    }
+}

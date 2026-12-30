@@ -1,14 +1,25 @@
 /// Meshes of polygons: points, and faces as runs of corners.
 namespace bee_scene
 
-/// Face `f` has the corners from `starts[f]` to `starts[f + 1]`. `slots`: which of its materials each face has, or empty.
-pub struct Mesh { priv points: Vec<Vec3>, priv starts: Vec<u32>, priv corners: Vec<u32>, priv slots: Vec<u16> }
+/// Face `f` has the corners from `starts[f]` to `starts[f + 1]`.
+@derive(Eq)
+pub struct Mesh {
+    priv points: Vec<Vec3>
+    priv starts: Vec<u32>
+    priv corners: Vec<u32>
+    /// Which of an object's materials each face has; or empty.
+    priv slots: Vec<u16> = []
+    /// Which faces are flat in a smooth object; or empty.
+    priv flat: Vec<bool> = []
+    /// Edges that are sharp or have a crease, in the order of their ends: `marks.blood`.
+    priv marks: Vec<Marked> = []
+}
 
 /// The faces of one slot as the GPU takes them: vertices of four words (a place and a folded normal), triangles, and
 /// each edge as two vertices.
 pub struct Piece { pub slot: u16, pub vertices: Vec<u32>, pub triangles: Vec<u32>, pub lines: Vec<u32> }
 
-pub fn Mesh.empty() -> Mesh { Mesh { points: [], starts: [0], corners: [], slots: [] } }
+pub fn Mesh.empty() -> Mesh { Mesh { points: [], starts: [0], corners: [] } }
 /// `None` unless every face has three corners or more, and each is a point that is there.
 pub fn Mesh.from_shape(s: bee_files.Shape) -> Option<Mesh> {
     if s.starts.is_empty() || s.starts[0] != 0 || s.starts[s.starts.len() - 1].to_u64() != s.corners.len() { return .None }
@@ -17,7 +28,16 @@ pub fn Mesh.from_shape(s: bee_files.Shape) -> Option<Mesh> {
     let points: Vec<Vec3> = Vec.with_capacity(s.points.len())
     for p in s.points { points.push(Vec3.of(p)) }
     let slots: Vec<u16> = if s.slots.len() + 1 == s.starts.len() { s.slots.clone() } else { [] }
-    .Some(Mesh { points, starts: s.starts.clone(), corners: s.corners.clone(), slots })
+    let m = Mesh { points, starts: s.starts.clone(), corners: s.corners.clone(), slots }
+    if !s.flat.is_empty() {
+        let flat: Vec<bool> = Vec.filled(m.count(), false)
+        for f in s.flat { if f.to_u64() < flat.len() { flat[f.to_u64()] = true } }
+        set_flat(mut m, move flat)
+    }
+    let marks: Vec<Marked> = []
+    for k in s.marks { marks.push(Marked { ends: k.ends, sharp: k.how & 1 != 0, crease: k.crease }) }
+    set_marks(mut m, marks)
+    .Some(m)
 }
 priv fn add_face(mut m: Mesh, corners: [u64]) {
     for c in corners { m.corners.push(c.to_u32()) }
@@ -127,14 +147,15 @@ pub fn Mesh.bounds(m: Mesh) -> (Vec3, f32) {
     (c, r)
 }
 
-/// Newell's normal, one long: right for faces that aren't quite flat.
-pub fn Mesh.normal(m: Mesh, f: u64) -> Vec3 {
+/// Newell's normal, one long: right for faces that aren't quite flat. Up, if it has no area.
+pub fn Mesh.normal(m: Mesh, f: u64) -> Vec3 { twice_area(m, f).unit() }
+priv fn twice_area(m: Mesh, f: u64) -> Vec3 {
     let c = face(m, f)
     // From its first point: far from the origin the differences would be lost.
     let first = m.points[c[0].to_u64()]
     let n = Vec3.zero()
     for i in 2..c.len() { n = n.plus(m.points[c[i - 1].to_u64()].minus(first).cross(m.points[c[i].to_u64()].minus(first))) }
-    n.unit()
+    n
 }
 /// Cuts a face in triangles that don't lie over each other, also one with dents: always two fewer than it has
 /// corners. They are places in the face, from 0. `false` if that can't be, because it crosses itself.
@@ -223,15 +244,13 @@ pub fn folded(n: Vec3) -> u32 {
 priv fn half_word(v: f32) -> u32 { ((v * 32767.0).round().to_i32() & 0xffff).to_u32() }
 
 /// For the GPU, slot by slot. Each corner is a vertex of its own; in a smooth mesh it looks where the faces around
-/// its point look together.
+/// its point look together, up to the next sharp edge.
 pub fn Mesh.pieces(m: Mesh, smooth: bool) -> Vec<Piece> {
-    let sum: Vec<Vec3> = if smooth { Vec.filled(m.points.len(), Vec3.zero()) } else { [] }
-    let normals: Vec<Vec3> = Vec.with_capacity(m.count())
-    for f in 0..m.count() {
-        let n = m.normal(f)
-        normals.push(n)
-        if smooth { for c in face(m, f) { sum[c.to_u64()] = sum[c.to_u64()].plus(n) } }
-    }
+    let normals = normals_of(m)
+    let broken = smooth && is_broken(m)
+    let looks: Vec<Vec3> = if broken { corner_looks(m, normals) } else { [] }
+    let sum: Vec<Vec3> = if smooth && !broken { Vec.filled(m.points.len(), Vec3.zero()) } else { [] }
+    if !sum.is_empty() { for f in 0..m.count() { for c in face(m, f) { sum[c.to_u64()] = sum[c.to_u64()].plus(normals[f]) } } }
     let out: Vec<Piece> = []
     let nth: Map<u16, u64> = Map.new()
     let edges: Set<(u32, u32)> = Set.new()
@@ -251,7 +270,7 @@ pub fn Mesh.pieces(m: Mesh, smooth: bool) -> Vec<Piece> {
             out[k].vertices.push(p.x.to_bits())
             out[k].vertices.push(p.y.to_bits())
             out[k].vertices.push(p.z.to_bits())
-            out[k].vertices.push(folded(if smooth { sum[c[i].to_u64()].unit() } else { normals[f] }))
+            out[k].vertices.push(folded(if broken { looks[m.starts[f].to_u64() + i] } else if smooth { sum[c[i].to_u64()].unit() } else { normals[f] }))
             let j = (i + 1) % n
             if edges.insert((std.num.min(c[i], c[j]), std.num.max(c[i], c[j]))) {
                 out[k].lines.push(first + i.to_u32())
@@ -262,4 +281,12 @@ pub fn Mesh.pieces(m: Mesh, smooth: bool) -> Vec<Piece> {
         for t in cut { for i in t { out[k].triangles.push(first + i) } }
     }
     out
+}
+/// As a file has it.
+pub fn Mesh.to_shape(m: Mesh) -> bee_files.Shape {
+    let s = bee_files.Shape { starts: m.starts.clone(), corners: m.corners.clone(), slots: m.slots.clone() }
+    for p in m.points { s.points.push([p.x, p.y, p.z]) }
+    for f in 0..m.flat.len() { if m.flat[f] { s.flat.push(f.to_u32()) } }
+    for k in m.marks { s.marks.push(bee_files.Mark { ends: k.ends, how: if k.sharp { 1 } else { 0 }, crease: k.crease }) }
+    s
 }

@@ -1,0 +1,298 @@
+/// A new surface of even squares around everything that is inside.
+namespace bee_scene
+
+/// Cells that a new mesh may be made in.
+const CELLS: u64 = 120_000_000
+/// Where a line goes through the surface: how far, up or down, and which triangle.
+@derive(Copy)
+priv struct Hit { at: f32, up: i32, of: u32 }
+/// The corners at both ends of each of a cell's twelve edges: four along x, four along y, four along z.
+const ENDS: [[u64; 2]; 12] = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]]
+/// The edges of each side of a cell, around it, and the corner between each and the next.
+const SIDES: [[[u64; 2]; 4]; 6] = [[[0, 1], [5, 3], [1, 2], [4, 0]], [[2, 5], [7, 7], [3, 6], [6, 4]], [[0, 1], [9, 5], [2, 4], [8, 0]], [[1, 3], [11, 7], [3, 6], [10, 2]], [[4, 2], [10, 6], [6, 4], [8, 0]], [[5, 3], [11, 7], [7, 5], [9, 1]]]
+
+priv struct Grid { n: [u64; 3], low: [f64; 3], size: f64 }
+priv fn index_in(g: Grid, x: u64, y: u64, z: u64) -> u64 { (z * g.n[1] + y) * g.n[0] + x }
+
+/// Which of the lines from 0 to `n` a triangle reaches.
+priv fn reach(a: f64, b: f64, low: f64, size: f64, n: u64) -> (u64, u64) {
+    (((a - low) / size).ceil().max(0.0).to_u64(), std.num.min((((b - low) / size).floor() + 1.0).max(0.0).to_u64(), n))
+}
+/// On the left of an edge or not, worked out from its lower point on whichever triangle asks.
+priv fn is_left(p: [[f64; 3]; 3], c: [u32; 3], i: u64, u: u64, v: u64, x: f64, y: f64) -> bool {
+    let j = (i + 1) % 3
+    let turned = c[i] >= c[j]
+    let a = if turned { p[j] } else { p[i] }
+    let b = if turned { p[i] } else { p[j] }
+    ((b[u] - a[u]) * (y - a[v]) - (b[v] - a[v]) * (x - a[u]) > 0.0) != turned
+}
+/// Every line along an axis with where it goes through the surface, in order. Two triangles with an edge in common never
+/// both have a line that goes along it, and never neither.
+priv fn hits(g: Grid, m: Mesh, tri: Vec<[u32; 3]>, axis: u64) -> (Vec<u32>, Vec<Hit>) {
+    let u = (axis + 1) % 3
+    let v = (axis + 2) % 3
+    let starts: Vec<u32> = Vec.filled(g.n[u] * g.n[v] + 1, 0)
+    let all: Vec<Hit> = []
+    for pass in 0..2 {
+        for t in 0..tri.len() {
+            let c = tri[t]
+            let p: [[f64; 3]; 3] = [wide_of(m.points[c[0].to_u64()]), wide_of(m.points[c[1].to_u64()]), wide_of(m.points[c[2].to_u64()])]
+            let (a, b) = reach(p[0][u].min(p[1][u]).min(p[2][u]), p[0][u].max(p[1][u]).max(p[2][u]), g.low[u], g.size, g.n[u])
+            let (d, e) = reach(p[0][v].min(p[1][v]).min(p[2][v]), p[0][v].max(p[1][v]).max(p[2][v]), g.low[v], g.size, g.n[v])
+            let n = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]))
+            if a >= b || d >= e || n[axis] == 0.0 { continue }
+            for j in d..e { for i in a..b {
+                let x = g.low[u] + i.to_f64() * g.size
+                let y = g.low[v] + j.to_f64() * g.size
+                let s = is_left(p, c, 0, u, v, x, y)
+                if is_left(p, c, 1, u, v, x, y) != s || is_left(p, c, 2, u, v, x, y) != s { continue }
+                let line = j * g.n[u] + i
+                if pass == 0 {
+                    starts[line + 1] += 1
+                    continue
+                }
+                let far = p[0][axis] - (n[u] * (x - p[0][u]) + n[v] * (y - p[0][v])) / n[axis]
+                all[starts[line].to_u64()] = Hit { at: ((far - g.low[axis]) / g.size).to_f32(), up: if s { -1 } else { 1 }, of: t.to_u32() }
+                starts[line] += 1
+            } }
+        }
+        if pass == 0 {
+            for i in 1..starts.len() { starts[i] += starts[i - 1] }
+            all = Vec.filled(starts[starts.len() - 1].to_u64(), Hit { at: 0.0, up: 0, of: 0 })
+        } else {
+            for i in 1..starts.len() { starts[starts.len() - i] = starts[starts.len() - i - 1] }
+            starts[0] = 0
+        }
+    }
+    // A line meets a handful of them.
+    for i in 1..starts.len() {
+        let low = starts[i - 1].to_u64()
+        for j in low + 1..starts[i].to_u64() {
+            let h = all[j]
+            let k = j
+            while k > low && (all[k - 1].at > h.at || (all[k - 1].at == h.at && all[k - 1].of > h.of)) {
+                all[k] = all[k - 1]
+                k -= 1
+            }
+            all[k] = h
+        }
+    }
+    (starts, all)
+}
+/// The first hit of a line between `from` and the next place.
+priv fn hit_at(lines: (Vec<u32>, Vec<Hit>), line: u64, from: f32) -> Option<Hit> {
+    for i in lines.0[line]..lines.0[line + 1] {
+        let h = lines.1[i.to_u64()]
+        if h.at >= from && h.at <= from + 1.0 { return .Some(h) }
+    }
+    .None
+}
+/// How many of the three directions say that each place is inside: they agree on what is closed.
+priv fn votes_of(g: Grid, lines: Vec<(Vec<u32>, Vec<Hit>)>) -> Vec<u8> {
+    let votes: Vec<u8> = Vec.filled(g.n[0] * g.n[1] * g.n[2], 0)
+    let step: [u64; 3] = [1, g.n[0], g.n[0] * g.n[1]]
+    for axis in 0..3 {
+        let u = (axis + 1) % 3
+        let v = (axis + 2) % 3
+        for j in 0..g.n[v] { for i in 0..g.n[u] {
+            let line = j * g.n[u] + i
+            let low = lines[axis].0[line].to_u64()
+            let high = lines[axis].0[line + 1].to_u64()
+            let inside: i32 = 0
+            for k in low..high {
+                inside += lines[axis].1[k].up
+                if inside == 0 || k + 1 == high { continue }
+                let a = (lines[axis].1[k].at.floor() + 1.0).max(0.0).to_u64()
+                let b = std.num.min((lines[axis].1[k + 1].at.floor() + 1.0).max(0.0).to_u64(), g.n[axis])
+                for w in a..b { votes[i * step[u] + j * step[v] + w * step[axis]] += 1 }
+            }
+        } }
+    }
+    votes
+}
+/// Which edges of a cell the same piece of surface goes through: each has the number of one of them. On a side with four
+/// of them, what is inside stays apart: both cells at that side see it so.
+priv fn tied(c: [bool; 8]) -> [u64; 12] {
+    let top: [u64; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    for s in SIDES {
+        let on: Vec<u64> = []
+        for k in 0..4 { if c[ENDS[s[k][0]][0]] != c[ENDS[s[k][0]][1]] { on.push(k) } }
+        if on.len() == 2 { tie(mut top, s[on[0]][0], s[on[1]][0]) }
+        if on.len() == 4 { for k in 0..4 { if c[s[k][1]] { tie(mut top, s[k][0], s[(k + 1) % 4][0]) } } }
+    }
+    top
+}
+priv fn tie(mut top: [u64; 12], a: u64, b: u64) {
+    let p = top[a]
+    let q = top[b]
+    for i in 0..12 { if top[i] == q { top[i] = p } }
+}
+/// Where the surface goes through an edge of a cell, and which way that looks.
+@derive(Copy)
+priv struct Through { at: [f64; 3], up: Option<[f64; 3]> }
+/// In the middle of where the surface goes through; or where the planes there meet, if that is in the cell.
+priv fn middle_of(l: Vec<Through>, cell: [f64; 3], sharp: bool) -> [f64; 3] {
+    let m: [f64; 3] = [0.0; 3]
+    for p in l { for k in 0..3 { m[k] += p.at[k] / l.len().to_f64() } }
+    if !sharp { return m }
+    // A little pull to the middle decides what the planes leave open.
+    let r: [[f64; 3]; 3] = [[0.05, 0.0, 0.0], [0.0, 0.05, 0.0], [0.0, 0.0, 0.05]]
+    let b: [f64; 3] = [0.0; 3]
+    for p in l {
+        let .Some(n) = p.up else { continue }
+        let d = dot3(n, sub3(p.at, m))
+        for i in 0..3 {
+            for j in 0..3 { r[i][j] += n[i] * n[j] }
+            b[i] += n[i] * d
+        }
+    }
+    if solve3(r, b) is .Some(x) { for k in 0..3 { m[k] = (m[k] + x[k]).max(cell[k]).min(cell[k] + 1.0) } }
+    m
+}
+priv fn normal_of(m: Mesh, c: [u32; 3]) -> Option<[f64; 3]> {
+    let a = wide_of(m.points[c[0].to_u64()])
+    let n = cross3(sub3(wide_of(m.points[c[1].to_u64()]), a), sub3(wide_of(m.points[c[2].to_u64()]), a))
+    let l = dot3(n, n).sqrt()
+    if l > 0.0 { .Some([n[0] / l, n[1] / l, n[2] / l]) } else { .None }
+}
+
+/// A new closed surface of squares of about this size around what is inside. `sharp` keeps edges and corners.
+priv fn remesh(m: Mesh, size: f32, sharp: bool) -> Result<Mesh, str> {
+    let tri = triangles_of(m)
+    let low: [f64; 3] = [std.f64.INFINITY; 3]
+    let high: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+    for t in tri { for i in t {
+        let p = wide_of(m.points[i.to_u64()])
+        for k in 0..3 {
+            low[k] = low[k].min(p[k])
+            high[k] = high[k].max(p[k])
+        }
+    } }
+    let s = size.to_f64()
+    let n: [u64; 3] = [0; 3]
+    // Not in step with what has round numbers: a line would lie in a face.
+    let shift: [f64; 3] = [0.6180339887, 0.7548776662, 0.5698402910]
+    for k in 0..3 {
+        low[k] -= s * (1.0 + shift[k])
+        n[k] = ((high[k] - low[k]) / s).ceil().min(1.0e6).to_u64() + 2
+    }
+    if n[0] * n[1] * n[2] > CELLS { return .Err("the size is too small for so large a shape") }
+    let g = Grid { n, low, size: s }
+    let lines: Vec<(Vec<u32>, Vec<Hit>)> = []
+    for axis in 0..3 { lines.push(hits(g, m, tri, axis)) }
+    let votes = votes_of(g, lines)
+    let points: Vec<Vec3> = []
+    // Of each cell that the surface goes through: the new point that each of its edges belongs to.
+    let cells = table(1024)
+    let has: Vec<[u32; 12]> = []
+    let through: Vec<Through> = []
+    for z in 0..n[2] - 1 { for y in 0..n[1] - 1 { for x in 0..n[0] - 1 {
+        let c: [bool; 8] = [false; 8]
+        let some: u64 = 0
+        for k in 0..8 {
+            c[k] = votes[index_in(g, x + (k & 1), y + (k >> 1 & 1), z + (k >> 2))] >= 2
+            if c[k] { some += 1 }
+        }
+        if some == 0 || some == 8 { continue }
+        let top = tied(c)
+        let new: [u32; 12] = [NIL; 12]
+        for e in 0..12 {
+            if c[ENDS[e][0]] == c[ENDS[e][1]] || new[e] != NIL { continue }
+            through.clear()
+            for f in e..12 {
+                if c[ENDS[f][0]] == c[ENDS[f][1]] || top[f] != top[e] { continue }
+                new[f] = points.len().to_u32()
+                let axis = f / 4
+                let o = ENDS[f][0]
+                let from: [u64; 3] = [x + (o & 1), y + (o >> 1 & 1), z + (o >> 2)]
+                let hit = hit_at(lines[axis], from[(axis + 2) % 3] * n[(axis + 1) % 3] + from[(axis + 1) % 3], from[axis].to_f32())
+                let p: [f64; 3] = [from[0].to_f64(), from[1].to_f64(), from[2].to_f64()]
+                if hit is .Some(h) {
+                    p[axis] = h.at.to_f64()
+                    through.push(Through { at: p, up: normal_of(m, tri[h.of.to_u64()]) })
+                } else {
+                    p[axis] += 0.5
+                    through.push(Through { at: p, up: .None })
+                }
+            }
+            let p = middle_of(through, [x.to_f64(), y.to_f64(), z.to_f64()], sharp)
+            points.push(Vec3.new((low[0] + p[0] * s).to_f32(), (low[1] + p[1] * s).to_f32(), (low[2] + p[2] * s).to_f32()))
+        }
+        let (at, _) = slot_in(mut cells, index_in(g, x, y, z))
+        cells.values[at] = has.len().to_u32()
+        has.push(new)
+    } } }
+    // A square around every edge between inside and outside, with the four cells around that.
+    let corners: Vec<u32> = []
+    let part = makings_of(m)
+    let of: Vec<u32> = []
+    for z in 1..n[2] - 1 { for y in 1..n[1] - 1 { for x in 1..n[0] - 1 {
+        let o: [u64; 3] = [x, y, z]
+        let here = index_in(g, x, y, z)
+        let a = votes[here] >= 2
+        for axis in 0..3 {
+            let beyond = here + (if axis == 0 { 1u64 } else if axis == 1 { n[0] } else { n[0] * n[1] })
+            if (votes[beyond] >= 2) == a { continue }
+            let u = (axis + 1) % 3
+            let v = (axis + 2) % 3
+            let c: [u32; 4] = [0; 4]
+            let ways: [[u64; 2]; 4] = [[1, 1], [0, 1], [0, 0], [1, 0]]
+            for k in 0..4 {
+                let q = o
+                q[u] -= ways[k][0]
+                q[v] -= ways[k][1]
+                // Which of that cell's edges it is, by the corner where it starts.
+                let start = ways[k][0] << u | ways[k][1] << v
+                let e: u64 = axis * 4
+                while e < axis * 4 + 4 && ENDS[e][0] != start { e += 1 }
+                let i = value_in(cells, index_in(g, q[0], q[1], q[2]))
+                if i == NIL || e == axis * 4 + 4 { return .Err("it can't be made") }
+                c[k] = has[i.to_u64()][e]
+            }
+            for k in 0..4 { corners.push(c[if a { k } else { 3 - k }]) }
+            if part.is_empty() { continue }
+            // It is made of what the edge that it stands around goes through.
+            let line = o[v] * n[u] + o[u]
+            of.push(if hit_at(lines[axis], line, o[axis].to_f32()) is .Some(h) { part[h.of.to_u64()] } else if lines[axis].0[line] < lines[axis].0[line + 1] { part[lines[axis].1[lines[axis].0[line].to_u64()].of.to_u64()] } else { 0 })
+        }
+    } } }
+    if corners.is_empty() { return .Err("nothing is that large: choose a smaller size") }
+    let out = parted(move points, corners)
+    set_makings(mut out, of)
+    .Ok(out)
+}
+/// Squares as a mesh. Where two sheets touch along an edge, each two faces get a corner of their own on it.
+priv fn parted(move points: Vec<Vec3>, corners: Vec<u32>) -> Mesh {
+    let t = table(corners.len() / 2 + 8)
+    for f in 0..corners.len() / 4 { for i in 0..4 { count_edge(mut t, corners[f * 4 + i], corners[f * 4 + (i + 1) % 4]) } }
+    // Of the edges with more than two: from where to where, and the corner that it got.
+    let had: Vec<[u32; 3]> = []
+    let out = Mesh { points, starts: [0], corners: Vec.with_capacity(corners.len()) }
+    for f in 0..corners.len() / 4 {
+        for i in 0..4 {
+            let u = corners[f * 4 + i]
+            let v = corners[f * 4 + (i + 1) % 4]
+            out.corners.push(u)
+            if counted(t, u, v) <= 2 { continue }
+            let k: u64 = 0
+            for h in had { if h[0] == u && h[1] == v { k += 1 } }
+            // The first two share the edge itself.
+            let id = NIL
+            if k > 0 {
+                let nth: u64 = 0
+                for h in had { if h[0] == v && h[1] == u {
+                    if nth == k { id = h[2] }
+                    nth += 1
+                } }
+                if nth <= k {
+                    out.points.push(out.points[u.to_u64()].plus(out.points[v.to_u64()]).times(0.5))
+                    id = out.points.len().to_u32() - 1
+                }
+            }
+            had.push([u, v, id])
+            if id != NIL { out.corners.push(id) }
+        }
+        out.starts.push(out.corners.len().to_u32())
+    }
+    out
+}
