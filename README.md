@@ -1,3 +1,40 @@
 # BeeModel in Blood
 
 [BeeModel](https://github.com/bartbeecoders/beemodelrt), a 3D modeller, rebuilt in [Blood](https://blood-lang.org/).
+So far: a window on Linux (Wayland, Vulkan 1.3) that Blood opens, draws in and gets its input from.
+
+## Build and run
+
+    sudo tools/deps_ubuntu.sh             # Ubuntu 24.04; "test" after it adds what the window test needs
+    curl -fsSL https://blood-lang.org/install.sh -o install.sh   # read it, then:
+    sh install.sh --version 0.0.27
+    export PATH="$HOME/.blood/bin:$PATH"
+    ./run.sh                              # the other words it takes are at its top
+
+## Blood 0.0.27
+
+`workspace.blood` pins the compiler. Blood is in pre-alpha, promises nothing between versions before 1.0, and marks
+most of its releases as breaking, so a newer one is a change of its own: `blood toolchain use X.Y.Z`, then
+`blood rewrite --to X.Y.Z` and every test. 0.0.27 was the newest when this began (December 2026).
+
+## Layout
+
+One Blood package per folder, in the places and with the names that beemodelrt has:
+
+    BeeUi/<part>             the interface library; packages are named bee_<part>
+    BeeUi/examples/<name>    small programs on it
+    BeeModel/<part>          the modeller
+
+`workspace.blood` finds them by itself. In a package: `package.blood`, and `src/` with the tests beside the code in
+`*_tests.blood`.
+
+## Blood and C
+
+`BeeUi/window` is the only package with C, which is beemodelrt's `BeeUi/window/c` unchanged. `extern service Shim`
+declares its functions: a slice `[T]` becomes a pointer and a `size_t`, which is how that C takes its arrays already.
+Blood compiles the C itself, from the list in `package.blood`. A package that depends on it says `allow_ffi: true`.
+Three things to know:
+
+- `#embed` needs clang 19 or newer, so `run.sh` sets `BLOOD_CC`.
+- Blood refuses C flags that it doesn't know, `-fstack-protector-strong` among them; beemodelrt builds with it.
+- `tools/gen_window.sh` makes the Wayland protocols and shaders before Blood builds, as Blood runs no other tools.
