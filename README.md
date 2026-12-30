@@ -112,10 +112,16 @@ New, Open, Save and Save as are in the File menu, with Ctrl+N, O, S and Shift+S.
 type, below the folder too, and takes a path such as `~/Models`; a star keeps a folder among the favourites. A save writes a new file and
 then puts it in the place of the old one, which stays beside it with a 1 after its name (`x.bee1`). What this version doesn't show, such as
 lights and animation, stays in the file. It asks before changes are lost, and doesn't write over a file that isn't a BeeModel
-scene, that the old BeeModel made, or that another program has changed meanwhile. Not yet: autosave, and a copy that brings work back after a crash.
+scene, that the old BeeModel made, or that another program has changed meanwhile.
+
+What isn't saved is copied by itself: at the first change, and then every 30 seconds while there are more (up to a minute for a large scene). The copies are
+in `~/.local/state/beemodel-blood/copies`, where only you can read them. Your own files and their `.bee1` are never written by that, which is
+where this differs from beemodelrt: its autosave also writes to the file itself. After a crash, a kill or the end of the session the next start offers the copy; it comes back as a
+scene without a file, so Save asks where to, with the old name filled in. File, Recover… asks again. A copy goes once its work is saved, or given up.
 
 `BeeUi/shell` has all this for any app: `Files` with a `Document`. Disks are read and written on other threads (`src/disk.blood`), so
-a slow one doesn't stop the window. `./run.sh saving` tests it.
+a slow one doesn't stop the window. The copies are in `src/copies.blood`: each window holds a lock, which the kernel lets go of however
+it ends. Scripts leave none, unless `BEE_COPIES` names a folder. `./run.sh saving` tests it.
 
 ## Importing
 

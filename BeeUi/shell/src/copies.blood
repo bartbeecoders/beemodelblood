@@ -1,0 +1,359 @@
+/// Work that isn't saved goes to a copy by itself, and a crash leaves that copy: the next start offers it. The copies are in a
+/// folder of the app's own, never beside the user's files or in place of them. Each window has a lock there. The kernel lets go of it
+/// however the window ends, so a copy whose lock can be taken is of one that is over, and it ended badly, or its copy would be gone.
+namespace bee_shell
+
+/// A place in that folder for one window: `<stem>.lock`, and `<stem>.copy` while there is something unsaved. `lock` is the
+/// descriptor that holds it; it stays open until the program ends or the place is cleared.
+@derive(Eq)
+pub struct Nook { stem: str, lock: i32 }
+/// What a window left that didn't end well. `head` is how the copy begins, `when` as in `Entry`.
+@derive(Eq)
+pub struct Crash { nook: Nook, head: Vec<u8>, when: i64 }
+
+/// So many are offered at once, the newest first. The others wait in their folder.
+const MOST_CRASHES: u64 = 8
+/// The app can tell from so many bytes which file it is a copy of.
+const HEAD: u64 = 5000
+/// A lock without a copy may be of a window that is about to take it, unless it is older than this, in nanoseconds.
+const YOUNG: i64 = 60_000_000_000
+
+// ---- on other threads
+priv fn copy_in(stem: str) -> str { "$stem.copy" }
+priv fn lock_in(stem: str) -> str { "$stem.lock" }
+/// `true` if nobody else has it. The descriptor then stays open.
+priv fn take_lock(path: str, how: std.sys.OpenHow) -> Option<i32> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, how) else { return .None }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(std.os.into_raw(move fd))
+}
+priv fn let_go_of(lock: i32) needs { std.sys.Fs } { std.sys.Fs.close_quiet(std.os.from_raw(lock)) }
+/// Makes the folder, and takes a place in it.
+priv fn take_nook(folder: str) -> Result<Nook, str> needs { std.sys.Clock, std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { return .Err(says(e)) }
+    let from = std.sys.Clock.wall().ns
+    let why = "it didn't work"
+    for k in 0..20 {
+        let stem = "$folder/${from + k.to_i64()}"
+        // Two windows that begin at once don't get the same.
+        match try std.sys.Fs.open(lock_in(stem), .CreateNew) {
+            .Ok(fd) => {
+                let held = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok()
+                if held { return .Ok(Nook { stem, lock: std.os.into_raw(move fd) }) }
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("that disk has no locks")
+            }
+            .Err(e) => why = says(e)
+        }
+    }
+    .Err(why)
+}
+/// What other windows left, the newest first, each with its lock. Clears away what is of no use.
+priv fn find_crashes(folder: str) -> Vec<Crash> needs { std.sys.Clock, std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return [] }
+    let now = std.sys.Clock.wall().ns
+    let left: Vec<(i64, str)> = []
+    for e in all {
+        let path = "$folder/${e.name}"
+        let when = if stat(path) is .Some(s) { s.modified.ns } else { continue }
+        if e.name.ends_with(".copy") && !e.name.starts_with(".") { left.push((when, path[..path.len() - 5].clone())) }
+        else if e.name.ends_with(".lock") && now - when > YOUNG && kind_of(copy_in(path[..path.len() - 5].clone())) == .None {
+            if take_lock(path, .ReadWrite) is .Some(l) {
+                // It may have come meanwhile.
+                if kind_of(copy_in(path[..path.len() - 5].clone())) == .None { let _ = try std.sys.Fs.remove(path) }
+                let_go_of(l)
+            }
+        }
+    }
+    left.sort_by({ (a: (i64, str), b: (i64, str)) -> Ordering => b.0.cmp(a.0) })
+    let out: Vec<Crash> = []
+    for (when, stem) in left {
+        if out.len() >= MOST_CRASHES { break }
+        let .Some(lock) = take_lock(lock_in(stem), .ReadWriteCreate) else { continue }
+        // Another window may have brought it back since.
+        if kind_of(copy_in(stem)) != .File {
+            let_go_of(lock)
+            continue
+        }
+        for e in all { if is_part_of(e.name, name_of(stem)) { let _ = try std.sys.Fs.remove("$folder/${e.name}") } }
+        out.push(Crash { nook: Nook { stem: stem.clone(), lock }, head: head_of(copy_in(stem), HEAD), when })
+    }
+    out
+}
+/// What it was writing when it ended, as `AtomicFile` names that.
+priv fn is_part_of(name: str, stem: str) -> bool { name.starts_with(".$stem.copy.blood-tmp-") }
+priv fn head_of(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return [] }
+    let _ = try std.sys.Fs.read_at(fd, 0, most, mut head)
+    std.sys.Fs.close_quiet(move fd)
+    std.bytes.Bytes.into_vec(move head)
+}
+/// Only its owner can read it: what is in it may have come from where nobody else could. The one before stays until this one is whole.
+priv fn write_copy(stem: str, data: [u8]) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let f = std.sys.AtomicFile.create(copy_in(stem), 0o600)?
+        {
+            errdefer f.abort()
+            f.write_all(data)?
+        }
+        f.commit_durable(.Stable)?
+        .None
+    } catch { std.sys.IoError { kind, path } => .Some(says(std.sys.IoError { kind, path })) }
+}
+/// Takes copies away. `whole`: those windows' locks too.
+priv fn clear_nooks(all: [Nook], whole: bool) needs { std.sys.Fs } {
+    for n in all {
+        let _ = try std.sys.Fs.remove(copy_in(n.stem))
+        if whole {
+            let _ = try std.sys.Fs.remove(lock_in(n.stem))
+            let_go_of(n.lock)
+        }
+    }
+}
+
+// ---- in the window
+/// How long a change may be in memory only, in seconds: so long after one copy the next is made.
+const OFTEN: f64 = 30.0
+/// Making a copy keeps the window waiting for a moment, so a large one is made less often: this many seconds more for each megabyte.
+const PER_MB: f64 = 0.3
+const LONGEST: f64 = 60.0
+/// A disk that takes longer than this is told of.
+const LATE: f64 = 60.0
+
+@derive(Copy, Eq)
+priv enum Chore { None, Shelter, Copy { state: u64 }, Clear }
+
+/// What `Files` knows of the copies.
+priv struct Copies {
+    /// `None`: there are none.
+    folder: Option<str> = .None
+    mine: Option<Nook> = .None
+    /// What is being done for them on another thread: one thing at a time, or a copy could come after it was taken away.
+    chore: Chore = .None
+    began: f64 = 0.0
+    /// The state of the document in our copy, if we have one.
+    has: Option<u64> = .None
+    /// When the next may be made.
+    next: f64 = 0.0
+    /// Why the last one couldn't be made, or "".
+    why: str = ""
+    crashes: Vec<Crash> = []
+    /// Those have to be offered.
+    asks: bool = false
+    /// Someone asked for them: they hear it too if there are none.
+    wanted: bool = false
+    /// Brought back into this window: they go once it has a copy of its own.
+    held: Vec<Nook> = []
+    /// Those that are to be deleted.
+    gone: Vec<Nook> = []
+    /// When those were looked for, in nanoseconds since 1970.
+    wall: i64 = 0
+    /// The state that the user agreed to lose for a copy.
+    agreed: Option<u64> = .None
+    /// The window ends.
+    ends: bool = false
+}
+
+/// Once, before the first pass. `folder`: where the copies are, if there are to be any.
+pub fn Files.start(mut f: Files, folder: Option<str>) {
+    f.copies.folder = folder.clone()
+    look_for_crashes(mut f)
+}
+priv fn look_for_crashes(mut f: Files) {
+    let .Some(folder) = f.copies.folder.clone() else { return }
+    f.last += 1
+    f.copies.chore = .Shelter
+    f.copies.began = 0.0
+    f.wants.push(Ask.Shelter { id: f.last, folder, nook: f.copies.mine.is_none() })
+}
+/// The app ends. Work that isn't saved stays in a copy, unless the user said that it may go: they ended it (`quit`), and were asked.
+pub fn Files.end<D: Document>(mut f: Files, mut d: D) {
+    f.copies.ends = true
+    let _ = care(mut f, mut d, 0.0, true)
+}
+/// Something is being written: the app must not end before that is done.
+pub fn Files.holds(f: Files) -> bool { f.is_saving() || f.copies.folder.is_some() && f.copies.chore != .None }
+/// Work that isn't saved has no copy, and won't get one soon.
+priv fn is_bare<D: Document>(f: Files, d: D) -> bool { f.copies.folder.is_some() && f.unsaved(d) && !f.copies.why.is_empty() }
+
+/// Sees to it that there is a copy of what isn't saved, and none of what is. Gives in how many seconds it wants to be asked again.
+/// `calm`: nothing is being dragged.
+priv fn care<D: Document>(mut f: Files, mut d: D, now: f64, calm: bool) -> Option<f32> {
+    if f.copies.folder.is_none() { return .None }
+    if f.copies.chore != .None {
+        if f.copies.chore == .Shelter || now - f.copies.began < LATE { return if f.unsaved(d) { .Some(LATE.to_f32()) } else { .None } }
+        if f.copies.why.is_empty() { bare(mut f, mut d, "the disk doesn't answer") }
+        return .None
+    }
+    let gone = std.mem.take(mut f.copies.gone)
+    if !gone.is_empty() {
+        clear(mut f, gone, true, now)
+        return .None
+    }
+    let loses = f.unsaved(d) && !(f.copies.ends && f.quit)
+    if !loses {
+        let all = std.mem.take(mut f.copies.held)
+        let had = !all.is_empty()
+        if had { clear(mut f, all, true, now) }
+        else if f.copies.mine.clone() is .Some(n) && (f.copies.has.is_some() || f.copies.ends) {
+            f.copies.has = .None
+            if f.copies.ends { f.copies.mine = .None }
+            clear(mut f, [n], f.copies.ends, now)
+        }
+        return .None
+    }
+    let state = d.state()
+    if f.copies.has == .Some(state) {
+        let all = std.mem.take(mut f.copies.held)
+        if !all.is_empty() { clear(mut f, all, true, now) }
+        return .None
+    }
+    if !f.copies.ends {
+        if f.copies.next > now { return .Some((f.copies.next - now).to_f32() + 0.01) }
+        if !calm || !d.settled() { return .Some(0.5) }
+    }
+    // The place couldn't be had at the start.
+    let .Some(n) = f.copies.mine.clone() else {
+        f.copies.next = now + OFTEN
+        if f.copies.ends { return .None }
+        look_for_crashes(mut f)
+        f.copies.began = now
+        return .None
+    }
+    let data = d.write(if f.path is .Some(p) { p } else if !f.was.is_empty() { f.was } else { "Untitled" })
+    f.copies.next = now + (OFTEN + data.len().to_f64() / 1.0e6 * PER_MB).min(LONGEST)
+    f.last += 1
+    f.copies.chore = .Copy { state }
+    f.copies.began = now
+    f.wants.push(Ask.Copy { id: f.last, stem: n.stem.clone(), data })
+    .None
+}
+priv fn clear(mut f: Files, move all: Vec<Nook>, whole: bool, now: f64) {
+    f.last += 1
+    f.copies.chore = .Clear
+    f.copies.began = now
+    f.wants.push(Ask.Clear { id: f.last, all, whole })
+}
+priv fn bare<D: Document>(mut f: Files, mut d: D, why: str) {
+    // Once, not each time.
+    if f.copies.why.is_empty() { d.say("What isn't saved has no copy for a crash: $why", true) }
+    f.copies.why = why.clone()
+}
+/// Another document is there: its first change is copied at once.
+priv fn copies_anew(mut f: Files) { f.copies.next = 0.0 }
+
+priv fn sheltered<D: Document>(mut f: Files, mut d: D, nook: Option<Result<Nook, str>>, crashes: Vec<Crash>, wall: i64) {
+    f.copies.wall = wall
+    f.copies.chore = .None
+    match nook {
+        .Some(.Ok(n)) => {
+            f.copies.mine = .Some(n.clone())
+            f.copies.why = ""
+            f.copies.next = 0.0
+        }
+        .Some(.Err(w)) => bare(mut f, mut d, w)
+        .None => {}
+    }
+    // Ours that are held can't be among them: their locks are.
+    for c in crashes { f.copies.crashes.push(c.clone()) }
+    if !crashes.is_empty() || f.copies.wanted && !f.copies.crashes.is_empty() { f.copies.asks = true }
+    else if f.copies.wanted { d.say("There is no copy of anything that was lost", false) }
+    f.copies.wanted = false
+}
+priv fn copied<D: Document>(mut f: Files, mut d: D, why: Option<str>) {
+    let was = f.copies.chore
+    f.copies.chore = .None
+    if why is .Some(w) {
+        bare(mut f, mut d, w)
+        return
+    }
+    f.copies.why = ""
+    if was is .Copy { state } { f.copies.has = .Some(state) }
+}
+/// Which file it is a copy of; a path, or "Untitled".
+priv fn of_which<D: Document>(d: D, c: Crash) -> str {
+    let of = d.copy_of(c.head) ?? ""
+    if of.is_empty() { "Untitled" } else { of }
+}
+
+/// Offers what a crash left, if there is anything.
+pub fn Files.recover<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
+    if !is_free(mut f, mut u, mut d) || !may_lose(mut f, mut u, d, .Recover) { return }
+    begin_recover(mut f, mut d)
+}
+priv fn begin_recover<D: Document>(mut f: Files, mut d: D) {
+    f.copies.agreed = .Some(d.state())
+    if !f.copies.crashes.is_empty() {
+        f.copies.asks = true
+        return
+    }
+    if f.copies.folder.is_none() {
+        d.say("There is no copy of anything that was lost", false)
+        return
+    }
+    f.copies.wanted = true
+    if f.copies.chore == .None { look_for_crashes(mut f) }
+}
+priv fn bring_back<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, i: u64) {
+    if i >= f.copies.crashes.len() || !is_free(mut f, mut u, mut d) { return }
+    // Something may have been made while the question was on its way.
+    if f.copies.agreed != .Some(d.state()) && !may_lose(mut f, mut u, d, .Recover) { return }
+    let .Ok(c) = try f.copies.crashes.remove(i) else { return }
+    f.last += 1
+    f.wants.push(Ask.Read { id: f.last, path: copy_in(c.nook.stem) })
+    f.work = .Rescuing { id: f.last, crash: c, state: d.state() }
+    f.began = u.now
+}
+/// The copy was read.
+priv fn rescued<D: Document>(mut f: Files, mut d: D, c: Crash, state: u64, got: Result<Loaded, str>) {
+    let of = of_which(d, c)
+    let why = ""
+    match got {
+        .Err(w) => why = w.clone()
+        .Ok(l) => if d.state() != state { why = "the ${f.called.what} was changed while it was read" } else if d.put(l.data) is .Err(w) { why = w.clone() }
+    }
+    if !why.is_empty() {
+        d.say("The copy can't be brought back: $why. It is still there: ${copy_in(c.nook.stem)}", true)
+        f.copies.crashes.push(c.clone())
+        return
+    }
+    became(mut f, d, .None, .None, false)
+    // It is nowhere but in that copy, which goes when we have our own. The file that it is of stays as it is until the user says otherwise.
+    f.saved = std.u64.MAX
+    f.was = if of.starts_with("/") { of.clone() } else { "" }
+    f.copies.held.push(c.nook.clone())
+    d.say(if f.was.is_empty() { "This was never saved. Save it to keep it." } else { "This is the copy of ${name_of(of)}. Save it to keep it." }, false)
+}
+/// The questions about copies: for the end of each pass.
+priv fn ask_of_copies<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
+    if f.copies.asks && f.work is .None && !u.has_menu() && !u.types() && !f.browser.is_open() && d.settled() {
+        f.copies.asks = false
+        if !f.copies.crashes.is_empty() { u.open_dialog("crash", 480.0) }
+    }
+    if u.popup("crash") {
+        u.group("${f.called.app} didn't end well. There is a copy of what wasn't saved:")
+        let taken: Option<u64> = .None
+        for i in 0..f.copies.crashes.len() {
+            let of = of_which(d, f.copies.crashes[i])
+            if u.item("Bring back ${name_of(of)}##$i", ago(f.copies.crashes[i].when, f.copies.wall)) { taken = .Some(i) }
+            u.tip(of)
+        }
+        u.group("")
+        let _ = u.item("Ask again next time", "Esc")
+        let lose = u.item(if f.copies.crashes.len() == 1 { "Delete the copy" } else { "Delete the copies" }, "")
+        u.end_menu()
+        if taken is .Some(i) { bring_back(mut f, mut u, mut d, i) }
+        if lose { u.open_dialog("crash lose", 380.0) }
+    }
+    if u.popup("crash lose") {
+        u.group("What is in them can't be brought back after this.")
+        let _ = u.item("Keep", "Esc")
+        let yes = u.item("Delete", "")
+        u.end_menu()
+        if yes { for c in std.mem.take(mut f.copies.crashes) { f.copies.gone.push(c.nook.clone()) } }
+    }
+}
