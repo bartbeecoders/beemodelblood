@@ -4,7 +4,8 @@ namespace bee_scene
 
 /// How an object was, or how it will be again.
 priv struct Kept { at: u64, object: Object }
-priv struct Open { active: Option<u64>, was: Vec<Kept>, touched: Set<u64> }
+/// `made`: places of the meshes that it put in.
+priv struct Open { active: Option<u64>, editing: Option<u64>, was: Vec<Kept>, touched: Set<u64>, made: Vec<u64> = [] }
 
 /// What a transaction replaced. To undo it is to swap that with what is there; and once more redoes it.
 pub struct Step {
@@ -12,6 +13,7 @@ pub struct Step {
     /// What it was about: a name, or how many.
     pub about: str
     priv active: Option<u64>
+    priv editing: Option<u64>
     priv objects: Vec<Kept>
     /// No other step has it.
     priv number: u64 = 0
@@ -28,7 +30,7 @@ priv fn is_like(a: Object, b: Object) -> bool {
 }
 
 pub fn Scene.is_open(s: Scene) -> bool { s.open.is_some() }
-priv fn open(mut s: Scene) { if s.open.is_none() { s.open = .Some(Open { active: s.active, was: [], touched: Set.new() }) } }
+priv fn open(mut s: Scene) { if s.open.is_none() { s.open = .Some(Open { active: s.active, editing: s.editing, was: [], touched: Set.new() }) } }
 /// This object is going to be changed: its name, what is said of it, whether it is shown or selected.
 pub fn Scene.touch(mut s: Scene, i: u64) {
     open(mut s)
@@ -58,35 +60,38 @@ pub fn Scene.is_sound(s: Scene) -> bool {
         for v in [own.at, own.turn, own.scale] { for k in 0..3 { if !(v.get(k).abs() <= LIMIT) { return false } } }
         for v in place_now(s, i).m { if !(v.abs() <= LIMIT) { return false } }
     }
+    for k in o.made { for p in s.meshes[k].points { if !(p.x.abs() <= LIMIT && p.y.abs() <= LIMIT && p.z.abs() <= LIMIT) { return false } } }
     true
 }
 /// Ends the transaction. `None` if nothing is different from before it.
 pub fn Scene.commit(mut s: Scene, name: str) -> Option<Step> {
     s.settle(true)
     let .Some(o) = std.mem.take(mut s.open) else { return .None }
-    let Open { active, was, .. } = move o
+    let Open { active, editing, was, .. } = move o
     let kept: Vec<Kept> = []
     let n: u64 = 0
     let one = ""
     for k in move was {
         let alike = is_like(k.object, s.objects[k.at])
-        if alike && k.object.selected == s.objects[k.at].selected { continue }
+        if alike && k.object.selected == s.objects[k.at].selected && k.object.chosen == s.objects[k.at].chosen { continue }
         if !alike {
             n += 1
             one = s.objects[k.at].name.clone()
         }
         kept.push(move k)
     }
-    if kept.is_empty() && active == s.active { return .None }
-    .Some(Step { name: name.clone(), about: if n == 0 { "" } else if n == 1 { one } else { "$n objects" }, active, objects: kept, selects: n == 0 })
+    if kept.is_empty() && active == s.active && editing == s.editing { return .None }
+    .Some(Step { name: name.clone(), about: if n == 0 { "" } else if n == 1 { one } else { "$n objects" }, active, editing, objects: kept, selects: n == 0 })
 }
 /// Ends the transaction, and everything is as it was before it.
 pub fn Scene.roll_back(mut s: Scene) {
     let .Some(o) = std.mem.take(mut s.open) else { return }
-    let Open { active, was, .. } = move o
+    let Open { active, editing, was, made, .. } = move o
     s.active = active
+    s.editing = editing
     for k in move was { let _ = swap_in(mut s, move k) }
     s.settle(true)
+    for k in made { give_back(mut s, k) }
 }
 /// Puts an object where it was, and gives the one that was there. What follows from the rest is worked out by `settle`.
 priv fn swap_in(mut s: Scene, move k: Kept) -> Kept {
@@ -104,6 +109,9 @@ priv fn swap(mut s: Scene, mut c: Step) {
     let active = s.active
     s.active = c.active
     c.active = active
+    let editing = s.editing
+    s.editing = c.editing
+    c.editing = editing
     let back: Vec<Kept> = []
     for k in move std.mem.take(mut c.objects) { back.push(swap_in(mut s, move k)) }
     c.objects = back
@@ -150,18 +158,18 @@ pub fn History.push(mut h: History, move c: Option<Step>) {
     let drop: u64 = 0
     while sum > MOST_KEPT && drop + 1 < h.done.len() {
         sum -= h.done[drop].objects.len() + 1
-        if !h.done[drop].selects { h.dropped = h.done[drop].number }
         drop += 1
     }
-    if drop > 0 {
-        let kept: Vec<Step> = []
-        let i: u64 = 0
-        for d in move std.mem.take(mut h.done) {
-            if i >= drop { kept.push(move d) }
-            i += 1
-        }
-        h.done = kept
+    if drop > 0 { drop_first(mut h, drop) }
+}
+priv fn drop_first(mut h: History, n: u64) {
+    let kept: Vec<Step> = []
+    let i: u64 = 0
+    for d in move std.mem.take(mut h.done) {
+        if i >= n { kept.push(move d) } else if !d.selects { h.dropped = d.number }
+        i += 1
     }
+    h.done = kept
 }
 /// What it was, or `None` if there is nothing to undo or something is being changed.
 pub fn History.undo(mut h: History, mut s: Scene) -> Option<str> {
@@ -192,6 +200,34 @@ pub fn History.join(mut h: History) {
     a.number = number
     a.selects = a.selects && selects
     h.done.push(move a)
+}
+
+/// Corners of meshes that nothing shows any more and that only steps still need. More than that lets the oldest steps go:
+/// they are about half a gigabyte.
+const MOST_CORNERS: u64 = 50_000_000
+/// Empties the meshes that neither the scene nor any step needs, and forgets the oldest steps if theirs are too large.
+pub fn History.sweep(mut h: History, mut s: Scene) {
+    if s.is_open() { return }
+    let used = meshes_used(s)
+    for d in h.undone { for k in d.objects { used[k.object.mesh] = true } }
+    // From the newest on, as far as there is room. The newest itself always stays.
+    let sum: u64 = 0
+    let first = h.done.len()
+    while first > 0 {
+        let d = h.done[first - 1]
+        for k in d.objects { if !used[k.object.mesh] {
+            used[k.object.mesh] = true
+            sum += s.meshes[k.object.mesh].corners.len()
+        } }
+        if sum > MOST_CORNERS && first < h.done.len() { break }
+        first -= 1
+    }
+    if first > 0 {
+        drop_first(mut h, first)
+        used = meshes_used(s)
+        for l in [h.done.view_of(), h.undone.view_of()] { for d in l { for k in d.objects { used[k.object.mesh] = true } } }
+    }
+    for k in 0..used.len() { if !used[k] { give_back(mut s, k) } }
 }
 
 /// Gives names that no object and no group has: `Cube`, then `Cube.001`.
