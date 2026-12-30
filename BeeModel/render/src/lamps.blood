@@ -1,0 +1,242 @@
+/// Lights: how bright each is from a place, a way towards it, and whether a ray meets it. Watts as Blender counts them.
+namespace bee_render
+
+pub struct Lit {
+    kind: bee_scene.Lamp
+    at: bee_scene.Vec3
+    /// For an area half of its sides; for the others just its right and up.
+    x: bee_scene.Vec3
+    y: bee_scene.Vec3
+    /// Where it looks.
+    dir: bee_scene.Vec3
+    color: bee_scene.Vec3
+    /// Radius; for a sun 1 - the cosine of half of its width, which is 0 if that is nothing.
+    size: f32
+    /// How bright its surface is; or, of one without size, in all.
+    glow: f32 = 0.0
+    /// The cosine at the edge of a spot's cone, and how fast it gets bright from there.
+    edge: f32 = -2.0
+    soft: f32 = 1.0
+    /// Something of the scene that glows: `at` is its middle, `size` how far it reaches. Its triangles in the world, a corner
+    /// and two sides; and the area of each with all before it.
+    tris: Vec<[bee_scene.Vec3; 3]> = []
+    sums: Vec<f32> = []
+    /// The kinds of rays that see it: all, but for what glows and is hidden from some.
+    rays: u32 = 26
+}
+/// Towards a light: which way, how far, how bright, and how often that way is taken (0 if it is the only one).
+@derive(Copy)
+pub struct Way { pub dir: bee_scene.Vec3, pub far: f32, pub light: bee_scene.Vec3, pub often: f32 }
+
+/// Two ways across `n`.
+@inline pub fn frame(n: bee_scene.Vec3) -> (bee_scene.Vec3, bee_scene.Vec3) {
+    let s: f32 = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (s + n.z)
+    let b = n.x * n.y * a
+    (vec(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec(b, s + n.y * n.y * a, -n.y))
+}
+
+/// `None` if it gives no light.
+pub fn Lit.of(l: bee_scene.Light, o: bee_scene.Stand, color: bee_scene.Vec3) -> Option<Lit> {
+    if !(l.power > 0.0) { return .None }
+    let w = bee_scene.axes_of(o.turn)
+    let big = o.scale.x.abs().max(o.scale.y.abs()).max(o.scale.z.abs())
+    let lit = Lit { kind: l.lamp, at: o.at, x: w.right, y: w.up, dir: w.back.times(-1.0), color, size: l.size * big }
+    match l.lamp {
+        .Point | .Spot => {
+            lit.glow = if lit.size > 0.0 { l.power / (4.0 * PI * PI * lit.size * lit.size) } else { l.power / (4.0 * PI) }
+            if l.lamp == .Spot {
+                let s = (l.cone * 0.25 * bee_scene.RAD).sin()
+                let less = 2.0 * s * s
+                lit.edge = 1.0 - less
+                lit.soft = 1.0 / (less * l.soft).max(1.0e-7)
+            }
+        }
+        .Sun => {
+            let s = ((l.size * 0.5).min(90.0) * bee_scene.RAD * 0.5).sin()
+            // By way of the half: the cosine of something so narrow is 1 in single precision.
+            lit.size = if s > 1.0e-5 { 2.0 * s * s } else { 0.0 }
+            lit.glow = if lit.size > 0.0 { l.power / (PI * lit.size * (2.0 - lit.size)) } else { l.power }
+        }
+        .Area => {
+            let a = l.size * o.scale.x.abs() * 0.5
+            let b = l.height * o.scale.y.abs() * 0.5
+            lit.x = w.right.times(a)
+            lit.y = w.up.times(b)
+            if !(a * b > 0.0) { return .None }
+            lit.glow = l.power / (PI * 4.0 * a * b)
+            lit.size = a.max(b)
+        }
+    }
+    .Some(lit)
+}
+/// `light`: what each place of it shines with, to all sides.
+pub fn Lit.glowing(move tris: Vec<[bee_scene.Vec3; 3]>, light: bee_scene.Vec3, rays: u32) -> Option<Lit> {
+    let sums: Vec<f32> = Vec.with_capacity(tris.len())
+    let all: f64 = 0.0
+    let b = Bounds.none()
+    for t in tris {
+        all += t[1].cross(t[2]).length().to_f64() * 0.5
+        sums.push(all.to_f32())
+        b.add(t[0])
+        b.add(t[0].plus(t[1]))
+        b.add(t[0].plus(t[2]))
+    }
+    if !(all > 0.0) || !all.is_finite() { return .None }
+    let (x, y) = frame(vec(0.0, 0.0, 1.0))
+    .Some(Lit { kind: .Point, at: b.low.plus(b.high).times(0.5), x, y, dir: vec(0.0, 0.0, 1.0), color: light, size: b.high.minus(b.low).length() * 0.5, glow: 1.0, tris: move tris, sums, rays })
+}
+@inline priv fn Lit.whole(l: Lit) -> f32 { l.sums[l.sums.len() - 1] }
+/// How often `sample` takes this way to a glowing thing that a ray met: `c`, how straight on.
+pub fn Lit.often(l: Lit, far: f32, c: f32) -> f32 { if l.sums.is_empty() { 0.0 } else { far * far / (c.abs().max(1.0e-6) * l.whole()) } }
+/// About how much of it gets to `p`, for choosing among many.
+pub fn Lit.guess(l: Lit, p: bee_scene.Vec3) -> f32 {
+    let c = l.color.x.max(l.color.y).max(l.color.z)
+    let d = l.at.minus(p)
+    let far = d.dot(d).max(l.size * l.size).max(1.0e-8)
+    // On average a quarter of its surface is seen, from any side.
+    if !l.sums.is_empty() { return c * l.whole() * 0.5 / far }
+    let round = if l.size > 0.0 { l.glow * PI * l.size * l.size / far } else { l.glow / far }
+    c * (match l.kind {
+        .Sun => if l.size > 0.0 { l.glow * PI * l.size * (2.0 - l.size) } else { l.glow },
+        .Point => round,
+        // Outside its cone only its edge may still be seen.
+        .Spot => {
+            let k = -d.dot(l.dir) / d.length().max(1.0e-9)
+            if k > l.edge - l.size / far.sqrt() { round } else { round * 1.0e-3 }
+        }
+        .Area => {
+            let k = -d.dot(l.dir)
+            if k > -l.size { l.glow * 4.0 * l.x.length() * l.y.length() / far * (k / far.sqrt()).max(0.05) } else { 0.0 }
+        }
+    })
+}
+/// `to`: towards the light. So a wide one has a soft edge.
+priv fn Lit.in_cone(l: Lit, to: bee_scene.Vec3) -> f32 {
+    if l.kind != .Spot { return 1.0 }
+    let t = ((-to.dot(l.dir) - l.edge) * l.soft).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+/// The first of `sums` that is more than `k`.
+priv fn first_over(sums: [f32], k: f32) -> u64 {
+    let a: u64 = 0
+    let b = sums.len()
+    while a < b {
+        let m = (a + b) / 2
+        if sums[m] <= k { a = m + 1 } else { b = m }
+    }
+    a
+}
+priv fn Lit.sample_glowing(l: Lit, p: bee_scene.Vec3, u: (f32, f32)) -> Option<Way> {
+    let all = l.whole()
+    let k = u.0 * all
+    let i = std.num.min(first_over(l.sums, k), l.tris.len() - 1)
+    let before: f32 = if i > 0 { l.sums[i - 1] } else { 0.0 }
+    let a = ((k - before) / (l.sums[i] - before).max(1.0e-30)).max(0.0).min(1.0)
+    let b = u.1
+    if a + b > 1.0 {
+        a = 1.0 - a
+        b = 1.0 - b
+    }
+    let t = l.tris[i]
+    let q = t[0].plus(t[1].times(a)).plus(t[2].times(b)).minus(p)
+    let far = q.length()
+    if !(far > 1.0e-6) { return .None }
+    let dir = q.times(1.0 / far)
+    let c = dir.dot(t[1].cross(t[2]).unit()).abs()
+    if c <= 1.0e-5 { return .None }
+    .Some(Way { dir, far, light: l.color, often: far * far / (c * all) })
+}
+pub fn Lit.sample(l: Lit, p: bee_scene.Vec3, u: (f32, f32)) -> Option<Way> {
+    if !l.sums.is_empty() { return l.sample_glowing(p, u) }
+    match l.kind {
+        .Sun => {
+            let to = l.dir.times(-1.0)
+            if l.size <= 0.0 { return .Some(Way { dir: to, far: std.f32.INFINITY, light: l.color.times(l.glow), often: 0.0 }) }
+            .Some(Way { dir: cap_of(to, l.size, u), far: std.f32.INFINITY, light: l.color.times(l.glow), often: 1.0 / (2.0 * PI * l.size) })
+        }
+        .Point | .Spot => {
+            let d = l.at.minus(p)
+            let far = d.length()
+            if !(far > 1.0e-6) { return .None }
+            let to = d.times(1.0 / far)
+            if l.size <= 0.0 {
+                let k = l.in_cone(to)
+                if k <= 0.0 { return .None }
+                return .Some(Way { dir: to, far, light: l.color.times(l.glow * k / (far * far)), often: 0.0 })
+            }
+            // From inside it is all around.
+            if far <= l.size {
+                let dir = cap_of(to, 2.0, u)
+                return .Some(Way { dir, far: l.leaves(p, dir), light: l.color.times(l.glow * l.in_cone(dir)), often: 1.0 / (4.0 * PI) })
+            }
+            let s = l.size / far
+            let c = (1.0 - s * s).max(0.0).sqrt()
+            let less = less_of(s)
+            let dir = cap_of(to, less, u)
+            .Some(Way { dir, far: l.meets(p, dir) ?? far * c, light: l.color.times(l.glow * l.in_cone(dir)), often: 1.0 / (2.0 * PI * less) })
+        }
+        .Area => {
+            let q = l.at.plus(l.x.times(u.0 * 2.0 - 1.0)).plus(l.y.times(u.1 * 2.0 - 1.0)).minus(p)
+            let far = q.length()
+            if !(far > 1.0e-6) { return .None }
+            let dir = q.times(1.0 / far)
+            let c = -dir.dot(l.dir)
+            if c <= 1.0e-6 { return .None }
+            .Some(Way { dir, far, light: l.color.times(l.glow), often: far * far / (c * 4.0 * l.x.length() * l.y.length()) })
+        }
+    }
+}
+/// 1 - the cosine of an angle by its sine: for something far away the cosine is 1 in single precision.
+priv fn less_of(s: f32) -> f32 { if s < 0.01 { s * s * 0.5 } else { 1.0 - (1.0 - s * s).max(0.0).sqrt() } }
+/// How far it is from inside to its surface.
+priv fn Lit.leaves(l: Lit, p: bee_scene.Vec3, dir: bee_scene.Vec3) -> f32 {
+    let d = l.at.minus(p)
+    let b = d.dot(dir)
+    b + (b * b + l.size * l.size - d.dot(d)).max(0.0).sqrt()
+}
+priv fn Lit.meets(l: Lit, p: bee_scene.Vec3, dir: bee_scene.Vec3) -> Option<f32> {
+    let d = l.at.minus(p)
+    let b = d.dot(dir)
+    let off = d.minus(dir.times(b))
+    let k = l.size * l.size - off.dot(off)
+    if k < 0.0 || b <= 0.0 { return .None }
+    let t = b - k.sqrt()
+    if t > 0.0 { .Some(t) } else { .None }
+}
+/// A ray that meets it before `far`: how bright, and how often `sample` would have gone there.
+pub fn Lit.hit(l: Lit, p: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32) -> Option<(bee_scene.Vec3, f32)> {
+    if !l.sums.is_empty() { return .None }
+    match l.kind {
+        .Sun => {
+            let d = dir.plus(l.dir)
+            if l.size > 0.0 && far == std.f32.INFINITY && d.dot(d) <= 2.0 * l.size { .Some((l.color.times(l.glow), 1.0 / (2.0 * PI * l.size))) } else { .None }
+        }
+        .Point | .Spot => {
+            if l.size <= 0.0 { return .None }
+            let d = l.at.minus(p)
+            if d.dot(d) <= l.size * l.size { return if l.leaves(p, dir) < far { .Some((l.color.times(l.glow * l.in_cone(dir)), 1.0 / (4.0 * PI))) } else { .None } }
+            let .Some(t) = l.meets(p, dir) else { return .None }
+            let s = l.size / d.length()
+            if t >= far || s >= 1.0 { return .None }
+            .Some((l.color.times(l.glow * l.in_cone(dir)), 1.0 / (2.0 * PI * less_of(s))))
+        }
+        .Area => {
+            let c = -dir.dot(l.dir)
+            if c <= 1.0e-6 { return .None }
+            let t = -l.at.minus(p).dot(l.dir) / c
+            if !(t > 1.0e-5) || t >= far { return .None }
+            let q = p.plus(dir.times(t)).minus(l.at)
+            if q.dot(l.x).abs() > l.x.dot(l.x) || q.dot(l.y).abs() > l.y.dot(l.y) { return .None }
+            .Some((l.color.times(l.glow), t * t / (c * 4.0 * l.x.length() * l.y.length())))
+        }
+    }
+}
+/// Within a cone around `to`, everywhere as often. `less`: 1 - the cosine of its half.
+priv fn cap_of(to: bee_scene.Vec3, less: f32, u: (f32, f32)) -> bee_scene.Vec3 {
+    let k = u.0 * less
+    let r = (k * (2.0 - k)).max(0.0).sqrt()
+    let (s, c) = (u.1 * 2.0 * PI).sin_cos()
+    let (x, y) = frame(to)
+    x.times(r * c).plus(y.times(r * s)).plus(to.times(1.0 - k)).unit()
+}

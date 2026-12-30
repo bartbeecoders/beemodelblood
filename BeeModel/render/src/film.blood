@@ -1,0 +1,283 @@
+/// Making a picture: tiles that every core works at, over and over, each time with more rays; and what is seen of it so far.
+namespace bee_render
+
+/// Whether a picture is still wanted: all up to a number can be ended at once.
+@derive(Copy)
+pub struct Halt { priv ended: view std.sync.Atomic<u64>, priv mine: u64 }
+/// The picture with this number, from 1. `ended`: up to which one they are over.
+pub fn Halt.of(ended: std.sync.Atomic<u64>, mine: u64) -> Halt { Halt { ended, mine } }
+priv fn number_in(a: std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) }
+pub fn Halt.is_over(h: Halt) -> bool { number_in(h.ended) >= h.mine }
+
+/// Pixels on a side of a tile.
+const TILE: u64 = 32
+/// Whether a tile is calm is only asked when each pixel has had so many rays.
+const SURE: u32 = 32
+/// What has come in through each pixel of a tile: the sum of all rays, and how many each had.
+struct Tile {
+    /// Empty until the first ones are in.
+    sum: Vec<bee_scene.Vec3> = []
+    rays: u32 = 0
+    /// The same of every other round, to see how much the two halves differ.
+    half: Vec<bee_scene.Vec3> = []
+    half_rays: u32 = 0
+    /// It has little grain left.
+    calm: bool = false
+    /// Sums of the colour and direction of what is there.
+    base: Vec<bee_scene.Vec3> = []
+    looks: Vec<bee_scene.Vec3> = []
+}
+/// The light in a picture, before it is made fit for a screen.
+pub struct Exposed {
+    pub w: u64
+    pub h: u64
+    priv tiles: Vec<Tile>
+    /// Without its grain, once that was asked for.
+    priv clean: Option<Vec<bee_scene.Vec3>>
+}
+/// For a screen: RGB, row by row from the top.
+@derive(Eq)
+pub struct Picture { pub w: u32, pub h: u32, pub rgb: Vec<u8> }
+
+/// Where a tile is: from its left and its top, and how wide and high.
+@derive(Copy)
+struct Frame { x: u64, y: u64, w: u64, h: u64 }
+priv fn tiles_across(w: u64) -> u64 { (w + TILE - 1) / TILE }
+priv fn Exposed.frame(e: Exposed, t: u64) -> Frame {
+    let wide = tiles_across(e.w)
+    let x = t % wide * TILE
+    let y = t / wide * TILE
+    Frame { x, y, w: std.num.min(TILE, e.w - x), h: std.num.min(TILE, e.h - y) }
+}
+/// The light at each pixel, row by row.
+pub fn Exposed.light(e: Exposed) -> Vec<bee_scene.Vec3> {
+    let out: Vec<bee_scene.Vec3> = Vec.filled(e.w * e.h, grey(0.0))
+    for i in 0..e.tiles.len() {
+        let t = e.tiles[i]
+        if t.rays == 0 { continue }
+        let f = e.frame(i)
+        for r in 0..f.h { for c in 0..f.w { out[(f.y + r) * e.w + f.x + c] = t.sum[r * f.w + c].times(1.0 / t.rays.to_f32()) } }
+    }
+    out
+}
+pub fn Exposed.is_clean(e: Exposed) -> bool { e.clean.is_some() }
+/// Takes the grain out, if that isn't done. Needs a few rays for each pixel.
+pub fn Exposed.clean_up(mut e: Exposed, stop: Halt) needs { std.tasks.Tasks } {
+    if e.is_clean() { return }
+    let n = e.w * e.h
+    let none = grey(0.0)
+    let g = Grainy { w: e.w, h: e.h, first: Vec.filled(n, none), second: Vec.filled(n, none), rays: Vec.filled(n, (1.0f32, 1.0f32)), base: Vec.filled(n, none), looks: Vec.filled(n, none) }
+    for i in 0..e.tiles.len() {
+        let t = e.tiles[i]
+        if t.half_rays == 0 || t.rays == t.half_rays || t.base.is_empty() { return }
+        let f = e.frame(i)
+        let a = t.half_rays.to_f32()
+        let b = (t.rays - t.half_rays).to_f32()
+        for r in 0..f.h { for c in 0..f.w {
+            let from = r * f.w + c
+            let to = (f.y + r) * e.w + f.x + c
+            g.first[to] = t.half[from].times(1.0 / a)
+            g.second[to] = t.sum[from].minus(t.half[from]).times(1.0 / b)
+            g.rays[to] = (a, b)
+            g.base[to] = t.base[from].times(1.0 / (a + b))
+            g.looks[to] = t.looks[from].times(1.0 / (a + b))
+        } }
+    }
+    e.clean = clean(g, stop)
+}
+/// `cleaned`: without its grain, if that is there.
+pub fn Exposed.develop(e: Exposed, tone: bee_scene.Tone, cleaned: bool) -> Picture needs { std.tasks.Tasks } {
+    let bath = Bath.of(tone)
+    let rows = std.tasks.par_map_dynamic(counted((e.h + TILE - 1) / TILE), 1, { j => develop_rows(e, bath, j, cleaned) })
+    let rgb: Vec<u8> = Vec.with_capacity(e.w * e.h * 3)
+    for r in rows { rgb.append_copy(r) }
+    Picture { w: e.w.to_u32(), h: e.h.to_u32(), rgb }
+}
+/// A row of tiles.
+priv fn develop_rows(e: Exposed, bath: Bath, j: u64, cleaned: bool) -> Vec<u8> {
+    let across = tiles_across(e.w)
+    let high = std.num.min(TILE, e.h - j * TILE)
+    let out: Vec<u8> = Vec.filled(e.w * high * 3, 0)
+    if cleaned && e.clean is .Some(l) {
+        for i in 0..e.w * high {
+            let v = bath.shown(l[j * TILE * e.w + i])
+            for k in 0..3 { out[i * 3 + k] = v[k] }
+        }
+        return out
+    }
+    for i in j * across..(j + 1) * across {
+        let t = e.tiles[i]
+        if t.rays == 0 { continue }
+        let f = e.frame(i)
+        for r in 0..f.h { for c in 0..f.w {
+            let v = bath.shown(t.sum[r * f.w + c].times(1.0 / t.rays.to_f32()))
+            for k in 0..3 { out[(r * e.w + f.x + c) * 3 + k] = v[k] }
+        } }
+    }
+    out
+}
+/// Smaller, so that no side is longer than `most`: the mean of so many pixels each way for one.
+pub fn Picture.shrunk(p: Picture, most: u64) -> Picture {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let n = (std.num.max(w, h) + most - 1) / most
+    if n <= 1 { return p.clone() }
+    let a = std.num.max(w / n, 1)
+    let b = std.num.max(h / n, 1)
+    let across = std.num.min(n, w)
+    let down = std.num.min(n, h)
+    let rgb: Vec<u8> = Vec.with_capacity(a * b * 3)
+    for y in 0..b { for x in 0..a { for c in 0..3u64 {
+        let s: u64 = 0
+        for j in 0..down { for i in 0..across { s += p.rgb[((y * n + j) * w + x * n + i) * 3 + c].to_u64() } }
+        rgb.push((s / (across * down)).to_u8())
+    } } }
+    Picture { w: a.to_u32(), h: b.to_u32(), rgb }
+}
+
+/// How far off it may still be, at its worst place: from how much two halves of the rays differ. What is dark counts for
+/// more, as the eye sees it.
+priv fn Tile.grain(t: Tile, w: u64, h: u64) -> f32 {
+    let a = t.half_rays.to_f32()
+    let b = (t.rays - t.half_rays).to_f32()
+    if a < 1.0 || b < 1.0 { return std.f32.INFINITY }
+    // The two differ by more than all of them together are off.
+    let k = (a * b).sqrt() / (a + b)
+    let worst: f32 = 0.0
+    for y in 0..(h + 7) / 8 { for x in 0..(w + 7) / 8 {
+        let sum: f32 = 0.0
+        let n: f32 = 0.0
+        for r in y * 8..std.num.min(y * 8 + 8, h) { for c in x * 8..std.num.min(x * 8 + 8, w) {
+            let all = t.sum[r * w + c]
+            let half = t.half[r * w + c]
+            let d = half.times(1.0 / a).minus(all.minus(half).times(1.0 / b))
+            sum += (d.x.abs() + d.y.abs() + d.z.abs()) * k / ((sum_of(all) / (a + b)).max(0.0).sqrt() + 0.02)
+            n += 1.0
+        } }
+        worst = worst.max(sum / n.max(1.0))
+    } }
+    worst
+}
+
+/// A picture that is being made.
+pub struct Making {
+    pub film: Exposed
+    soft: Soft
+    w: u32
+    h: u32
+    of: u32
+    bounces: u32
+    noise: f32
+    denoise: bool
+    /// How many rays each pixel had when a round began, how many that adds, and whether it is one of every other.
+    first: u32 = 0
+    many: u32 = 0
+    odd: bool = true
+    /// The next tile of this round.
+    next: u64
+    /// So many at a time.
+    batch: u64
+    /// Rays for each pixel of a tile, all tiles together; those that calm ones go without are counted too.
+    done: u64 = 0
+}
+pub fn Making.new(s: bee_scene.Setup) -> Making {
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    let n = tiles_across(w) * tiles_across(h)
+    let tiles: Vec<Tile> = Vec.with_capacity(n)
+    for _ in 0..n { tiles.push(Tile {}) }
+    Making { film: Exposed { w, h, tiles, clean: .None }, soft: Soft.new(), w: s.width, h: s.height, of: s.samples, bounces: s.bounces, noise: s.noise, denoise: s.denoise, next: n, batch: n }
+}
+/// Rays that each pixel has had, more or less, and how many it is to get.
+pub fn Making.rays(m: Making) -> (u32, u32) { ((m.done / m.film.tiles.len()).to_u32(), m.of) }
+pub fn Making.is_done(m: Making) -> bool { m.done >= m.film.tiles.len() * m.of.to_u64() }
+/// Goes on for about a quarter of a second. `false`: all rays are in, or it was stopped.
+pub fn Making.go_on(mut m: Making, s: Stage, stop: Halt) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let n = m.film.tiles.len()
+    if m.next >= n {
+        m.first += m.many
+        if m.first >= m.of { return false }
+        // Few at first, so that there is soon something to see.
+        m.many = std.num.min(std.num.min(std.num.max(m.first, 1), 16), m.of - m.first)
+        m.odd = !m.odd
+        m.next = 0
+    }
+    // One is left for the window.
+    let hands = std.num.min(std.num.max(std.tasks.Tasks.width(), 2) - 1, 64)
+    let list: Vec<u64> = []
+    while m.next < n && list.len() < m.batch {
+        if m.film.tiles[m.next].calm { m.done += m.many.to_u64() } else { list.push(m.next) }
+        m.next += 1
+    }
+    if list.is_empty() { return true }
+    let began = std.sys.Clock.now()
+    let made = std.tasks.for_n_bounded(list.len(), hands, { i => more_rays(m, s, list[i], stop) })
+    if stop.is_over() { return false }
+    let i: u64 = 0
+    for t in move made {
+        m.film.tiles[list[i]] = t
+        i += 1
+    }
+    m.done += list.len() * m.many.to_u64()
+    let took = (std.sys.Clock.now() - began).to_f64() / 1.0e9
+    m.batch = std.num.max((list.len().to_f64() * (0.25 / took.max(1.0e-6)).min(4.0)).to_u64(), hands * 4)
+    true
+}
+priv fn added(a: [bee_scene.Vec3], b: [bee_scene.Vec3]) -> Vec<bee_scene.Vec3> {
+    if a.is_empty() { return b.to_vec() }
+    let out: Vec<bee_scene.Vec3> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { out.push(a[i].plus(b[i])) }
+    out
+}
+/// A tile with the rays of this round.
+priv fn more_rays(m: Making, s: Stage, which: u64, stop: Halt) -> Tile {
+    let f = m.film.frame(which)
+    let sum: Vec<bee_scene.Vec3> = Vec.with_capacity(f.w * f.h)
+    let base: Vec<bee_scene.Vec3> = Vec.with_capacity(if m.denoise { f.w * f.h } else { 0 })
+    let looks: Vec<bee_scene.Vec3> = Vec.with_capacity(if m.denoise { f.w * f.h } else { 0 })
+    let room = Room.new()
+    for r in 0..f.h {
+        // With many rays a tile takes long.
+        if stop.is_over() { return Tile {} }
+        for c in 0..f.w {
+            let x = (f.x + c).to_u32()
+            let y = (f.y + r).to_u32()
+            let v = grey(0.0)
+            let b = grey(0.0)
+            let l = grey(0.0)
+            for i in m.first..m.first + m.many {
+                let d = Dice.new(y * m.w + x, i, 0)
+                let (light, hint) = s.see(m.soft, x, y, (m.w, m.h), m.bounces, mut d, mut room)
+                v = v.plus(light)
+                b = b.plus(hint.base)
+                l = l.plus(hint.looks)
+            }
+            sum.push(v)
+            if m.denoise {
+                base.push(b)
+                looks.push(l)
+            }
+        }
+    }
+    let had: view Tile = m.film.tiles[which]
+    let t = Tile { sum: added(had.sum, sum), rays: had.rays + m.many, half_rays: had.half_rays, half: [], base: added(had.base, base), looks: added(had.looks, looks) }
+    if m.noise > 0.0 || m.denoise {
+        if m.odd {
+            t.half = added(had.half, sum)
+            t.half_rays += m.many
+        } else { t.half = had.half.clone() }
+        if m.noise > 0.0 && t.rays >= SURE && t.grain(f.w, f.h) < m.noise { t.calm = true }
+    }
+    t
+}
+/// All of it at once, without its grain if the setup says so. `None` if it was stopped. `view`: how to look if the scene has
+/// no camera.
+pub fn picture_of(s: bee_scene.Scene, view_: bee_scene.Camera, stop: Halt) -> Option<Exposed> needs { std.sys.Clock, std.tasks.Tasks } {
+    let .Some(stage) = Stage.of(s, view_, stop) else { return .None }
+    let m = Making.new(s.setup)
+    while m.go_on(stage, stop) {}
+    if m.denoise { m.film.clean_up(stop) }
+    if stop.is_over() { return .None }
+    let Making { film, .. } = move m
+    .Some(film)
+}

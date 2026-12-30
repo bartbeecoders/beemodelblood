@@ -73,6 +73,18 @@ that with the eye in the list of objects. The edges that it makes stay sharp: it
 `./run.sh modifiers` runs four thousand stacks of them here and in beemodelrt and compares what they make. It needs `rustc`
 and a checkout of beemodelrt beside this one.
 
+## Pictures
+
+F12 makes a picture of the scene, seen through its camera, or as the view shows it when there is none. It appears at once and gets finer while
+you watch; Escape or F12 goes back to the model, and F11 shows the last one again. The wheel zooms and a drag moves it. Render in the panel at the side has its size,
+how many rays each point gets, taking noise out, brightness, colours and the light all around: they belong to the scene, so undo and Save cover
+them. Save there writes a PNG. `./run.sh render` starts with a scene that has lights, glass and metal.
+
+`BeeModel/render` follows the rays, on all cores and without the graphics card. Not yet: a photograph as the light all around, pictures and nodes on
+materials, and films. A light or a camera can't be added here yet, but one that came with a file is used.
+`./run.sh rendering` makes the same pictures here and in beemodelrt and compares them, which needs `rustc` and a checkout of beemodelrt beside
+this one; `./run.sh rendering quick` tests the rest.
+
 ## Opening and saving
 
 New, Open, Save and Save as are in the File menu, with Ctrl+N, O, S and Shift+S. The page for choosing a file searches as you
