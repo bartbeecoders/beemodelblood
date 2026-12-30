@@ -1,0 +1,543 @@
+/// Reads version 3; `form.blood` says what it looks like.
+namespace bee_files
+
+priv const UNKNOWN: str = "parts that this version doesn't know"
+
+priv fn new_of(d: [u8]) -> str fails { Wrong } {
+    if word(d, 8)? != FROM { fail .Damaged }
+    let size = long(d, 16)?
+    if size > d.len() { fail .Damaged }
+    std.text.from_utf8_lossy(part(d, 24, size)?)
+}
+
+/// The parts that tell of objects, which are read when all of them are found.
+priv struct Parts {
+    objects: Option<[u8]> = .None
+    groups: Option<[u8]> = .None
+    folders: Option<[u8]> = .None
+    modifiers: Option<[u8]> = .None
+    lamps: Option<[u8]> = .None
+    bodies: Option<[u8]> = .None
+    blows: Option<[u8]> = .None
+    joints: Option<[u8]> = .None
+    whom: Option<[u8]> = .None
+    hangs: Option<[u8]> = .None
+    paints: Option<[u8]> = .None
+    slots: Option<[u8]> = .None
+    nets: Option<[u8]> = .None
+    drawn: Option<[u8]> = .None
+    keys: Option<[u8]> = .None
+    setup: Option<[u8]> = .None
+    /// The active object's place in the file + 1, or 0.
+    active: u32 = 0
+}
+
+priv fn read_new(d: [u8]) -> File fails { Wrong } {
+    let f = File {}
+    let p = Parts {}
+    let at: u64 = 8
+    while true {
+        let kind = word(d, at)?
+        let size = long(d, at + 8)?
+        // Not used yet: what a later version says there isn't lost without a word.
+        if word(d, at + 4)? != 0 {
+            if kind == END { fail .Damaged }
+            lose(mut f.lost, UNKNOWN)
+        }
+        let from = at + 16
+        if size > d.len() { fail .Damaged }
+        let c = part(d, from, size)?
+        match kind {
+            END => {
+                if long(c, 0)? != sum(d[0..at]) || from + 8 != d.len() { fail .Damaged }
+                break
+            }
+            FROM => { f.of = std.text.from_utf8_lossy(c) }
+            VIEW => {
+                let v = Look { target: sound(three(c, 0)?, 0.0), distance: real(c, 12)?, yaw: real(c, 16)?, pitch: real(c, 20)?, fov: real(c, 24)?, flat: word(c, 28)? != 0 }
+                p.active = word(c, 32)?
+                f.look = checked(v)
+            }
+            MESH => {
+                let m = mesh(c)?
+                if !m.near { lose(mut f.lost, FAR) }
+                if !m.whole { lose(mut f.lost, "faces that weren't whole") }
+                f.shapes.push(move m.shape)
+            }
+            MAPS => read_map(c, mut f)?,
+            MATS => read_slots(c, mut f),
+            SEAM => read_seams(c, mut f)?,
+            MARK => read_marks(c, mut f)?,
+            PULL => read_pulls(c, mut f)?,
+            LEAN => read_leans(c, mut f)?,
+            PICT => {
+                let n = word(c, 0)?.to_u64()
+                let named = name(part(c, 4, n)?)
+                f.pictures.push(Picture { name: move named, data: c[4 + n..].to_vec() })
+            }
+            // Four lines of 32 points, and some more.
+            TONE => {
+                if c.len() > 4096 { lose(mut f.lost, "curves of pictures") } else { f.curves = reals(c)? }
+            }
+            OBJS => { p.objects = .Some(c) }
+            GRUP => { p.groups = .Some(c) }
+            FOLD => { p.folders = .Some(c) }
+            MODS => { p.modifiers = .Some(c) }
+            LAMP => { p.lamps = .Some(c) }
+            BODY => { p.bodies = .Some(c) }
+            BLOW => { p.blows = .Some(c) }
+            JOIN => { p.joints = .Some(c) }
+            WHOM => { p.whom = .Some(c) }
+            HANG => { p.hangs = .Some(c) }
+            PAIN => { p.paints = .Some(c) }
+            SLOT => { p.slots = .Some(c) }
+            NETS => { p.nets = .Some(c) }
+            DRAW => { p.drawn = .Some(c) }
+            KEYS => { p.keys = .Some(c) }
+            SCEN => { p.setup = .Some(c) }
+            _ => lose(mut f.lost, UNKNOWN),
+        }
+        at = from + (size + 7) / 8 * 8
+    }
+    let places = read_objects(p, mut f)?
+    if p.modifiers is .Some(m) { read_modifiers(m, places, mut f)? }
+    if p.lamps is .Some(m) { read_lamps(m, places, mut f)? }
+    if p.bodies is .Some(m) { read_bodies(m, places, mut f)? }
+    if p.blows is .Some(m) { read_blows(m, places, mut f)? }
+    if p.joints is .Some(m) { read_joints(m, places, mut f)? }
+    if p.whom is .Some(m) { read_whom(m, places, mut f)? }
+    if p.hangs is .Some(m) { read_hangs(m, places, mut f)? }
+    if p.paints is .Some(m) { read_paints(m, true, places, mut f)? }
+    if p.slots is .Some(m) { read_paints(m, false, places, mut f)? }
+    if p.nets is .Some(m) { read_nets(m, places, mut f)? }
+    if p.drawn is .Some(m) { read_sketches(m, places, mut f)? }
+    if p.keys is .Some(m) { read_tracks(m, places, mut f)? }
+    if p.setup is .Some(m) {
+        let camera = word(m, 0)?
+        f.setup = .Some(Setup { camera: if camera == 0 { .None } else { place_of(places, camera - 1) }, values: values(m, 4)? })
+    }
+    f
+}
+
+priv fn reals(c: [u8]) -> Vec<f32> fails { Wrong } {
+    let out: Vec<f32> = Vec.with_capacity(c.len() / 4)
+    for i in 0..c.len() / 4 { out.push(real(c, i * 4)?) }
+    out
+}
+
+priv fn words(c: [u8]) -> Vec<u32> fails { Wrong } {
+    let out: Vec<u32> = Vec.with_capacity(c.len() / 4)
+    for i in 0..c.len() / 4 { out.push(word(c, i * 4)?) }
+    out
+}
+
+/// So many numbers, at most 64; `4 + 4 * len` bytes in the file.
+priv fn values(m: [u8], at: u64) -> Vec<f32> fails { Wrong } {
+    let n = word(m, at)?.to_u64()
+    if n > 64 { fail .Damaged }
+    reals(part(m, at + 4, n * 4)?)?
+}
+
+/// Where the object that is number `n` in the file is among the things, if it is there.
+priv fn place_of(places: [u32], n: u32) -> Option<u32> {
+    let i = n.to_u64()
+    if i >= places.len() || places[i] == 0 { .None } else { .Some(places[i] - 1) }
+}
+
+priv fn read_map(c: [u8], mut f: File) fails { Wrong } {
+    let map: Vec<[f32; 2]> = Vec.with_capacity(c.len() / 8)
+    let good = f.shapes.len() > 0
+    for i in 0..c.len() / 8 {
+        let u = [real(c, i * 8)?, real(c, i * 8 + 4)?]
+        if !(u[0].abs() < 1.0e6 && u[1].abs() < 1.0e6) { good = false }
+        map.push(u)
+    }
+    if good {
+        let k = f.shapes.len() - 1
+        if f.shapes[k].map.is_empty() && f.shapes[k].corners.len() == map.len() {
+            f.shapes[k].map = move map
+            return
+        }
+    }
+    lose(mut f.lost, "maps (UV) of some shapes")
+}
+
+priv fn read_slots(c: [u8], mut f: File) {
+    let slots: Vec<u16> = Vec.with_capacity(c.len() / 2)
+    for i in 0..c.len() / 2 { slots.push(std.bytes.load_u16_le(c, i * 2)) }
+    if f.shapes.len() > 0 {
+        let k = f.shapes.len() - 1
+        if f.shapes[k].slots.is_empty() && f.shapes[k].starts.len() - 1 == slots.len() {
+            f.shapes[k].slots = move slots
+            return
+        }
+    }
+    lose(mut f.lost, "which materials faces are made of")
+}
+
+/// Whether both ends of an edge are among `points`, and not the same.
+priv fn is_edge(e: [u32; 2], points: u64) -> bool { e[0] != e[1] && e[0] < points && e[1] < points }
+
+priv fn read_seams(c: [u8], mut f: File) fails { Wrong } {
+    let seams: Vec<[u32; 2]> = Vec.with_capacity(c.len() / 8)
+    for i in 0..c.len() / 8 { seams.push([word(c, i * 8)?, word(c, i * 8 + 4)?]) }
+    if f.shapes.len() > 0 {
+        let k = f.shapes.len() - 1
+        let good = f.shapes[k].seams.is_empty()
+        for e in seams {
+            if !is_edge(e, f.shapes[k].points.len()) { good = false }
+        }
+        if good {
+            f.shapes[k].seams = move seams
+            return
+        }
+    }
+    lose(mut f.lost, "seams of some shapes")
+}
+
+priv fn read_marks(c: [u8], mut f: File) fails { Wrong } {
+    let many = word(c, 0)?.to_u64()
+    let flat = words(part(c, 4, many * 4)?)?
+    let rest = c[4 + many * 4..]
+    let marks: Vec<Mark> = Vec.with_capacity(rest.len() / 16)
+    for i in 0..rest.len() / 16 {
+        let at = i * 16
+        marks.push(Mark { ends: [word(rest, at)?, word(rest, at + 4)?], how: word(rest, at + 8)?, crease: real(rest, at + 12)? })
+    }
+    if f.shapes.len() > 0 {
+        let k = f.shapes.len() - 1
+        let good = f.shapes[k].flat.is_empty() && f.shapes[k].marks.is_empty()
+        for i in flat {
+            if i >= f.shapes[k].starts.len() - 1 { good = false }
+        }
+        for m in marks {
+            if !(is_edge(m.ends, f.shapes[k].points.len()) && m.crease >= 0.0 && m.crease <= 1.0) { good = false }
+        }
+        if good {
+            f.shapes[k].flat = move flat
+            f.shapes[k].marks = move marks
+            return
+        }
+    }
+    lose(mut f.lost, "flat faces, sharp edges and creases of some shapes")
+}
+
+priv fn read_pull(c: [u8], at: u64, i: u64, mut good: bool) -> Pull fails { Wrong } {
+    let share = real(c, at + 8 + i * 4)?
+    if !(share >= 0.0 && share <= 1.001) { good = false }
+    Pull { bone: std.bytes.load_u16_le(part(c, at + i * 2, 2)?, 0).to_u32(), share }
+}
+
+priv fn read_pulls(c: [u8], mut f: File) fails { Wrong } {
+    let pulls: Vec<[Pull; 4]> = Vec.with_capacity(c.len() / 24)
+    let good = f.shapes.len() > 0
+    for i in 0..c.len() / 24 {
+        let at = i * 24
+        pulls.push([read_pull(c, at, 0, mut good)?, read_pull(c, at, 1, mut good)?, read_pull(c, at, 2, mut good)?, read_pull(c, at, 3, mut good)?])
+    }
+    if good {
+        let k = f.shapes.len() - 1
+        if f.shapes[k].pulls.is_empty() && f.shapes[k].points.len() == pulls.len() {
+            f.shapes[k].pulls = move pulls
+            return
+        }
+    }
+    lose(mut f.lost, "bone weights of some shapes")
+}
+
+priv fn read_leans(c: [u8], mut f: File) fails { Wrong } {
+    let leans: Vec<[f32; 3]> = Vec.with_capacity(c.len() / 12)
+    let good = f.shapes.len() > 0
+    for i in 0..c.len() / 12 {
+        let l = three(c, i * 12)?
+        let long = l[0] * l[0] + l[1] * l[1] + l[2] * l[2]
+        if !(long > 0.98 && long < 1.02) { good = false }
+        leans.push(l)
+    }
+    if good {
+        let k = f.shapes.len() - 1
+        if f.shapes[k].leans.is_empty() && f.shapes[k].corners.len() == leans.len() {
+            f.shapes[k].leans = move leans
+            return
+        }
+    }
+    lose(mut f.lost, "normals set by hand of some shapes")
+}
+
+/// The things with their groups and folders. For each object of the file: where it is among the things + 1, or 0.
+priv fn read_objects(p: Parts, mut f: File) -> Vec<u32> fails { Wrong } {
+    // Where each object's group is told, and its folder.
+    let member: u64 = 4
+    if p.groups is .Some(g) {
+        for _ in 0..word(g, 0)? {
+            let size = word(g, member)?.to_u64()
+            f.groups.push(name(part(g, member + 4, size)?))
+            member += 4 + size
+        }
+    }
+    let within: u64 = 4
+    if p.folders is .Some(g) {
+        for _ in 0..word(g, 0)? {
+            let size = word(g, within + 12)?.to_u64()
+            f.folders.push(Folder { id: word(g, within)?, inside: word(g, within + 4)?, color: word(g, within + 8)?, name: name(part(g, within + 16, size)?) })
+            within += 16 + size
+        }
+    }
+    let .Some(c) = p.objects else { fail .Damaged }
+    let n = word(c, 0)?
+    let record = word(c, 4)?
+    if record < RECORD { fail .Damaged }
+    if record != RECORD && record != LONG { lose(mut f.lost, "properties that this version doesn't know") }
+    let at: u64 = 8
+    let places: Vec<u32> = []
+    for i in 0..n {
+        let shape = word(c, at)?
+        let marks = word(c, at + 52)?
+        let size = word(c, at + 56)?.to_u64()
+        let from = at + record.to_u64()
+        let place = three(c, at + 4)?
+        let turn = three(c, at + 16)?
+        let scale = three(c, at + 28)?
+        if far(place) || far(turn) || far(scale) { lose(mut f.lost, FAR) }
+        let group: Option<u32> = .None
+        if p.groups is .Some(g) {
+            let k = word(g, member + i.to_u64() * 4)?
+            if k > f.groups.len() { lose(mut f.lost, "groups that aren't there") } else if k > 0 { group = .Some(k - 1) }
+        }
+        let folder: u32 = 0
+        if p.folders is .Some(g) { folder = word(g, within + i.to_u64() * 4)? }
+        let t = Thing {
+            name: name(part(c, from, size)?),
+            shape,
+            at: sound(place, 0.0),
+            turn: sound(turn, 0.0),
+            scale: sound(scale, 1.0),
+            color: color(three(c, at + 40)?),
+            surface: if record >= LONG { [unit(real(c, at + 60)?, 0.0), unit(real(c, at + 64)?, 0.5)] } else { PLAIN },
+            selected: marks & 1 != 0,
+            smooth: marks & 2 != 0,
+            visible: marks & 4 == 0,
+            unseen: marks & 8 != 0,
+            shadowless: marks & 16 != 0,
+            locked: marks & 32 != 0,
+            absent: marks & 64 != 0,
+            kept_from: (marks >> 7 & 7).to_u8(),
+            folder,
+            group,
+        }
+        at = from + size
+        if shape >= f.shapes.len() {
+            lose(mut f.lost, "objects without a shape")
+            places.push(0)
+            continue
+        }
+        if p.active != 0 && p.active - 1 == i { f.active = .Some(f.things.len().to_u32()) }
+        f.things.push(move t)
+        places.push(f.things.len().to_u32())
+    }
+    places
+}
+
+priv fn read_modifiers(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let thing = word(m, at)?
+        let kind = word(m, at + 4)?
+        let marks = word(m, at + 8)?
+        let other = word(m, at + 12)?
+        let v = values(m, at + 16)?
+        at += 20 + v.len() * 4
+        let object: Option<u32> = .None
+        if other != 0 {
+            object = place_of(places, other - 1)
+            if object.is_none() { lose(mut f.lost, "objects that modifiers need") }
+        }
+        let .Some(i) = place_of(places, thing) else {
+            lose(mut f.lost, "modifiers of objects that aren't there")
+            continue
+        }
+        let on = marks & 1 != 0
+        f.things[i.to_u64()].modifiers.push(Modifier { kind, on, drawn: on != (marks & 2 != 0), values: move v, object })
+    }
+}
+
+priv fn read_lamps(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let thing = word(m, at)?
+        let kind = word(m, at + 4)?
+        let v = values(m, at + 8)?
+        at += 12 + v.len() * 4
+        if place_of(places, thing) is .Some(i) {
+            f.things[i.to_u64()].lamp = .Some(Lamp { kind, values: move v })
+        } else {
+            lose(mut f.lost, "lights and cameras that aren't there")
+        }
+    }
+}
+
+priv fn read_bodies(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let thing = word(m, at)?
+        let v = values(m, at + 4)?
+        at += 8 + v.len() * 4
+        if place_of(places, thing) is .Some(i) {
+            f.things[i.to_u64()].rigid = move v
+        } else {
+            lose(mut f.lost, "physics of objects that aren't there")
+        }
+    }
+}
+
+priv fn read_blows(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let thing = word(m, at)?
+        let v = values(m, at + 4)?
+        at += 8 + v.len() * 4
+        if place_of(places, thing) is .Some(i) {
+            f.things[i.to_u64()].field = move v
+        } else {
+            lose(mut f.lost, "wind or forces that aren't there")
+        }
+    }
+}
+
+/// A place + 1 in the file, or 0.
+priv fn told(places: [u32], n: u32) -> Option<u32> { if n == 0 { .None } else { place_of(places, n - 1) } }
+
+priv fn read_joints(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let thing = word(m, at)?
+        let holds = told(places, word(m, at + 4)?)
+        let on = word(m, at + 8)?
+        let held = told(places, on)
+        let v = values(m, at + 12)?
+        at += 16 + v.len() * 4
+        let .Some(i) = place_of(places, thing) else {
+            lose(mut f.lost, "joints that aren't there")
+            continue
+        }
+        // Held by something that is gone is not held by the world.
+        if held.is_none() && on != 0 {
+            if on != GONE { lose(mut f.lost, "what some joints hold") }
+            held = .Some(GONE)
+        }
+        f.things[i.to_u64()].joint = .Some(Joint { holds, held, values: move v })
+    }
+}
+
+priv fn read_whom(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let thing = word(m, at)?
+        let n = word(m, at + 4)?.to_u64()
+        // First whether they are there: their number can be anything.
+        let d = part(m, at + 8, n * 4)?
+        at += 8 + n * 4
+        let all: Vec<Option<u32>> = Vec.with_capacity(n)
+        for k in 0..n { all.push(told(places, word(d, k * 4)?)) }
+        if place_of(places, thing) is .Some(i) {
+            f.things[i.to_u64()].pullers = move all
+        } else {
+            lose(mut f.lost, "bone weights of some shapes")
+        }
+    }
+}
+
+priv fn read_hangs(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let thing = place_of(places, word(m, at)?)
+        let to = place_of(places, word(m, at + 4)?)
+        let fix: [f32; 12] = [0.0; 12]
+        for k in 0..12 { fix[k] = real(m, at + 8 + k * 4)? }
+        at += 56
+        if thing is .Some(i) && to is .Some(p) {
+            f.things[i.to_u64()].parent = .Some(Parent { thing: p, fix })
+        } else {
+            lose(mut f.lost, "parents that aren't there")
+        }
+    }
+}
+
+/// `first`: what the first slots are made of, or else the ones after them.
+priv fn read_paints(m: [u8], first: bool, places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let thing = word(m, at)?
+        let size = word(m, at + 4)?.to_u64()
+        let bytes = part(m, at + 8, size)?
+        let named = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .Damaged }
+        let from = at + 8 + (size + 3) / 4 * 4
+        let v = values(m, from)?
+        at = from + 4 + v.len() * 4
+        let .Some(i) = place_of(places, thing) else {
+            lose(mut f.lost, "materials of what isn't there")
+            continue
+        }
+        let paint = Paint { name: move named, values: move v }
+        if first { f.things[i.to_u64()].paint = .Some(move paint) } else { f.things[i.to_u64()].more.push(move paint) }
+    }
+}
+
+priv fn read_nets(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let size = word(m, at)?.to_u64() * 4
+        f.nets.push(words(part(m, at + 4, size)?)?)
+        at += 4 + size
+    }
+    let many = word(m, at)?
+    at += 4
+    for _ in 0..many {
+        let thing = word(m, at)?
+        let slot = word(m, at + 4)?
+        let net = word(m, at + 8)?
+        at += 12
+        if place_of(places, thing) is .Some(i) && net < f.nets.len() {
+            f.wears.push([i, slot, net])
+        } else {
+            lose(mut f.lost, "materials of what isn't there")
+        }
+    }
+}
+
+priv fn read_sketches(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    let at: u64 = 4
+    for _ in 0..word(m, 0)? {
+        let thing = word(m, at)?
+        let size = word(m, at + 4)?.to_u64() * 4
+        let all = words(part(m, at + 8, size)?)?
+        at += 8 + size
+        if place_of(places, thing) is .Some(i) {
+            f.sketches.push(Sketch { thing: i, words: move all })
+        } else {
+            lose(mut f.lost, "sketches of what isn't there")
+        }
+    }
+}
+
+priv fn read_tracks(m: [u8], places: [u32], mut f: File) fails { Wrong } {
+    f.frame = real(m, 0)?
+    let at: u64 = 8
+    for _ in 0..word(m, 4)? {
+        let thing = word(m, at)?
+        let prop = word(m, at + 4)?
+        let n = word(m, at + 8)?.to_u64()
+        let d = part(m, at + 12, n * 28)?
+        at += 12 + n * 28
+        let keys: Vec<Key> = Vec.with_capacity(n)
+        for i in 0..n {
+            let k = i * 28
+            keys.push(Key { at: real(d, k)?, value: real(d, k + 4)?, marks: word(d, k + 8)?, left: [real(d, k + 12)?, real(d, k + 16)?], right: [real(d, k + 20)?, real(d, k + 24)?] })
+        }
+        if place_of(places, thing) is .Some(i) {
+            f.tracks.push(Track { thing: i, prop, keys: move keys })
+        } else {
+            lose(mut f.lost, "keys of what isn't there")
+        }
+    }
+}
