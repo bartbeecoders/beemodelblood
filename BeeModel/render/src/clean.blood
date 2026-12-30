@@ -1,0 +1,332 @@
+/// Takes the grain out of a picture. Each pixel becomes what similar places near it say about it: how the light there goes
+/// with colour and direction of the surface, by weights from how alike the surroundings are. After Bitterli and others,
+/// "Nonlinearly Weighted First-order Regression for Denoising Monte Carlo Renderings" (2016). The rays are in two halves:
+/// one says what is alike, the other how bright it is, so that grain doesn't take itself for a pattern.
+namespace bee_render
+
+/// How far it looks each way, and how large the surroundings are that have to be alike.
+const FAR: u64 = 8
+const NEAR: u64 = 3
+const EDGE: u64 = 12
+/// What is done at a time: so many pixels across and down.
+const PATCH: u64 = 40
+const DOWN: u64 = 16
+/// The places around it that each is compared with, 17 by 17.
+const ROUND: u64 = 17
+const PLACES: u64 = 289
+/// Colour and direction of the surface; and one and those.
+const HINTS: u64 = 6
+const ONES: u64 = 7
+/// What goes into the fit for each pixel: 28 products of one and the hints with each other, and 21 with the light.
+const PAIRS: u64 = 28
+/// More counts more alike.
+const LOOSE: f32 = 0.5
+/// How much the place itself counts, against all 49.
+const ITSELF: f32 = 6.0
+/// Lanes in a row of a patch, and numbers in one with what is around it, and room to read past its end.
+const ACROSS: u64 = 5
+const WIDE: u64 = 64
+
+/// Both halves are means; `rays` says how many each pixel had in them.
+pub struct Grainy { pub w: u64, pub h: u64, pub first: Vec<bee_scene.Vec3>, pub second: Vec<bee_scene.Vec3>, pub rays: Vec<(f32, f32)>, pub base: Vec<bee_scene.Vec3>, pub looks: Vec<bee_scene.Vec3> }
+
+/// A picture with its edges mirrored outwards, each number on its own.
+struct Sheet { wide: u64, v: Vec<f32> }
+priv fn folded_back(i: u64, n: u64) -> u64 {
+    if n < 2 { return 0 }
+    let k = (if i < EDGE { EDGE - i } else { i - EDGE }) % (2 * n - 2)
+    if k < n { k } else { 2 * n - 2 - k }
+}
+priv fn sheet_of(w: u64, h: u64, f: |u64| -> f32) -> Sheet {
+    let wide = w + 2 * EDGE
+    let v: Vec<f32> = Vec.with_capacity(wide * (h + 2 * EDGE))
+    let xs: Vec<u64> = Vec.with_capacity(wide)
+    for x in 0..wide { xs.push(folded_back(x, w)) }
+    for y in 0..h + 2 * EDGE {
+        let r = folded_back(y, h) * w
+        for x in xs { v.push(f(r + x)) }
+    }
+    Sheet { wide, v }
+}
+@inline priv fn Sheet.eight(s: Sheet, x: u64, y: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(s.v, y * s.wide + x) }
+priv fn sum_of(c: bee_scene.Vec3) -> f32 { c.x + c.y + c.z }
+
+/// Single dots in one half, that neither the other half nor their neighbours know of, are made as bright as those. For
+/// these rows.
+priv fn without_dots(a: [bee_scene.Vec3], b: [bee_scene.Vec3], w: u64, h: u64, from: u64, to: u64) -> Vec<bee_scene.Vec3> {
+    let out: Vec<bee_scene.Vec3> = Vec.with_capacity((to - from) * w)
+    for y in from..to { for x in 0..w {
+        let i = y * w + x
+        let l = sum_of(a[i])
+        let one: f32 = 0.0
+        let two: f32 = 0.0
+        for r in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, h) { for c in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, w) {
+            let j = r * w + c
+            if j == i { continue }
+            let n = sum_of(a[j]).max(sum_of(b[j]))
+            if n > one {
+                two = one
+                one = n
+            } else if n > two { two = n }
+        } }
+        let most = two.max(sum_of(b[i])) * 1.5 + 0.01
+        out.push(if l > most { a[i].times(most / l) } else { a[i] })
+    } }
+    out
+}
+/// The mean of the 5 by 5 around each.
+priv fn spread(v: [f32], w: u64, h: u64) -> Vec<f32> {
+    let across: Vec<f32> = Vec.with_capacity(v.len())
+    for y in 0..h { for x in 0..w {
+        let a = if x > 2 { x - 2 } else { 0 }
+        let b = std.num.min(x + 3, w)
+        let s: f32 = 0.0
+        for k in a..b { s += v[y * w + k] }
+        across.push(s / (b - a).to_f32())
+    } }
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for y in 0..h {
+        let a = if y > 2 { y - 2 } else { 0 }
+        let b = std.num.min(y + 3, h)
+        for x in 0..w {
+            let s: f32 = 0.0
+            for k in a..b { s += across[k * w + x] }
+            out.push(s / (b - a).to_f32())
+        }
+    }
+    out
+}
+priv fn counted(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i) }
+    out
+}
+
+/// Rows at a time: all that it needs for each pixel is much, for a very large picture.
+const ROWS: u64 = 1024
+/// `None` if it was stopped.
+pub fn clean(g: Grainy, stop: Halt) -> Option<Vec<bee_scene.Vec3>> needs { std.tasks.Tasks } {
+    if g.h <= ROWS + ROWS / 2 { return clean_part(g, stop) }
+    let out: Vec<bee_scene.Vec3> = Vec.with_capacity(g.w * g.h)
+    let y: u64 = 0
+    while y < g.h {
+        let end = if g.h - y <= ROWS + ROWS / 2 { g.h } else { y + ROWS }
+        // With so many around them that they come out the same.
+        let a = (if y > EDGE + 3 { y - EDGE - 3 } else { 0 }) * g.w
+        let b = std.num.min(end + EDGE + 3, g.h) * g.w
+        let some = Grainy { w: g.w, h: (b - a) / g.w, first: g.first.slice(a, b), second: g.second.slice(a, b), rays: g.rays.slice(a, b), base: g.base.slice(a, b), looks: g.looks.slice(a, b) }
+        let .Some(got) = clean_part(some, stop) else { return .None }
+        for i in y * g.w - a..end * g.w - a { out.push(got[i]) }
+        y = end
+    }
+    .Some(out)
+}
+priv fn joined_dots(a: [bee_scene.Vec3], b: [bee_scene.Vec3], w: u64, h: u64) -> Vec<bee_scene.Vec3> needs { std.tasks.Tasks } {
+    let some = (h + 31) / 32
+    let out: Vec<bee_scene.Vec3> = Vec.with_capacity(w * h)
+    for r in std.tasks.par_map_dynamic(counted(32), 1, { k => without_dots(a, b, w, h, std.num.min(k * some, h), std.num.min((k + 1) * some, h)) }) { out.append_copy(r) }
+    out
+}
+priv fn clean_part(g: Grainy, stop: Halt) -> Option<Vec<bee_scene.Vec3>> needs { std.tasks.Tasks } {
+    let w = g.w
+    let h = g.h
+    let first = joined_dots(g.first, g.second, w, h)
+    let second = joined_dots(g.second, g.first, w, h)
+    let grain = std.tasks.par_map_dynamic(counted(3), 1, { k =>
+        let v: Vec<f32> = Vec.with_capacity(w * h)
+        for i in 0..w * h {
+            let d = first[i].get(k) - second[i].get(k)
+            v.push(d * d / (1.0 / g.rays[i].0 + 1.0 / g.rays[i].1))
+        }
+        spread(v, w, h)
+    })
+    if stop.is_over() { return .None }
+    // The light of each half (0 to 5), how far off that is, squared (6 to 11), and the hints (12 to 17).
+    let sheets = std.tasks.par_map_dynamic(counted(18), 1, { i =>
+        let k = i % 3
+        match i / 3 {
+            0 => sheet_of(w, h, { j => first[j].get(k) })
+            1 => sheet_of(w, h, { j => second[j].get(k) })
+            2 => sheet_of(w, h, { j => grain[k][j] / g.rays[j].0 })
+            3 => sheet_of(w, h, { j => grain[k][j] / g.rays[j].1 })
+            4 => sheet_of(w, h, { j => g.base[j].get(k) })
+            _ => sheet_of(w, h, { j => g.looks[j].get(k) })
+        }
+    })
+    let rows = std.tasks.par_map_dynamic(counted((h + DOWN - 1) / DOWN), 1, { r => if stop.is_over() { [] } else { clean_rows(g, sheets, r * DOWN, std.num.min(DOWN, h - r * DOWN)) } })
+    if stop.is_over() { return .None }
+    let out: Vec<bee_scene.Vec3> = Vec.with_capacity(w * h)
+    for r in rows { out.append_copy(r) }
+    .Some(out)
+}
+/// `m` rows from `y` on.
+priv fn clean_rows(g: Grainy, s: [Sheet], y: u64, m: u64) -> Vec<bee_scene.Vec3> {
+    let out: Vec<bee_scene.Vec3> = Vec.filled(g.w * m, grey(0.0))
+    let d = Bench { unlike: Vec.filled(WIDE * (DOWN + 2 * NEAR), 0.0), sums: Vec.filled(WIDE, 0.0), weight: Vec.filled(PLACES * ACROSS * DOWN, std.simd.f32x8.splat(0.0)) }
+    let x: u64 = 0
+    while x < g.w {
+        let n = std.num.min(PATCH, g.w - x)
+        let a = d.patch(s, x, y, n, m, 0)
+        let b = d.patch(s, x, y, n, m, 1)
+        for r in 0..m { for c in 0..n {
+            let (p, q) = g.rays[(y + r) * g.w + x + c]
+            let k = p / (p + q)
+            out[r * g.w + x + c] = a[r * n + c].times(k).plus(b[r * n + c].times(1.0 - k))
+        } }
+        x += PATCH
+    }
+    out
+}
+
+/// What a thread works on.
+struct Bench {
+    /// How unlike two places are, and its sums down.
+    unlike: Vec<f32>
+    sums: Vec<f32>
+    /// How much each place counts, for eight pixels at a time.
+    weight: Vec<simd<f32, 8>>
+}
+/// Half `half` gives the light, the other says what is alike. Beyond the right end it works out a few that nobody asks for:
+/// a sheet has more rows after these.
+priv fn Bench.patch(mut b: Bench, s: [Sheet], x: u64, y: u64, n: u64, m: u64, half: u64) -> Vec<bee_scene.Vec3> {
+    let across = (n + 7) / 8
+    let wide = (n + 2 * NEAR + 7) / 8
+    let light = (1 - half) * 3
+    for dy in 0..ROUND { for dx in 0..ROUND {
+        for r in 0..m + 2 * NEAR { unlike_row(mut b.unlike, r * WIDE, wide, s, light, x + EDGE - NEAR, y + EDGE - NEAR + r, dx, dy) }
+        for r in 0..m { weigh_row(mut b, r, across, wide, dy * ROUND + dx) }
+    } }
+    let out: Vec<bee_scene.Vec3> = Vec.with_capacity(n * m)
+    for r in 0..m { for c in 0..across {
+        let fit = gather_fit(s, half * 3, x + EDGE + c * 8, y + EDGE + r, b.weight, (r * ACROSS + c) * PLACES)
+        for i in 0..std.num.min(n - c * 8, 8) { out.push(solved(fit, i)) }
+    } }
+    out
+}
+/// How unlike each place of a row is to the one so far from it.
+priv fn unlike_row(mut out: [f32], at: u64, wide: u64, s: [Sheet], light: u64, x: u64, y: u64, dx: u64, dy: u64) {
+    let s0: view Sheet = s[light]
+    let s1: view Sheet = s[light + 1]
+    let s2: view Sheet = s[light + 2]
+    let o0: view Sheet = s[light + 6]
+    let o1: view Sheet = s[light + 7]
+    let o2: view Sheet = s[light + 8]
+    let here = y * s0.wide + x
+    let there = (y + dy - FAR) * s0.wide + x + dx - FAR
+    for c in 0..wide {
+        let i = here + c * 8
+        let j = there + c * 8
+        let d = unlike_one(s0.v, o0.v, i, j) + unlike_one(s1.v, o1.v, i, j) + unlike_one(s2.v, o2.v, i, j)
+        std.simd.f32x8.store_slice(d, mut out, at + c * 8)
+    }
+}
+@inline(always) priv fn unlike_one(light: [f32], off: [f32], i: u64, j: u64) -> simd<f32, 8> {
+    let d = std.simd.f32x8.load_slice(light, i) - std.simd.f32x8.load_slice(light, j)
+    let a = std.simd.f32x8.load_slice(off, i)
+    let both = a + low8(a, std.simd.f32x8.load_slice(off, j))
+    (d * d - both) / std.simd.f32x8.fma(std.simd.f32x8.splat(LOOSE * LOOSE), both, std.simd.f32x8.splat(1.0e-8))
+}
+/// How much a place counts for each pixel of a row.
+priv fn weigh_row(mut b: Bench, r: u64, across: u64, wide: u64, place: u64) {
+    let no = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    // Each time anew: what is taken off a sum again leaves an error, and some are huge.
+    for c in 0..wide {
+        let d = no
+        for q in r..r + 2 * NEAR + 1 { d = d + std.simd.f32x8.load_slice(b.unlike, q * WIDE + c * 8) }
+        std.simd.f32x8.store_slice(d, mut b.sums, c * 8)
+    }
+    for c in 0..across {
+        let d = no
+        for j in 0..2 * NEAR + 1 { d = d + std.simd.f32x8.load_slice(b.sums, c * 8 + j) }
+        // The place itself counts more: something small and bright isn't like what is around it, only because that is.
+        d = high8(std.simd.f32x8.load_slice(b.unlike, (r + NEAR) * WIDE + c * 8 + NEAR) * std.simd.f32x8.splat(ITSELF), d)
+        // About e to the power of -d, and nothing from 8 on.
+        let t = low8(high8(std.simd.f32x8.fma(d, std.simd.f32x8.splat(-0.125 / 147.0), one), no), one)
+        t = t * t
+        t = t * t
+        b.weight[(r * ACROSS + c) * PLACES + place] = t * t
+    }
+}
+/// The sums over all places around them, for eight pixels from there on: products in pairs, then with the light.
+priv fn gather_fit(s: [Sheet], light: u64, x: u64, y: u64, weight: [simd<f32, 8>], from: u64) -> [simd<f32, 8>; 49] {
+    let no = std.simd.f32x8.splat(0.0)
+    let fit: [simd<f32, 8>; 49] = [no; 49]
+    let wide = s[0].wide
+    let own: [simd<f32, 8>; 6] = [no; 6]
+    for k in 0..HINTS { own[k] = s[12 + k].eight(x, y) }
+    // So many places at a time: what is known of them stays where the processor has it at hand.
+    let some: [[simd<f32, 8>; 10]; 48] = [[no; 10]; 48]
+    let n: u64 = 0
+    for dy in 0..ROUND { for dx in 0..ROUND {
+        let w = weight[from + dy * ROUND + dx]
+        if (no < w).bitmask() == 0 { continue }
+        let i = (y + dy - FAR) * wide + x + dx - FAR
+        some[n] = [
+            w,
+            std.simd.f32x8.load_slice(s[12].v, i) - own[0], std.simd.f32x8.load_slice(s[13].v, i) - own[1], std.simd.f32x8.load_slice(s[14].v, i) - own[2],
+            std.simd.f32x8.load_slice(s[15].v, i) - own[3], std.simd.f32x8.load_slice(s[16].v, i) - own[4], std.simd.f32x8.load_slice(s[17].v, i) - own[5],
+            std.simd.f32x8.load_slice(s[light].v, i), std.simd.f32x8.load_slice(s[light + 1].v, i), std.simd.f32x8.load_slice(s[light + 2].v, i),
+        ]
+        n += 1
+        if n == 48 {
+            add_products(some, n, mut fit)
+            n = 0
+        }
+    } }
+    add_products(some, n, mut fit)
+    fit
+}
+/// `some`: how much each place counts, its hints, and its light.
+priv fn add_products(some: [[simd<f32, 8>; 10]; 48], n: u64, mut fit: [simd<f32, 8>; 49]) {
+    let first: u64 = 0
+    for a in 0..ONES {
+        let row: [simd<f32, 8>; 7] = [std.simd.f32x8.splat(0.0); 7]
+        let r = fit[PAIRS + a]
+        let g = fit[PAIRS + ONES + a]
+        let b = fit[PAIRS + 2 * ONES + a]
+        for k in 0..n {
+            let h = if a == 0 { some[k][0] } else { some[k][0] * some[k][a] }
+            row[0] = row[0] + h
+            for j in 1..a + 1 { row[j] = std.simd.f32x8.fma(h, some[k][j], row[j]) }
+            r = std.simd.f32x8.fma(h, some[k][7], r)
+            g = std.simd.f32x8.fma(h, some[k][8], g)
+            b = std.simd.f32x8.fma(h, some[k][9], b)
+        }
+        for j in 0..a + 1 { fit[first + j] = fit[first + j] + row[j] }
+        fit[PAIRS + a] = r
+        fit[PAIRS + ONES + a] = g
+        fit[PAIRS + 2 * ONES + a] = b
+        first += a + 1
+    }
+}
+/// The light where all differences are nothing: by Cholesky. Hints that say little are held down. For one of the eight.
+priv fn solved(fit: [simd<f32, 8>; 49], lane: u64) -> bee_scene.Vec3 {
+    let l: [[f64; 7]; 7] = [[0.0; 7]; 7]
+    let hold = fit[0].lane(lane).to_f64() * 1.0e-2 + 1.0e-9
+    let e: u64 = 0
+    for a in 0..ONES { for b in 0..a + 1 {
+        let s = fit[e].lane(lane).to_f64()
+        if a == b && a > 0 { s += hold }
+        for k in 0..b { s -= l[a][k] * l[b][k] }
+        l[a][b] = if a == b { s.max(1.0e-12).sqrt() } else { s / l[b][b] }
+        e += 1
+    } }
+    let out: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let z: [f64; 7] = [0.0; 7]
+        for a in 0..ONES {
+            let s = fit[PAIRS + k * ONES + a].lane(lane).to_f64()
+            for b in 0..a { s -= l[a][b] * z[b] }
+            z[a] = s / l[a][a]
+        }
+        for i in 0..ONES {
+            let a = ONES - 1 - i
+            let s = z[a]
+            for b in a + 1..ONES { s -= l[b][a] * z[b] }
+            z[a] = s / l[a][a]
+        }
+        out[k] = z[0].to_f32().max(0.0)
+    }
+    vec(out[0], out[1], out[2])
+}

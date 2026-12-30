@@ -1,0 +1,205 @@
+/// The way of light, followed back from the eye: at each surface one light is asked straight away, and one way is taken
+/// further. Where both could have found the same light, each counts for its part.
+namespace bee_render
+
+/// Light that comes by way of other surfaces is no brighter than this in one ray, as in Blender: single dots would be left.
+const BRIGHTEST: f32 = 10.0
+/// With more lights than this, one is chosen without looking at where the surface is.
+const MANY: u64 = 64
+
+@inline priv fn part_of(a: f32, b: f32) -> f32 {
+    let p = a * a
+    let q = b * b
+    if p + q > 0.0 { p / (p + q) } else { 0.0 }
+}
+
+/// How likely each light is asked, from a place.
+struct Odds { each: [f32; 64], sum: f32, all: u64 }
+priv fn Odds.ask(mut o: Odds, s: Stage, p: bee_scene.Vec3) {
+    o.all = s.lamps.len()
+    o.sum = 0.0
+    if o.all > MANY { return }
+    for i in 0..o.all {
+        o.each[i] = s.lamps[i].guess(p)
+        o.sum += o.each[i]
+    }
+    // None is left out: a guess can be wrong.
+    let least = o.sum * 0.02 / std.num.max(o.all, 1).to_f32()
+    o.sum = 0.0
+    for i in 0..o.all {
+        o.each[i] = o.each[i].max(least)
+        o.sum += o.each[i]
+    }
+}
+@inline priv fn Odds.of(o: Odds, i: u64) -> f32 { if o.all > MANY { 1.0 / o.all.to_f32() } else if o.sum > 0.0 { o.each[i] / o.sum } else { 0.0 } }
+priv fn Odds.pick(o: Odds, u: f32) -> u64 {
+    if o.all > MANY { return std.num.min((u * o.all.to_f32()).to_u64(), o.all - 1) }
+    let k = u * o.sum
+    for i in 0..o.all {
+        k -= o.each[i]
+        if k < 0.0 { return i }
+    }
+    o.all - 1
+}
+
+/// How far from the middle of a pixel a ray goes, so that edges are neither jagged nor blurred: Blender's filter, 1.5 wide.
+pub struct Soft { turn: Vec<f32> }
+pub fn Soft.new() -> Soft {
+    let sum: Vec<f32> = [0.0]
+    for i in 0..1024u64 {
+        let x = (i.to_f32() + 0.5) / 1024.0 * 1.5 - 0.75
+        let k = (x / 1.5 + 0.5) * 6.2831853
+        sum.push(sum[i] + (0.35875 - 0.48829 * k.cos() + 0.14128 * (2.0 * k).cos() - 0.01168 * (3.0 * k).cos()))
+    }
+    let turn: Vec<f32> = []
+    let k: u64 = 0
+    for i in 0..257u64 {
+        let want = i.to_f32() / 256.0 * sum[1024]
+        while k < 1023 && sum[k + 1] < want { k += 1 }
+        let d = sum[k + 1] - sum[k]
+        let on: f32 = if d > 0.0 { ((want - sum[k]) / d).max(0.0).min(1.0) } else { 0.0 }
+        turn.push((k.to_f32() + on) / 1024.0 * 1.5 - 0.75)
+    }
+    Soft { turn }
+}
+priv fn Soft.at(s: Soft, u: f32) -> f32 {
+    let k = u * 256.0
+    let i = std.num.min(k.to_u64(), 255)
+    s.turn[i] + (s.turn[i + 1] - s.turn[i]) * (k - i.to_f32())
+}
+
+/// What is there, for telling grain from pattern: the colour and direction of the first thing that isn't just a mirror or
+/// glass.
+@derive(Copy)
+pub struct Hint { pub base: bee_scene.Vec3, pub looks: bee_scene.Vec3 }
+@inline priv fn add_light(mut sum: bee_scene.Vec3, l: bee_scene.Vec3, deep: bool) {
+    let most = l.x.max(l.y).max(l.z)
+    if (l.x + l.y + l.z).is_finite() { sum = sum.plus(if deep && most > BRIGHTEST { l.times(BRIGHTEST / most) } else { l }) }
+}
+@inline priv fn to_own(x: bee_scene.Vec3, y: bee_scene.Vec3, z: bee_scene.Vec3, v: bee_scene.Vec3) -> bee_scene.Vec3 { vec(v.dot(x), v.dot(y), v.dot(z)) }
+/// Where a ray through a pixel begins, and which way it goes.
+priv fn Lookout.ray(l: Lookout, soft: Soft, x: u32, y: u32, size: (u32, u32), mut dice: Dice) -> bee_scene.Ray {
+    let (a, b) = dice.two()
+    let u = (x.to_f32() + 0.5 + soft.at(a)) / size.0.to_f32() * 2.0 - 1.0
+    let v = 1.0 - (y.to_f32() + 0.5 + soft.at(b)) / size.1.to_f32() * 2.0
+    let on = l.right.times(u * l.half.0).plus(l.up.times(v * l.half.1))
+    let from = if l.flat { l.eye.plus(on) } else { l.eye }
+    let dir = if l.flat { l.back.times(-1.0) } else { on.minus(l.back) }
+    if l.lens > 0.0 {
+        let (a, b) = dice.two()
+        let r = a.sqrt() * l.lens
+        let (q, p) = (b * 6.2831853).sin_cos()
+        let off = l.right.times(r * p).plus(l.up.times(r * q))
+        from = from.plus(off)
+        dir = dir.times(l.focus).minus(off)
+    }
+    dir = dir.unit()
+    if l.near > 0.0 {
+        let k = -dir.dot(l.right.cross(l.up))
+        if k > 1.0e-3 { from = from.plus(dir.times(l.near / k)) }
+    }
+    bee_scene.Ray { from, dir }
+}
+/// What one ray through a pixel sees. `x`, `y`: the pixel, of a picture of this size.
+pub fn Stage.see(s: Stage, soft: Soft, x: u32, y: u32, size: (u32, u32), bounces: u32, mut dice: Dice, mut room: Room) -> (bee_scene.Vec3, Hint) {
+    let eye = s.look.ray(soft, x, y, size, mut dice)
+    let from = eye.from
+    let dir = eye.dir
+    let sum = grey(0.0)
+    let left = grey(1.0)
+    // How often the last surface went this way; the more spread that was, the less sharp is what follows.
+    let often: f32 = 0.0
+    let least = std.f32.INFINITY
+    // What `odds` says is of the last surface, if there was one.
+    let odds = Odds { each: [0.0; 64], sum: 0.0, all: 0 }
+    let after = false
+    let rays = CAMERA
+    // It went where the last surface looks, but not its triangle.
+    let low = false
+    let hint = Hint { base: grey(1.0), looks: grey(0.0) }
+    let open = true
+    for bounce in 0..bounces + 2 {
+        let deep = bounce > 1
+        let spot = s.look_for(from, dir, rays, mut dice, mut room)
+        // The camera doesn't see the lights themselves, as in Blender.
+        if after {
+            let far = if spot is .Some(h) { h.far } else { std.f32.INFINITY }
+            for i in 0..s.lamps.len() { if s.lamps[i].hit(from, dir, far) is .Some(k) { add_light(mut sum, mul(left, k.0).times(part_of(often, k.1 * odds.of(i))), deep) } }
+        }
+        let .Some(h) = spot else {
+            if open { hint.base = mul(hint.base, vec(s.sky.x.min(1.0), s.sky.y.min(1.0), s.sky.z.min(1.0))) }
+            add_light(mut sum, mul(left, s.sky), deep)
+            break
+        }
+        // Into the thing itself, which isn't as round as it looks.
+        if low && !h.out { break }
+        let m = s.matters[h.matter]
+        let glows = m.glow.x + m.glow.y + m.glow.z > 0.0
+        if open {
+            if !glows { hint.base = mul(hint.base, m.base) }
+            hint.looks = h.looks
+            open = bounce < 4 && m.roughness < 0.2 && m.metallic.max(m.glass) > 0.5
+        }
+        // What glows is seen, though.
+        if glows {
+            let k: f32 = if after && h.lamp < s.lamps.len() { part_of(often, s.lamps[h.lamp].often(h.far, h.flat.dot(dir)) * odds.of(h.lamp)) } else { 1.0 }
+            add_light(mut sum, mul(left, m.glow).times(k), deep)
+        }
+        if bounce > bounces { break }
+        let (ax, ay) = frame(h.looks)
+        // As Blender's "Filter glossy" of 1.
+        let blur: f32 = if least < 1.0 { (1.0 - least).sqrt() * 0.5 } else { 0.0 }
+        let skin = Skin.new(m, to_own(ax, ay, h.looks, dir.times(-1.0)), blur, h.out, s.tables)
+        let start = h.at.plus(h.flat.times(h.slack * 4.0))
+        let behind = h.at.minus(h.flat.times(h.slack * 4.0))
+        odds.ask(s, h.at)
+        after = true
+        let light = dice.two()
+        let (pick, more) = dice.two()
+        if odds.all > 0 && (odds.sum > 0.0 || odds.all > MANY) {
+            let i = odds.pick(pick)
+            ask_light(s, h, skin, i, odds.of(i), light, left, to_own_of(ax, ay, h.looks), start, behind, bounce > 0, mut sum, mut room)
+        }
+        let .Some(next) = skin.sample(dice.two(), more) else { break }
+        let (way, w, p) = next
+        let to = ax.times(way.x).plus(ay.times(way.y)).plus(h.looks.times(way.z)).unit()
+        let above = to.dot(h.flat) > 0.0
+        low = h.curved && !above && way.z > 0.0
+        if above != (way.z > 0.0) && !low { break }
+        left = mul(left, w)
+        rays = skin.kind(way, w.times(p), mut dice)
+        // What hardly matters any more is dropped now and then, and what is left counts for it.
+        if bounce >= 3 {
+            let k = bright(left).max(0.05).min(0.95)
+            if dice.one() >= k { break }
+            left = left.times(1.0 / k)
+        }
+        from = if low { h.round.plus(h.looks.times(h.slack * 4.0)) } else if above { start } else { behind }
+        dir = to
+        often = p
+        least = least.min(p)
+    }
+    (sum, hint)
+}
+@derive(Copy)
+struct Own { x: bee_scene.Vec3, y: bee_scene.Vec3, z: bee_scene.Vec3 }
+@inline priv fn to_own_of(x: bee_scene.Vec3, y: bee_scene.Vec3, z: bee_scene.Vec3) -> Own { Own { x, y, z } }
+/// Asks one light, which is asked with a chance of `chance`, what it gives to a place.
+priv fn ask_light(s: Stage, h: Spot, skin: Skin, i: u64, chance: f32, u: (f32, f32), left: bee_scene.Vec3, own: Own, start: bee_scene.Vec3, behind: bee_scene.Vec3, deep: bool, mut sum: bee_scene.Vec3, mut room: Room) {
+    let .Some(w) = s.lamps[i].sample(start, u) else { return }
+    if !(chance > 0.0) { return }
+    let to = to_own(own.x, own.y, own.z, w.dir)
+    let above = w.dir.dot(h.flat) > 0.0
+    // Both the triangle and what it is a part of have to agree on which side that is. Something smooth decides alone: at the
+    // height where it would be round, light passes over the edge of the triangle, unless something is in the way.
+    let low = h.curved && !above && to.z > 0.0
+    if !low && !(above == (to.z > 0.0) && (above || skin.is_clear())) { return }
+    let (f, p) = skin.eval(to)
+    let k = if w.often > 0.0 { part_of(w.often * chance, p) / (w.often * chance) } else { 1.0 / chance }
+    let c = mul(mul(left, f), w.light).times(k * skin.share(to, f, s.lamps[i].rays))
+    if !(c.x + c.y + c.z > 0.0) { return }
+    let from = if low { h.round.plus(h.looks.times(h.slack * 4.0)) } else if above { h.round.plus(h.flat.times(h.slack * 4.0)) } else { behind }
+    let less: f32 = if above || low { h.round.minus(h.at).length() } else { 0.0 }
+    let through = s.passes(from, w.dir, w.far * 0.9999 - h.slack * 8.0 - less, mut room)
+    if through > 0.0 { add_light(mut sum, c.times(through), deep) }
+}

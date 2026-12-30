@@ -1,0 +1,373 @@
+/// Which boxes a ray goes through: a tree with eight branches at each node, so that eight boxes are tried at once. That,
+/// and how the nearest branch stays in hand, is after Bob's `render.rt` (see NOTICE).
+namespace bee_render
+
+@derive(Copy)
+pub struct Bounds { pub low: bee_scene.Vec3, pub high: bee_scene.Vec3 }
+pub fn Bounds.none() -> Bounds { Bounds { low: bee_scene.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY), high: bee_scene.Vec3.new(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY) } }
+@inline priv fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline priv fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline pub fn Bounds.add(mut b: Bounds, p: bee_scene.Vec3) {
+    b.low = bee_scene.Vec3 { x: least(p.x, b.low.x), y: least(p.y, b.low.y), z: least(p.z, b.low.z) }
+    b.high = bee_scene.Vec3 { x: most(p.x, b.high.x), y: most(p.y, b.high.y), z: most(p.z, b.high.z) }
+}
+@inline pub fn Bounds.join(mut b: Bounds, o: Bounds) {
+    b.low = bee_scene.Vec3 { x: least(o.low.x, b.low.x), y: least(o.low.y, b.low.y), z: least(o.low.z, b.low.z) }
+    b.high = bee_scene.Vec3 { x: most(o.high.x, b.high.x), y: most(o.high.y, b.high.y), z: most(o.high.z, b.high.z) }
+}
+@inline priv fn area_of(b: Bounds) -> f32 {
+    let d = b.high.minus(b.low)
+    if d.x < 0.0 { 0.0 } else { d.x * d.y + d.y * d.z + d.z * d.x }
+}
+@inline priv fn middle_of(b: Bounds) -> bee_scene.Vec3 { b.low.plus(b.high).times(0.5) }
+/// One of its eight, by the bits of `k`.
+pub fn Bounds.corner(b: Bounds, k: u64) -> bee_scene.Vec3 {
+    bee_scene.Vec3.new(if k & 1 == 0 { b.low.x } else { b.high.x }, if k & 2 == 0 { b.low.y } else { b.high.y }, if k & 4 == 0 { b.low.z } else { b.high.z })
+}
+
+/// The boxes of its eight branches: their low sides along X, Y and Z, then their high ones.
+@derive(Copy)
+pub struct Node {
+    sides: [simd<f32, 8>; 6]
+    /// A node, or the first item of a leaf.
+    to: [u32; 8]
+    /// Items in a leaf; 0 for a node.
+    count: [u32; 8]
+    /// A bit for each branch that there is.
+    there: u32
+}
+/// No branch.
+const NO_KID: u32 = 0xffffffff
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    /// The items in the order of the leaves.
+    pub order: Vec<u32>
+    pub all: Bounds
+}
+
+/// Two branches, while it grows.
+@derive(Copy)
+struct Twig { bounds: Bounds, first: u32, count: u32, left: u32, right: u32 }
+/// Items below which no other thread is asked.
+const ALONE: u64 = 60_000
+const BINS: u64 = 16
+
+/// What `grow` needs all the way down.
+@derive(Copy)
+struct Growing { boxes: view [Bounds], most: u64, stop: Halt }
+
+@inline priv fn bin_of(v: f32, low: f32, scale: f32) -> u64 { std.num.min(((v - low) * scale).to_u64(), BINS - 1) }
+priv fn costs(c: u64, most: u64) -> f32 { ((c + most - 1) / most).to_f32() }
+
+/// Splits the items where rays have the least to do. `at`: where `order` begins among all.
+fn grow(g: Growing, mut order: [u32], at: u64, deep: u64, mut out: Vec<Twig>) -> u32 needs { std.tasks.Tasks } {
+    let all = Bounds.none()
+    let mids = Bounds.none()
+    for i in order {
+        let b = g.boxes[i.to_u64()]
+        all.join(b)
+        mids.add(middle_of(b))
+    }
+    let n = order.len()
+    let me = out.len()
+    out.push(Twig { bounds: all, first: at.to_u32(), count: n.to_u32(), left: NO_KID, right: NO_KID })
+    // What was made of it then is of no use, and nobody looks at it.
+    if n <= g.most || g.stop.is_over() { return me.to_u32() }
+    let cut = halves(g, mut order, mids, deep)
+    let kids: (u32, u32) = if n > ALONE {
+        // The other thread has the second part to itself, and what it makes of it goes back.
+        let second: Vec<u32> = Vec.with_capacity(n - cut)
+        for i in order[cut..n] { second.push(i) }
+        let more: (Vec<Twig>, Vec<u32>) = ([], [])
+        let a: u32 = 0
+        scope {
+            let t = fork {
+                let mine = second.clone()
+                let twigs: Vec<Twig> = []
+                let _ = grow(g, mut mine[0..mine.len()], at + cut, deep + 1, mut twigs)
+                (move twigs, move mine)
+            }
+            a = grow(g, mut order[0..cut], at, deep + 1, mut out)
+            more = std.tasks.Task.join_ok(move t)
+        }
+        for i in 0..more.1.len() { order[cut + i] = more.1[i] }
+        let base = out.len().to_u32()
+        for t in more.0 {
+            let left: u32 = if t.left == NO_KID { NO_KID } else { t.left + base }
+            let right: u32 = if t.right == NO_KID { NO_KID } else { t.right + base }
+            out.push(Twig { left, right, ..t })
+        }
+        (a, base)
+    } else {
+        let a = grow(g, mut order[0..cut], at, deep + 1, mut out)
+        let b = grow(g, mut order[cut..n], at + cut, deep + 1, mut out)
+        (a, b)
+    }
+    out[me].left = kids.0
+    out[me].right = kids.1
+    me.to_u32()
+}
+/// Puts them in two parts, and tells where the second begins.
+fn halves(g: Growing, mut order: [u32], mids: Bounds, deep: u64) -> u64 {
+    let n = order.len()
+    let best = std.f32.INFINITY
+    let axis: u64 = 0
+    let place: u64 = 0
+    // So deep only for items that lie in each other: then halves will do.
+    if deep < 48 {
+        for k in 0..3u64 {
+            let low = mids.low.get(k)
+            let wide = mids.high.get(k) - low
+            if !(wide > 0.0) { continue }
+            let scale = 16.0 / wide
+            let bins: [Bounds; 16] = [Bounds.none(); 16]
+            let count: [u64; 16] = [0; 16]
+            for i in order {
+                let b = g.boxes[i.to_u64()]
+                let j = bin_of((b.low.get(k) + b.high.get(k)) * 0.5, low, scale)
+                count[j] += 1
+                bins[j].join(b)
+            }
+            let right: [f32; 16] = [0.0; 16]
+            let b = Bounds.none()
+            let c: u64 = 0
+            for i in 1..BINS {
+                let j = BINS - i
+                b.join(bins[j])
+                c += count[j]
+                right[j] = area_of(b) * costs(c, g.most)
+            }
+            b = Bounds.none()
+            c = 0
+            for j in 1..BINS {
+                b.join(bins[j - 1])
+                c += count[j - 1]
+                if c == 0 || c == n { continue }
+                let cost = area_of(b) * costs(c, g.most) + right[j]
+                if cost < best {
+                    best = cost
+                    axis = k
+                    place = j
+                }
+            }
+        }
+    }
+    if place == 0 { return n / 2 }
+    let low = mids.low.get(axis)
+    let scale = 16.0 / (mids.high.get(axis) - low)
+    let cut: u64 = 0
+    for i in 0..n {
+        let one = order[i]
+        let b = g.boxes[one.to_u64()]
+        if bin_of((b.low.get(axis) + b.high.get(axis)) * 0.5, low, scale) < place {
+            order[i] = order[cut]
+            order[cut] = one
+            cut += 1
+        }
+    }
+    if cut == 0 || cut == n { n / 2 } else { cut }
+}
+
+/// `most`: items in a leaf.
+pub fn Tree.of(boxes: [Bounds], most: u64, stop: Halt) -> Tree needs { std.tasks.Tasks } {
+    let order: Vec<u32> = Vec.with_capacity(boxes.len())
+    for i in 0..boxes.len() { order.push(i.to_u32()) }
+    if boxes.is_empty() { return Tree { nodes: [], order: move order, all: Bounds.none() } }
+    let twigs: Vec<Twig> = Vec.with_capacity(boxes.len() / std.num.max(most, 1) * 2 + 1)
+    let _ = grow(Growing { boxes, most, stop }, mut order[0..order.len()], 0, 0, mut twigs)
+    let nodes: Vec<Node> = Vec.with_capacity(twigs.len() / 7 + 1)
+    let _ = gather(twigs, 0, mut nodes)
+    let all = twigs[0].bounds
+    Tree { nodes: move nodes, order: move order, all }
+}
+/// Some levels of twigs become one node.
+fn gather(twigs: [Twig], at: u32, mut out: Vec<Node>) -> u32 {
+    let kids: [u32; 8] = [at; 8]
+    let n: u64 = 1
+    while n < 8 {
+        // The largest that can be opened.
+        let area: f32 = 0.0
+        let which: u64 = 8
+        for i in 0..n {
+            let t = twigs[kids[i].to_u64()]
+            if t.left != NO_KID && (which == 8 || area_of(t.bounds) > area) {
+                area = area_of(t.bounds)
+                which = i
+            }
+        }
+        if which == 8 { break }
+        let t = twigs[kids[which].to_u64()]
+        kids[which] = t.left
+        kids[n] = t.right
+        n += 1
+    }
+    let me = out.len()
+    // No ray meets a box that isn't there.
+    let low: [[f32; 8]; 3] = [[std.f32.INFINITY; 8]; 3]
+    let high: [[f32; 8]; 3] = [[std.f32.NEG_INFINITY; 8]; 3]
+    for i in 0..n {
+        let b = twigs[kids[i].to_u64()].bounds
+        for k in 0..3u64 {
+            low[k][i] = b.low.get(k)
+            high[k][i] = b.high.get(k)
+        }
+    }
+    let to: [u32; 8] = [NO_KID; 8]
+    let count: [u32; 8] = [0; 8]
+    out.push(Node { sides: [std.simd.f32x8.from_array(low[0]), std.simd.f32x8.from_array(low[1]), std.simd.f32x8.from_array(low[2]), std.simd.f32x8.from_array(high[0]), std.simd.f32x8.from_array(high[1]), std.simd.f32x8.from_array(high[2])], to, count, there: (1u32 << n.to_u32()) - 1 })
+    for i in 0..n {
+        let t = twigs[kids[i].to_u64()]
+        if t.left == NO_KID {
+            to[i] = t.first
+            count[i] = t.count
+        } else { to[i] = gather(twigs, kids[i], mut out) }
+    }
+    out[me].to = to
+    out[me].count = count
+    me.to_u32()
+}
+
+/// A branch still to be looked at: a node, or the first item of a leaf and how many; and how far away.
+@derive(Copy)
+pub struct Later { to: u32, count: u32, far: f32 }
+
+@inline priv fn turned(d: f32) -> f32 { if d.abs() > 1.0e-20 { 1.0 / d } else if d < 0.0 { -1.0e20 } else { 1.0e20 } }
+@inline priv fn low8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+@inline priv fn high8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+/// Gives each leaf that the ray goes through before `far` to `leaf`, the nearest first more or less. That says how far the
+/// ray still goes, and with less than 0 that it is done.
+@inline(always)
+fn cross(nodes: [Node], from: bee_scene.Vec3, dir: bee_scene.Vec3, far_: f32, mut later: Vec<Later>, leaf: |u32, u32, f32| -> f32) {
+    if nodes.is_empty() { return }
+    let ix = turned(dir.x)
+    let iy = turned(dir.y)
+    let iz = turned(dir.z)
+    let nx: u64 = if ix < 0.0 { 3 } else { 0 }
+    let ny: u64 = if iy < 0.0 { 4 } else { 1 }
+    let nz: u64 = if iz < 0.0 { 5 } else { 2 }
+    let fx = std.simd.f32x8.splat(from.x)
+    let fy = std.simd.f32x8.splat(from.y)
+    let fz = std.simd.f32x8.splat(from.z)
+    let vx = std.simd.f32x8.splat(ix)
+    let vy = std.simd.f32x8.splat(iy)
+    let vz = std.simd.f32x8.splat(iz)
+    // A little more on the way out, for what rounding takes.
+    let more = std.simd.f32x8.splat(1.0000004)
+    let wx = vx * more
+    let wy = vy * more
+    let wz = vz * more
+    let nothing = std.simd.f32x8.splat(0.0)
+    let far = far_
+    let floor = later.len()
+    let now = Later { to: 0, count: 0, far: 0.0 }
+    while true {
+        let on = false
+        if now.count > 0 {
+            far = leaf(now.to, now.count, far)
+            if far < 0.0 {
+                later.truncate(floor)
+                return
+            }
+        } else {
+            let n: view Node = nodes[now.to.to_u64()]
+            let enter = high8((n.sides[nx] - fx) * vx, high8((n.sides[ny] - fy) * vy, high8((n.sides[nz] - fz) * vz, nothing)))
+            let leave = low8((n.sides[3 - nx] - fx) * wx, low8((n.sides[5 - ny] - fy) * wy, low8((n.sides[7 - nz] - fz) * wz, std.simd.f32x8.splat(far))))
+            // A ray from nowhere (no numbers) would meet the empty ones too.
+            let met = (enter <= leave).bitmask() & n.there
+            if met != 0 {
+                let at = enter.to_array()
+                let i = met.trailing_zeros().to_u64() & 7
+                met = met & (met - 1)
+                // The nearest stays in hand, and of the others the nearest goes last, as that is taken first.
+                now = Later { to: n.to[i], count: n.count[i], far: at[i] }
+                let first = later.len()
+                while met != 0 {
+                    let i = met.trailing_zeros().to_u64() & 7
+                    met = met & (met - 1)
+                    let other = Later { to: n.to[i], count: n.count[i], far: at[i] }
+                    if other.far < now.far {
+                        let k = now
+                        now = other
+                        other = k
+                    }
+                    let j = later.len()
+                    later.push(other)
+                    while j > first && later[j - 1].far < other.far {
+                        later[j] = later[j - 1]
+                        j -= 1
+                    }
+                    later[j] = other
+                }
+                on = true
+            }
+        }
+        while !on {
+            let k = later.len()
+            if k <= floor { return }
+            let b = later[k - 1]
+            later.truncate(k - 1)
+            if b.far <= far {
+                now = b
+                on = true
+            }
+        }
+    }
+}
+
+test "every box on the way is found" {
+    provide { std.tasks.PoolTasks } {
+        let s: u32 = 1
+        let never: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let going = Halt.of(never, 1)
+        for n in [1u64, 2, 5, 300, 3000] {
+            let boxes: Vec<Bounds> = []
+            for _ in 0..n {
+                let p = bee_scene.Vec3.new(roll(mut s) * 10.0, roll(mut s) * 10.0, roll(mut s) * 10.0)
+                let b = Bounds.none()
+                b.add(p)
+                b.add(bee_scene.Vec3.new(p.x + roll(mut s), p.y + roll(mut s), p.z))
+                boxes.push(b)
+            }
+            let t = Tree.of(boxes, 4, going)
+            let later: Vec<Later> = []
+            for _ in 0..200u32 {
+                let from = bee_scene.Vec3.new(roll(mut s) * 12.0 - 1.0, roll(mut s) * 12.0 - 1.0, -3.0)
+                let dir = bee_scene.Vec3.new(roll(mut s) - 0.5, roll(mut s) - 0.5, roll(mut s))
+                let found: Vec<bool> = Vec.filled(n, false)
+                cross(t.nodes, from, dir, 100.0, mut later, { a, c, far =>
+                    for i in a..a + c { found[t.order[i.to_u64()].to_u64()] = true }
+                    far
+                })
+                for i in 0..n {
+                    let b = boxes[i]
+                    // Flat along Z, so where it meets that is easy to say.
+                    let k = (b.low.z - from.z) / dir.z
+                    let x = from.x + dir.x * k
+                    let y = from.y + dir.y * k
+                    if k > 0.0 && k < 100.0 && x > b.low.x && x < b.high.x && y > b.low.y && y < b.high.y { assert found[i] }
+                }
+                assert later.is_empty()
+            }
+        }
+        // From nowhere: whatever it finds, it comes to an end.
+        let few: Vec<Bounds> = []
+        for i in 0..9u32 { few.push(Bounds { low: all_same(i.to_f32()), high: all_same(i.to_f32() + 0.5) }) }
+        let t = Tree.of(few, 1, going)
+        let later: Vec<Later> = []
+        for v in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] { cross(t.nodes, all_same(v), bee_scene.Vec3.new(0.1, 0.2, 1.0), std.f32.INFINITY, mut later, { _, _, far => far }) }
+        // All in one place, and many of them: with a second thread.
+        let one: Vec<Bounds> = Vec.filled(150_000, Bounds { low: all_same(0.0), high: all_same(1.0) })
+        let t = Tree.of(one, 4, going)
+        let seen: Vec<bool> = Vec.filled(150_000, false)
+        for i in t.order { seen[i.to_u64()] = true }
+        for b in seen { assert b }
+        assert Tree.of([], 4, going).nodes.is_empty()
+    }
+}
+priv fn roll(mut s: u32) -> f32 {
+    s = s.wrapping_mul(1664525).wrapping_add(1013904223)
+    (s >> 8).to_f32() / 16777216.0
+}
+priv fn all_same(v: f32) -> bee_scene.Vec3 { bee_scene.Vec3.new(v, v, v) }

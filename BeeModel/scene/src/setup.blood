@@ -1,0 +1,252 @@
+/// What a scene has besides shapes: lights, cameras, and how a picture of it is made.
+namespace bee_scene
+
+@derive(Copy, Eq, Show)
+pub enum Lamp { Point, Sun, Spot, Area }
+/// Lights and cameras look along their own -Z, with Y up, as Blender's do. A light's colour is the object's.
+@derive(Copy, Eq)
+pub struct Light {
+    pub lamp: Lamp
+    /// Watts; of a sun watts on a square metre.
+    pub power: f32
+    /// A point's or spot's radius and an area's width in metres; how wide a sun is, in degrees.
+    pub size: f32
+    /// An area's other side.
+    pub height: f32
+    /// Degrees from one side of a spot's cone to the other, and how much of it is soft, from 0 to 1.
+    pub cone: f32 = 45.0
+    pub soft: f32 = 0.15
+}
+priv fn within(v: f32, low: f32, high: f32) -> bool { v >= low && v <= high }
+pub fn Light.is_sound(l: Light) -> bool {
+    within(l.power, 0.0, 1.0e9) && within(l.size, 0.0, if l.lamp == .Sun { 180.0 } else { 1.0e4 }) && within(l.height, 0.0, 1.0e4) && within(l.cone, 1.0, 180.0) && within(l.soft, 0.0, 1.0)
+}
+/// `None` if it is no light, or one that can't be.
+pub fn Object.light(o: Object) -> Option<Light> {
+    let .Some(l) = o.lamp else { return .None }
+    let lamp: Lamp = match l.kind { 0 => .Point, 1 => .Sun, 2 => .Spot, 3 => .Area, _ => return .None }
+    if l.values.len() < 5 { return .None }
+    let v = l.values
+    let out = Light { lamp, power: v[0], size: v[1], height: v[2], cone: v[3], soft: v[4] }
+    if out.is_sound() { .Some(out) } else { .None }
+}
+
+@derive(Copy, Eq)
+pub struct Lens {
+    /// Millimetres, for a picture whose longer side is 36 mm.
+    pub length: f32 = 50.0
+    /// The aperture, as in f/2.8: the lower, the more is out of focus. 0: everything is sharp.
+    pub stop: f32 = 0.0
+    /// How far away it is sharp, in metres.
+    pub focus: f32 = 10.0
+    /// Without perspective: how many metres the longer side of the picture shows. 0: with perspective.
+    pub wide: f32 = 0.0
+    /// How far the picture lies to the right of where the camera looks, and above it, in longer sides.
+    pub shift: [f32; 2] = [0.0, 0.0]
+    /// What is nearer than this many metres isn't seen: so it can stand behind a wall.
+    pub near: f32 = 0.0
+}
+pub fn Lens.is_sound(l: Lens) -> bool {
+    within(l.length, 1.0, 5000.0) && (l.stop == 0.0 || within(l.stop, 0.1, 128.0)) && within(l.focus, 0.001, 1.0e6) && (l.wide == 0.0 || within(l.wide, 0.001, 1.0e6)) &&
+    l.shift[0].abs() <= 10.0 && l.shift[1].abs() <= 10.0 && within(l.near, 0.0, 1.0e6)
+}
+/// Half of what a picture of this shape has from its bottom to its top: one metre away, or in metres if it has no
+/// perspective.
+pub fn Lens.half(l: Lens, aspect: f32) -> f32 { if l.wide > 0.0 { l.wide * 0.5 / aspect.max(1.0) } else { 18.0 / l.length / aspect.max(1.0) } }
+/// How far the picture is moved, in the same measure as `half`.
+pub fn Lens.moved(l: Lens, aspect: f32) -> (f32, f32) {
+    let k = l.half(aspect) * 2.0 * aspect.max(1.0)
+    (l.shift[0] * k, l.shift[1] * k)
+}
+/// `None` if it is no camera, or one that can't be.
+pub fn Object.lens(o: Object) -> Option<Lens> {
+    let .Some(l) = o.lamp else { return .None }
+    if l.kind != 16 || l.values.len() < 3 { return .None }
+    let v = l.values
+    let out = Lens { length: v[0], stop: v[1], focus: v[2] }
+    if v.len() >= 7 {
+        out.wide = v[3]
+        out.shift = [v[4], v[5]]
+        out.near = v[6]
+    }
+    if out.is_sound() { .Some(out) } else { .None }
+}
+/// Right, up and back of something that is turned so: one long, whatever its scale.
+pub fn axes_of(turn: Vec3) -> Axes {
+    let m = only_turned(turn)
+    Axes { right: m.direction(Vec3.axis(0)), up: m.direction(Vec3.axis(1)), back: m.direction(Vec3.axis(2)) }
+}
+/// How something is turned that looks along -Z, with Y up, if `back` is behind it: degrees about X, Y and Z.
+pub fn turned_from(back: Vec3) -> Vec3 {
+    let b = back.unit()
+    let flat = (b.x * b.x + b.y * b.y).sqrt()
+    Vec3.new(flat.atan2(b.z) * 57.29578, 0.0, if flat > 1.0e-6 { b.x.atan2(-b.y) * 57.29578 } else { 0.0 })
+}
+
+/// How a picture of the scene is made. It is a part of the document.
+@derive(Eq)
+pub struct Setup {
+    /// The camera that is looked through; it may be gone.
+    pub camera: Option<u64> = .None
+    /// The light from all around, and how strong.
+    pub sky: [f32; 3] = [0.25, 0.25, 0.25]
+    pub strength: f32 = 1.0
+    /// The number of a photograph all around, from 1, which would take the place of that colour; or 0. It isn't shown yet.
+    pub around: u32 = 0
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    /// Rays for each pixel, and how often light is thrown on.
+    pub samples: u32 = 256
+    pub bounces: u32 = 8
+    /// Where the grain is less than this, no more rays are sent; 0: everywhere as many.
+    pub noise: f32 = 0.01
+    /// Whether what is left of the grain is taken out at the end.
+    pub denoise: bool = true
+    /// How its light becomes a picture.
+    pub tone: Tone = Tone {}
+}
+pub fn Setup.is_sound(s: Setup) -> bool {
+    for c in s.sky { if !within(c, 0.0, 1.0) { return false } }
+    within(s.noise, 0.0, 1.0) && within(s.strength, 0.0, 1.0e6) && s.width >= 4 && s.width <= 8192 && s.height >= 4 && s.height <= 8192 && s.samples >= 1 && s.samples <= 65536 && s.bounces <= 64 && s.tone.is_sound()
+}
+pub fn Setup.aspect(s: Setup) -> f32 { s.width.to_f32() / s.height.to_f32() }
+priv fn value_or(v: [f32], i: u64, other: f32) -> f32 { if i < v.len() { v[i] } else { other } }
+/// As a file has it; and what of it can't be.
+pub fn setup_of(f: bee_files.File) -> (Setup, Vec<str>) {
+    let lost: Vec<str> = []
+    let .Some(had) = f.setup else { return (Setup {}, lost) }
+    let v = had.values
+    let camera: Option<u64> = if had.camera is .Some(c) && c.to_u64() < f.things.len() { .Some(c.to_u64()) } else { .None }
+    if v.len() < 10 { return (Setup { camera, ..Setup {} }, lost) }
+    let tone = Tone { exposure: v[8] }
+    if film_at(v[9].to_u64()) is .Some(k) { tone.film = k } else { lost.push("a film that this version doesn't know") }
+    if v.len() >= 22 {
+        tone.gamma = v[20]
+        tone.look = v[21].to_u64()
+        let plain = Tone { exposure: v[8] }
+        if !tone.is_sound() && plain.is_sound() {
+            tone.gamma = 1.0
+            tone.look = 0
+            lost.push("looks of pictures")
+        }
+    }
+    if !f.curves.is_empty() {
+        tone.curves = curves_of(f.curves)
+        if tone.curves.is_none() { lost.push("curves of pictures") }
+    }
+    let s = Setup {
+        camera, sky: [v[0], v[1], v[2]], strength: v[3], around: value_or(v, 12, 0.0).to_u32(), width: v[4].to_u32(), height: v[5].to_u32(), samples: v[6].to_u32(), bounces: v[7].to_u32(),
+        noise: value_or(v, 10, 0.0), denoise: value_or(v, 11, 0.0) == 1.0, tone,
+    }
+    if s.is_sound() { return (s, lost) }
+    lost.push("settings for pictures")
+    (Setup { camera, ..Setup {} }, lost)
+}
+/// For a file. `had`: what it had of it, whose values that this version doesn't know stay.
+priv fn setup_to(s: Setup, base: bee_files.File, camera: Option<u32>) -> Option<bee_files.Setup> {
+    let (was, _) = setup_of(base)
+    let same = s.clone()
+    same.camera = was.camera
+    let alike = same == was
+    if alike && base.setup is .Some(b) { return .Some(bee_files.Setup { camera, values: b.values.clone() }) }
+    if alike && s.camera.is_none() { return .None }
+    // The rest: turn, the first and the last frame and how many a second, and gravity; then gamma and look.
+    let v: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 250.0, 24.0, 0.0, 0.0, -9.81, 1.0, 0.0]
+    if base.setup is .Some(b) { for i in 0..b.values.len() { if i < v.len() { v[i] = b.values[i] } else { v.push(b.values[i]) } } }
+    let own: [f32; 13] = [
+        s.sky[0], s.sky[1], s.sky[2], s.strength, s.width.to_f32(), s.height.to_f32(), s.samples.to_f32(), s.bounces.to_f32(), s.tone.exposure, s.tone.film.place().to_f32(), s.noise,
+        if s.denoise { 1.0 } else { 0.0 }, s.around.to_f32(),
+    ]
+    for i in 0..13 { v[i] = own[i] }
+    v[20] = s.tone.gamma
+    v[21] = s.tone.look.to_f32()
+    .Some(bee_files.Setup { camera, values: v })
+}
+
+/// The camera that a picture is made with: the chosen one, or else the first that there is.
+pub fn Scene.eye(s: Scene) -> Option<u64> {
+    if s.setup.camera is .Some(c) && c < s.objects.len() && s.objects[c].is_there() && s.objects[c].lens().is_some() { return .Some(c) }
+    for i in 0..s.objects.len() { if s.objects[i].is_there() && s.objects[i].lens().is_some() { return .Some(i) } }
+    .None
+}
+/// Changes how pictures are made, as a part of the transaction. `false`: that can't be, and nothing changes.
+pub fn Scene.set_up(mut s: Scene, move to: Setup) -> bool {
+    if !to.is_sound() { return false }
+    open(mut s)
+    let was = std.mem.replace(mut s.setup, move to)
+    if s.setup_was.is_none() { s.setup_was = .Some(move was) }
+    s.aspect = s.setup.aspect()
+    true
+}
+/// Ends the transaction. `None` if nothing is different from before it.
+pub fn Scene.commit(mut s: Scene, name: str) -> Option<Step> {
+    let was = std.mem.take(mut s.setup_was)
+    let step = s.commit_objects(name)
+    let .Some(old) = move was else { return step }
+    if old == s.setup { return step }
+    if move step is .Some(k) {
+        k.setup = .Some(move old)
+        k.selects = false
+        return .Some(move k)
+    }
+    .Some(Step { name: name.clone(), about: "", active: s.active, objects: [], selects: false, setup: .Some(move old) })
+}
+/// Ends the transaction, and everything is as it was before it.
+pub fn Scene.roll_back(mut s: Scene) {
+    if std.mem.take(mut s.setup_was) is .Some(old) {
+        s.setup = old
+        s.aspect = s.setup.aspect()
+    }
+    s.roll_objects_back()
+}
+priv fn swap_setup(mut s: Scene, mut c: Step) {
+    let .Some(old) = std.mem.take(mut c.setup) else { return }
+    c.setup = .Some(std.mem.replace(mut s.setup, move old))
+    s.aspect = s.setup.aspect()
+}
+
+/// Which objects pictures show: those with a shape that are visible, and that nothing else is cut with.
+pub fn Scene.pictured(s: Scene) -> Vec<u64> {
+    let cutters = s.cutters()
+    [i for i in s.visible() if s.objects[i].what == .Mesh && !cutters[i] && !s.objects[i].absent && !s.objects[i].looks.is_empty() && s.meshes[s.objects[i].shown].count() > 0]
+}
+/// What an object shows, slot by slot: the slot whose faces that are, or `None` for all of them, and the place of its look.
+pub fn Scene.parts(s: Scene, i: u64) -> Vec<(Option<u16>, u64)> {
+    let last = s.objects[i].looks.len() - 1
+    let slots = s.meshes[s.objects[i].shown].slots
+    if slots.is_empty() || last == 0 { return [(.None, 0)] }
+    let has: Vec<bool> = Vec.filled(65536, false)
+    for k in slots { has[k.to_u64()] = true }
+    let out: Vec<(Option<u16>, u64)> = []
+    for k in 0..65536u64 { if has[k] { out.push((.Some(k.to_u16()), std.num.min(k, last))) } }
+    for p in out { if p.1 != out[0].1 { return out } }
+    [(.None, out[0].1)]
+}
+/// Every triangle of a mesh, or of one slot of it: its three points, and the number of each of its three corners.
+pub fn Mesh.triangles(m: Mesh, part: Option<u16>) -> Vec<([u32; 3], [u32; 3])> {
+    let out: Vec<([u32; 3], [u32; 3])> = Vec.with_capacity(m.count() * 2)
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        if part is .Some(p) && (if m.slots.is_empty() { 0u16 } else { m.slots[f] }) != p { continue }
+        let c = face(m, f)
+        let from = m.starts[f]
+        if c.len() == 3 {
+            out.push(([c[0], c[1], c[2]], [from, from + 1, from + 2]))
+            continue
+        }
+        let _ = m.cut(f, mut cut)
+        for t in cut { out.push(([c[t[0].to_u64()], c[t[1].to_u64()], c[t[2].to_u64()]], [from + t[0], from + t[1], from + t[2]])) }
+    }
+    out
+}
+/// Where a smooth mesh looks: at each of its points; or, if some of its edges are sharp or faces flat, at each of its
+/// corners. The second says which.
+pub fn Mesh.smooth_looks(m: Mesh) -> (Vec<Vec3>, bool) {
+    let ups = normals_of(m)
+    if is_broken(m) { return (corner_looks(m, ups), true) }
+    let sum: Vec<Vec3> = Vec.filled(m.points.len(), Vec3.zero())
+    for f in 0..m.count() { for c in face(m, f) { sum[c.to_u64()] = sum[c.to_u64()].plus(ups[f]) } }
+    for i in 0..sum.len() { sum[i] = sum[i].unit() }
+    (sum, false)
+}
+pub fn Mesh.places(m: Mesh) -> [Vec3] { m.points }
