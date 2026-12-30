@@ -17,6 +17,13 @@ grep -q '^field "Name" Zoë ' <<<"$said" || fail "the name was not typed"
 grep -q '^slider "Amount" 0.48 ' <<<"$said" || fail "the slider did not move"
 [[ "$(colours build/shot.ppm 495x20+8+93)" -gt 20 ]] || fail "there is no text on the button"
 echo "ok: a script without a window"
+# The 3D view: each of five shapes is there, and a drag turns them.
+model="$PWD/build/beemodel"
+"$model" --do "shot build/model.ppm; move 400 400; press left; move 520 430; release left; shot build/turned.ppm"
+[[ "$(colours build/model.ppm 1000x700+10+80)" -gt 500 ]] || fail "there is no model in the 3D view"
+differs() { [[ "$(compare -metric AE "$1" "$2" null: 2>&1 || true)" -gt 10000 ]]; }
+differs build/model.ppm build/turned.ppm || fail "a drag did not turn the model"
+echo "ok: a model without a window"
 
 p=wlr-virtual-pointer-unstable-v1
 wayland-scanner client-header tools/pointer/$p.xml build/$p.h; wayland-scanner private-code tools/pointer/$p.xml build/$p.c
@@ -47,3 +54,16 @@ gone() { ! kill -0 $app_pid 2>/dev/null; }
 soon gone
 wait $app_pid || fail "it ended with an error"
 echo "ok: Ctrl+Q closes it"
+# BeeModel in the same way, where a drag in the 3D view turns the model.
+"$model" --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
+there() { swaymsg -t get_tree | grep -q '"BeeModel"'; }
+soon there; sleep 2
+grim build/model_window.png
+build/pointer 1400 900  move 400 400 down move 450 420 move 520 430 up  wait 500
+sleep 1; grim build/model_turned.png
+[[ "$(colours build/model_window.png 1000x700+10+80)" -gt 500 ]] || fail "there is no model in the window"
+differs build/model_window.png build/model_turned.png || fail "a drag in the window did not turn the model"
+wtype -M ctrl -s 100 -k q -s 100 -m ctrl
+soon gone
+wait $app_pid || fail "BeeModel ended with an error"
+echo "ok: a model in a window, and a drag turns it"

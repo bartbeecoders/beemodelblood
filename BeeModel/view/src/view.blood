@@ -1,0 +1,139 @@
+/// Keeps the GPU's copy of a scene up to date, over the C in `c/`, which checks every length and index itself and
+/// keeps no pointer that it is given.
+namespace bee_view
+
+/// The C functions that this package uses. Their contracts are in `c/view.c`.
+extern service Shim {
+    fn open() -> i32 = "bee_view_open"
+    fn mesh(slot: u32, vertices: [u32], triangles: [u32], lines: [u32], map: [f32]) -> i32 = "bee_view_mesh"
+    fn drop(slot: u32) -> () = "bee_view_drop"
+    fn grid(on: u32) -> () = "bee_view_grid"
+    fn scene(objects: [f32], runs: [u32], balls: [f32], nets: [u32]) -> i32 = "bee_view_scene"
+    fn camera(camera: [f32], line: f32) -> i32 = "bee_view_camera"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shading { Wireframe, Solid, Material }
+
+/// A view: its camera, and where it is in the window, in pixels.
+@derive(Copy)
+pub struct Shown { pub camera: bee_scene.Camera, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub shading: Shading }
+
+/// A piece of a mesh that the GPU has, by its slot there.
+@derive(Copy)
+priv struct Loaded { mesh: u64, smooth: bool, part: u16, slot: u32, fits: bool }
+/// What is drawn: with which slot of the GPU, whether it is chosen, which object and which of its looks.
+@derive(Copy)
+priv struct Drawn { slot: u32, chosen: bool, object: u64, look: u64 }
+
+pub struct View {
+    priv loaded: Vec<Loaded>
+    /// Those that have been cut in pieces.
+    priv known: Set<(u64, bool)>
+    priv next: u32
+    /// The scene is as it was sent last, but for what `changed` told.
+    priv sent: bool
+    /// Pieces that the GPU had no room for.
+    pub left_out: u64
+}
+
+pub fn View.new() -> View { View { loaded: [], known: Set.new(), next: 0, sent: false, left_out: 0 } }
+/// `false` if the GPU can't. A window must be open.
+pub fn View.open(mut _v: View) -> bool needs { Shim } { Shim.open() != 0 }
+/// Something else is chosen, shown or hidden.
+pub fn View.changed(mut v: View) { v.sent = false }
+/// It is another scene.
+pub fn View.forget(mut v: View) needs { Shim } {
+    for l in v.loaded { Shim.drop(l.slot) }
+    v.loaded.clear()
+    v.known.clear()
+    v.next = 0
+    v.sent = false
+    v.left_out = 0
+}
+
+/// What the next frame shows. `scale`: how many pixels wide a thin line is.
+pub fn View.show(mut v: View, s: bee_scene.Scene, views: [Shown], grid: bool, scale: f32) needs { Shim } {
+    let cameras: Vec<f32> = []
+    for one in views { if one.w >= 1.0 && one.h >= 1.0 { push_camera(one, scale, mut cameras) } }
+    let _ = Shim.camera(cameras, scale.max(1.0))
+    Shim.grid(if grid { 1 } else { 0 })
+    if v.sent { return }
+    v.sent = send(mut v, s)
+}
+/// 44 floats, as `common.glsl` reads them.
+priv fn push_camera(s: Shown, scale: f32, mut out: Vec<f32>) {
+    let c = s.camera
+    let vp = c.view_projection(s.w / s.h)
+    let back = c.axes().back
+    let eye = if c.flat { back } else { c.eye() }
+    // The grid is on the ground; or upright, seen straight on without perspective.
+    let plane: f32 = if c.flat && back.x.abs() > 0.9999 { 0.0 } else if c.flat && back.y.abs() > 0.9999 { 1.0 } else { 2.0 }
+    let how: f32 = match s.shading { .Wireframe => -scale.max(1.0), .Solid => 1.0, .Material => 2.0 }
+    for f in vp.m { out.push(f) }
+    for f in (vp.inverse() ?? bee_scene.Mat4.identity()).m { out.push(f) }
+    let rest: [f32; 12] = [s.x, s.y, s.w, s.h, if c.flat { 1.0 } else { 0.0 }, c.depth_scale(), c.distance, plane, eye.x, eye.y, eye.z, how]
+    for f in rest { out.push(f) }
+}
+/// Cuts a mesh in pieces for the GPU, once.
+priv fn load(mut v: View, s: bee_scene.Scene, mesh: u64, smooth: bool) needs { Shim } {
+    if !v.known.insert((mesh, smooth)) { return }
+    for p in s.meshes[mesh].pieces(smooth) {
+        let fits = Shim.mesh(v.next, p.vertices, p.triangles, p.lines, []) != 0
+        if !fits { v.left_out += 1 }
+        v.loaded.push(Loaded { mesh, smooth, part: p.slot, slot: v.next, fits })
+        v.next += 1
+    }
+}
+priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
+    let list: Vec<Drawn> = []
+    for i in 0..s.objects.len() {
+        let o = s.objects[i]
+        if !o.visible || o.mesh >= s.meshes.len() || o.looks.is_empty() { continue }
+        load(mut v, s, o.mesh, o.smooth)
+        for l in v.loaded {
+            if l.mesh != o.mesh || l.smooth != o.smooth || !l.fits { continue }
+            list.push(Drawn { slot: l.slot, chosen: s.chosen == .Some(i), object: i, look: std.num.min(l.part.to_u64(), o.looks.len() - 1) })
+        }
+    }
+    // Those with one mesh follow each other, and are drawn as one.
+    list.sort_by({ (a: Drawn, b: Drawn) -> Ordering => (a.slot.to_u64() * 2 + (if a.chosen { 1u64 } else { 0u64 })).cmp(b.slot.to_u64() * 2 + (if b.chosen { 1u64 } else { 0u64 })) })
+    let objects: Vec<f32> = Vec.with_capacity(list.len() * 28)
+    let runs: Vec<u32> = []
+    let balls: Vec<f32> = []
+    for i in 0..list.len() {
+        let d = list[i]
+        push_object(s.objects[d.object], d, mut objects)
+        if i > 0 && list[i - 1].slot == d.slot && list[i - 1].chosen == d.chosen {
+            let n = runs.len()
+            runs[n - 2] += 1
+            continue
+        }
+        for w in [d.slot, i.to_u32(), 1u32, if d.chosen { 1u32 } else { 0u32 }] { runs.push(w) }
+        let (c, r) = s.meshes[s.objects[d.object].mesh].bounds()
+        for f in [c.x, c.y, c.z, r] { balls.push(f) }
+    }
+    // One word, so that there is something to read: no net of nodes is sent yet.
+    Shim.scene(objects, runs, balls, [0u32]) != 0
+}
+/// 28 floats, as `common.glsl` reads them.
+priv fn push_object(o: bee_scene.Object, d: Drawn, mut out: Vec<f32>) {
+    let m = o.place.m
+    let l = o.looks[d.look]
+    // With which object it is, for the line around all of its parts.
+    let state = ((d.object.to_u32() & 0x3f_ffff) << 2 | (if d.chosen { 2u32 } else { 0u32 })).to_f32()
+    let all: [f32; 28] = [
+        m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14],
+        l.color[0], l.color[1], l.color[2], state,
+        l.metallic, l.roughness, std.f32.from_bits(glow(l)), l.glass + (1.0 - l.glass) * (1.0 - l.alpha),
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    for f in all { out.push(f) }
+}
+/// Ten bits for each colour, up to three times as bright as white paper.
+priv fn glow(l: bee_scene.Look) -> u32 {
+    if !(l.strength > 0.0) { return 0 }
+    let k = l.strength.min(3.0) / 3.0
+    glow_part(l.glow[0], k) | glow_part(l.glow[1], k) << 10 | glow_part(l.glow[2], k) << 20
+}
+priv fn glow_part(c: f32, k: f32) -> u32 { (c.max(0.0).min(1.0).pow(2.2) * k * 1000.0).to_u32() }

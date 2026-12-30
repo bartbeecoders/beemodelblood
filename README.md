@@ -1,7 +1,7 @@
 # BeeModel in Blood
 
 [BeeModel](https://github.com/bartbeecoders/beemodelrt), a 3D modeller, rebuilt in [Blood](https://blood-lang.org/).
-So far: an app of widgets in a window on Linux (Wayland, Vulkan 1.3), with text, menus, number fields and areas that
+So far: a 3D view that shows and turns the models of a .bee file, and an app of widgets in a window on Linux (Wayland, Vulkan 1.3), with text, menus, number fields and areas that
 split and join. The interface library (`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) depends on neither the window nor
 any C; `BeeUi/shell` runs an app on it, in a window or from a script.
 
@@ -30,6 +30,13 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 `workspace.blood` finds them by itself. In a package: `package.blood`, and `src/` with the tests beside the code in
 `*_tests.blood`.
 
+## The 3D view
+
+`BeeModel/scene` has the meshes, places and cameras, `BeeModel/view` gives them to the GPU, and `BeeModel/app` is the window.
+The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag to turn, with Shift to move and with Ctrl to zoom;
+the wheel zooms too. It shows meshes with their colours and materials. Not yet: pictures and nodes on them, modifiers,
+sketches, sharp edges and flat faces in smooth objects, animation, lights and the view that follows rays.
+
 ## .bee files
 
 `BeeModel/files` reads and writes them as beemodelrt does; `src/form.blood` describes the format. beemodelrt proves that no
@@ -38,11 +45,11 @@ file makes its reader panic. Blood has no such proof, so tests with cut off and 
 
 ## Blood and C
 
-`BeeUi/window` is the only package with C, which is beemodelrt's `BeeUi/window/c` unchanged. `extern service Shim`
+Only `BeeUi/window` and `BeeModel/view` have C, which is beemodelrt's, unchanged. `extern service Shim`
 declares its functions: a slice `[T]` becomes a pointer and a `size_t`, which is how that C takes its arrays already.
 Blood compiles the C itself, from the list in `package.blood`. A package that depends on it says `allow_ffi: true`.
 Three things to know:
 
 - `#embed` needs clang 19 or newer, so `run.sh` sets `BLOOD_CC`.
 - Blood refuses C flags that it doesn't know, `-fstack-protector-strong` among them; beemodelrt builds with it.
-- `tools/gen_window.sh` makes the Wayland protocols and shaders before Blood builds, as Blood runs no other tools.
+- `tools/gen_window.sh` and `tools/gen_view.sh` make the Wayland protocols and shaders before Blood builds, as Blood runs no other tools.

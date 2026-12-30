@@ -1,0 +1,129 @@
+/// The things of a scene that have a shape, and where they are.
+namespace bee_scene
+
+/// What a surface is made of, as the screen shows it.
+@derive(Copy, Eq)
+pub struct Look {
+    pub color: [f32; 3]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.5
+    /// The colour that it glows in, and how strongly.
+    pub glow: [f32; 3] = [1.0, 1.0, 1.0]
+    pub strength: f32 = 0.0
+    pub glass: f32 = 0.0
+    pub alpha: f32 = 1.0
+}
+
+/// `mesh`: its place among the meshes. `looks`: one for each slot, and at least one.
+pub struct Object { pub name: str, pub mesh: u64, pub place: Mat4, pub smooth: bool, pub visible: bool, pub looks: Vec<Look> }
+
+pub struct Scene {
+    pub meshes: Vec<Mesh>
+    pub objects: Vec<Object>
+    pub chosen: Option<u64>
+    pub camera: Option<Camera>
+    /// What the file has and isn't shown yet.
+    pub missing: Vec<str>
+}
+
+/// Something to look at when no file is given.
+pub fn Scene.sample() -> Scene {
+    let s = Scene { meshes: [Mesh.cube(2.0), Mesh.sphere(1.0, 64, 32), Mesh.torus(1.0, 0.3, 96, 32), Mesh.cylinder(64, 1.0), Mesh.cylinder(64, 0.0)], objects: [], chosen: .Some(0), camera: .None, missing: [] }
+    let one = Vec3.new(1.0, 1.0, 1.0)
+    let level = Vec3.zero()
+    add(mut s, "Cube", 0, Vec3.new(0.0, 0.0, 1.0), Vec3.new(0.0, 0.0, 20.0), one, Look { color: [0.85, 0.45, 0.2], roughness: 0.45 })
+    add(mut s, "Sphere", 1, Vec3.new(2.7, 1.2, 1.0), level, one, Look { color: [0.9, 0.9, 0.92], metallic: 1.0, roughness: 0.15 })
+    add(mut s, "Torus", 2, Vec3.new(0.4, -2.8, 0.3), level, one, Look { color: [0.2, 0.5, 0.85], roughness: 0.3 })
+    add(mut s, "Cylinder", 3, Vec3.new(-2.8, 0.9, 0.8), level, Vec3.new(0.7, 0.7, 0.8), Look { color: [0.35, 0.7, 0.35], roughness: 0.6 })
+    add(mut s, "Cone", 4, Vec3.new(0.2, 3.0, 1.0), level, Vec3.new(0.9, 0.9, 1.0), Look { color: [0.95, 0.75, 0.25], metallic: 0.8, roughness: 0.35 })
+    // Edges as sharp as these are flat.
+    s.objects[0].smooth = false
+    s.objects[3].smooth = false
+    s.objects[4].smooth = false
+    s
+}
+priv fn add(mut s: Scene, name: str, mesh: u64, at: Vec3, turn: Vec3, scale: Vec3, look: Look) {
+    s.objects.push(Object { name: name.clone(), mesh, place: Mat4.placed(at, turn, scale), smooth: true, visible: true, looks: [look] })
+}
+
+pub fn Scene.of(f: bee_files.File) -> Scene {
+    let s = Scene { meshes: [], objects: [], chosen: .None, camera: if f.look is .Some(l) { .Some(Camera.of(l)) } else { .None }, missing: [] }
+    let broken: u64 = 0
+    for shape in f.shapes {
+        if Mesh.from_shape(shape) is .Some(m) { s.meshes.push(move m) } else {
+            broken += 1
+            s.meshes.push(Mesh.empty())
+        }
+    }
+    let modified: u64 = 0
+    let lost: u64 = 0
+    for i in 0..f.things.len() {
+        let t = f.things[i]
+        if t.lamp.is_some() || t.shape.to_u64() >= s.meshes.len() { continue }
+        let place = place_of(f, i)
+        if !place.is_finite() {
+            lost += 1
+            continue
+        }
+        for m in t.modifiers { if m.on { modified += 1 } }
+        let first = Look { color: t.color, metallic: t.surface[0], roughness: t.surface[1] }
+        let looks: Vec<Look> = [if t.paint is .Some(p) { painted(first, p.values) } else { first }]
+        for m in t.more {
+            let v = m.values
+            if v.len() < 5 { looks.push(looks[0]) } else { looks.push(painted(Look { color: [v[0], v[1], v[2]], metallic: v[3], roughness: v[4] }, v.slice(5, v.len()))) }
+        }
+        if f.active == .Some(i.to_u32()) { s.chosen = .Some(s.objects.len()) }
+        s.objects.push(Object { name: t.name.clone(), mesh: t.shape.to_u64(), place, smooth: t.smooth, visible: t.visible, looks })
+    }
+    tell(mut s, broken, "damaged meshes")
+    tell(mut s, lost, "objects without a sound place")
+    tell(mut s, modified, "modifiers")
+    tell(mut s, f.pictures.len(), "pictures")
+    tell(mut s, f.nets.len(), "node materials")
+    tell(mut s, f.tracks.len(), "animated values")
+    s
+}
+priv fn tell(mut s: Scene, n: u64, what: str) { if n > 0 { s.missing.push("$n $what") } }
+/// `v`: the glow (3), how strong, glass, ior, coat, that one's roughness, alpha.
+priv fn painted(l: Look, v: [f32]) -> Look {
+    if v.len() < 9 { return l }
+    Look { glow: [v[0], v[1], v[2]], strength: v[3], glass: v[4], alpha: v[8], ..l }
+}
+/// Where a thing is in the scene: by its own numbers, and by all that it hangs on.
+priv fn place_of(f: bee_files.File, i: u64) -> Mat4 {
+    let own = own_place(f.things[i])
+    let next = f.things[i].parent
+    // In a damaged file they could hang on each other in a circle.
+    for _ in 0..f.things.len() {
+        let .Some(p) = next else { break }
+        if p.thing.to_u64() >= f.things.len() { break }
+        let on = f.things[p.thing.to_u64()]
+        own = own_place(on).times(Mat4.of_rows(p.fix).times(own))
+        next = on.parent
+    }
+    own
+}
+priv fn own_place(t: bee_files.Thing) -> Mat4 { Mat4.placed(Vec3.of(t.at), Vec3.of(t.turn), Vec3.of(t.scale)) }
+
+/// A ball around one object, or around all that are visible.
+pub fn Scene.ball(s: Scene, only: Option<u64>) -> (Vec3, f32) {
+    let low = Vec3.zero()
+    let high = Vec3.zero()
+    let any = false
+    for i in 0..s.objects.len() {
+        let o = s.objects[i]
+        if (if only is .Some(k) { k != i } else { !o.visible }) || o.mesh >= s.meshes.len() { continue }
+        for p in s.meshes[o.mesh].points {
+            let q = o.place.point(p)
+            if !any {
+                low = q
+                high = q
+                any = true
+            }
+            low = Vec3.new(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z))
+            high = Vec3.new(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z))
+        }
+    }
+    if !any { return (Vec3.zero(), 3.0) }
+    (low.plus(high).times(0.5), high.minus(low).length() * 0.5)
+}

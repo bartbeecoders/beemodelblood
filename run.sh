@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Build and run. It says what is missing, and how to install that.
 #
-#   ./run.sh                    the widgets, in a window
+#   ./run.sh                    BeeModel, in a window, with a few shapes
+#   ./run.sh FILE.bee           the same with a file
+#   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
+#   ./run.sh widgets            the widgets of the interface, in a window
 #   ./run.sh widgets --do "click File; shot OUT.ppm"   without a window, by a script (BeeUi/shell/src/script.blood)
 #   ./run.sh build              only build, into build/
 #   ./run.sh test               the packages' tests
@@ -31,17 +34,22 @@ if ! command -v blood >/dev/null; then
     echo "  sh /tmp/blood-install.sh --version 0.0.27" >&2
     exit 1
 fi
-what="${1:-widgets}"; shift || true
+what="${1:-model}"
+if [[ "$what" == *.bee ]]; then what=model; else shift || true; fi
 # What the C includes, made anew if a source of it changed.
 gen=BeeUi/window/gen/window
 if [[ ! -e "$gen/ui.frag.inc" || -n "$(find BeeUi/window/c BeeUi/window/shaders tools/gen_window.sh -newer "$gen/ui.frag.inc" -print -quit)" ]]; then tools/gen_window.sh; fi
+gen=BeeModel/view/gen/view
+if [[ ! -e "$gen/done" || -n "$(find BeeModel/view/c BeeModel/view/shaders BeeUi/window/c/bee_gpu.h tools/gen_view.sh -newer "$gen/done" -print -quit)" ]]; then tools/gen_view.sh; fi
 mkdir -p build
 build() { blood build widgets.main -o build/widgets; }
+build_model() { blood build beemodel.main -o build/beemodel; }
 case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
-    build) build ;;
+    model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
+    build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
-    window) build; tools/test_window.sh ;;
+    window) build; build_model; tools/test_window.sh ;;
     files) exec tools/test_files.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;
 esac

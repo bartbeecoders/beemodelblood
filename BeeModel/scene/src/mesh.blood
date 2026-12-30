@@ -1,0 +1,265 @@
+/// Meshes of polygons: points, and faces as runs of corners.
+namespace bee_scene
+
+/// Face `f` has the corners from `starts[f]` to `starts[f + 1]`. `slots`: which of its materials each face has, or empty.
+pub struct Mesh { priv points: Vec<Vec3>, priv starts: Vec<u32>, priv corners: Vec<u32>, priv slots: Vec<u16> }
+
+/// The faces of one slot as the GPU takes them: vertices of four words (a place and a folded normal), triangles, and
+/// each edge as two vertices.
+pub struct Piece { pub slot: u16, pub vertices: Vec<u32>, pub triangles: Vec<u32>, pub lines: Vec<u32> }
+
+pub fn Mesh.empty() -> Mesh { Mesh { points: [], starts: [0], corners: [], slots: [] } }
+/// `None` unless every face has three corners or more, and each is a point that is there.
+pub fn Mesh.from_shape(s: bee_files.Shape) -> Option<Mesh> {
+    if s.starts.is_empty() || s.starts[0] != 0 || s.starts[s.starts.len() - 1].to_u64() != s.corners.len() { return .None }
+    for i in 1..s.starts.len() { if s.starts[i] < s.starts[i - 1] || s.starts[i] - s.starts[i - 1] < 3 { return .None } }
+    for c in s.corners { if c.to_u64() >= s.points.len() { return .None } }
+    let points: Vec<Vec3> = Vec.with_capacity(s.points.len())
+    for p in s.points { points.push(Vec3.of(p)) }
+    let slots: Vec<u16> = if s.slots.len() + 1 == s.starts.len() { s.slots.clone() } else { [] }
+    .Some(Mesh { points, starts: s.starts.clone(), corners: s.corners.clone(), slots })
+}
+priv fn add_face(mut m: Mesh, corners: [u64]) {
+    for c in corners { m.corners.push(c.to_u32()) }
+    m.starts.push(m.corners.len().to_u32())
+}
+pub fn Mesh.count(m: Mesh) -> u64 { m.starts.len() - 1 }
+pub fn Mesh.point_count(m: Mesh) -> u64 { m.points.len() }
+priv fn face(m: Mesh, f: u64) -> [u32] { m.corners[m.starts[f].to_u64()..m.starts[f + 1].to_u64()] }
+
+/// `size` across, about the origin.
+pub fn Mesh.cube(size: f32) -> Mesh {
+    let m = Mesh.empty()
+    let h = size * 0.5
+    for z in 0..2 { for y in 0..2 { for x in 0..2 {
+        m.points.push(Vec3.new(if x == 1 { h } else { -h }, if y == 1 { h } else { -h }, if z == 1 { h } else { -h }))
+    } } }
+    let faces: [[u64; 4]; 6] = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+    for f in faces { add_face(mut m, f) }
+    m
+}
+/// The place of `a` among `n` around a circle.
+priv fn around(a: u64, n: u64) -> (f32, f32) { (std.f32.TAU * a.to_f32() / n.to_f32()).sin_cos() }
+pub fn Mesh.sphere(radius: f32, n: u64, rings: u64) -> Mesh {
+    let m = Mesh.empty()
+    m.points.push(Vec3.new(0.0, 0.0, radius))
+    for r in 1..rings {
+        let (s, c) = (std.f32.PI * r.to_f32() / rings.to_f32()).sin_cos()
+        for a in 0..n {
+            let (sa, ca) = around(a, n)
+            m.points.push(Vec3.new(radius * s * ca, radius * s * sa, radius * c))
+        }
+    }
+    m.points.push(Vec3.new(0.0, 0.0, -radius))
+    let last = m.points.len() - 1
+    for a in 0..n {
+        let b = (a + 1) % n
+        add_face(mut m, [0, 1 + a, 1 + b])
+        for r in 1..rings - 1 {
+            let top = 1 + (r - 1) * n
+            add_face(mut m, [top + a, top + n + a, top + n + b, top + b])
+        }
+        let low = 1 + (rings - 2) * n
+        add_face(mut m, [last, low + b, low + a])
+    }
+    m
+}
+/// One wide and one high from its middle. A cone if `top` is 0.
+pub fn Mesh.cylinder(n: u64, top: f32) -> Mesh {
+    let m = Mesh.empty()
+    for a in 0..n {
+        let (s, c) = around(a, n)
+        m.points.push(Vec3.new(c, s, -1.0))
+    }
+    let down: Vec<u64> = []
+    let up: Vec<u64> = []
+    for a in 0..n {
+        down.push(n - 1 - a)
+        up.push(n + a)
+    }
+    add_face(mut m, down)
+    if top > 0.0 {
+        for a in 0..n {
+            let (s, c) = around(a, n)
+            m.points.push(Vec3.new(top * c, top * s, 1.0))
+        }
+        for a in 0..n {
+            let b = (a + 1) % n
+            add_face(mut m, [a, b, n + b, n + a])
+        }
+        add_face(mut m, up)
+    } else {
+        m.points.push(Vec3.new(0.0, 0.0, 1.0))
+        for a in 0..n { add_face(mut m, [a, (a + 1) % n, n]) }
+    }
+    m
+}
+pub fn Mesh.torus(major: f32, minor: f32, n: u64, k: u64) -> Mesh {
+    let m = Mesh.empty()
+    for a in 0..n {
+        let (sa, ca) = around(a, n)
+        for b in 0..k {
+            let (sb, cb) = around(b, k)
+            let r = major + minor * cb
+            m.points.push(Vec3.new(r * ca, r * sa, minor * sb))
+        }
+    }
+    for a in 0..n { for b in 0..k {
+        let a1 = (a + 1) % n
+        let b1 = (b + 1) % k
+        add_face(mut m, [a * k + b, a1 * k + b, a1 * k + b1, a * k + b1])
+    } }
+    m
+}
+
+/// The middle of its box, and how far the farthest point is from there.
+pub fn Mesh.bounds(m: Mesh) -> (Vec3, f32) {
+    if m.points.is_empty() { return (Vec3.zero(), 0.0) }
+    let a = m.points[0]
+    let b = m.points[0]
+    for p in m.points {
+        a = Vec3.new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z))
+        b = Vec3.new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))
+    }
+    let c = a.plus(b).times(0.5)
+    let r: f32 = 0.0
+    for p in m.points { r = r.max(p.minus(c).length()) }
+    (c, r)
+}
+
+/// Newell's normal, one long: right for faces that aren't quite flat.
+pub fn Mesh.normal(m: Mesh, f: u64) -> Vec3 {
+    let c = face(m, f)
+    // From its first point: far from the origin the differences would be lost.
+    let first = m.points[c[0].to_u64()]
+    let n = Vec3.zero()
+    for i in 2..c.len() { n = n.plus(m.points[c[i - 1].to_u64()].minus(first).cross(m.points[c[i].to_u64()].minus(first))) }
+    n.unit()
+}
+/// Cuts a face in triangles that don't lie over each other, also one with dents: always two fewer than it has
+/// corners. They are places in the face, from 0. `false` if that can't be, because it crosses itself.
+pub fn Mesh.cut(m: Mesh, f: u64, mut out: Vec<[u32; 3]>) -> bool {
+    out.clear()
+    let c = face(m, f)
+    let n = c.len()
+    let p: Vec<Vec3> = Vec.with_capacity(n)
+    for i in c { p.push(m.points[i.to_u64()]) }
+    if n == 4 && turn(p, 0, 1, 2).dot(turn(p, 0, 2, 3)) < 0.0 {
+        out.push([1, 2, 3])
+        out.push([1, 3, 0])
+        return true
+    }
+    if n > 4 {
+        let up = m.normal(f)
+        // Without a dent, and all of it to one side of its first corner: then it goes round once.
+        let bent = false
+        for i in 0..n {
+            if turn(p, i, (i + 1) % n, (i + 2) % n).dot(up) < 0.0 || (i >= 2 && turn(p, 0, i - 1, i).dot(up) < 0.0) { bent = true }
+        }
+        if bent {
+            let flat: Vec<(f64, f64)> = Vec.with_capacity(n)
+            for q in p { flat.push(flattened(q, up)) }
+            return ears(move flat, mut out)
+        }
+    }
+    // With corners in line a triangle can have no area: from another corner that may not be so.
+    let from: u64 = 0
+    if n > 3 && is_thin(p, 0) {
+        let up = m.normal(f)
+        for k in 1..std.num.min(n, 64) {
+            if !is_thin(p, k) && fans(p, k, up) {
+                from = k
+                break
+            }
+        }
+    }
+    for i in 2..n { out.push([from.to_u32(), ((from + i - 1) % n).to_u32(), ((from + i) % n).to_u32()]) }
+    true
+}
+priv fn turn(p: [Vec3], i: u64, j: u64, k: u64) -> Vec3 { p[j].minus(p[i]).cross(p[k].minus(p[i])) }
+priv fn is_thin(p: [Vec3], k: u64) -> bool {
+    let n = p.len()
+    for i in 2..n {
+        let b = (k + i - 1) % n
+        let c = (k + i) % n
+        let v = turn(p, k, b, c)
+        let d = p[b].minus(p[k])
+        let e = p[c].minus(p[k])
+        if v.dot(v) <= 1.0e-10 * d.dot(d) * e.dot(e) { return true }
+    }
+    false
+}
+/// No triangle from this corner turns over.
+priv fn fans(p: [Vec3], k: u64, up: Vec3) -> bool {
+    let n = p.len()
+    for i in 2..n { if !(turn(p, k, (k + i - 1) % n, (k + i) % n).dot(up) > 0.0) { return false } }
+    true
+}
+/// Seen along the axis that it faces most, counterclockwise.
+priv fn flattened(v: Vec3, up: Vec3) -> (f64, f64) {
+    let a = Vec3.new(up.x.abs(), up.y.abs(), up.z.abs())
+    let x = v.x.to_f64()
+    let y = v.y.to_f64()
+    let z = v.z.to_f64()
+    if a.z >= a.x && a.z >= a.y { if up.z > 0.0 { (x, y) } else { (y, x) } }
+    else if a.y >= a.x { if up.y > 0.0 { (z, x) } else { (x, z) } }
+    else if up.x > 0.0 { (y, z) } else { (z, y) }
+}
+
+/// A direction in 32 bits: folded onto a square of 65535 steps each way (octahedral, by Meyer and others).
+/// `shaders/unfold.glsl` of the view unfolds it.
+pub fn folded(n: Vec3) -> u32 {
+    let k = n.x.abs() + n.y.abs() + n.z.abs()
+    if !(k > 0.0) || !k.is_finite() { return folded(Vec3.new(0.0, 0.0, 1.0)) }
+    let x = n.x / k
+    let y = n.y / k
+    if n.z < 0.0 {
+        let u = (1.0 - y.abs()) * (if x < 0.0 { -1.0f32 } else { 1.0f32 })
+        y = (1.0 - x.abs()) * (if y < 0.0 { -1.0f32 } else { 1.0f32 })
+        x = u
+    }
+    half_word(x) | half_word(y) << 16
+}
+priv fn half_word(v: f32) -> u32 { ((v * 32767.0).round().to_i32() & 0xffff).to_u32() }
+
+/// For the GPU, slot by slot. Each corner is a vertex of its own; in a smooth mesh it looks where the faces around
+/// its point look together.
+pub fn Mesh.pieces(m: Mesh, smooth: bool) -> Vec<Piece> {
+    let sum: Vec<Vec3> = if smooth { Vec.filled(m.points.len(), Vec3.zero()) } else { [] }
+    let normals: Vec<Vec3> = Vec.with_capacity(m.count())
+    for f in 0..m.count() {
+        let n = m.normal(f)
+        normals.push(n)
+        if smooth { for c in face(m, f) { sum[c.to_u64()] = sum[c.to_u64()].plus(n) } }
+    }
+    let out: Vec<Piece> = []
+    let nth: Map<u16, u64> = Map.new()
+    let edges: Set<(u32, u32)> = Set.new()
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        let slot: u16 = if m.slots.is_empty() { 0 } else { m.slots[f] }
+        let k = nth.lookup(slot) ?? out.len()
+        if k == out.len() {
+            nth.insert(slot, k)
+            out.push(Piece { slot, vertices: [], triangles: [], lines: [] })
+        }
+        let c = face(m, f)
+        let n = c.len()
+        let first = (out[k].vertices.len() / 4).to_u32()
+        for i in 0..n {
+            let p = m.points[c[i].to_u64()]
+            out[k].vertices.push(p.x.to_bits())
+            out[k].vertices.push(p.y.to_bits())
+            out[k].vertices.push(p.z.to_bits())
+            out[k].vertices.push(folded(if smooth { sum[c[i].to_u64()].unit() } else { normals[f] }))
+            let j = (i + 1) % n
+            if edges.insert((std.num.min(c[i], c[j]), std.num.max(c[i], c[j]))) {
+                out[k].lines.push(first + i.to_u32())
+                out[k].lines.push(first + j.to_u32())
+            }
+        }
+        let _ = m.cut(f, mut cut)
+        for t in cut { for i in t { out[k].triangles.push(first + i) } }
+    }
+    out
+}
