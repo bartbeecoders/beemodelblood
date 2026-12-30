@@ -1,0 +1,284 @@
+/// What of a mesh the pointer means: its vertices, edges and faces as they lie in a view, without those that are hidden
+/// behind it.
+namespace bee_scene
+
+/// This close to the dot of a face, a click means that one.
+const DOT: f32 = 8.0
+/// A place in the view: points of it, and a depth that grows toward the eye.
+@derive(Copy)
+priv struct Seen { x: f32, y: f32, z: f32 }
+/// Before it is divided by the last, which is how far away it is.
+@derive(Copy)
+priv struct Before { x: f32, y: f32, z: f32, w: f32 }
+
+/// A mesh as it lies in a view.
+pub struct Lens {
+    priv m: Mat4
+    priv w: f32
+    priv h: f32
+    /// What still counts as in front: times the first, and the second more.
+    priv slack: (f32, f32)
+}
+/// How deep the mesh is, for a part of the view.
+priv struct Depths { x: i64, y: i64, w: i64, h: i64, deep: Vec<f32> }
+
+/// `to`: the object's place.
+pub fn Camera.lens(c: Camera, to: Mat4, w: f32, h: f32) -> Lens {
+    Lens { m: c.view_projection(w / h.max(1.0)).times(to), w, h, slack: if c.flat { (1.0, 0.003 * c.distance / (2.0 * c.depth_scale())) } else { (1.003, 0.0) } }
+}
+priv fn before_eye(l: Lens, p: Vec3) -> Before {
+    let m = l.m.m
+    Before { x: m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12], y: m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13], z: m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14], w: m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15] }
+}
+priv fn mixed_before(a: Before, b: Before, t: f32) -> Before { Before { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t, w: a.w + (b.w - a.w) * t } }
+priv fn mixed_seen(a: Seen, b: Seen, t: f32) -> Seen { Seen { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t } }
+/// `None` if it is behind the eye.
+priv fn seen_at(l: Lens, c: Before) -> Option<Seen> {
+    if !(c.w > 0.0) || c.z > c.w * 1.0001 { return .None }
+    .Some(Seen { x: (c.x / c.w * 0.5 + 0.5) * l.w, y: (0.5 - c.y / c.w * 0.5) * l.h, z: c.z / c.w })
+}
+priv fn point_seen(l: Lens, p: Vec3) -> Option<Seen> { seen_at(l, before_eye(l, p)) }
+/// An edge, without what is behind the eye.
+priv fn edge_seen(l: Lens, one: Vec3, two: Vec3) -> Option<(Seen, Seen)> {
+    let a = before_eye(l, one)
+    let b = before_eye(l, two)
+    let da = a.w - a.z
+    let db = b.w - b.z
+    if da < 0.0 && db < 0.0 { return .None }
+    if da < 0.0 { a = mixed_before(a, b, da / (da - db)) } else if db < 0.0 { b = mixed_before(a, b, da / (da - db)) }
+    let .Some(p) = seen_at(l, a) else { return .None }
+    let .Some(q) = seen_at(l, b) else { return .None }
+    .Some((p, q))
+}
+/// Where a place of the mesh is in the view.
+pub fn Lens.pixel(l: Lens, p: Vec3) -> Option<(f32, f32)> { if point_seen(l, p) is .Some(s) { .Some((s.x, s.y)) } else { .None } }
+
+/// On which sides of a box of the view it is: what has all its points on one side isn't in it. 0 if that can't be told.
+priv fn sides_in(l: Lens, c: Before, low: (f32, f32), high: (f32, f32)) -> u8 {
+    if !(c.w > 0.0) || c.z > c.w { return 0 }
+    let x = (c.x / c.w * 0.5 + 0.5) * l.w
+    let y = (0.5 - c.y / c.w * 0.5) * l.h
+    (if x < low.0 { 1u8 } else if x > high.0 { 2u8 } else { 0u8 }) | (if y < low.1 { 4u8 } else if y > high.1 { 8u8 } else { 0u8 })
+}
+/// Draws the mesh, only to know what is in front.
+priv fn depths(l: Lens, m: Mesh, low: (f32, f32), high: (f32, f32)) -> Depths {
+    let x = low.0.max(0.0).min(l.w).floor().to_i64() - 2
+    let y = low.1.max(0.0).min(l.h).floor().to_i64() - 2
+    let w = std.num.clamp((high.0.min(l.w).max(-9.0).ceil() + 3.0).to_i64() - x, 1, 10_000)
+    let h = std.num.clamp((high.1.min(l.h).max(-9.0).ceil() + 3.0).to_i64() - y, 1, 10_000)
+    let d = Depths { x, y, w, h, deep: Vec.filled((w * h).to_u64(), -1.0) }
+    let all: Vec<Before> = [before_eye(l, p) for p in m.points]
+    // Most faces are nowhere near.
+    let side: Vec<u8> = [sides_in(l, c, (x.to_f32(), y.to_f32()), ((x + w).to_f32(), (y + h).to_f32())) for c in all]
+    let cut: Vec<[u32; 3]> = []
+    let left: Vec<Seen> = []
+    for f in 0..m.count() {
+        let c = face(m, f)
+        let out: u8 = 15
+        for p in c { out = out & side[p.to_u64()] }
+        if out != 0 { continue }
+        cut.clear()
+        if c.len() == 3 { cut.push([0, 1, 2]) } else { let _ = m.cut(f, mut cut) }
+        for t in cut {
+            // Without what is behind the eye.
+            left.clear()
+            for i in 0..3 {
+                let p = all[c[t[i].to_u64()].to_u64()]
+                let q = all[c[t[(i + 1) % 3].to_u64()].to_u64()]
+                let dp = p.w - p.z
+                let dq = q.w - q.z
+                if dp >= 0.0 && seen_at(l, p) is .Some(s) { left.push(s) }
+                if (dp < 0.0) != (dq < 0.0) && seen_at(l, mixed_before(p, q, dp / (dp - dq))) is .Some(s) { left.push(s) }
+            }
+            for i in 2..left.len() { fill_depth(mut d, left[0], left[i - 1], left[i]) }
+        }
+    }
+    d
+}
+priv fn fill_depth(mut d: Depths, p: Seen, q: Seen, r: Seen) {
+    let ox = d.x.to_f32()
+    let oy = d.y.to_f32()
+    let ax = (p.x - ox).max(-1.0e6).min(1.0e6)
+    let ay = (p.y - oy).max(-1.0e6).min(1.0e6)
+    let bx = (q.x - ox).max(-1.0e6).min(1.0e6)
+    let by = (q.y - oy).max(-1.0e6).min(1.0e6)
+    let cx = (r.x - ox).max(-1.0e6).min(1.0e6)
+    let cy = (r.y - oy).max(-1.0e6).min(1.0e6)
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if area == 0.0 || !area.is_finite() { return }
+    let x0 = (ax.min(bx).min(cx) - 0.5).ceil().max(0.0).to_i64()
+    let y0 = (ay.min(by).min(cy) - 0.5).ceil().max(0.0).to_i64()
+    let x1 = std.num.min((ax.max(bx).max(cx) - 0.5).floor().to_i64(), d.w - 1)
+    let y1 = std.num.min((ay.max(by).max(cy) - 0.5).floor().to_i64(), d.h - 1)
+    let k = 1.0 / area
+    for y in y0..y1 + 1 {
+        let py = y.to_f32() + 0.5
+        for x in x0..x1 + 1 {
+            let px = x.to_f32() + 0.5
+            let u = ((bx - px) * (cy - py) - (by - py) * (cx - px)) * k
+            let v = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) * k
+            let w = 1.0 - u - v
+            if u < 0.0 || v < 0.0 || w < 0.0 { continue }
+            let i = (y * d.w + x).to_u64()
+            let z = u * p.z + v * q.z + w * r.z
+            if z > d.deep[i] { d.deep[i] = z }
+        }
+    }
+}
+priv fn shows(l: Lens, deep: Option<Depths>, s: Seen) -> bool {
+    let .Some(d) = deep else { return true }
+    if !(s.x.abs() < 1.0e6 && s.y.abs() < 1.0e6) { return true }
+    let x = s.x.floor().to_i64() - d.x
+    let y = s.y.floor().to_i64() - d.y
+    // An edge of the mesh may go either way in its own pixel: one beside it says the same.
+    let least = std.f32.INFINITY
+    for v in y - 1..y + 2 { for u in x - 1..x + 2 { if u >= 0 && v >= 0 && u < d.w && v < d.h { least = least.min(d.deep[(v * d.w + u).to_u64()]) } } }
+    least == std.f32.INFINITY || least <= s.z * l.slack.0 + l.slack.1
+}
+priv fn middle_seen(l: Lens, m: Mesh, f: u64) -> Option<Seen> { point_seen(l, m.middle_of(f)) }
+/// Between the corners of a face.
+pub fn Mesh.middle_of(m: Mesh, f: u64) -> Vec3 {
+    let c = face(m, f)
+    let sum = Vec3.zero()
+    for p in c { sum = sum.plus(m.points[p.to_u64()]) }
+    sum.times(1.0 / c.len().to_f32())
+}
+
+/// Lines on a mesh, as x and y of both ends, in pieces: and whether each is before what the mesh hides.
+pub fn Lens.lines(l: Lens, m: Mesh, lines: [(Vec3, Vec3)], through: bool) -> Vec<([f32; 4], bool)> {
+    let all: Vec<(Seen, Seen)> = []
+    for e in lines { if edge_seen(l, e.0, e.1) is .Some(s) { all.push(s) } }
+    let deep: Option<Depths> = if through || all.is_empty() { .None } else { .Some(depths(l, m, (0.0, 0.0), (l.w, l.h))) }
+    let out: Vec<([f32; 4], bool)> = []
+    for e in all {
+        let a = e.0
+        let b = e.1
+        let n = ((b.x - a.x).abs().max((b.y - a.y).abs()) / 12.0).ceil().max(1.0).min(64.0).to_u64()
+        // Pieces that say the same are one.
+        let from = a
+        let was = shows(l, deep, mixed_seen(a, b, 0.5 / n.to_f32()))
+        for i in 1..n {
+            let now = shows(l, deep, mixed_seen(a, b, (i.to_f32() + 0.5) / n.to_f32()))
+            if now == was { continue }
+            let to = mixed_seen(a, b, i.to_f32() / n.to_f32())
+            out.push(([from.x, from.y, to.x, to.y], was))
+            from = to
+            was = now
+        }
+        out.push(([from.x, from.y, b.x, b.y], was))
+    }
+    out
+}
+/// The face that shows at a place of the view.
+pub fn Lens.face_at(l: Lens, m: Mesh, x: f32, y: f32) -> Option<u32> {
+    let .Some(back) = l.m.inverse() else { return .None }
+    // From the nearest depth to one far away.
+    let u = x / l.w * 2.0 - 1.0
+    let v = 1.0 - y / l.h * 2.0
+    let a = back.point(Vec3.new(u, v, 1.0))
+    let b = back.point(Vec3.new(u, v, 0.001))
+    if first_hit(m, a, b.minus(a)) is .Some(h) { .Some(h.1.to_u32()) } else { .None }
+}
+/// Something that is near the pointer: how near, which, and where it is seen.
+@derive(Copy)
+priv struct Close { far: f32, which: u32, at: Seen }
+priv fn off_from(s: Seen, x: f32, y: f32) -> f32 { ((s.x - x) * (s.x - x) + (s.y - y) * (s.y - y)).sqrt() }
+/// The place on a line of the view that is nearest to a point.
+priv fn nearest_on(a: Seen, b: Seen, x: f32, y: f32) -> Seen {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let long = dx * dx + dy * dy
+    mixed_seen(a, b, if long > 0.0 { (((x - a.x) * dx + (y - a.y) * dy) / long).max(0.0).min(1.0) } else { 0.0 })
+}
+/// What is under the pointer or closest to it, within `far` points of the view. `through`: also what is hidden.
+pub fn Lens.pick(l: Lens, m: Mesh, t: Topo, level: Level, x: f32, y: f32, far: f32, through: bool) -> Option<u32> {
+    let near: Vec<Close> = []
+    match level {
+        .Vertex => for i in 0..m.points.len() { if point_seen(l, m.points[i]) is .Some(s) && off_from(s, x, y) <= far { near.push(Close { far: off_from(s, x, y), which: i.to_u32(), at: s }) } }
+        .Edge => {
+            let side: Vec<u8> = [sides_in(l, before_eye(l, p), (x - far, y - far), (x + far, y + far)) for p in m.points]
+            for i in 0..t.edges.len() {
+                let e = t.edges[i]
+                if side[e[0].to_u64()] & side[e[1].to_u64()] != 0 { continue }
+                let .Some(s) = edge_seen(l, m.points[e[0].to_u64()], m.points[e[1].to_u64()]) else { continue }
+                let p = nearest_on(s.0, s.1, x, y)
+                if off_from(p, x, y) <= far { near.push(Close { far: off_from(p, x, y), which: i.to_u32(), at: p }) }
+            }
+        }
+        .Face => {
+            // Each has a dot in its middle then, also those behind.
+            if through {
+                let best = NIL
+                let least = DOT
+                for f in 0..m.count() { if middle_seen(l, m, f) is .Some(s) && off_from(s, x, y) <= least {
+                    best = f.to_u32()
+                    least = off_from(s, x, y)
+                } }
+                if best != NIL { return .Some(best) }
+            }
+            return l.face_at(m, x, y)
+        }
+    }
+    if near.is_empty() { return .None }
+    // The nearer to the eye first, if two are at the same place.
+    near.sort_by({ (a: Close, b: Close) -> Ordering => if a.far == b.far { order_of(b.at.z.to_f64(), a.at.z.to_f64()) } else { order_of(a.far.to_f64(), b.far.to_f64()) } })
+    let deep: Option<Depths> = if through { .None } else { .Some(depths(l, m, (x - far, y - far), (x + far, y + far))) }
+    for n in near { if shows(l, deep, n.at) { return .Some(n.which) } }
+    .None
+}
+/// Which part of a line is in a box; `None` if none is.
+priv fn part_in(a: Seen, b: Seen, low: (f32, f32), high: (f32, f32)) -> Option<(f32, f32)> {
+    let from: f32 = 0.0
+    let to: f32 = 1.0
+    let sides: [[f32; 2]; 4] = [[a.x - b.x, a.x - low.0], [b.x - a.x, high.0 - a.x], [a.y - b.y, a.y - low.1], [b.y - a.y, high.1 - a.y]]
+    for s in sides {
+        if s[0] == 0.0 { if s[1] < 0.0 { return .None } } else if s[0] < 0.0 { from = from.max(s[1] / s[0]) } else { to = to.min(s[1] / s[0]) }
+    }
+    if from > to { .None } else { .Some((from, to)) }
+}
+/// What is in a box of the view: whole edges, and faces by their middle; if there is none, what the box touches.
+pub fn Lens.within(l: Lens, m: Mesh, t: Topo, level: Level, low: (f32, f32), high: (f32, f32), through: bool) -> Vec<u32> {
+    let deep: Option<Depths> = if through { .None } else { .Some(depths(l, m, low, high)) }
+    let out: Vec<u32> = []
+    match level {
+        .Vertex => for i in 0..m.points.len() { if point_seen(l, m.points[i]) is .Some(s) && is_in_box(s, low, high) && shows(l, deep, s) { out.push(i.to_u32()) } }
+        .Edge => {
+            let touched: Vec<u32> = []
+            for i in 0..t.edges.len() {
+                let e = t.edges[i]
+                let .Some(s) = edge_seen(l, m.points[e[0].to_u64()], m.points[e[1].to_u64()]) else { continue }
+                let .Some(p) = part_in(s.0, s.1, low, high) else { continue }
+                let any = false
+                for k in 0..5 { if !any && shows(l, deep, mixed_seen(s.0, s.1, p.0 + (p.1 - p.0) * (0.1 + 0.2 * k.to_f32()))) { any = true } }
+                if !any { continue }
+                if p.0 == 0.0 && p.1 == 1.0 { out.push(i.to_u32()) } else { touched.push(i.to_u32()) }
+            }
+            if out.is_empty() { return touched }
+        }
+        .Face => {
+            for f in 0..m.count() { if middle_seen(l, m, f) is .Some(s) && is_in_box(s, low, high) && shows(l, deep, s) { out.push(f.to_u32()) } }
+            // Smaller than a face, or at its corner: what is under some points of the box.
+            if out.is_empty() {
+                for i in 0..25 { if l.face_at(m, low.0 + (high.0 - low.0) * (i % 5).to_f32() * 0.25, low.1 + (high.1 - low.1) * (i / 5).to_f32() * 0.25) is .Some(f) { out.push(f) } }
+                return in_order(move out)
+            }
+        }
+    }
+    out
+}
+priv fn is_in_box(s: Seen, low: (f32, f32), high: (f32, f32)) -> bool { s.x >= low.0 && s.x <= high.0 && s.y >= low.1 && s.y <= high.1 }
+/// The edge of a face that the pointer is closest to.
+pub fn Lens.edge_of(l: Lens, m: Mesh, t: Topo, f: u32, x: f32, y: f32) -> Option<u32> {
+    let best: Option<u32> = .None
+    let least = std.f32.INFINITY
+    for c in m.starts[f.to_u64()]..m.starts[f.to_u64() + 1] {
+        let (a, b) = ends_of(t, c)
+        let .Some(s) = edge_seen(l, m.points[a.to_u64()], m.points[b.to_u64()]) else { continue }
+        let d = off_from(nearest_on(s.0, s.1, x, y), x, y)
+        if d < least {
+            least = d
+            best = .Some(t.of[c.to_u64()])
+        }
+    }
+    best
+}

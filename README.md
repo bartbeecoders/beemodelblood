@@ -1,7 +1,7 @@
 # BeeModel in Blood
 
 [BeeModel](https://github.com/bartbeecoders/beemodelrt), a 3D modeller, rebuilt in [Blood](https://blood-lang.org/).
-So far: a 3D view that shows the models of a .bee file, where objects are selected, moved and changed with undo, and an app of widgets in a window on Linux (Wayland, Vulkan 1.3), with text, menus, number fields and areas that
+So far: a 3D view that shows the models of a .bee file, where objects and their meshes are selected, moved and changed with undo, and an app of widgets in a window on Linux (Wayland, Vulkan 1.3), with text, menus, number fields and areas that
 split and join. The interface library (`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) depends on neither the window nor
 any C; `BeeUi/shell` runs an app on it, in a window or from a script.
 
@@ -48,6 +48,17 @@ with its keys. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
 
 `BeeModel/ops/src/table.blood` has every command and key once; menus and scripts use them from there: `run object.move by=1,0,0` in a
 `--do` script, and `run scene.list` prints the objects. `BeeUi/commands` reads them, for any app. `./run.sh editing` tests all this.
+
+## Changing the shape of an object
+
+Tab starts edit mode on the active object, and ends it. 1, 2 and 3 choose whether clicks select vertices, edges or faces; a drag draws a
+box, Shift adds, Alt with a click takes the whole loop, L all that hangs together, and Alt+Z shows and selects what is behind too.
+G, R and S work on what is selected. E extrudes, I insets, Ctrl+B bevels and Ctrl+R cuts a loop, where the wheel gives more segments or
+cuts and a second click ends the slide. F fills, J connects, Shift+D duplicates, P separates, X and M have menus to delete, dissolve and merge. The Mesh menu, which is
+under the right button too, has the rest: sharp edges, creases, flat and smooth faces, and which way faces look.
+
+Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand. Places
+in a picture, seams and bone weights that came with a file stay when points move; an edit that makes other faces drops them, and says so.
 
 ## Modifiers
 

@@ -1,9 +1,6 @@
 /// The bevel: edges are cut off, in a slant or rounded. A closed mesh stays closed.
 namespace bee_scene
 
-/// A new point: where it is from, its way for a width of 1, and how wide that may get.
-@derive(Copy)
-priv struct Slid { point: u32, from: Vec3, along: Vec3, most: f32, group: u32 }
 /// A new point at a corner, with its way.
 @derive(Copy)
 priv struct Spot { point: u32, along: Vec3 }
@@ -12,6 +9,8 @@ priv struct Spot { point: u32, along: Vec3 }
 priv struct Bevel {
     made: Made
     slid: Vec<Slid> = []
+    /// Which edges that hang together each of those belongs to.
+    group: Vec<u32> = []
     segs: u64
     /// By corner: whether its edge is cut off.
     sharp: Vec<bool>
@@ -265,21 +264,30 @@ priv fn bevel(m: Mesh, width: f32, segments: u64, angle: f32) -> Mesh {
     let least = (angle * RAD).cos() - 1.0e-5
     let ups = normals_of(m)
     let sharp: Vec<bool> = Vec.filled(n, false)
+    for c in 0..n {
+        let .Some(d) = twin_of(t, c.to_u32()) else { continue }
+        sharp[c] = ups[t.face[c].to_u64()].dot(ups[t.face[d.to_u64()].to_u64()]) < least
+    }
+    let .Some((out, slid, _)) = cut_edges(m, m, t, move sharp, segments) else { return m.clone() }
+    for s in slid { out.points[s.point.to_u64()] = s.from.plus(s.along.times(width.min(s.most))) }
+    out
+}
+/// Cuts the edges of these corners off. Nothing has moved yet: what is slid says how, and which faces are new is told too.
+/// `there`: the same mesh with its points where they are measured, in the scene; that is how the ways are given.
+priv fn cut_edges(m: Mesh, there: Mesh, t: Topo, move sharp: Vec<bool>, segments: u64) -> Option<(Mesh, Vec<Slid>, [u64; 2])> {
+    let n = m.corners.len()
     let moves: Vec<bool> = Vec.filled(m.points.len(), false)
     let groups = sets(m.points.len())
     let any = false
-    for c in 0..n {
-        let .Some(d) = twin_of(t, c.to_u32()) else { continue }
-        if !(ups[t.face[c].to_u64()].dot(ups[t.face[d.to_u64()].to_u64()]) < least) { continue }
+    for c in 0..n { if sharp[c] {
         let (p, q) = ends_of(t, c.to_u32())
         any = true
-        sharp[c] = true
         moves[p.to_u64()] = true
         join_sets(mut groups, p, q)
-    }
-    if !any { return m.clone() }
+    } }
+    if !any { return .None }
     // Those without an area look nowhere.
-    for f in 0..m.count() { ups[f] = way(twice_area(m, f)) }
+    let ups: Vec<Vec3> = [way(twice_area(there, f)) for f in 0..m.count()]
     let b = Bevel { made: made_of(m), segs: std.num.clamp(segments, 1, 64), sharp: move sharp, ups: move ups, place: m.corners.clone() }
     let seen: Vec<bool> = Vec.filled(n, false)
     for c in 0..n {
@@ -299,7 +307,7 @@ priv fn bevel(m: Mesh, width: f32, segments: u64, angle: f32) -> Mesh {
             ring = move turned
         }
         let v = ends_of(t, ring[0]).0
-        let from = m.points[v.to_u64()]
+        let from = there.points[v.to_u64()]
         let ways: Vec<Spot> = []
         let way_of: Map<u32, Vec3> = Map.new()
         if k == 1 && !open {
@@ -307,16 +315,20 @@ priv fn bevel(m: Mesh, width: f32, segments: u64, angle: f32) -> Mesh {
                 b.across.insert(ring[0], Vec.filled(b.segs + 1, v))
                 continue
             }
-            end_edge(mut b, m, t, ring, v, mut ways, mut way_of)
-        } else { join_edges(mut b, m, t, ring, open, from, mut ways, mut way_of) }
-        let most = room_at(m, t, ring, way_of, moves)
+            end_edge(mut b, there, t, ring, v, mut ways, mut way_of)
+        } else { join_edges(mut b, there, t, ring, open, from, mut ways, mut way_of) }
+        let most = room_at(there, t, ring, way_of, moves)
         let g = set_of(mut groups, v)
         b.limit.insert(g, (b.limit.lookup(g) ?? std.f32.INFINITY).min(most))
-        for w in ways { b.slid.push(Slid { point: w.point, from, along: w.along, most: 0.0, group: g }) }
+        for w in ways {
+            b.made.points[w.point.to_u64()] = m.points[v.to_u64()]
+            b.slid.push(Slid { point: w.point, from: m.points[v.to_u64()], along: w.along })
+            b.group.push(g)
+        }
     }
     // As wide everywhere along edges that hang together.
-    for i in 0..b.slid.len() { b.slid[i].most = b.limit.lookup(b.slid[i].group) ?? std.f32.INFINITY }
-    finish_bevel(move b, m, t, width)
+    for i in 0..b.slid.len() { b.slid[i].most = b.limit.lookup(b.group[i]) ?? std.f32.INFINITY }
+    .Some(finish_bevel(move b, m, t))
 }
 /// How wide it may get at a corner: not so far that two of them meet on an edge.
 priv fn room_at(m: Mesh, t: Topo, ring: Vec<u32>, way_of: Map<u32, Vec3>, moves: Vec<bool>) -> f32 {
@@ -333,7 +345,7 @@ priv fn room_at(m: Mesh, t: Topo, ring: Vec<u32>, way_of: Map<u32, Vec3>, moves:
     }
     most
 }
-priv fn finish_bevel(move b: Bevel, m: Mesh, t: Topo, width: f32) -> Mesh {
+priv fn finish_bevel(move b: Bevel, m: Mesh, t: Topo) -> (Mesh, Vec<Slid>, [u64; 2]) {
     let segs = b.segs
     let c: Vec<u32> = []
     for f in 0..m.count() {
@@ -344,6 +356,7 @@ priv fn finish_bevel(move b: Bevel, m: Mesh, t: Topo, width: f32) -> Mesh {
         like(mut b.made, m, f)
         let _ = made_face(mut b.made, c)
     }
+    let first = b.made.starts.len() - 1
     for k in 0..m.corners.len() {
         let one = k.to_u32()
         let .Some(two) = twin_of(t, one) else { continue }
@@ -364,8 +377,7 @@ priv fn finish_bevel(move b: Bevel, m: Mesh, t: Topo, width: f32) -> Mesh {
     let (out, to) = made_done(move made)
     // Before its points slide away from where they were.
     if !m.marks.is_empty() { set_marks(mut out, beside_old(out, m.count(), carried(m, out))) }
-    for s in slid { if to[s.point.to_u64()] != NIL { out.points[to[s.point.to_u64()].to_u64()] = s.from.plus(s.along.times(width.min(s.most))) } }
-    out
+    (out, [Slid { point: to[s.point.to_u64()], ..s } for s in slid if to[s.point.to_u64()] != NIL], [first, out.count()])
 }
 /// Those marks that are beside a face that was there already: lines within what is rounded would make slivers.
 priv fn beside_old(new: Mesh, count: u64, marks: Vec<Marked>) -> Vec<Marked> {
@@ -379,4 +391,12 @@ priv fn beside_old(new: Mesh, count: u64, marks: Vec<Marked>) -> Vec<Marked> {
         } }
     }
     out
+}
+/// Cuts the chosen edges off, for edit mode: the new faces are chosen. `None` if none of them has a face on both sides.
+pub fn bevelled(m: Mesh, t: Topo, to: Mat4, on: [bool], segments: u64) -> Option<Raised> {
+    let there = m.clone()
+    for i in 0..m.points.len() { there.points[i] = to.point(m.points[i]) }
+    let sharp: Vec<bool> = [on[t.of[c].to_u64()] && twin_of(t, c.to_u32()).is_some() for c in 0..m.corners.len()]
+    let .Some((mesh, slid, new)) = cut_edges(m, there, t, move sharp, segments) else { return .None }
+    .Some(Raised { mesh, chosen: Chosen { level: .Face, on: [f.to_u32() for f in new[0]..new[1]] }, slid, normal: Vec3.zero() })
 }

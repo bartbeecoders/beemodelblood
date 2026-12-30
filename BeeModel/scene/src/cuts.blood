@@ -1,0 +1,223 @@
+/// Faces that are cut: by rings around the shape, and between corners. A closed mesh stays closed.
+namespace bee_scene
+
+/// The most rings that one cut makes.
+const MOST_CUTS: u64 = 64
+
+/// The faces with four corners in a row through an edge.
+priv struct Row {
+    /// Its edges, from the first one.
+    order: Vec<u32>
+    /// Of each edge its end on the one side, and of each face its corner where the row comes in; or `NIL`.
+    left: Vec<u32>
+    cut: Vec<u32>
+}
+priv fn row_of(t: Topo, e: u32) -> Option<Row> {
+    if e.to_u64() >= t.edges.len() { return .None }
+    let users = uses_of(t, e.to_u64())
+    let r = Row { order: [e], left: Vec.filled(t.edges.len(), NIL), cut: Vec.filled(t.starts.len() - 1, NIL) }
+    r.left[e.to_u64()] = ends_of(t, users[0]).0
+    let any = false
+    for start in users {
+        let c = start
+        loop {
+            let f = t.face[c.to_u64()].to_u64()
+            if size_of(t, c) != 4 || r.cut[f] != NIL { break }
+            r.cut[f] = c
+            any = true
+            let o = next_of(t, next_of(t, c))
+            let next = t.of[o.to_u64()].to_u64()
+            if r.left[next] != NIL { break }
+            r.left[next] = if starts_left(t, r, c) { ends_of(t, o).1 } else { ends_of(t, o).0 }
+            r.order.push(next.to_u32())
+            let .Some(d) = across_of(t, o) else { break }
+            c = d
+        }
+    }
+    if any { .Some(r) } else { .None }
+}
+/// Whether the edge at a corner begins on the row's left.
+priv fn starts_left(t: Topo, r: Row, c: u32) -> bool { r.left[t.of[c.to_u64()].to_u64()] == ends_of(t, c).0 }
+/// The end of an edge on the row's left, and the other one.
+priv fn sides_of(t: Topo, r: Row, e: u32) -> (u32, u32) {
+    let a = r.left[e.to_u64()]
+    let ends = t.edges[e.to_u64()]
+    (a, if ends[0] == a { ends[1] } else { ends[0] })
+}
+priv fn part_along(m: Mesh, ends: (u32, u32), k: u64, cuts: u64) -> Vec3 {
+    let p = m.points[ends.0.to_u64()]
+    p.plus(m.points[ends.1.to_u64()].minus(p).times(k.to_f32() / (cuts + 1).to_f32()))
+}
+/// Where `loop_cut` would cut, without cutting: its lines.
+pub fn loop_lines(m: Mesh, t: Topo, e: u32, cuts: u64) -> Option<Vec<(Vec3, Vec3)>> {
+    let .Some(r) = row_of(t, e) else { return .None }
+    let n = std.num.clamp(cuts, 1, MOST_CUTS)
+    let out: Vec<(Vec3, Vec3)> = []
+    for c in r.cut {
+        if c == NIL { continue }
+        let o = next_of(t, next_of(t, c))
+        // A row that comes back turned over, as on a Moebius strip, meets itself from the other side.
+        let same = starts_left(t, r, c) != starts_left(t, r, o)
+        for k in 1..n + 1 { out.push((part_along(m, sides_of(t, r, t.of[c.to_u64()]), k, n), part_along(m, sides_of(t, r, t.of[o.to_u64()]), if same { k } else { n + 1 - k }, n))) }
+    }
+    .Some(out)
+}
+/// The new points on the edge of a corner, in its direction.
+priv fn new_on(t: Topo, r: Row, new: [u32], cuts: u64, c: u32) -> Vec<u32> {
+    let first = new[t.of[c.to_u64()].to_u64()]
+    if first == NIL { return [] }
+    let left = starts_left(t, r, c)
+    [first + (if left { k } else { cuts - 1 - k }).to_u32() for k in 0..cuts]
+}
+/// Cuts the faces with four corners in a row through edge `e`, `cuts` times. In what is slid, `along` is all the way to one
+/// side and `up` to the other; those of `e` itself come first. The new edges are chosen. `None` if there is no such row.
+pub fn loop_cut(m: Mesh, t: Topo, to: Mat4, e: u32, cuts: u64) -> Option<Raised> {
+    let .Some(r) = row_of(t, e) else { return .None }
+    let n = std.num.clamp(cuts, 1, MOST_CUTS)
+    let made = made_of(m)
+    let slid: Vec<Slid> = []
+    // The first of the new points on each edge.
+    let new: Vec<u32> = Vec.filled(t.edges.len(), NIL)
+    for i in r.order {
+        let ends = sides_of(t, r, i)
+        let p = to.point(m.points[ends.0.to_u64()])
+        let q = to.point(m.points[ends.1.to_u64()])
+        new[i.to_u64()] = made.points.len().to_u32()
+        for k in 1..n + 1 {
+            let from = part_along(m, ends, k, n)
+            let here = to.point(from)
+            slid.push(Slid { point: made_point(mut made, from), from, along: q.minus(here), up: p.minus(here) })
+        }
+    }
+    let ends: Vec<(u32, u32)> = []
+    for f in 0..m.count() {
+        like(mut made, m, f)
+        let c = r.cut[f]
+        let ring: Vec<u32> = []
+        if c == NIL {
+            for k in m.starts[f]..m.starts[f + 1] {
+                ring.push(m.corners[k.to_u64()])
+                for p in new_on(t, r, new, n, k) { ring.push(p) }
+            }
+            let _ = made_face(mut made, ring)
+            continue
+        }
+        let c1 = next_of(t, c)
+        let c2 = next_of(t, c1)
+        let c3 = last_of(t, c)
+        let x = new_on(t, r, new, n, c)
+        let y = turned_back(new_on(t, r, new, n, c2))
+        for p in [m.corners[c.to_u64()], x[0], y[0], m.corners[c3.to_u64()]] { ring.push(p) }
+        for p in new_on(t, r, new, n, c3) { ring.push(p) }
+        let _ = made_face(mut made, ring)
+        for i in 1..n { let _ = made_face(mut made, [x[i - 1], x[i], y[i], y[i - 1]]) }
+        ring.clear()
+        for p in [x[n - 1], m.corners[c1.to_u64()]] { ring.push(p) }
+        for p in new_on(t, r, new, n, c1) { ring.push(p) }
+        for p in [m.corners[c2.to_u64()], y[n - 1]] { ring.push(p) }
+        let _ = made_face(mut made, ring)
+        for i in 0..n { ends.push((x[i], y[i])) }
+    }
+    let mesh = made_whole(move made)
+    set_marks(mut mesh, carried(m, mesh))
+    let chosen = chosen_edges(topo_of(mesh), ends)
+    .Some(Raised { mesh, chosen, slid, normal: Vec3.zero() })
+}
+
+// ---- between corners
+priv fn is_in_ring(p: [f32; 2], ring: [[f32; 2]]) -> bool {
+    let odd = false
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) { odd = !odd }
+    }
+    odd
+}
+priv fn side_2(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 { (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) }
+/// Whether two lines cross or touch, other than by an end that they share.
+priv fn lines_cross(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
+    a != c && a != d && b != c && b != d && side_2(a, b, c) * side_2(a, b, d) <= 0.0 && side_2(c, d, a) * side_2(c, d, b) <= 0.0
+}
+/// A line between two corners that stays inside.
+priv fn stays_inside(ring: [[f32; 2]], i: u64, j: u64) -> bool {
+    let a = ring[i]
+    let b = ring[j]
+    if !is_in_ring([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5], ring) { return false }
+    for k in 0..ring.len() { if lines_cross(a, b, ring[k], ring[(k + 1) % ring.len()]) { return false } }
+    true
+}
+priv fn place_among(l: [u32], v: u32) -> Option<u64> {
+    for i in 0..l.len() { if l[i] == v { return .Some(i) } }
+    .None
+}
+/// From one place in a ring to another, both with it.
+priv fn run_of(r: [u32], p: u64, q: u64) -> Vec<u32> {
+    let out: Vec<u32> = [r[p]]
+    let i = p
+    while i != q {
+        i = (i + 1) % r.len()
+        out.push(r[i])
+    }
+    out
+}
+/// Cuts the part of a face that has both corners between them, if that line stays inside.
+priv fn cut_part(mut parts: Vec<Vec<u32>>, flat: Map<u32, [f32; 2]>, a: u32, b: u32) -> bool {
+    for n in 0..parts.len() {
+        let r = parts[n].clone()
+        let .Some(p) = place_among(r, a) else { continue }
+        let .Some(q) = place_among(r, b) else { continue }
+        let far = (q + r.len() - p) % r.len()
+        if far < 2 || far + 2 > r.len() { continue }
+        let ring: Vec<[f32; 2]> = [flat.lookup(v) ?? [0.0, 0.0] for v in r]
+        if !stays_inside(ring, p, q) { continue }
+        parts[n] = run_of(r, p, q)
+        parts.push(run_of(r, q, p))
+        return true
+    }
+    false
+}
+/// Cuts each face between its chosen corners. `None` if there is none where such a line stays inside.
+pub fn connected(m: Mesh, t: Topo, c: Chosen) -> Option<Raised> {
+    let on = c.points(m, t)
+    let made = made_of(m)
+    let ends: Vec<(u32, u32)> = []
+    for f in 0..m.count() {
+        let l = face(m, f)
+        let n = l.len()
+        let at: Vec<u64> = [i for i in 0..n if on[l[i].to_u64()]]
+        let k = at.len()
+        like(mut made, m, f)
+        // How many corners on the next chosen one is; those beside each other have an edge already.
+        let gaps: Vec<u64> = [if k < 2 { 0 } else { (at[(i + 1) % k] + n - at[i]) % n } for i in 0..k]
+        let any = false
+        for g in gaps { if g >= 2 { any = true } }
+        if !any || (k == 2 && std.num.min(gaps[0], gaps[1]) < 2) {
+            let _ = made_face(mut made, l)
+            continue
+        }
+        // As it lies in its own plane.
+        let up = m.normal(f)
+        let x = way((if up.z.abs() < 0.9 { Vec3.axis(2) } else { Vec3.axis(1) }).cross(up))
+        let y = up.cross(x)
+        let first = m.points[l[0].to_u64()]
+        let flat: Map<u32, [f32; 2]> = Map.new()
+        for v in l {
+            let d = m.points[v.to_u64()].minus(first)
+            flat.insert(v, [d.dot(x), d.dot(y)])
+        }
+        let parts: Vec<Vec<u32>> = [l.to_vec()]
+        for i in 0..(if k == 2 { 1 } else { k }) {
+            if gaps[i] < 2 { continue }
+            let a = l[at[i]]
+            let b = l[at[(i + 1) % k]]
+            if cut_part(mut parts, flat, a, b) { ends.push((a, b)) }
+        }
+        for p in parts { let _ = made_face(mut made, p) }
+    }
+    if ends.is_empty() { return .None }
+    let mesh = made_whole(move made)
+    mesh.marks = m.marks.clone()
+    let chosen = chosen_edges(topo_of(mesh), ends)
+    .Some(Raised { mesh, chosen, slid: [], normal: Vec3.zero() })
+}

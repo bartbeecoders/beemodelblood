@@ -1,0 +1,101 @@
+namespace bee_scene
+
+/// Lifts a face of an object's mesh by so much.
+priv fn lift(mut s: Scene, i: u64, f: u32, by: f32) -> bool {
+    let m = s.meshes[s.objects[i].mesh].clone()
+    let .Some(r) = raise(m, m.topo(), one(), those(m, [f]), false, true) else { return false }
+    let c = r.chosen.clone()
+    s.reshape(i, slid_by(r, 0.0, by), c)
+}
+priv fn shows_of(s: Scene, i: u64) -> f64 { volume(s.meshes[s.objects[i].shown]) }
+
+test "an edit changes all that are linked, and is undone and done again" {
+    let s = empty_scene()
+    let h = History.new()
+    let a = s.add("Cube", "A", Vec3.zero())
+    h.push(s.commit("Add"))
+    let linked = s.duplicate([a], true)[0]
+    let apart = s.duplicate([a], false)[0]
+    h.push(s.commit("Duplicate"))
+    // One of the two has a modifier, twice as much of it.
+    let _ = s.modify(linked, Modifier.new(ARRAY))
+    h.push(s.commit("Array"))
+    let twice = shows_of(s, linked) / 8.0
+    assert twice > 1.5
+    let _ = s.take_stale()
+    assert lift(mut s, a, 1, 1.0) && s.objects[a].mesh == s.objects[linked].mesh && s.objects[a].mesh != s.objects[apart].mesh
+    // A second time in one step: no other place is needed.
+    let places = s.meshes.len()
+    assert lift(mut s, a, 1, 1.0) && s.meshes.len() == places
+    h.push(s.commit("Extrude"))
+    assert is_near(shows_of(s, a), 16.0) && is_near(shows_of(s, linked), 16.0 * twice) && is_near(shows_of(s, apart), 8.0)
+    assert s.objects[a].chosen.is_some() && s.objects[linked].chosen.is_none()
+    let _ = h.undo(mut s)
+    assert is_near(shows_of(s, a), 8.0) && is_near(shows_of(s, linked), 8.0 * twice) && s.objects[a].chosen.is_none()
+    h.sweep(mut s)
+    let _ = h.redo(mut s)
+    assert is_near(shows_of(s, a), 16.0) && is_near(shows_of(s, linked), 16.0 * twice)
+    // What is dropped leaves nothing behind, and its place is used again.
+    let _ = lift(mut s, a, 1, 5.0)
+    s.settle(false)
+    s.roll_back()
+    assert is_near(shows_of(s, a), 16.0) && is_near(shows_of(s, linked), 16.0 * twice)
+    let _ = h.undo(mut s)
+    s.move_points(a, [(0, Vec3.new(-2.0, -2.0, -2.0))])
+    h.push(s.commit("Move"))
+    h.sweep(mut s)
+    assert shows_of(s, a) > 8.0 && s.meshes.len() <= places + 1 && s.objects[a].mesh != s.objects[apart].mesh && is_near(shows_of(s, apart), 8.0)
+}
+test "what is chosen in a mesh is a step that isn't a change of the document" {
+    let s = Scene.sample()
+    let h = History.new()
+    let was = h.state()
+    s.set_editing(.Some(0))
+    s.choose_in(0, Chosen { level: .Face, on: [1] })
+    h.push(s.commit("Edit mode"))
+    assert h.done.len() == 1 && h.state() == was && s.editing == .Some(0)
+    let _ = h.undo(mut s)
+    assert s.editing.is_none() && s.objects[0].chosen.is_none()
+    let _ = h.redo(mut s)
+    assert s.editing == .Some(0) && s.objects[0].chosen.is_some()
+    // Too far away is no shape.
+    s.move_points(0, [(0, Vec3.new(1.0e9, 0.0, 0.0))])
+    assert !s.is_sound()
+    s.roll_back()
+    assert s.is_sound() && s.can_edit(0).is_ok()
+}
+test "faces that are split off are an object of their own" {
+    let s = Scene.sample()
+    let name = s.split_off(1, [f < 100 for f in 0..s.meshes[s.objects[1].mesh].count()])
+    let .Some(i) = s.named(name) else { assert false
+        return }
+    let _ = s.commit("Separate")
+    assert s.meshes[s.objects[i].shown].count() == 100 && s.objects[i].share != s.objects[1].share && s.meshes[s.objects[1].mesh].count() == 64 * 32
+}
+test "an edited mesh is saved, and what belongs with its faces as long as they are the same" {
+    let base = sample_file()
+    base.shapes[0].map = Vec.filled(24, [0.25, 0.5])
+    base.shapes[0].seams = [[0, 1]]
+    let s = Scene.of(base)
+    // Its points alone.
+    s.move_points(0, [(0, Vec3.new(-3.0, -1.0, -1.0))])
+    let _ = s.commit("Move")
+    let f = s.to_file(base, Camera.new())
+    assert f.shapes.len() == base.shapes.len() && f.shapes[0].points[0] == [-3.0, -1.0, -1.0] && f.shapes[0].map == base.shapes[0].map && f.shapes[0].seams == base.shapes[0].seams && f.shapes[1] == base.shapes[1]
+    // A copy with a mesh of its own is another shape, and that one is as it was.
+    let copy = s.duplicate([0], false)[0]
+    assert !lift(mut s, copy, 1, 1.0)
+    let _ = s.commit("Extrude")
+    f = s.to_file(base, Camera.new())
+    let back = bee_files.read(bee_files.write(f))?
+    assert back == f && f.shapes.len() == base.shapes.len() + 1 && f.shapes[0].map.len() == 24
+    let again = Scene.of(back)
+    assert again.meshes[again.objects[again.objects.len() - 1].mesh].count() == 10 && again.meshes[again.objects[0].mesh].count() == 6
+    // The first one too; and what was linked to its shape stays so.
+    assert !lift(mut s, 0, 1, 1.0)
+    let _ = s.commit("Extrude")
+    f = s.to_file(base, Camera.new())
+    assert f.shapes[0].map.is_empty() && f.shapes[0].starts.len() == 11 && f.things[0].shape == 0
+    // Nothing is said a second time.
+    assert lift(mut s, 0, 1, 1.0)
+}

@@ -66,7 +66,7 @@ differs build/model_window.png build/model_turned.png || fail "a drag in the win
 echo "ok: a model in a window, and a drag turns it"
 # The active one, moved with G and the pointer, until a click; then undone, so that nothing has to be saved.
 build/pointer 1400 900  move 400 700  wait 1500 & pointer_pid=$!
-sleep 1; wtype -k g; wait $pointer_pid
+sleep 1; wtype -s 100 -k g -s 100; wait $pointer_pid
 build/pointer 1400 900  move 400 700 move 450 650 move 520 600  wait 200 down up  wait 500
 sleep 1; grim build/model_moved.png
 differs build/model_turned.png build/model_moved.png || fail "G and the pointer did not move the model"

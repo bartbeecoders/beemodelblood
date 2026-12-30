@@ -48,3 +48,24 @@ has 'item "Duplicate"'; has '"Tip.001"'; has 'object.move needs "by"'; has "no.s
 said="$(do_it edited.bee --do "run scene.list; key G; close")"
 has '"Tip" at=0.000,0.000,9.000'; has '"Tip.001"'; has "closed"
 echo "ok: menus and commands, and what was made is saved"
+
+# ---- edit mode, on a cube of its own that is looked at from the front
+cube="$front; run select.all; run object.delete; run object.add kind=Cube name=Box; run view.all"
+faces() { grep '^"Box" at=' <<<"$said" | sed -n "${1}p" | sed 's/.* faces=\([0-9]*\).*/\1/'; }
+said="$(do_it --do "$cube; key Tab; dump; key 3; run mesh.select_none; run mesh.select_facing way=0,0,1; key E; move 500 200; key 1; key Enter; run scene.list; key ctrl+z; run scene.list; key ctrl+shift+z; key Tab; dump; run scene.list")"
+has 'menu "Mesh"'; has 'tab "Vertices" true'; has 'tab "Edit mode" false'
+[[ "$(faces 1)" == 10 && "$(faces 2)" == 6 && "$(faces 3)" == 10 ]] || fail "extrude and undo: $said"
+echo "ok: Tab starts edit mode, and E extrudes"
+
+# A box around all chooses all. The wheel makes a bevel rounder: twelve edges, eight corners. The middle of the view is on the
+# cube, so a loop cut finds an edge there.
+said="$(do_it --do "$cube; key Tab; key 2; key alt+A; key alt+Z; move 60 60; press left; move 500 400; move 1020 780; release left; key ctrl+B; move 1000 700; key 0; key .; key 2; key Enter; run scene.list; key ctrl+z; move 515 400; key ctrl+R; wheel -1; press left; release left; move 530 420; press right; release right; run scene.list; key X; click Delete edges; run scene.list; key ctrl+z; key M; click Merge at centre; run scene.list")"
+[[ "$(faces 1)" == 26 && "$(faces 2)" == 14 && "$(faces 3)" == 2 && "$(faces 4)" == 10 ]] || fail "bevel, loop cut, delete and merge: $said"
+echo "ok: bevel and loop cut, and the menus of X and M"
+
+# What was edited is saved, and opened as it was.
+said="$(do_it --do "$cube; key Tab; run mesh.level kind=Faces; run mesh.select_facing way=0,0,1; click Start Inset; move 500 200; key 0; key .; key 5; key Enter; try object.delete; key ctrl+s; type ~/mesh; key Enter; title")"
+has "Tab leaves edit mode"; has "mesh.bee"
+said="$(do_it mesh.bee --do "run scene.list; key Tab; run mesh.select_all; key Delete; click Delete faces; run scene.list")"
+[[ "$(faces 1)" == 10 && "$(faces 2)" == 0 ]] || fail "an edited mesh in a file: $said"
+echo "ok: an edited mesh is saved and opened again"
