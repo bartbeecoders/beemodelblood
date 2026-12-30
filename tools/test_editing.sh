@@ -90,5 +90,5 @@ echo "ok: an object breaks when it falls"
 two="$box; run physics.add; run object.add kind=Cube name=Arm at=2.5,0,4; run physics.add; run select.object name=Box; run select.object name=Arm extend=true"
 said="$(do_it --size 1300x1300 --do "$two; click New joint; click Hinge; dump; click Motor; dump; key ctrl+z; click Joint; click Rope; dump; click To; click The world; dump; key ctrl+z; key ctrl+z; key ctrl+z; run scene.list; run select.all; run select.object name=Box; click New joint; click Point; dump")"
 has 'menu "Joint" Hinge'; has 'checkbox "Motor" true'; has 'menu "Joint" Rope'; has 'menu "To" The world'; has 'menu "Joint" Point'
-[[ -n "$(at Arm 1)" && "$said" != *'"Hinge '*'" at='* ]] || fail "undone, there is no joint: $said"
+[[ -n "$(at Arm 1)" && "$(grep -c '^"Hinge Box"' <<<"$said")" == 0 ]] || fail "undone, there is no joint: $said"
 echo "ok: a joint is made and changed"
