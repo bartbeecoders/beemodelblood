@@ -1,0 +1,353 @@
+/// Where two shapes touch, or are about to: balls and hulls, from BeeModel/physics/src/touch.rt and world.rt. The same sums
+/// in the same order, so that the same comes out to the last bit.
+namespace phys
+
+@derive(Copy) pub struct Hit { pub normal: V3, pub at: V3, pub gap: f32 }
+@derive(Copy) struct Near { p: V3, v: V3, vv: f32, l: V3, r: V3, rl: V3 }
+/// Room to work in, kept from one pair to the next: one for each part of the work.
+pub struct Work { near: Vec<Near>, ring: Vec<V3>, poly: Vec<V3>, spare: Vec<V3> }
+pub fn Work.new() -> Work { Work { near: [], ring: [], poly: [], spare: [] } }
+
+/// `far` and the least of them along `n`; or -FAR as soon as one shows that this is no more than `limit`.
+@inline(always) fn reach(points: [V3], n: V3, far: f32, limit: f32) -> f32 {
+    let m = FAR
+    for p in points {
+        let s = n.dot(p)
+        if far + s <= limit { return -FAR }
+        m = least(m, s)
+    }
+    far + m
+}
+fn opposite(normals: [V3], n: V3) -> u64 {
+    let best: u64 = 0
+    let low = FAR
+    for i in 0..normals.len() { let d = n.dot(normals[i]); if d < low { low = d; best = i } }
+    best
+}
+
+/// What is left of a polygon inside the sides of another one, which lie along `n`.
+fn clip(mut poly: Vec<V3>, mut spare: Vec<V3>, sides: [V3], n: V3) {
+    for k in 0..sides.len() {
+        let p = sides[k]
+        let q = sides[if k + 1 < sides.len() { k + 1 } else { 0 }]
+        let out = q.minus(p).cross(n)
+        if poly.len() == 0 { return }
+        let first = out.dot(poly[0].minus(p))
+        spare.clear()
+        let da = first
+        for i in 0..poly.len() {
+            let a = poly[i]
+            let last = i + 1 == poly.len()
+            let b = if last { poly[0] } else { poly[i + 1] }
+            let db = if last { first } else { out.dot(b.minus(p)) }
+            if da <= 0.0 { spare.push(a) }
+            if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) { spare.push(a.plus(b.minus(a).times(da / (da - db)))) }
+            da = db
+        }
+        std.mem.swap(mut poly, mut spare)
+    }
+}
+/// Of many that push the same way four are enough: the deepest, and those that are farthest around.
+fn fewer(mut all: Vec<Hit>, from: u64) {
+    if all.len() - from <= 4 { return }
+    let kept: [Hit; 4] = [all[from], all[from], all[from], all[from]]
+    let many: u64 = 1
+    {
+        let l = all[from..]
+        let n = l[0].normal
+        let deep = FAR
+        for h in l { deep = least(deep, h.gap) }
+        let way = n.aside()
+        let size: f32 = 0.0
+        for h in l { size = most(size, h.at.minus(l[0].at).length()) }
+        let a: u64 = 0
+        let m = -FAR
+        for i in 0..l.len() { let v = way.dot(l[i].at) - (l[i].gap - deep) * 20.0 - (if l[i].gap > deep + size * 0.05 { size * 100.0 } else { 0.0 }); if v > m { m = v; a = i } }
+        let b: u64 = 0
+        m = -FAR
+        for i in 0..l.len() { let d = l[i].at.minus(l[a].at); let v = d.dot(d); if v > m { m = v; b = i } }
+        let along = l[b].at.minus(l[a].at)
+        let c: u64 = 0
+        let up = -FAR
+        let d: u64 = 0
+        let down = -FAR
+        for i in 0..l.len() {
+            let v = n.dot(along.cross(l[i].at.minus(l[a].at)))
+            if v > up { up = v; c = i }
+            if -v > down { down = -v; d = i }
+        }
+        let small = size * size * 1.0e-4
+        let on: [u64; 4] = [a, a, a, a]
+        if b != a { on[many] = b; many += 1 }
+        if up > small && !has(on, many, c) { on[many] = c; many += 1 }
+        if down > small && !has(on, many, d) { on[many] = d; many += 1 }
+        for i in 0..4u64 { kept[i] = l[on[i]] }
+    }
+    all.truncate(from)
+    for i in 0..many { all.push(kept[i]) }
+}
+fn has(on: [u64; 4], many: u64, k: u64) -> bool {
+    for i in 0..many { if on[i] == k { return true } }
+    false
+}
+@inline(always) fn within(x: f32) -> f32 { least(most(x, 0.0), 1.0) }
+fn nearest_on(a: V3, u: V3, b: V3, v: V3) -> V3 {
+    let r = a.minus(b)
+    let uu = u.dot(u)
+    let vv = v.dot(v)
+    let uv = u.dot(v)
+    let ur = u.dot(r)
+    let vr = v.dot(r)
+    let d = uu * vv - uv * uv
+    let s: f32 = if d > 1.0e-12 * uu * vv { within((uv * vr - ur * vv) / d) } else { 0.5 }
+    b.plus(v.times(within((uv * s + vr) / vv)))
+}
+
+/// Which way two hulls are least in each other, or farthest apart.
+@derive(Copy) enum Way { First(u64), Second(u64), Edges(V3, V3) }
+
+fn deepest(l: [V3], n: V3) -> V3 {
+    let a = l[0]
+    for p in l { if n.dot(p) < n.dot(a) { a = p } }
+    a
+}
+
+/// `d`: from the middle of the first to that of the second. `slop`: so little doesn't count.
+fn hulls(a: Hull, ta: Turned, b: Hull, tb: Turned, d: V3, margin: f32, slop: f32, mut out: Vec<Hit>, mut w: Work) {
+    let from = out.len()
+    let best = -FAR
+    let way = Way.First(0)
+    for i in 0..ta.normals.len() {
+        let n = ta.normals[i]
+        let far = n.dot(d) - a.faces[i].far
+        if far <= best { continue }
+        let gap = reach(tb.points, n, far, if margin < best { margin } else { best })
+        if gap == -FAR { continue }
+        if gap > margin { return }
+        if gap > best { best = gap; way = .First(i) }
+    }
+    let mine = best
+    for i in 0..tb.normals.len() {
+        let n = tb.normals[i]
+        let far = -n.dot(d) - b.faces[i].far
+        if far <= best { continue }
+        let over = most(best, mine + slop * 0.5)
+        let gap = reach(ta.points, n, far, if margin < over { margin } else { over })
+        if gap == -FAR { continue }
+        if gap > margin { return }
+        if gap > over { best = gap; way = .Second(i) }
+    }
+    let there = Bounds { low: tb.bounds.low.plus(d), high: tb.bounds.high.plus(d) }
+    let both = Bounds { low: ta.bounds.low.most(there.low), high: ta.bounds.high.least(there.high) }.grown(margin + slop)
+    w.near.clear()
+    for e in b.edges {
+        let p = tb.points[e.a.to_u64()].plus(d)
+        let q = tb.points[e.b.to_u64()].plus(d)
+        if !NOTHING.with(p).with(q).meets(both) { continue }
+        let v = q.minus(p)
+        let l = tb.normals[e.left.to_u64()].times(-1.0)
+        let r = tb.normals[e.right.to_u64()].times(-1.0)
+        w.near.push(Near { p: p, v: v, vv: v.dot(v), l: l, r: r, rl: r.cross(l) })
+    }
+    let sharp = best + slop * 0.5
+    if w.near.len() > 0 {
+        for e in a.edges {
+            let p = ta.points[e.a.to_u64()]
+            let q = ta.points[e.b.to_u64()]
+            if !NOTHING.with(p).with(q).meets(both) { continue }
+            let u = q.minus(p)
+            let l = ta.normals[e.left.to_u64()]
+            let r = ta.normals[e.right.to_u64()]
+            let rl = r.cross(l)
+            let short = 1.0e-5 * u.dot(u)
+            for k in w.near {
+                let x = k.l.dot(rl)
+                let y = k.r.dot(rl)
+                if x * y >= 0.0 { continue }
+                let z = l.dot(k.rl)
+                let o = r.dot(k.rl)
+                if z * o >= 0.0 || x * o <= 0.0 { continue }
+                let n = u.cross(k.v)
+                let long = n.length()
+                if long * long < short * k.vv { continue }
+                let sign: f32 = if n.dot(p) < 0.0 { -1.0 } else { 1.0 }
+                n = n.times(sign / long)
+                let gap = n.dot(k.p.minus(p))
+                if gap > margin { return }
+                if gap > sharp { sharp = gap; way = .Edges(n, nearest_on(p, u, k.p, k.v)) }
+            }
+        }
+    }
+    match way {
+        .Edges(n, t) => out.push(Hit { normal: n, at: t, gap: sharp }),
+        .First(f) => {
+            let n = ta.normals[f]
+            let far = a.faces[f].far
+            ring_of(a, f, ta.points, ZERO, mut w.ring)
+            ring_of(b, opposite(tb.normals, n), tb.points, d, mut w.poly)
+            clip(mut w.poly, mut w.spare, w.ring, n)
+            for p in w.poly { let gap = n.dot(p) - far; if gap <= margin { out.push(Hit { normal: n, at: p, gap: gap }) } }
+        }
+        .Second(f) => {
+            let n = tb.normals[f]
+            let far = b.faces[f].far
+            ring_of(b, f, tb.points, d, mut w.ring)
+            ring_of(a, opposite(ta.normals, n), ta.points, ZERO, mut w.poly)
+            clip(mut w.poly, mut w.spare, w.ring, n)
+            for p in w.poly { let gap = n.dot(p.minus(d)) - far; if gap <= margin { out.push(Hit { normal: n.times(-1.0), at: p.minus(n.times(gap)), gap: gap }) } }
+        }
+    }
+    let any = false
+    for i in from..out.len() { if out[i].gap <= best + slop * 4.0 { any = true; break } }
+    if !any {
+        match way {
+            .First(f) => { let n = ta.normals[f]; let p = deepest(tb.points, n).plus(d); out.push(Hit { normal: n, at: p, gap: n.dot(p) - a.faces[f].far }) }
+            .Second(f) => { let n = tb.normals[f]; let p = deepest(ta.points, n); let gap = n.dot(p.minus(d)) - b.faces[f].far; out.push(Hit { normal: n.times(-1.0), at: p.minus(n.times(gap)), gap: gap }) }
+            .Edges(_, _) => {}
+        }
+    }
+    fewer(mut out, from)
+}
+/// The corners of a face, one after the other, moved by `d`.
+fn ring_of(h: Hull, f: u64, points: [V3], d: V3, mut out: Vec<V3>) {
+    out.clear()
+    let first = h.faces[f].first.to_u64()
+    let many = h.faces[f].many.to_u64()
+    for k in h.corners[first..first + many] { out.push(points[k.to_u64()].plus(d)) }
+}
+fn nearest(ring: [V3], n: V3) -> V3 {
+    let on = n.times(n.dot(ring[0]))
+    let inside = true
+    let best = ring[0]
+    let low = FAR
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let u = ring[if i + 1 < ring.len() { i + 1 } else { 0 }].minus(a)
+        if u.cross(n).dot(on.minus(a)) > 0.0 { inside = false }
+        let t = within(-a.dot(u) / most(u.dot(u), 1.0e-30))
+        let p = a.plus(u.times(t))
+        if p.dot(p) < low { low = p.dot(p); best = p }
+    }
+    if inside { on } else { best }
+}
+/// A ball around the middle, and a hull `d` away.
+fn ball_hull(r: f32, h: Hull, t: Turned, d: V3, margin: f32, mut out: Vec<Hit>, mut w: Work) {
+    let top = -FAR
+    let face: u64 = 0
+    for i in 0..t.normals.len() { let s = -t.normals[i].dot(d) - h.faces[i].far; if s > top { top = s; face = i } }
+    if top - r > margin { return }
+    if top <= 0.0 { let n = t.normals[face]; out.push(Hit { normal: n.times(-1.0), at: n.times(-top), gap: top - r }); return }
+    let best = ZERO
+    let low = FAR
+    for i in 0..t.normals.len() {
+        let n = t.normals[i]
+        if -n.dot(d) - h.faces[i].far <= 0.0 { continue }
+        ring_of(h, i, t.points, d, mut w.ring)
+        let p = nearest(w.ring, n)
+        if p.dot(p) < low { low = p.dot(p); best = p }
+    }
+    let far = std.f32.sqrt(low)
+    if far - r <= margin { out.push(Hit { normal: if far > r * 1.0e-4 { best.times(1.0 / far) } else { t.normals[face].times(-1.0) }, at: best, gap: far - r }) }
+}
+fn balls(r: f32, s: f32, d: V3, margin: f32, mut out: Vec<Hit>) {
+    let far = d.length()
+    if far - r - s <= margin { let n = if far > 1.0e-9 { d.times(1.0 / far) } else { v3(0.0, 0.0, 1.0) }; out.push(Hit { normal: n, at: d.minus(n.times(s)), gap: far - r - s }) }
+}
+
+const SLOW: f32 = 0.05
+/// How far it can get in so long, as far as that matters.
+fn reach_of(b: Body, pull: f32, dt: f32) -> f32 { let on: f32 = if b.awake { 1.0 } else { 0.0 }; (b.v.length() + pull * dt * on) * dt + least(b.w.length() * b.radius * dt, b.radius * 0.5) }
+fn met(a: Body, b: Body, margin: f32, mut out: Vec<Hit>, mut w: Work) {
+    let d = b.x.minus(a.x)
+    let slop = least(a.least, b.least) * 0.01
+    match (a.kind, b.kind) {
+        (.Ball, .Ball) => balls(a.r, b.r, d, margin, mut out),
+        (.Ball, .Hull) => ball_hull(a.r, b.hull, b.turned, d, margin, mut out, mut w),
+        (.Hull, .Ball) => {
+            ball_hull(b.r, a.hull, a.turned, d.times(-1.0), margin, mut out, mut w)
+            for i in 0..out.len() { let k = out[i]; out[i] = Hit { normal: k.normal.times(-1.0), at: d.plus(k.normal.times(b.r)), gap: k.gap } }
+        }
+        (.Hull, .Hull) => hulls(a.hull, a.turned, b.hull, b.turned, d, margin, slop, mut out, mut w),
+        _ => {}
+    }
+}
+/// One of them comes towards the other where they touch.
+fn comes(a: Body, b: Body, hits: [Hit], pull: f32, dt: f32) -> bool {
+    let slack = pull * dt * dt + least(a.least, b.least) * 0.002
+    for k in hits {
+        let ra = k.at.minus(k.normal.times(k.gap))
+        let rb = k.at.minus(b.x.minus(a.x))
+        let speed = -k.normal.dot(b.v.plus(b.w.cross(rb)).minus(a.v).minus(a.w.cross(ra)))
+        if speed > SLOW * least(least(a.radius, b.radius) * 4.0, 1.0) && speed * dt + slack > k.gap { return true }
+    }
+    false
+}
+fn contact(a: Body, b: Body, pair: Pair, turn: M3, k: Hit, mut old: [Contact]) -> Contact {
+    let n = k.normal
+    let ra = k.at.minus(n.times(k.gap))
+    let rb = k.at.minus(b.x.minus(a.x))
+    let t = n.aside()
+    let s = n.cross(t)
+    let low = least(a.least, b.least)
+    let local = turn.back(ra)
+    let speed = n.dot(b.v.plus(b.w.cross(rb)).minus(a.v).minus(a.w.cross(ra)))
+    let c = Contact { a: pair.a, b: pair.b, n: n, t: t, s: s, ra: ra, rb: rb, local: local, base: k.gap - n.dot(rb.minus(ra)), gap: 0.0, mass: 0.0, slide: [0.0, 0.0, 0.0, 0.0], push: 0.0, rub: [0.0, 0.0], most: 0.0, speed: speed, friction: a.friction * b.friction, bounce: a.bounce * b.bounce, slop: least(low * 0.01, 0.002), firm: !b.moves }
+    // The one that was there in the last step goes on pushing as it did.
+    let best = old.len()
+    let far = low * low * 0.04
+    for i in 0..old.len() {
+        let d = old[i].local.minus(local)
+        if old[i].push > 0.0 && old[i].n.dot(n) > 0.9 && d.dot(d) < far { far = d.dot(d); best = i }
+    }
+    if best < old.len() {
+        let o = old[best]
+        c.push = o.push
+        let f = o.t.times(o.rub[0]).plus(o.s.times(o.rub[1]))
+        c.rub = [f.dot(t), f.dot(s)]
+        old[best].push = 0.0
+    }
+    c
+}
+
+/// What one part of the pairs gives, and room to work in: kept from step to step.
+pub struct Mine { pub made: Vec<Contact>, pub flags: Vec<u8>, one: Vec<Hit>, olds: Vec<Contact>, work: Work }
+pub fn Mine.new() -> Mine { Mine { made: [], flags: [], one: [], olds: [], work: Work.new() } }
+@inline(always) fn before(c: Contact, p: Pair) -> bool { c.a < p.a || (c.a == p.a && c.b < p.b) }
+/// Where these pairs touch, and the contacts of that: `World::make`.
+pub fn make(bodies: [Body], pairs: [Pair], old: [Contact], pull: f32, dt: f32, mut m: Mine) {
+    m.made.clear()
+    m.flags.clear()
+    if pairs.len() == 0 { return }
+    let at: u64 = 0
+    let end = old.len()
+    while at < end { let mid = (at + end) / 2; if before(old[mid], pairs[0]) { at = mid + 1 } else { end = mid } }
+    for p in pairs {
+        let a = bodies[p.a.to_u64()]
+        let b = bodies[p.b.to_u64()]
+        let margin = reach_of(a, pull, dt) + reach_of(b, pull, dt) + 0.0 + least(a.least, b.least) * 0.05
+        m.one.clear()
+        met(a, b, margin, mut m.one, mut m.work)
+        if m.one.len() == 0 { m.flags.push(0); continue }
+        m.flags.push(if comes(a, b, m.one, pull, dt) { 3 } else { 1 })
+        while at < old.len() && before(old[at], p) { at += 1 }
+        m.olds.clear()
+        while at < old.len() && old[at].a == p.a && old[at].b == p.b { m.olds.push(old[at]); at += 1 }
+        let turn = a.q.matrix()
+        for i in 0..m.one.len() { let c = contact(a, b, p, turn, m.one[i], mut m.olds); m.made.push(c) }
+    }
+}
+/// The same by many threads: the pairs are cut into small lots, whoever is free takes the next, and what they found is put
+/// one after the other in the order of the pairs.
+pub fn make_all(bodies: [Body], pairs: [Pair], old: [Contact], pull: f32, dt: f32, hands: u64, mut lots: Vec<Mine>, mut made: Vec<Contact>, mut flags: Vec<u8>) needs { std.tasks.Tasks } {
+    let lot = pairs.len() / (hands * 8) + 1
+    let n = (pairs.len() + lot - 1) / lot
+    while lots.len() < n { lots.push(Mine.new()) }
+    std.tasks.par_for_chunks_mut(mut lots[0..n], 1) { i, mut m =>
+        let from = i * lot
+        let to = if from + lot < pairs.len() { from + lot } else { pairs.len() }
+        make(bodies, pairs[from..to], old, pull, dt, mut m[0])
+    }
+    made.clear()
+    flags.clear()
+    for i in 0..n { made.append_copy(lots[i].made); flags.append_copy(lots[i].flags) }
+}

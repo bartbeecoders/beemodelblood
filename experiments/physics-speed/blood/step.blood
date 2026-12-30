@@ -1,0 +1,197 @@
+/// One recorded step of the simulation, as reference/replay.rs writes it: what goes into finding contacts and into the
+/// solver.
+namespace phys
+
+@derive(Copy) pub struct Face { pub normal: V3, pub far: f32, pub first: u32, pub many: u32 }
+@derive(Copy) pub struct Edge { pub a: u32, pub b: u32, pub left: u32, pub right: u32 }
+pub struct Hull { pub points: Vec<V3>, pub faces: Vec<Face>, pub corners: Vec<u32>, pub edges: Vec<Edge> }
+/// A hull as it is turned now.
+pub struct Turned { pub points: Vec<V3>, pub normals: Vec<V3>, pub bounds: Bounds }
+@derive(Copy, Eq) pub enum Kind { Ball, Hull, Other }
+pub struct Body {
+    pub x: V3, pub q: Quat, pub v: V3, pub w: V3
+    pub radius: f32, pub least: f32, pub friction: f32, pub bounce: f32
+    pub moves: bool, pub awake: bool
+    pub kind: Kind, pub r: f32, pub hull: Hull, pub turned: Turned
+}
+@derive(Copy) pub struct Contact {
+    pub a: u32, pub b: u32, pub n: V3, pub ra: V3, pub rb: V3, pub mass: f32, pub gap: f32
+    pub push: f32, pub most: f32, pub slop: f32, pub firm: bool
+    pub t: V3, pub s: V3, pub slide: [f32; 4], pub rub: [f32; 2], pub friction: f32
+    pub local: V3, pub base: f32, pub speed: f32, pub bounce: f32
+}
+@derive(Copy) pub struct Mover { pub light: f32, pub now: M3 }
+/// How fast a thing goes and turns. Eight numbers: two rows of four.
+@derive(Copy) pub struct Vel { pub v: V3, pub v0: f32, pub w: V3, pub w0: f32 }
+@derive(Copy) pub struct Went { pub gone: V3, pub twist: M3 }
+@derive(Copy) pub struct Soft { pub rate: f32, pub mass: f32, pub keep: f32 }
+@derive(Copy) pub struct Pair { pub a: u32, pub b: u32 }
+pub struct Step {
+    pub bodies: Vec<Body>, pub pairs: Vec<Pair>, pub old: Vec<Contact>, pub contacts: Vec<Contact>, pub movers: Vec<Mover>
+    pub vels: Vec<Vec<Vel>>, pub wents: Vec<Vec<Went>>
+    pub uneven: bool, pub pull: f32, pub dt: f32, pub h: f32, pub weak: Soft, pub firm: Soft
+}
+
+/// Goes through the words of the file.
+struct Words { data: Vec<u8>, at: u64 }
+fn Words.u(mut r: Words) -> u32 {
+    let i = r.at
+    r.at = i + 4
+    r.data[i].to_u32() | (r.data[i + 1].to_u32() << 8) | (r.data[i + 2].to_u32() << 16) | (r.data[i + 3].to_u32() << 24)
+}
+fn Words.n(mut r: Words) -> u64 { r.u().to_u64() }
+fn Words.f(mut r: Words) -> f32 { std.f32.from_bits(r.u()) }
+fn Words.v(mut r: Words) -> V3 {
+    let x = r.f()
+    let y = r.f()
+    let z = r.f()
+    v3(x, y, z)
+}
+fn Words.m(mut r: Words) -> M3 {
+    let x = r.v()
+    let y = r.v()
+    let z = r.v()
+    M3 { x: x, y: y, z: z }
+}
+fn Words.soft(mut r: Words) -> Soft {
+    let a = r.f()
+    let b = r.f()
+    let c = r.f()
+    Soft { rate: a, mass: b, keep: c }
+}
+fn Words.contact(mut r: Words) -> Contact {
+    let a = r.u()
+    let b = r.u()
+    let n = r.v()
+    let ra = r.v()
+    let rb = r.v()
+    let mass = r.f()
+    let gap = r.f()
+    let push = r.f()
+    let most = r.f()
+    let slop = r.f()
+    let firm = r.u() != 0
+    let t = r.v()
+    let s = r.v()
+    let s0 = r.f()
+    let s1 = r.f()
+    let s2 = r.f()
+    let s3 = r.f()
+    let r0 = r.f()
+    let r1 = r.f()
+    let friction = r.f()
+    let local = r.v()
+    let base = r.f()
+    let speed = r.f()
+    let bounce = r.f()
+    Contact { a: a, b: b, n: n, ra: ra, rb: rb, mass: mass, gap: gap, push: push, most: most, slop: slop, firm: firm, t: t, s: s, slide: [s0, s1, s2, s3], rub: [r0, r1], friction: friction, local: local, base: base, speed: speed, bounce: bounce }
+}
+fn Words.hull(mut r: Words) -> Hull {
+    let np = r.n()
+    let nf = r.n()
+    let nc = r.n()
+    let ne = r.n()
+    let h = Hull { points: [], faces: [], corners: [], edges: [] }
+    for i in 0..np { let p = r.v(); h.points.push(p) }
+    for i in 0..nf {
+        let n = r.v()
+        let far = r.f()
+        let first = r.u()
+        let many = r.u()
+        h.faces.push(Face { normal: n, far: far, first: first, many: many })
+    }
+    for i in 0..nc { let k = r.u(); h.corners.push(k) }
+    for i in 0..ne {
+        let a = r.u()
+        let b = r.u()
+        let l = r.u()
+        let k = r.u()
+        h.edges.push(Edge { a: a, b: b, left: l, right: k })
+    }
+    h
+}
+fn Words.body(mut r: Words) -> Body {
+    let x = r.v()
+    let qx = r.f()
+    let qy = r.f()
+    let qz = r.f()
+    let qw = r.f()
+    let v = r.v()
+    let w = r.v()
+    let radius = r.f()
+    let least = r.f()
+    let friction = r.f()
+    let bounce = r.f()
+    let moves = r.u() != 0
+    let awake = r.u() != 0
+    let k = r.u()
+    let ball = if k == 0 { r.f() } else { 0.0 }
+    let hull = if k == 1 { r.hull() } else { Hull { points: [], faces: [], corners: [], edges: [] } }
+    let turned = Turned { points: [], normals: [], bounds: NOTHING }
+    if k == 1 {
+        for i in 0..hull.points.len() { let p = r.v(); turned.points.push(p) }
+        for i in 0..hull.faces.len() { let p = r.v(); turned.normals.push(p) }
+        let low = r.v()
+        let high = r.v()
+        turned.bounds = Bounds { low: low, high: high }
+    }
+    Body {
+        x: x, q: Quat { x: qx, y: qy, z: qz, w: qw }, v: v, w: w, radius: radius, least: least, friction: friction, bounce: bounce, moves: moves, awake: awake,
+        kind: if k == 0 { .Ball } else if k == 1 { .Hull } else { .Other }, r: ball, hull: move hull,
+        turned: move turned,
+    }
+}
+pub fn Step.read(move data: Vec<u8>) -> Step {
+    let r = Words { data: move data, at: 4 }
+    let bodies = r.n()
+    let pairs = r.n()
+    let olds = r.n()
+    let contacts = r.n()
+    let vels = r.n()
+    let wents = r.n()
+    let uneven = r.u() != 0
+    let pull = r.f()
+    let dt = r.f()
+    let h = r.f()
+    let weak = r.soft()
+    let firm = r.soft()
+    let s = Step { bodies: [], pairs: [], old: [], contacts: [], movers: [], vels: [], wents: [], uneven: uneven, pull: pull, dt: dt, h: h, weak: weak, firm: firm }
+    for i in 0..bodies { let b = r.body(); s.bodies.push(move b) }
+    for i in 0..pairs { let a = r.u(); let b = r.u(); s.pairs.push(Pair { a: a, b: b }) }
+    for i in 0..olds { let c = r.contact(); s.old.push(c) }
+    for i in 0..contacts { let c = r.contact(); s.contacts.push(c) }
+    for i in 0..bodies { let l = r.f(); let m = r.m(); s.movers.push(Mover { light: l, now: m }) }
+    for k in 0..vels {
+        let l: Vec<Vel> = []
+        for i in 0..bodies + 1 { let v = r.v(); let w = r.v(); l.push(Vel { v: v, v0: 0.0, w: w, w0: 0.0 }) }
+        s.vels.push(move l)
+    }
+    for k in 0..wents {
+        let l: Vec<Went> = []
+        for i in 0..bodies + 1 { let g = r.v(); let t = r.m(); l.push(Went { gone: g, twist: t }) }
+        s.wents.push(move l)
+    }
+    assert r.at == r.data.len()
+    s
+}
+
+/// All that comes out as one number, as the reference makes it: any other last bit anywhere gives another number.
+pub struct Sum { pub h: u64 }
+@overflow(wrap) pub fn Sum.u(mut s: Sum, k: u32) { s.h = (s.h ^ k.to_u64()) * 0x100000001b3 }
+pub fn Sum.f(mut s: Sum, k: f32) { s.u(std.f32.to_bits(k)) }
+pub fn Sum.v(mut s: Sum, k: V3) { s.f(k.x); s.f(k.y); s.f(k.z) }
+pub fn sum_contacts(l: [Contact], flags: [u8]) -> u64 {
+    let s = Sum { h: 0xcbf29ce484222325 }
+    for c in l {
+        s.u(c.a); s.u(c.b); s.v(c.n); s.v(c.ra); s.v(c.rb); s.f(c.mass); s.f(c.gap); s.f(c.push); s.f(c.most); s.f(c.slop); s.u(if c.firm { 1 } else { 0 })
+        s.v(c.t); s.v(c.s); s.f(c.slide[0]); s.f(c.slide[1]); s.f(c.slide[2]); s.f(c.slide[3]); s.f(c.rub[0]); s.f(c.rub[1]); s.f(c.friction); s.v(c.local); s.f(c.base); s.f(c.speed); s.f(c.bounce)
+    }
+    for f in flags { s.u(f.to_u32()) }
+    s.h
+}
+pub fn sum_solved(vels: [Vel], contacts: [Contact]) -> u64 {
+    let s = Sum { h: 0xcbf29ce484222325 }
+    for v in vels { s.v(v.v); s.v(v.w) }
+    for c in contacts { if c.mass != 0.0 { s.f(c.push); s.f(c.most); s.f(c.rub[0]); s.f(c.rub[1]) } }
+    s.h
+}
