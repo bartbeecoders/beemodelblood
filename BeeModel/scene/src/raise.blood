@@ -1,0 +1,322 @@
+/// Faces and edges that are lifted out, and what is taken away, turned over or doubled. A closed mesh stays closed.
+namespace bee_scene
+
+/// A point that a tool moves: from where, and which way for each of the tool's two values, in the scene. No farther along
+/// than `most`.
+@derive(Copy)
+pub struct Slid { pub point: u32, pub from: Vec3, pub along: Vec3, pub up: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }, pub most: f32 = 3.4028235e38 }
+
+/// What a tool made, with what is chosen of it, before anything has moved. `normal`: where the faces look together, one
+/// long, in the scene; 0 if that is nowhere.
+pub struct Raised { pub mesh: Mesh, pub chosen: Chosen, pub slid: Vec<Slid>, pub normal: Vec3 }
+
+priv fn newell(p: [Vec3]) -> Vec3 {
+    let n = Vec3.zero()
+    for i in 2..p.len() { n = n.plus(p[i - 1].minus(p[0]).cross(p[i].minus(p[0]))) }
+    n
+}
+/// Which way each face looks in the scene, one long. One without an area looks nowhere.
+priv fn looks_in(m: Mesh, to: Mat4) -> Vec<Vec3> {
+    let flip: f32 = if to.volume() < 0.0 { -1.0 } else { 1.0 }
+    [way(newell([to.point(m.points[c.to_u64()]) for c in face(m, f)])).times(flip) for f in 0..m.count()]
+}
+
+/// Which corners at one point stay together when faces are lifted, and which faces do; and the corners whose edge is at the
+/// border of what is lifted.
+priv struct Lifting { fans: Vec<u32>, parts: Vec<u32>, border: Vec<bool>, any: bool }
+priv fn lifting_of(m: Mesh, t: Topo, on: [bool], each: bool) -> Lifting {
+    let n = m.corners.len()
+    let l = Lifting { fans: sets(n), parts: sets(m.count()), border: Vec.filled(n, false), any: false }
+    let u: Vec<u32> = []
+    for e in 0..t.edges.len() {
+        u.clear()
+        for c in uses_of(t, e) { if on[t.face[c.to_u64()].to_u64()] { u.push(c) } }
+        if u.len() < 2 || each {
+            for c in u {
+                l.border[c.to_u64()] = true
+                l.any = true
+            }
+            continue
+        }
+        let first = u[0]
+        for i in 1..u.len() {
+            let c = u[i]
+            let same = m.corners[c.to_u64()] == m.corners[first.to_u64()]
+            join_sets(mut l.fans, first, if same { c } else { next_of(t, c) })
+            join_sets(mut l.fans, next_of(t, first), if same { next_of(t, c) } else { c })
+            join_sets(mut l.parts, t.face[first.to_u64()], t.face[c.to_u64()])
+        }
+    }
+    l
+}
+/// The faces that leave their back behind: those of a sheet that is all lifted.
+priv fn backs_of(m: Mesh, t: Topo, on: [bool], mut l: Lifting) -> Vec<bool> {
+    // A part is on its own if no other face has any of its border.
+    let alone: Vec<bool> = Vec.filled(m.count(), true)
+    let bordered: Vec<bool> = Vec.filled(m.count(), false)
+    for c in 0..m.corners.len() {
+        if !l.border[c] { continue }
+        let mine = set_of(mut l.parts, t.face[c])
+        bordered[mine.to_u64()] = true
+        for d in uses_of(t, t.of[c].to_u64()) { if set_of(mut l.parts, t.face[d.to_u64()]) != mine { alone[mine.to_u64()] = false } }
+    }
+    let out: Vec<bool> = Vec.filled(m.count(), false)
+    for f in 0..m.count() {
+        let p = set_of(mut l.parts, f.to_u32()).to_u64()
+        out[f] = on[f] && alone[p] && bordered[p]
+    }
+    out
+}
+/// Lifts these faces out, all together or `each` on its own. Points stay where they are until they are slid. `thick`: a
+/// sheet that is all lifted leaves its back behind, so that it becomes solid. `None` if they have no border: then there is
+/// nothing to lift them from.
+pub fn raise(m: Mesh, t: Topo, to: Mat4, on: [bool], each: bool, thick: bool) -> Option<Raised> {
+    let n = m.corners.len()
+    let l = lifting_of(m, t, on, each)
+    if !l.any { return .None }
+    let stays = if thick { backs_of(m, t, on, mut l) } else { Vec.filled(m.count(), false) }
+    // A point is made anew if something else has it as well.
+    let fan_of: Vec<u32> = Vec.filled(m.points.len(), NIL)
+    let shared: Vec<bool> = Vec.filled(m.points.len(), false)
+    for c in 0..n {
+        let p = m.corners[c].to_u64()
+        let of = t.face[c].to_u64()
+        if !on[of] {
+            shared[p] = true
+            continue
+        }
+        if l.border[c] || l.border[last_of(t, c.to_u32()).to_u64()] || stays[of] { shared[p] = true }
+        let f = set_of(mut l.fans, c.to_u32())
+        if fan_of[p] == NIL { fan_of[p] = f } else if fan_of[p] != f { shared[p] = true }
+    }
+    let made = made_of(m)
+    let new: Vec<u32> = Vec.filled(n, NIL)
+    let moved = m.corners.clone()
+    let order: Vec<(u32, u32)> = []
+    for c in 0..n {
+        if !on[t.face[c].to_u64()] { continue }
+        let f = set_of(mut l.fans, c.to_u32())
+        let p = m.corners[c]
+        if new[f.to_u64()] == NIL {
+            new[f.to_u64()] = if shared[p.to_u64()] { made_point(mut made, m.points[p.to_u64()]) } else { p }
+            order.push((f, new[f.to_u64()]))
+        }
+        moved[c] = new[f.to_u64()]
+    }
+    for f in 0..m.count() {
+        like(mut made, m, f)
+        add_ring(mut made, moved[m.starts[f].to_u64()..m.starts[f + 1].to_u64()])
+    }
+    // Those along the border are made of what they go up to, and a back of what it is the back of.
+    for c in 0..n {
+        if !l.border[c] { continue }
+        let (p, q) = ends_of(t, c.to_u32())
+        like(mut made, m, t.face[c].to_u64())
+        add_ring(mut made, [p, q, moved[next_of(t, c.to_u32()).to_u64()], moved[c]])
+    }
+    for f in 0..m.count() { if stays[f] {
+        like(mut made, m, f)
+        add_ring(mut made, turned_back(face(m, f)))
+    } }
+    let (slid, normal) = ways_up(m, t, to, on, mut l, order)
+    let mesh = made_whole(move made)
+    set_marks(mut mesh, carried(m, mesh))
+    .Some(Raised { mesh, chosen: Chosen { level: .Face, on: listed(on) }, slid, normal })
+}
+/// Puts a face in as it is, also one that goes twice through a point.
+priv fn add_ring(mut a: Made, c: [u32]) {
+    for i in c { a.corners.push(i) }
+    a.starts.push(a.corners.len().to_u32())
+    a.slots.push(a.slot)
+    a.flat.push(a.is_flat)
+}
+/// The ways inward from the two edges beside a corner, if they are at the border, and those that its faces look, together.
+@derive(Copy)
+priv struct Inward { one: Option<Vec3> = .None, two: Option<Vec3> = .None, up: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+/// Which way each point goes: inward from its two edges, as far as keeps the same distance to both. And where all look.
+priv fn ways_up(m: Mesh, t: Topo, to: Mat4, on: [bool], mut l: Lifting, order: [(u32, u32)]) -> (Vec<Slid>, Vec3) {
+    let flip: f32 = if to.volume() < 0.0 { -1.0 } else { 1.0 }
+    let ways: Vec<Inward> = Vec.filled(m.corners.len(), Inward {})
+    let all = Vec3.zero()
+    let area: f32 = 0.0
+    for f in 0..m.count() {
+        if !on[f] { continue }
+        let wide = newell([to.point(m.points[c.to_u64()]) for c in face(m, f)])
+        let up = way(wide)
+        all = all.plus(wide)
+        area += wide.length()
+        for c in m.starts[f]..m.starts[f + 1] {
+            let k = set_of(mut l.fans, c).to_u64()
+            ways[k].up = ways[k].up.plus(up)
+            if !l.border[c.to_u64()] { continue }
+            let (a, b) = ends_of(t, c)
+            let d = to.point(m.points[b.to_u64()]).minus(to.point(m.points[a.to_u64()]))
+            if d.length() < 1.0e-12 { continue }
+            let inward = up.cross(d.unit())
+            ways[k].two = .Some(inward)
+            ways[set_of(mut l.fans, next_of(t, c)).to_u64()].one = .Some(inward)
+        }
+    }
+    let slid: Vec<Slid> = Vec.with_capacity(order.len())
+    for o in order {
+        let w = ways[o.0.to_u64()]
+        let along = Vec3.zero()
+        if w.one is .Some(a) {
+            along = a
+            if w.two is .Some(b) { along = a.plus(b).times(1.0 / (1.0 + a.dot(b)).max(0.05)) }
+        } else if w.two is .Some(b) { along = b }
+        let from = m.points[m.corners[o.0.to_u64()].to_u64()]
+        slid.push(Slid { point: o.1, from, along, up: if w.up.length() > 1.0e-12 { w.up.unit().times(flip) } else { Vec3.zero() } })
+    }
+    // Faces that look in opposite directions leave only what rounding makes of it.
+    (slid, if all.length() > 1.0e-4 * area { way(all).times(flip) } else { Vec3.zero() })
+}
+
+/// A new face at each of these edges. The new edges are chosen, and nothing has moved.
+pub fn raise_edges(m: Mesh, t: Topo, on: [bool]) -> Option<Raised> {
+    let mesh = m.clone()
+    let new: Vec<u32> = Vec.filled(m.points.len(), NIL)
+    let ends: Vec<(u32, u32)> = []
+    for e in 0..t.edges.len() {
+        if !on[e] { continue }
+        // It runs the other way than in the face that it had.
+        let c = uses_of(t, e)[0]
+        let (b, a) = ends_of(t, c)
+        for p in [a, b] { if new[p.to_u64()] == NIL {
+            new[p.to_u64()] = mesh.points.len().to_u32()
+            mesh.points.push(m.points[p.to_u64()])
+        } }
+        for p in [a, b, new[b.to_u64()], new[a.to_u64()]] { mesh.corners.push(p) }
+        mesh.starts.push(mesh.corners.len().to_u32())
+        if !mesh.slots.is_empty() { mesh.slots.push(slot_of(m, t.face[c.to_u64()].to_u64())) }
+        if !mesh.flat.is_empty() { mesh.flat.push(m.is_flat(t.face[c.to_u64()].to_u64())) }
+        ends.push((new[a.to_u64()], new[b.to_u64()]))
+    }
+    if ends.is_empty() { return .None }
+    let chosen = chosen_edges(topo_of(mesh), ends)
+    .Some(Raised { mesh, chosen, slid: [], normal: Vec3.zero() })
+}
+
+/// Without these faces, and without the points that only they had, or that are in `gone`.
+priv fn without(m: Mesh, faces: [bool], gone: [bool]) -> Mesh {
+    let n = m.points.len()
+    let was: Vec<bool> = Vec.filled(n, false)
+    let kept: Vec<bool> = Vec.filled(n, false)
+    for f in 0..m.count() { for c in face(m, f) {
+        was[c.to_u64()] = true
+        if !faces[f] { kept[c.to_u64()] = true }
+    } }
+    let out = Mesh.empty()
+    let to: Vec<u32> = Vec.filled(n, NIL)
+    for i in 0..n { if kept[i] || (!was[i] && !gone[i]) {
+        to[i] = out.points.len().to_u32()
+        out.points.push(m.points[i])
+    } }
+    for f in 0..m.count() {
+        if faces[f] { continue }
+        for c in face(m, f) { out.corners.push(to[c.to_u64()]) }
+        out.starts.push(out.corners.len().to_u32())
+        if !m.slots.is_empty() { out.slots.push(m.slots[f]) }
+        if !m.flat.is_empty() { out.flat.push(m.flat[f]) }
+    }
+    sew(mut out, to, m, [sets(n)])
+    out
+}
+/// Deletes what is chosen, as vertices, edges or faces: with every face that has any of them.
+pub fn deleted(m: Mesh, t: Topo, c: Chosen, what: Level) -> Mesh {
+    if what == .Face { return without(m, c.faces(m, t), Vec.filled(m.points.len(), false)) }
+    let part = if what == .Vertex { c.points(m, t) } else { c.edges(m, t) }
+    let faces: Vec<bool> = Vec.filled(m.count(), false)
+    for k in 0..m.corners.len() { if part[(if what == .Vertex { m.corners[k] } else { t.of[k] }).to_u64()] { faces[t.face[k].to_u64()] = true } }
+    without(m, faces, if what == .Vertex { part } else { Vec.filled(m.points.len(), false) })
+}
+/// Only these faces, with their points.
+pub fn only_faces(m: Mesh, on: [bool]) -> Mesh { without(m, [!f for f in on], Vec.filled(m.points.len(), true)) }
+/// These faces look the other way. The edges are the same ones, so what is chosen stays right.
+pub fn flipped(m: Mesh, on: [bool]) -> Mesh {
+    let out = m.clone()
+    for f in 0..m.count() { if on[f] {
+        let from = m.starts[f].to_u64()
+        let c = turned_back(face(m, f))
+        for i in 0..c.len() { out.corners[from + i] = c[i] }
+    } }
+    out
+}
+/// Copies of these faces, chosen, in the same place.
+pub fn doubled(m: Mesh, on: [bool]) -> Raised {
+    let mesh = m.clone()
+    let to: Vec<u32> = Vec.filled(m.points.len(), NIL)
+    for f in 0..m.count() {
+        if !on[f] { continue }
+        for c in face(m, f) {
+            let k = c.to_u64()
+            if to[k] == NIL {
+                to[k] = mesh.points.len().to_u32()
+                mesh.points.push(m.points[k])
+            }
+            mesh.corners.push(to[k])
+        }
+        mesh.starts.push(mesh.corners.len().to_u32())
+        if !m.slots.is_empty() { mesh.slots.push(m.slots[f]) }
+        if !m.flat.is_empty() { mesh.flat.push(m.flat[f]) }
+    }
+    sew(mut mesh, [], m, [sets(m.points.len()), to])
+    let chosen = Chosen { level: .Face, on: [f.to_u32() for f in m.count()..mesh.count()] }
+    Raised { mesh, chosen, slid: [], normal: Vec3.zero() }
+}
+/// All of these faces look out of the shape that they are a part of. `None` if they do already.
+pub fn turned_out(m: Mesh, t: Topo, on: [bool]) -> Option<Mesh> {
+    let seen: Vec<bool> = Vec.filled(m.count(), false)
+    let turn: Vec<bool> = Vec.filled(m.count(), false)
+    let any = false
+    for first in 0..m.count() {
+        if seen[first] { continue }
+        seen[first] = true
+        let piece: Vec<u64> = [first]
+        let at: u64 = 0
+        while at < piece.len() {
+            let f = piece[at]
+            at += 1
+            for c in m.starts[f]..m.starts[f + 1] {
+                let .Some(d) = across_of(t, c) else { continue }
+                let g = t.face[d.to_u64()].to_u64()
+                if seen[g] { continue }
+                seen[g] = true
+                // Two that look the same way go along their edge in opposite directions.
+                turn[g] = turn[f] != (ends_of(t, c).0 == ends_of(t, d).0)
+                piece.push(g)
+            }
+        }
+        let n: u64 = 0
+        for f in piece { if turn[f] { n += 1 } }
+        // A flat one has no outside: as most of it looks.
+        let bulge = bulge_of(m, piece, turn)
+        if (if bulge is .Some(inside) { inside } else { n * 2 > piece.len() }) { for f in piece { turn[f] = !turn[f] } }
+        for f in piece { if turn[f] && on[f] { any = true } }
+    }
+    if any { .Some(flipped(m, [turn[f] && on[f] for f in 0..m.count()])) } else { .None }
+}
+/// Whether these faces, those in `turn` the other way, look inward; `None` if they hold nothing.
+priv fn bulge_of(m: Mesh, piece: [u64], turn: [bool]) -> Option<bool> {
+    // Seen from its own middle, or an open one far from the origin could go either way.
+    let middle: [f64; 3] = [0.0; 3]
+    let n: f64 = 0.0
+    for f in piece { for c in face(m, f) {
+        let p = wide_of(m.points[c.to_u64()])
+        for i in 0..3 { middle[i] += p[i] }
+        n += 1.0
+    } }
+    for i in 0..3 { middle[i] /= n }
+    let volume: f64 = 0.0
+    let size: f64 = 0.0
+    for f in piece {
+        let c = face(m, f)
+        let a = sub3(wide_of(m.points[c[0].to_u64()]), middle)
+        for i in 2..c.len() {
+            let v = dot3(a, cross3(sub3(wide_of(m.points[c[i - 1].to_u64()]), middle), sub3(wide_of(m.points[c[i].to_u64()]), middle)))
+            volume += if turn[f] { -v } else { v }
+            size += v.abs()
+        }
+    }
+    if volume.abs() > size * 1.0e-6 { .Some(volume < 0.0) } else { .None }
+}

@@ -1,0 +1,360 @@
+/// Points that become one, faces that become one, and holes that are filled. A closed mesh stays closed.
+namespace bee_scene
+
+/// Which points to make one: all that is chosen; each group of chosen edges that hangs together; or those that are this
+/// close in the scene.
+@derive(Copy, Eq)
+pub enum Merge { Together, Groups, Near(f32) }
+
+/// Loops that go through no point twice, out of one that may.
+priv fn untangled(ring: [u32]) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let path: Vec<u32> = []
+    for p in ring {
+        if place_among(path, p) is .Some(i) {
+            if path.len() - i > 2 { out.push(path.slice(i, path.len())) }
+            path.truncate(i)
+        }
+        path.push(p)
+    }
+    if path.len() > 2 { out.push(path) }
+    out
+}
+/// Joins the chosen points that are to be one.
+priv fn join_points(m: Mesh, t: Topo, c: Chosen, on: [u32], to: Mat4, how: Merge, mut s: Vec<u32>) {
+    match how {
+        .Together => for p in on { join_sets(mut s, on[0], p) }
+        .Groups => {
+            let e = c.edges(m, t)
+            for i in 0..e.len() { if e[i] { join_sets(mut s, t.edges[i][0], t.edges[i][1]) } }
+        }
+        .Near(wanted) => {
+            // One after the other: each goes to one that stays and is close enough, or stays itself. So nothing goes
+            // farther than that, however many there are in a row. In each cell are those that stay.
+            let far = wanted.max(1.0e-9)
+            let cells: Map<(i64, i64, i64), Vec<u32>> = Map.new()
+            for p in on {
+                let v = to.point(m.points[p.to_u64()])
+                let x = cell_along(v.x, far)
+                let y = cell_along(v.y, far)
+                let z = cell_along(v.z, far)
+                let best = NIL
+                let least = far
+                for i in 0..27 {
+                    let .Some(l) = cells.get_view((x + (i % 3).to_i64() - 1, y + (i / 3 % 3).to_i64() - 1, z + (i / 9).to_i64() - 1)) else { continue }
+                    for q in l {
+                        let d = to.point(m.points[q.to_u64()]).minus(v).length()
+                        if d < least || (d <= least && best == NIL) {
+                            best = q
+                            least = d
+                        }
+                    }
+                }
+                if best == NIL { cells.push_entry((x, y, z), p) } else { join_sets(mut s, best, p) }
+            }
+        }
+    }
+}
+priv fn cell_along(v: f32, far: f32) -> i64 { (v.to_f64() / far.to_f64()).floor().max(-4.0e18).min(4.0e18).to_i64() }
+/// Makes chosen points one, and gives how many are gone. Faces that close up go, and so do two that end up back to back.
+pub fn merged(m: Mesh, t: Topo, c: Chosen, to: Mat4, how: Merge) -> (Raised, u64) {
+    let n = m.points.len()
+    let on = listed(c.points(m, t))
+    let s = sets(n)
+    join_points(m, t, c, on, to, how, mut s)
+    let sum: Vec<Vec3> = Vec.filled(n, Vec3.zero())
+    let many: Vec<u32> = Vec.filled(n, 0)
+    for p in on {
+        let r = set_of(mut s, p).to_u64()
+        sum[r] = sum[r].plus(m.points[p.to_u64()].minus(m.points[r]))
+        many[r] += 1
+    }
+    let made = made_of(m)
+    let gone: u64 = 0
+    for r in 0..n { if many[r] > 1 {
+        gone += many[r].to_u64() - 1
+        // Close ones go where the first is, and others to their middle.
+        if how is .Near(_) {} else { made.points[r] = m.points[r].plus(sum[r].times(1.0 / many[r].to_f32())) }
+    } }
+    // Each face or a part of one, and which it was.
+    let faces: Vec<(Vec<u32>, u64)> = []
+    let dead: Vec<bool> = []
+    let back: Map<Vec<u32>, Vec<u64>> = Map.new()
+    for f in 0..m.count() {
+        let l = face(m, f)
+        let hit = false
+        for p in l { if many[set_of(mut s, p).to_u64()] > 1 { hit = true } }
+        if !hit {
+            faces.push((l.to_vec(), f))
+            dead.push(false)
+            continue
+        }
+        let ring: Vec<u32> = []
+        for p in l {
+            let q = set_of(mut s, p)
+            if ring.is_empty() || ring[ring.len() - 1] != q { ring.push(q) }
+        }
+        while ring.len() > 1 && ring[ring.len() - 1] == ring[0] { ring.truncate(ring.len() - 1) }
+        for part in untangled(ring) {
+            let other = from_lowest(part, true)
+            let had = back.lookup(other) ?? []
+            if !had.is_empty() {
+                dead[had[had.len() - 1]] = true
+                had.truncate(had.len() - 1)
+                back.insert(move other, move had)
+                continue
+            }
+            back.push_entry(from_lowest(part, false), faces.len())
+            faces.push((part.clone(), f))
+            dead.push(false)
+        }
+    }
+    for i in 0..faces.len() { if !dead[i] {
+        like(mut made, m, faces[i].1)
+        let _ = made_face(mut made, faces[i].0)
+    } }
+    let (mesh, now) = made_done(move made)
+    let copy: Vec<u32> = [set_of(mut s, i.to_u32()) for i in 0..n]
+    let left: Vec<u32> = [now[copy[p.to_u64()].to_u64()] for p in on if now[copy[p.to_u64()].to_u64()] != NIL]
+    sew(mut mesh, now, m, [copy])
+    (Raised { mesh, chosen: Chosen { level: .Vertex, on: in_order(move left) }, slid: [], normal: Vec3.zero() }, gone)
+}
+
+// ---- dissolve
+/// The way around faces that become one. `None` if there are several ways, because they have a hole or touch themselves.
+priv fn outline_of(m: Mesh, t: Topo, mut s: Vec<u32>, group: [u32]) -> Option<Vec<u32>> {
+    let next: Map<u32, u32> = Map.new()
+    let first = NIL
+    let many: u64 = 0
+    let r = set_of(mut s, group[0])
+    for f in group { for c in m.starts[f.to_u64()]..m.starts[f.to_u64() + 1] {
+        if twin_of(t, c) is .Some(d) && set_of(mut s, t.face[d.to_u64()]) == r { continue }
+        let (a, b) = ends_of(t, c)
+        if first == NIL { first = a }
+        if next.contains(a) { return .None }
+        next.insert(a, b)
+        many += 1
+    } }
+    let ring: Vec<u32> = []
+    let p = first
+    while p != NIL && ring.len() <= many {
+        ring.push(p)
+        p = next.lookup(p) ?? NIL
+        if p == first { break }
+    }
+    if ring.len() != many || ring.len() < 3 { .None } else { .Some(ring) }
+}
+/// Makes each group of faces one, and leaves out the points in `drop` that then lie between just two others. Gives how many
+/// groups couldn't be one face.
+priv fn together(m: Mesh, t: Topo, mut s: Vec<u32>, drop: [bool]) -> (Raised, u64) {
+    let groups: Vec<Vec<u32>> = [[] for _ in 0..m.count()]
+    for f in 0..m.count() { groups[set_of(mut s, f.to_u32()).to_u64()].push(f.to_u32()) }
+    let faces: Vec<(Vec<u32>, u64)> = []
+    let joined: Vec<bool> = []
+    let refused: u64 = 0
+    for r in 0..groups.len() {
+        let g = groups[r].clone()
+        if g.is_empty() { continue }
+        if g.len() > 1 {
+            if outline_of(m, t, mut s, g) is .Some(ring) {
+                faces.push((ring.clone(), r))
+                joined.push(true)
+                continue
+            }
+            refused += 1
+        }
+        for f in g {
+            faces.push((face(m, f.to_u64()).to_vec(), f.to_u64()))
+            joined.push(false)
+        }
+    }
+    let gone = between_two(m, faces, drop)
+    let made = made_of(m)
+    let on: Vec<u32> = []
+    for i in 0..faces.len() {
+        let left: Vec<u32> = [p for p in faces[i].0 if !gone[p.to_u64()]]
+        like(mut made, m, faces[i].1)
+        if made_face(mut made, left) && joined[i] { on.push(made.starts.len().to_u32() - 2) }
+    }
+    let (mesh, _) = made_done(move made)
+    set_marks(mut mesh, carried(m, mesh))
+    (Raised { mesh, chosen: Chosen { level: .Face, on }, slid: [], normal: Vec3.zero() }, refused)
+}
+/// Which of the points in `drop` have only two others beside them. Every face keeps three corners, and points that stay for
+/// one face stay for all.
+priv fn between_two(m: Mesh, faces: [(Vec<u32>, u64)], drop: [bool]) -> Vec<bool> {
+    // Up to three that are beside each.
+    let beside: Vec<[u32; 3]> = Vec.filled(m.points.len(), [NIL, NIL, NIL])
+    for x in faces {
+        let f = x.0
+        for i in 0..f.len() {
+            let p = f[i].to_u64()
+            if !drop[p] { continue }
+            for q in [f[(i + f.len() - 1) % f.len()], f[(i + 1) % f.len()]] {
+                for k in 0..3 {
+                    if beside[p][k] == q { break }
+                    if beside[p][k] == NIL {
+                        beside[p][k] = q
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let gone: Vec<bool> = [b[1] != NIL && b[2] == NIL for b in beside]
+    let again = true
+    while again {
+        again = false
+        for x in faces {
+            let left: u64 = 0
+            for p in x.0 { if !gone[p.to_u64()] { left += 1 } }
+            if left >= 3 { continue }
+            for p in x.0 { if gone[p.to_u64()] {
+                gone[p.to_u64()] = false
+                again = true
+            } }
+        }
+    }
+    gone
+}
+/// Makes the two faces at an edge one, if they look the same way.
+priv fn join_over(t: Topo, mut s: Vec<u32>, e: u64) -> bool {
+    let u = uses_of(t, e)
+    if u.len() != 2 || ends_of(t, u[0]).0 != ends_of(t, u[1]).1 { return false }
+    join_sets(mut s, t.face[u[0].to_u64()], t.face[u[1].to_u64()])
+    true
+}
+/// Takes away what is chosen, as vertices, edges or faces, without leaving a hole: the faces around it become one. Gives how
+/// many groups of faces can't be one, because they have a hole or touch themselves.
+pub fn dissolved(m: Mesh, t: Topo, c: Chosen, what: Level) -> (Raised, u64) {
+    let s = sets(m.count())
+    let drop: Vec<bool> = Vec.filled(m.points.len(), false)
+    match what {
+        .Face => {
+            let f = c.faces(m, t)
+            for e in 0..t.edges.len() {
+                let inner = true
+                for u in uses_of(t, e) { if !f[t.face[u.to_u64()].to_u64()] { inner = false } }
+                if inner { let _ = join_over(t, mut s, e) }
+            }
+        }
+        .Edge => {
+            let on = c.edges(m, t)
+            for e in 0..on.len() { if on[e] && join_over(t, mut s, e) { for p in t.edges[e] { drop[p.to_u64()] = true } } }
+        }
+        .Vertex => {
+            drop = c.points(m, t)
+            let many: Vec<u32> = Vec.filled(m.points.len(), 0)
+            for e in t.edges { for p in e { many[p.to_u64()] += 1 } }
+            // Edges between two of them go first. A point that only two are left at then needs no more.
+            for e in 0..t.edges.len() {
+                let p = t.edges[e]
+                if drop[p[0].to_u64()] && drop[p[1].to_u64()] && join_over(t, mut s, e) { for q in p { many[q.to_u64()] -= 1 } }
+            }
+            for e in 0..t.edges.len() {
+                let p = t.edges[e]
+                if (drop[p[0].to_u64()] && many[p[0].to_u64()] > 2) || (drop[p[1].to_u64()] && many[p[1].to_u64()] > 2) { let _ = join_over(t, mut s, e) }
+            }
+        }
+    }
+    together(m, t, mut s, drop)
+}
+
+// ---- fill
+/// New faces: in each hole whose edges are chosen, between two rows of edges at a border, or through separate vertices,
+/// that then faces `eye` in the mesh's own space. The new faces are chosen.
+pub fn filled(m: Mesh, t: Topo, c: Chosen, eye: Vec3) -> Result<Raised, str> {
+    let on = c.edges(m, t)
+    let next: Map<u32, u32> = Map.new()
+    let inner = false
+    let border: Vec<(u32, u32)> = []
+    for e in 0..on.len() {
+        if !on[e] { continue }
+        let u = uses_of(t, e)
+        if u.len() != 1 {
+            inner = true
+            continue
+        }
+        // The other way than in the face that is there.
+        let (b, a) = ends_of(t, u[0])
+        if next.contains(a) { return .Err("the holes touch each other at a corner: fill one at a time") }
+        next.insert(a, b)
+        border.push((a, b))
+    }
+    let faces: Vec<Vec<u32>> = []
+    if border.is_empty() {
+        let p = listed(c.points(m, t))
+        if inner && c.level != .Vertex { return .Err("these edges have a face on both sides already: select those around a hole") }
+        if p.len() < 3 { return .Err("select the edges around a hole, or three or more vertices") }
+        if inner { return .Err("there are faces between these vertices already: select those around a hole") }
+        let .Some(ring) = ring_through(m, p, eye) else { return .Err("these vertices are in one line") }
+        faces.push(ring)
+    } else {
+        let rows = rows_in(border, next, mut faces)
+        if rows.len() == 2 {
+            let f = rows[0].clone()
+            for p in rows[1] { f.push(p) }
+            faces.push(f)
+        } else if rows.len() == 1 && rows[0].len() > 2 { faces.push(rows[0].clone()) } else if !rows.is_empty() && faces.is_empty() {
+            return .Err(if rows.len() == 1 { "one edge is no face: select more of the edges around the hole" } else { "select edges that go round one hole, or two rows of them" })
+        }
+    }
+    let made = made_of(m)
+    for f in 0..m.count() {
+        like(mut made, m, f)
+        add_ring(mut made, face(m, f))
+    }
+    let new: Vec<u32> = []
+    for f in faces {
+        // As what is beside it.
+        if !border.is_empty() && between(t, f[0], f[1]) is .Some(e) { like(mut made, m, t.face[uses_of(t, e.to_u64())[0].to_u64()].to_u64()) }
+        if made_face(mut made, f) { new.push(made.starts.len().to_u32() - 2) }
+    }
+    if new.is_empty() { return .Err("there is no hole here") }
+    let mesh = made_whole(move made)
+    mesh.marks = m.marks.clone()
+    .Ok(Raised { mesh, chosen: Chosen { level: .Face, on: new }, slid: [], normal: Vec3.zero() })
+}
+/// The rows of edges that begin and end somewhere; those that go round are faces already.
+priv fn rows_in(border: [(u32, u32)], next: Map<u32, u32>, mut faces: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    let ends: Set<u32> = Set.new()
+    for b in border { let _ = ends.insert(b.1) }
+    let used: Set<u32> = Set.new()
+    let rows: Vec<Vec<u32>> = []
+    for round in [false, true] { for b in border {
+        if used.contains(b.0) || ends.contains(b.0) != round { continue }
+        let row: Vec<u32> = [b.0]
+        let _ = used.insert(b.0)
+        let p = b.0
+        while next.lookup(p) is .Some(q) {
+            p = q
+            if p == b.0 { break }
+            row.push(p)
+            if !used.insert(p) { break }
+        }
+        if !round { rows.push(row) } else if row.len() > 2 { faces.push(row) }
+    } }
+    rows
+}
+/// These points in order around their middle, seen from `eye`. `None` if they are in one line.
+priv fn ring_through(m: Mesh, p: [u32], eye: Vec3) -> Option<Vec<u32>> {
+    let middle = Vec3.zero()
+    for i in p { middle = middle.plus(m.points[i.to_u64()].times(1.0 / p.len().to_f32())) }
+    let away: Vec<Vec3> = [m.points[i.to_u64()].minus(middle) for i in p]
+    let n = Vec3.zero()
+    let wide: f32 = 0.0
+    for a in away {
+        wide = wide.max(a.length())
+        for k in 0..std.num.min(away.len(), 8) {
+            let v = away[k].cross(a)
+            if v.length() > n.length() { n = v }
+        }
+    }
+    if !(n.length() > 1.0e-5 * wide * wide) { return .None }
+    n = n.unit().times(if n.dot(eye.minus(middle)) < 0.0 { -1.0 } else { 1.0 })
+    let x = way(away[0].minus(n.times(away[0].dot(n))))
+    let y = n.cross(x)
+    let ring: Vec<(f32, u32)> = [(away[i].dot(y).atan2(away[i].dot(x)), p[i]) for i in 0..p.len()]
+    ring.sort_by({ (a: (f32, u32), b: (f32, u32)) -> Ordering => order_of(a.0.to_f64(), b.0.to_f64()) })
+    .Some([r.1 for r in ring])
+}
