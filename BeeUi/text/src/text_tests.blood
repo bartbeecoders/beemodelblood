@@ -1,0 +1,239 @@
+namespace bee_text
+
+priv fn total(b: Bitmap) -> f32 {
+    let n: u64 = 0
+    for p in b.pixels { n += p.to_u64() }
+    n.to_f32() / 255.0
+}
+
+test "a square covers its area" {
+    let o = Outline.new()
+    let p: Vec<Point> = [Point { x: 1.25, y: 1.0 }, Point { x: 4.75, y: 1.0 }, Point { x: 4.75, y: 3.5 }, Point { x: 1.25, y: 3.5 }]
+    for i in 0..4 { o.line(p[i], p[(i + 1) % 4]) }
+    let b = o.fill()
+    assert (total(b) - 3.5 * 2.5).abs() < 0.05
+    assert b.left == 1 && b.top == 1 && b.w == 4 && b.h == 3
+}
+
+test "slanted edges cover half" {
+    let o = Outline.new()
+    let a = Point { x: 0.0, y: 0.0 }
+    let b = Point { x: 16.0, y: 0.0 }
+    let c = Point { x: 0.0, y: 7.0 }
+    o.line(a, b)
+    o.line(b, c)
+    o.line(c, a)
+    assert (total(o.fill()) - 56.0).abs() < 0.6
+}
+
+test "a small picture is the same at its own size" {
+    let rows: [u64; 16] = [0, 0, 0, 0xf00, 0x7000000000000000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let b = enlarged(rows, 16)
+    assert b.pixels[3 * 16 + 2] == 255
+    assert b.pixels[4 * 16 + 15] == 119
+    assert b.pixels.count({ p => p > 0 }) == 2
+    assert enlarged(rows, 1).pixels.len() == 1
+    // Whole areas stay whole when they are enlarged.
+    let m = std.u64.MAX
+    let large = enlarged([m, m, m, m, m, m, m, m, m, m, m, m, m, m, m, m], 40)
+    assert large.pixels[20 * 40 + 20] == 255 && large.pixels[40 + 20] == 255
+}
+
+test "junk is no font" {
+    assert Font.parse([]).is_none()
+    let junk: Vec<u8> = []
+    for i in 0..4000 { junk.push((i.to_u32().wrapping_mul(2654435761) >> 24).to_u8()) }
+    assert Font.parse(move junk).is_none()
+}
+
+// ---- a font of one letter
+
+priv fn put(mut d: Vec<u8>, bytes: u32, v: u32) {
+    for i in 0..bytes { d.push((v >> (8 * (bytes - 1 - i)) & 255).to_u8()) }
+}
+priv fn put_index(mut d: Vec<u8>, items: Vec<Vec<u8>>) {
+    put(mut d, 2, items.len().to_u32())
+    if items.is_empty() { return }
+    d.push(2)
+    let at: u32 = 1
+    put(mut d, 2, at)
+    for i in items {
+        at += i.len().to_u32()
+        put(mut d, 2, at)
+    }
+    for i in items { d.push_bytes(i) }
+}
+
+priv struct Table { name: u32, body: Vec<u8> }
+
+/// It is drawn by `program`, with one subroutine.
+priv fn postscript(program: [u8], sub: [u8]) -> Vec<u8> {
+    // The dictionary's numbers are all of five bytes, so its size is known before they are.
+    let cff: Vec<u8> = [1, 0, 4, 2]
+    put_index(mut cff, [[70]])
+    let top_len: u64 = 6 + 11
+    let after = cff.len() + 2 + 1 + 4 + top_len + 2 + 2
+    let chars: Vec<u8> = []
+    put_index(mut chars, [[14], program.to_vec()])
+    let top: Vec<u8> = [29]
+    put(mut top, 4, after.to_u32())
+    top.push(17)
+    top.push(29)
+    put(mut top, 4, 6)
+    top.push(29)
+    put(mut top, 4, (after + chars.len()).to_u32())
+    top.push(18)
+    put_index(mut cff, [top.clone()])
+    put_index(mut cff, [])
+    put_index(mut cff, [])
+    assert cff.len() == after
+    cff.push_bytes(chars)
+    cff.push(29)
+    put(mut cff, 4, 6)
+    cff.push(19)
+    put_index(mut cff, [sub.to_vec()])
+    let head: Vec<u8> = Vec.filled(54, 0)
+    head[18] = 4
+    let hhea: Vec<u8> = Vec.filled(36, 0)
+    hhea[35] = 1
+    let cmap: Vec<u8> = []
+    let numbers: Vec<u32> = [1, 3 << 16 | 10, 12, 12 << 16, 28, 0, 1, 0x20000, 0x20000, 1]
+    for v in numbers { put(mut cmap, 4, v) }
+    let tables: Vec<Table> = [
+        Table { name: 0x43464620, body: cff }, Table { name: 0x68656164, body: head }, Table { name: 0x68686561, body: hhea },
+        Table { name: 0x6d617870, body: [0, 1, 0, 0, 0, 2] }, Table { name: 0x636d6170, body: cmap }, Table { name: 0x686d7478, body: [4, 0, 0, 0] },
+    ]
+    let d: Vec<u8> = [0, 0, 0, 0, 0, tables.len().to_u8(), 0, 0, 0, 0, 0, 0]
+    let at = 12 + tables.len() * 16
+    for t in tables {
+        put(mut d, 4, t.name)
+        put(mut d, 4, 0)
+        put(mut d, 4, at.to_u32())
+        put(mut d, 4, t.body.len().to_u32())
+        at += t.body.len()
+    }
+    for t in tables { d.push_bytes(t.body) }
+    d
+}
+
+/// A program, from its numbers and operators.
+priv enum Step { N(i32), Op(u8) }
+priv fn program(steps: Vec<Step>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in steps {
+        match s {
+            .N(v) => {
+                out.push(28)
+                out.push((v >> 8 & 255).to_u8())
+                out.push((v & 255).to_u8())
+            }
+            .Op(b) => out.push(b)
+        }
+    }
+    out
+}
+
+/// The same numbers on every run.
+priv fn next(mut seed: u32, k: u32) -> u32 {
+    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    (seed >> 8) % k
+}
+
+test "a postscript letter" {
+    // A square of 512 units: up to its corner, and its sides in a subroutine.
+    let p = program([.N(256), .N(0), .Op(21), .N(-107), .Op(10), .Op(14)])
+    let s = program([.N(512), .N(512), .N(-512), .Op(6), .Op(11)])
+    let .Some(f) = Font.parse(postscript(p, s)) else {
+        assert false
+        return
+    }
+    assert f.glyph(0x20000) == 1 && f.glyph(65) == 0
+    let b = f.raster(1, 16.0)
+    assert b.left == 4 && b.top == -8 && b.w == 8 && b.h == 8
+    assert b.pixels.all({ p => p == 255 })
+}
+
+test "any program ends, whatever it does" {
+    let seed: u32 = 7
+    let parsed: u64 = 0
+    for round in 0..3000 {
+        let p: Vec<u8> = []
+        for _ in 0..40 {
+            let most: u32 = if next(mut seed, 3) == 0 { 32 } else { 256 }
+            p.push(next(mut seed, most).to_u8())
+        }
+        let s = p.clone()
+        s.reverse()
+        let font = postscript(p, s)
+        if round % 2 == 0 {
+            for _ in 0..4 {
+                let k = next(mut seed, font.len().to_u32()).to_u64()
+                font[k] = next(mut seed, 256).to_u8()
+            }
+        }
+        if Font.parse(move font) is .Some(f) {
+            parsed += 1
+            for g in 0..3 { let _ = f.raster(g.to_u32(), 20.0) }
+        }
+    }
+    assert parsed > 1500
+}
+
+test "an atlas grows" {
+    let p = program([.N(1000), .N(0), .Op(21), .N(900), .N(900), .N(-900), .Op(6), .Op(14)])
+    let .Some(f) = Font.parse(postscript(p, [11])) else {
+        assert false
+        return
+    }
+    let a = Atlas.new(move f, 64)
+    assert a.find(66) == 0
+    assert a.find(66) == 0
+    assert a.missing.len() == 1 && a.missing[0] == 66
+    let g = a.find(0x20000)
+    let size: u32 = 40
+    while !a.full {
+        a.slot(g, size)
+        size += 4
+        assert size < 1000
+    }
+    a.grow()
+    assert a.side == 128 && !a.full
+    assert a.slot(g, size - 4).is_some()
+}
+
+test "a glyph of billions of parts ends" {
+    // Glyph 1 is 64 times itself, five deep.
+    let glyf: Vec<u8> = [255, 255, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..64 {
+        put(mut glyf, 2, if i < 63 { 32 } else { 0 })
+        put(mut glyf, 2, 1)
+        put(mut glyf, 2, 0)
+    }
+    // Its outlines go in the place of "CFF ", and where they are in one table more.
+    let old = postscript([14], [11])
+    let at = old.len().to_u32() + 16
+    let d: Vec<u8> = old.slice(0, 12)
+    d[5] = 7
+    for i in 0..6 {
+        let e = 12 + i * 16
+        put(mut d, 4, if i == 0 { 0x676c7966 } else { u32_at(old, e) })
+        put(mut d, 4, 0)
+        put(mut d, 4, if i == 0 { at } else { u32_at(old, e + 8) + 16 })
+        put(mut d, 4, 0)
+    }
+    put(mut d, 4, 0x6c6f6361)
+    put(mut d, 4, 0)
+    put(mut d, 4, at + glyf.len().to_u32())
+    put(mut d, 4, 6)
+    d.push_bytes(old.view_of()[12 + 6 * 16..])
+    assert d.len() == at.to_u64()
+    d.push_bytes(glyf)
+    put(mut d, 2, 0)
+    put(mut d, 2, 0)
+    put(mut d, 2, glyf.len().to_u32() / 2)
+    let .Some(f) = Font.parse(move d) else {
+        assert false
+        return
+    }
+    assert f.raster(1, 20.0).w == 0
+}

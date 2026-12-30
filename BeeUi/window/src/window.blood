@@ -14,10 +14,22 @@ extern service Shim {
     fn pixel_width() -> i32 = "bee_pixel_width"
     fn pixel_height() -> i32 = "bee_pixel_height"
     fn scale() -> i32 = "bee_scale"
+    fn set_scale(v: i32) -> () = "bee_set_scale"
+    fn title(title: [u8]) -> () = "bee_title"
+    fn cursor(kind: i32) -> () = "bee_cursor"
+    fn copy(text: [u8]) -> () = "bee_copy"
+    fn paste() -> () = "bee_paste"
+    fn pasted(mut out: [u8]) -> std.ffi.CSize = "bee_pasted"
+    fn typing(id: i32, x: i32, y: i32, w: i32, h: i32) -> () = "bee_typing"
+    fn given(mut out: [u8]) -> std.ffi.CSize = "bee_given"
+    fn mark(mut out: [u8]) -> std.ffi.CSize = "bee_mark"
+    fn find_font(ch: u32, mut path: [u8], mut which: [u32]) -> std.ffi.CSize = "bee_find_font"
+    fn font(mut out: [u8]) -> std.ffi.CSize = "bee_font"
     fn told() -> i32 = "bee_told"
     fn atlas(pixels: [u8], w: u32, h: u32) -> i32 = "bee_atlas"
     fn draw(clear: [f32], ui: [f32]) -> i32 = "bee_draw"
     fn pixels(mut out: [u8]) -> std.ffi.CSize = "bee_pixels"
+    fn gpu_ms() -> f32 = "bee_gpu_ms"
     fn gpu_name(mut out: [u8]) -> std.ffi.CSize = "bee_gpu_name"
 }
 
@@ -31,14 +43,18 @@ pub enum Event {
     Button { which: i32, down: bool, mods: i32 },
     Scroll { x: f32, y: f32, mods: i32 },
     /// An XKB keysym; down; the modifiers.
-    Key { sym: i32, down: bool, mods: i32 },
+    Key { sym: u32, down: bool, mods: i32 },
     /// It is still held: for moving a caret, not for commands.
-    Repeat { sym: i32, mods: i32 },
-    Text { ch: i32 },
+    Repeat { sym: u32, mods: i32 },
+    Text { ch: u32 },
     /// The pointer left, or the keyboard did.
     Leave,
-    /// One that this package has no name for yet: the clipboard's, the input method's and `wake`.
-    Other { kind: i32 },
+    /// What `paste` asked for is here: `pasted` has it.
+    Paste,
+    /// The input method gave so many bytes, which `given` has, or shows something else now: `mark` has that.
+    Compose { bytes: i32 },
+    /// Another thread woke the window.
+    Wake,
 }
 
 pub const SHIFT: i32 = 1
@@ -80,8 +96,11 @@ pub fn Window.close(move win: Window) -> () needs { Shim } {
 pub fn Window.wait(mut win: Window, ms: i32) -> bool needs { Shim } { Shim.wait(ms) != 0 }
 pub fn Window.next_event(mut win: Window) -> Option<Event> needs { Shim } {
     let e: [i32; 4] = [0, 0, 0, 0]
-    if Shim.next_event(mut e) == 0 { return .None }
-    .Some(event_of(e[0], e[1], e[2], e[3]))
+    // One that this version has no name for is passed over.
+    while Shim.next_event(mut e) != 0 {
+        if event_of(e[0], e[1], e[2], e[3]) is .Some(found) { return .Some(found) }
+    }
+    .None
 }
 /// Whether the compositor wants a frame: drawing earlier would only be thrown away.
 pub fn Window.frame_ready(win: Window) -> bool needs { Shim } { Shim.frame_ready() != 0 }
@@ -89,6 +108,43 @@ pub fn Window.size(win: Window) -> (i32, i32) needs { Shim } { (Shim.width(), Sh
 /// The same in pixels, of which a scaled monitor has more.
 pub fn Window.pixel_size(win: Window) -> (i32, i32) needs { Shim } { (Shim.pixel_width(), Shim.pixel_height()) }
 pub fn Window.scale(win: Window) -> f32 needs { Shim } { Shim.scale().to_f32() / 120.0 }
+/// Only without a window: as if it were on such a monitor.
+pub fn Window.pretend_scale(mut win: Window, scale: f32) -> () needs { Shim } { Shim.set_scale((scale * 120.0 + 0.5).to_i32()) }
+pub fn Window.title(mut win: Window, title: str) -> () needs { Shim } { Shim.title(std.bytes.of_str(title)) }
+/// 0 arrow, 1 hand, 2 text, 3 sideways, 4 grabbing, 5 up and down, 6 cross.
+pub fn Window.cursor(mut win: Window, kind: i32) -> () needs { Shim } { Shim.cursor(kind) }
+
+// ---- the clipboard, and what is typed by an input method
+/// To the clipboard. Up to a megabyte.
+pub fn Window.to_clipboard(mut win: Window, text: str) -> () needs { Shim } { Shim.copy(std.bytes.of_str(text)) }
+/// Asks for the clipboard's text: `Event.Paste` follows, if there is any.
+pub fn Window.paste(mut win: Window) -> () needs { Shim } { Shim.paste() }
+pub fn Window.pasted(win: Window) -> str needs { Shim } {
+    let nothing: Vec<u8> = []
+    let b: Vec<u8> = Vec.filled(Shim.pasted(mut nothing).to_u64(), 0)
+    let n = Shim.pasted(mut b).to_u64()
+    text_of(b, n)
+}
+/// The field that is typed in, by a number of its own, and where its caret is, so that an input method knows.
+pub fn Window.typing(mut win: Window, field: u64, x: f32, y: f32, w: f32, h: f32) -> () needs { Shim } {
+    let id = std.num.max(((field ^ field >> 32) & 0x7fffffff).to_i32(), 1)
+    Shim.typing(id, x.to_i32(), y.to_i32(), std.num.max(w.to_i32(), 1), std.num.max(h.to_i32(), 1))
+}
+pub fn Window.no_typing(mut win: Window) -> () needs { Shim } { Shim.typing(0, 0, 0, 0, 0) }
+pub fn Window.given(mut win: Window, bytes: i32) -> str needs { Shim } {
+    let b: Vec<u8> = Vec.filled(std.num.max(bytes, 0).to_u64(), 0)
+    let n = Shim.given(mut b).to_u64()
+    text_of(b, n)
+}
+pub fn Window.mark(win: Window) -> str needs { Shim } {
+    let nothing: Vec<u8> = []
+    let b: Vec<u8> = Vec.filled(Shim.mark(mut nothing).to_u64(), 0)
+    let n = Shim.mark(mut b).to_u64()
+    text_of(b, n)
+}
+priv fn text_of(b: [u8], n: u64) -> str { std.text.from_utf8_lossy(b[0..std.num.min(n, b.len())]) }
+
+// ---- drawing
 /// The glyphs: `w * h` bytes of coverage. Nothing is drawn until there is one.
 pub fn Window.atlas(mut win: Window, pixels: [u8], w: u32, h: u32) -> Drawn needs { Shim } { drawn_of(Shim.atlas(pixels, w, h)) }
 /// The UI's shapes, `FLOATS` numbers each, over `clear`.
@@ -101,6 +157,8 @@ pub fn Window.pixels(mut win: Window) -> Vec<u8> needs { Shim } {
     if Shim.pixels(mut out).to_u64() != want { return [] }
     out
 }
+/// How long the GPU took for the last frame, in milliseconds.
+pub fn Window.gpu_ms(win: Window) -> f32 needs { Shim } { Shim.gpu_ms() }
 pub fn Window.gpu_name(win: Window) -> str needs { Shim } {
     let b: Vec<u8> = Vec.filled(256, 0)
     let n = Shim.gpu_name(mut b).to_u64()
@@ -109,19 +167,41 @@ pub fn Window.gpu_name(win: Window) -> str needs { Shim } {
 /// The system asked the program to end, as when the user logs out.
 pub fn told_to_end() -> bool needs { Shim } { Shim.told() != 0 }
 
+/// A font of the system: its file, and its number in there.
+pub struct Found { pub path: str, pub which: u64 }
+/// One that has the character.
+pub fn find_font(ch: u32) -> Option<Found> needs { Shim } {
+    let path: Vec<u8> = Vec.filled(4096, 0)
+    let which: [u32; 1] = [0]
+    let n = Shim.find_font(ch, mut path, mut which).to_u64()
+    if n == 0 || n > path.len() { return .None }
+    let .Some(name) = (try std.text.from_utf8_slice(path[0..n])).ok() else { return .None }
+    .Some(Found { path: name, which: which[0].to_u64() })
+}
+/// The font that comes with the library (Liberation Sans, OFL).
+pub fn font() -> Vec<u8> needs { Shim } {
+    let nothing: Vec<u8> = []
+    let out: Vec<u8> = Vec.filled(Shim.font(mut nothing).to_u64(), 0)
+    let _ = Shim.font(mut out)
+    out
+}
+
 priv fn drawn_of(r: i32) -> Drawn { match r { 1 => .Yes, 0 => .Later, _ => .Lost } }
 
 /// What the C says, as an event. Positions come in 1/256.
-priv fn event_of(kind: i32, a: i32, b: i32, c: i32) -> Event {
-    match kind {
-        1 => .Close,
-        2 => .Resize { w: a, h: b },
-        3 => .Move { x: a.to_f32() / 256.0, y: b.to_f32() / 256.0 },
-        4 => .Button { which: a, down: b != 0, mods: c },
-        5 => .Scroll { x: a.to_f32() / 256.0, y: b.to_f32() / 256.0, mods: c },
-        6 => if b == 2 { Event.Repeat { sym: a, mods: c } } else { Event.Key { sym: a, down: b != 0, mods: c } },
-        7 => .Text { ch: a },
-        8 => .Leave,
-        _ => .Other { kind },
-    }
+priv fn event_of(kind: i32, a: i32, b: i32, c: i32) -> Option<Event> {
+    .Some(match kind {
+        1 => Event.Close,
+        2 => Event.Resize { w: a, h: b },
+        3 => Event.Move { x: a.to_f32() / 256.0, y: b.to_f32() / 256.0 },
+        4 => Event.Button { which: a, down: b != 0, mods: c },
+        5 => Event.Scroll { x: a.to_f32() / 256.0, y: b.to_f32() / 256.0, mods: c },
+        6 => if b == 2 { Event.Repeat { sym: a.to_u32(), mods: c } } else { Event.Key { sym: a.to_u32(), down: b != 0, mods: c } },
+        7 => Event.Text { ch: a.to_u32() },
+        8 => Event.Leave,
+        9 => Event.Paste,
+        10 => Event.Compose { bytes: a },
+        11 => Event.Wake,
+        _ => return .None,
+    })
 }

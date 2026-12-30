@@ -1,14 +1,16 @@
 # BeeModel in Blood
 
 [BeeModel](https://github.com/bartbeecoders/beemodelrt), a 3D modeller, rebuilt in [Blood](https://blood-lang.org/).
-So far: a window on Linux (Wayland, Vulkan 1.3) that Blood opens, draws in and gets its input from.
+So far: an app of widgets in a window on Linux (Wayland, Vulkan 1.3), with text, menus, number fields and areas that
+split and join. The interface library (`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) depends on neither the window nor
+any C; `BeeUi/shell` runs an app on it, in a window or from a script.
 
 ## Build and run
 
     sudo tools/deps_ubuntu.sh             # Ubuntu 24.04; "test" after it adds what the window test needs
+    sudo pacman -S --needed clang lld shaderc wayland libxkbcommon fontconfig vulkan-headers vulkan-icd-loader   # or Arch
     curl -fsSL https://blood-lang.org/install.sh -o install.sh   # read it, then:
     sh install.sh --version 0.0.27
-    export PATH="$HOME/.blood/bin:$PATH"
     ./run.sh                              # the other words it takes are at its top
 
 ## Blood 0.0.27
@@ -27,6 +29,12 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 
 `workspace.blood` finds them by itself. In a package: `package.blood`, and `src/` with the tests beside the code in
 `*_tests.blood`.
+
+## .bee files
+
+`BeeModel/files` reads and writes them as beemodelrt does; `src/form.blood` describes the format. beemodelrt proves that no
+file makes its reader panic. Blood has no such proof, so tests with cut off and damaged files stand in for it, and
+`./run.sh files` compares both versions on thousands of files. It needs `rustc` and a checkout of beemodelrt beside this one.
 
 ## Blood and C
 
