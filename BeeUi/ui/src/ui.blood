@@ -1,0 +1,509 @@
+/// BeeUi: an immediate-mode UI. The app describes its widgets every pass, and gets back what was
+/// done to them and a list of shapes to draw. It knows no window and no GPU, and has no globals.
+///
+/// Input is a stream: run one pass for each `Input` that `needs_pass`, in order, and draw only the
+/// last. So a press and a release that arrive together are still a click.
+///
+/// Here is the core: ids, who is hovered and held, text, and the panels that widgets are laid out in.
+namespace bee_ui
+
+/// A widget as it was shown, for tests, scripts and AI agents: they read these instead of pixels.
+pub struct Widget {
+    pub kind: str
+    pub label: str
+    pub value: str
+    pub rect: Rect
+    /// Its middle is in view, so a click there reaches it.
+    pub seen: bool
+    /// The panel, bar or menu that it is in.
+    pub within: Rect
+}
+
+@derive(Copy)
+priv struct Column {
+    rect: Rect
+    /// Where the next widget goes. In a bar, `x` moves on; in a panel, `y`.
+    x: f32
+    y: f32
+    seed: u64
+    panel: u64
+    area: Rect
+    scroll: f32 = 0.0
+    bar: bool = false
+    /// How much further it is to be scrolled, to show something.
+    jump: f32 = 0.0
+    /// It stays at its end.
+    end: bool = false
+    /// The next widgets share a row: how many are placed, of how many.
+    placed: u64 = 0
+    cells: u64 = 0
+}
+
+/// What the pointer does with a widget.
+@derive(Copy)
+priv struct Touch { hot: bool, held: bool, clicked: bool }
+
+/// Fields that end in `_id` or are called `held` or `hovered` are widgets by their ids; 0 is none.
+pub struct Ui {
+    pub theme: Theme
+    pub input: Input
+    pub draw: Draw
+    pub atlas: bee_text.Atlas
+    pub widgets: Vec<Widget>
+    /// It keeps the pointer until its button is let go.
+    priv held: u64
+    priv hovered: u64
+    priv grab_x: f32
+    priv grab_value: f32
+    priv columns: Vec<Column>
+    /// The widget that was shown last, for its tip or its own menu.
+    priv last_id: u64
+    priv last_rect: Rect
+    /// The menu that is open; its id is 0 if none is.
+    priv opened: Menu
+    /// See `Ui.lens`.
+    priv glass: Glass
+    /// An open menu is described.
+    priv in_menu: bool
+    /// The field that has the keys, where it is, and where its caret is.
+    priv typing: Typing
+    priv typing_at: Rect
+    priv caret_at: Rect
+    /// The field to type in next: this one, or the next that is shown.
+    priv want: u64
+    priv hop: bool
+    /// The field that was shown last, in this pass.
+    priv last_field: u64
+    /// The first of this menu.
+    priv first_field: u64
+    /// Shift Tab left the first of a menu: the last is next.
+    priv turn: bool
+    /// The next field that is typed in has all of its text selected.
+    priv whole: bool
+    /// The letters that were typed at a choice, at which one, and when the last was.
+    priv letters: str
+    priv letters_id: u64
+    priv letters_at: f64
+    /// The number that is held has been moved.
+    priv dragged: bool
+    /// When and where the left button was pressed last, and whether that was the second time in a row.
+    priv pressed_when: f64
+    priv pressed_x: f32
+    priv pressed_y: f32
+    priv second_press: bool
+    /// The widget that was pressed last, and whether that was twice.
+    priv pressed_id: u64
+    priv pressed_twice: bool
+    /// For the clipboard, if there is something: whoever runs the UI takes it.
+    pub copied: Option<str>
+    /// A field wants the clipboard's text: give it to `on_paste`, and make this `false`.
+    pub pasting: bool
+    /// How large everything is, as the user likes it: pixels in a point on an ordinary monitor.
+    pub zoom: f32
+    priv look: str
+    /// The name of one of `accents`.
+    priv accent: str
+    /// It was pressed: its tip stays away until the pointer has been elsewhere.
+    priv hush: u64
+    /// What `slides` follows, and where that was.
+    priv slid_id: u64
+    priv slid_x: f32
+    priv slid_y: f32
+    /// The next line of a menu has this picture.
+    priv next_picture: Option<Icon>
+    /// The colour that is chosen: hue, and how much there is of it, are lost in grey and black. And whose that is.
+    priv tone: [f32; 3]
+    priv tone_of: [f32; 3]
+    /// Headings that are folded.
+    priv folded: Set<u64>
+    /// Seconds, from any moment on. Whoever runs the UI keeps it.
+    pub now: f64
+    /// Show the UI again after this many seconds, though nothing happens.
+    pub wake: Option<f32>
+    /// A tip to show over all the rest; empty if there is none.
+    priv tip_text: str
+    priv tip_rect: Rect
+    priv tip_beside: bool
+    /// What the pointer rests on, and since when.
+    priv rest_id: u64
+    priv rest_since: f64
+    /// How far each panel is scrolled down.
+    priv scrolls: Map<u64, f32>
+    /// How far those could be scrolled that stay at their end.
+    priv ends: Map<u64, f32>
+    /// What the UI covered in the last pass, so that an app's own view can ignore the pointer there.
+    priv covered: Vec<Rect>
+    priv covering: Vec<Rect>
+    /// 0 arrow, 1 hand, 2 text, 3 sideways, 4 grabbing, 5 up and down, 6 cross: what the pointer should look like.
+    pub cursor: i32
+    /// Something moved in this pass after it was drawn, so run one more.
+    pub again: bool
+    /// Where the last tab of a page was.
+    priv last_page: Rect
+    /// See `take_keys`.
+    priv all_keys: bool
+}
+
+const FNV: u64 = 0xcbf29ce484222325
+const FNV_PRIME: u64 = 0x100000001b3
+const SPREAD: u64 = 0x9e3779b97f4a7c15
+
+/// An id is never 0.
+priv fn hash(seed: u64, text: str) -> u64 {
+    // The seed is spread first: or else 2 and "0" would be the same as 3 and "1".
+    let h = (seed ^ FNV).wrapping_mul(SPREAD)
+    h ^= h >> 29
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()).wrapping_mul(FNV_PRIME) }
+    if h == 0 { 1 } else { h }
+}
+
+/// What a label shows: `Size##left` shows `Size`, and differs from `Size##right`.
+priv fn shown(label: str) -> view str {
+    let end = label.rfind("##") ?? label.len()
+    label[..end]
+}
+/// With so many digits after the point.
+priv fn decimals(v: f32, digits: u64) -> str { std.text.fmt_f32_fixed_ties_even(v, digits) }
+
+pub fn Ui.new(move atlas: bee_text.Atlas) -> Ui {
+    Ui {
+        theme: Theme.dark(), input: Input.new(), draw: Draw.new(), atlas, widgets: [], held: 0, hovered: 0, grab_x: 0.0, grab_value: 0.0, columns: [],
+        last_id: 0, last_rect: nowhere(), opened: Menu {}, glass: Glass {}, in_menu: false, typing: no_typing(), typing_at: nowhere(), caret_at: nowhere(),
+        want: 0, hop: false, last_field: 0, first_field: 0, turn: false, whole: true, letters: "", letters_id: 0, letters_at: 0.0, dragged: false,
+        pressed_when: -9.0, pressed_x: 0.0, pressed_y: 0.0, second_press: false, pressed_id: 0, pressed_twice: false, copied: .None, pasting: false, zoom: 1.0,
+        look: "Dark", accent: "Blue", hush: 0, slid_id: 0, slid_x: 0.0, slid_y: 0.0, next_picture: .None, tone: [0.0, 0.0, 0.0], tone_of: [-1.0, -1.0, -1.0],
+        folded: Set.new(), now: 0.0, wake: .None, tip_text: "", tip_rect: nowhere(), tip_beside: false, rest_id: 0, rest_since: 0.0,
+        scrolls: Map.new(), ends: Map.new(), covered: [], covering: [], cursor: 0, again: false, last_page: nowhere(), all_keys: false,
+    }
+}
+pub fn Ui.begin(mut u: Ui, w: f32, h: f32) {
+    u.draw.start(Rect.new(0.0, 0.0, w, h))
+    u.widgets.clear()
+    u.columns.clear()
+    u.covering.clear()
+    u.hovered = 0
+    u.cursor = 0
+    u.again = false
+    u.all_keys = false
+    u.in_menu = false
+    u.wake = .None
+    begin_menu(mut u)
+}
+pub fn Ui.end(mut u: Ui) {
+    // Whoever was held and isn't shown any more must not keep the pointer.
+    if !u.input.down[0] {
+        u.held = 0
+        u.slid_id = 0
+    }
+    finish_typing(mut u)
+    finish_menu(mut u)
+    if u.hovered != u.rest_id || u.held != 0 {
+        u.rest_id = u.hovered
+        u.rest_since = u.now
+    }
+    show_tip(mut u)
+    finish_draw(mut u.draw)
+    std.mem.swap(mut u.covered, mut u.covering)
+    u.input.passed()
+}
+/// Whoever holds the pointer loses it, as when Escape ends a drag.
+pub fn Ui.let_go(mut u: Ui) {
+    u.held = 0
+    u.input.down[0] = false
+}
+/// A widget holds the pointer.
+pub fn Ui.holds(u: Ui) -> bool { u.held != 0 }
+/// The pointer belongs to the UI: it is over a panel, or a widget holds it.
+pub fn Ui.wants_pointer(u: Ui) -> bool {
+    if u.held != 0 || u.has_menu() { return true }
+    for r in u.covered { if r.has(u.input.x, u.input.y) { return true } }
+    false
+}
+
+// ---- text
+pub fn Ui.text_width(u: Ui, text: str) -> f32 { u.atlas.width(text, u.theme.size) }
+/// From its left edge, centred in the height of `r`.
+pub fn Ui.text(mut u: Ui, r: Rect, text: str, color: Color) {
+    let scale = u.draw.scale
+    // Glyphs are drawn at the size that they have on the screen, and stand on whole pixels.
+    let px = u.theme.size * scale
+    let y = ((r.y + r.h * 0.5) * scale + (u.atlas.ascent(px) + u.atlas.descent(px)) * 0.5 + 0.5).floor()
+    let x = r.x * scale
+    for c in text.chars() {
+        let g = u.atlas.find(c)
+        if u.atlas.slot(g, (px * 4.0).to_u32()) is .Some(s) {
+            let at = Rect.new((x + 0.5).floor() + s.left.to_f32(), y + s.top.to_f32(), s.w.to_f32(), s.h.to_f32())
+            draw_slot(mut u, at, s, color)
+        }
+        x += u.atlas.advance(g, px)
+    }
+}
+/// A part of the atlas's image, in pixels.
+priv fn draw_slot(mut u: Ui, at: Rect, s: bee_text.Slot, color: Color) {
+    let k = 1.0 / u.atlas.side.to_f32()
+    u.draw.glyph(at, s.x.to_f32() * k, s.y.to_f32() * k, (s.x + s.w).to_f32() * k, (s.y + s.h).to_f32() * k, color)
+}
+/// Shortened with "…" if it doesn't fit.
+pub fn Ui.text_fit(mut u: Ui, r: Rect, text: str, color: Color) {
+    if u.text_width(text) <= r.w {
+        u.text(r, text, color)
+        return
+    }
+    let dots = u.text_width("…")
+    if dots > r.w { return }
+    let s = ""
+    let w: f32 = 0.0
+    for c in text.chars() {
+        w += u.atlas.advance(u.atlas.glyph(c), u.theme.size)
+        if w + dots > r.w { break }
+        s.push_char(c)
+    }
+    s.push("…")
+    u.text(r, s, color)
+}
+pub fn Ui.text_right(mut u: Ui, r: Rect, text: str, color: Color) {
+    let w = u.text_width(text)
+    u.text(Rect.new(r.x + r.w - w, r.y, w, r.h), text, color)
+}
+pub fn Ui.text_middle(mut u: Ui, r: Rect, text: str, color: Color) {
+    let w = u.text_width(text)
+    u.text(Rect.new(r.x + (r.w - w) * 0.5, r.y, w, r.h), text, color)
+}
+
+// ---- the pointer
+/// Hovered, held now, and clicked (let go over the widget that was pressed).
+priv fn touch(mut u: Ui, id: u64, r: Rect) -> Touch {
+    u.last_id = id
+    u.last_rect = r
+    // Under an open menu nothing else answers.
+    let over = is_over(u, r) && (u.in_menu || !u.has_menu())
+    let hot = over && (u.held == 0 || u.held == id)
+    if hot { u.hovered = id }
+    if hot && u.input.pressed[0] && u.held == 0 {
+        u.held = id
+        u.hush = id
+        u.grab_x = u.input.x
+        u.dragged = false
+        u.pressed_twice = u.second_press && u.pressed_id == id
+        u.pressed_id = id
+    }
+    let held = u.held == id
+    Touch { hot, held, clicked: held && u.input.released[0] && over }
+}
+priv fn is_over(u: Ui, r: Rect) -> bool { u.input.inside && r.has(u.input.x, u.input.y) && u.draw.clip().has(u.input.x, u.input.y) }
+/// The last widget was pressed with the right button.
+pub fn Ui.second(u: Ui) -> bool { u.last_id != 0 && u.hovered == u.last_id && u.input.pressed[1] }
+priv fn note(mut u: Ui, kind: str, label: str, value: str, rect: Rect) {
+    let seen = rect.w > 0.0 && u.draw.clip().has(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+    let within = if u.columns.is_empty() { u.draw.screen() } else { u.columns[u.columns.len() - 1].area }
+    let name: view str = shown(label)
+    u.widgets.push(Widget { seen, within: out_of_lens(u, within), kind: kind.clone(), label: name.to_owned(), value: value.clone(), rect: out_of_lens(u, rect) })
+}
+
+// ---- panels
+/// The place in `columns` of the one that is filled now. Look first if there is one.
+priv fn top(u: Ui) -> u64 { u.columns.len() - 1 }
+priv fn scroll_of(u: Ui, id: u64) -> f32 { u.scrolls.lookup(id) ?? 0.0 }
+
+/// Widgets go into it, top to bottom, until `end_panel`. The wheel scrolls it if they don't fit.
+pub fn Ui.panel(mut u: Ui, name: str, r: Rect) { u.panel_on(name, r, u.theme.panel) }
+/// The same on another ground.
+pub fn Ui.panel_on(mut u: Ui, name: str, r: Rect, ground: Color) {
+    u.draw.rect(r, 0.0, ground)
+    u.cover(r)
+    u.draw.push_clip(r)
+    let id = hash(0, name)
+    let scroll = scroll_of(u, id)
+    u.columns.push(Column { rect: r.inset(u.theme.pad), x: r.x, y: r.y + u.theme.pad - scroll, seed: id, panel: id, area: r, scroll })
+}
+/// A strip, in which widgets go from left to right, each as wide as it needs. Until `end_panel`.
+pub fn Ui.bar(mut u: Ui, name: str, r: Rect) { u.bar_on(name, r, u.theme.panel) }
+/// The same on another ground.
+pub fn Ui.bar_on(mut u: Ui, name: str, r: Rect, ground: Color) {
+    u.draw.rect(r, 0.0, ground)
+    u.cover(r)
+    u.draw.push_clip(r)
+    let id = hash(0, name)
+    let scroll = scroll_of(u, id)
+    u.columns.push(Column { rect: r, x: r.x + 6.0 - scroll, y: r.y + ((r.h - u.theme.row) * 0.5).floor(), seed: id, panel: id, area: r, scroll, bar: true })
+}
+/// A column in a menu, or whatever else isn't a panel.
+priv fn add_column(mut u: Ui, id: u64, r: Rect) { u.columns.push(Column { rect: r, x: r.x, y: r.y, seed: id, panel: id, area: r }) }
+/// The pointer is the UI's here, and not the app's view's.
+pub fn Ui.cover(mut u: Ui, r: Rect) { u.covering.push(out_of_lens(u, r)) }
+/// The next `n` widgets share one row.
+pub fn Ui.split(mut u: Ui, n: u64) {
+    if u.columns.is_empty() { return }
+    let i = top(u)
+    if !u.columns[i].bar {
+        u.columns[i].placed = 0
+        u.columns[i].cells = n
+    }
+}
+/// Where the next widget goes, which would like to be `wide`.
+pub fn Ui.slot(mut u: Ui, wide: f32) -> Rect {
+    let h = u.theme.row
+    if u.columns.is_empty() { return nowhere() }
+    let k = top(u)
+    let c = u.columns[k]
+    if c.bar {
+        u.columns[k].x += wide + 4.0
+        return Rect.new(c.x, c.y, wide, h)
+    }
+    if c.cells <= 1 { return u.row(h) }
+    let w = (c.rect.w + 3.0) / c.cells.to_f32()
+    if c.placed + 1 >= c.cells {
+        u.columns[k].placed = 0
+        u.columns[k].cells = 0
+        u.columns[k].y += h + 3.0
+    } else { u.columns[k].placed += 1 }
+    Rect.new(c.rect.x + w * c.placed.to_f32(), c.y, w - 3.0, h)
+}
+/// An arrow that points down if what is under it is open, and else to the right.
+priv fn draw_fold(mut u: Ui, x: f32, y: f32, open: bool, c: Color) {
+    if open {
+        u.draw.line(x - 3.5, y - 2.0, x, y + 1.5, 1.5, c)
+        u.draw.line(x, y + 1.5, x + 3.5, y - 2.0, 1.5, c)
+    } else {
+        u.draw.line(x - 1.5, y - 3.5, x + 2.0, y, 1.5, c)
+        u.draw.line(x + 2.0, y, x - 1.5, y + 3.5, 1.5, c)
+    }
+}
+/// A heading that folds what is under it away. `true` if that is shown.
+pub fn Ui.section(mut u: Ui, label: str) -> bool {
+    u.space(4.0)
+    let r = u.row(u.theme.row + 2.0)
+    let id = id_of(u, label)
+    let its = touch(mut u, id, r)
+    if its.clicked && !u.folded.remove(id) { u.folded.insert(id) }
+    let open = !u.folded.contains(id)
+    let t = u.theme
+    note(mut u, "section", label, if open { "open" } else { "folded" }, r)
+    u.draw.rect(Rect.new(r.x - 4.0, r.y, r.w + 8.0, r.h), t.radius, if its.hot { t.widget } else { t.header })
+    draw_fold(mut u, r.x + 5.0, r.y + r.h * 0.5, open, t.dim)
+    u.text_fit(Rect.new(r.x + 16.0, r.y, r.w - 16.0, r.h), shown(label), t.text)
+    u.space(2.0)
+    open
+}
+pub fn Ui.end_panel(mut u: Ui) {
+    let .Some(c) = u.columns.try_pop() else { return }
+    let content = if c.bar { c.x + c.scroll - c.area.x + 6.0 } else { c.y + c.scroll - c.area.y + u.theme.pad }
+    let most = (content - if c.bar { c.area.w } else { c.area.h }).max(0.0)
+    let to = c.scroll + c.jump
+    if c.end {
+        let was = u.ends.lookup(c.panel) ?? 0.0
+        u.ends.insert(c.panel, most)
+        if c.scroll >= was - 2.0 { to = most }
+    }
+    if !u.has_menu() && c.area.has(u.input.x, u.input.y) && !u.input.scroll.is_nan() { to += u.input.scroll * 3.0 }
+    to = to.max(0.0).min(most)
+    if to > 0.0 || c.scroll > 0.0 { u.scrolls.insert(c.panel, to) }
+    // One more pass shows it where it is now.
+    if to != c.scroll { u.again = true }
+    let t = u.theme
+    // More of a bar is out of sight at that end: the wheel brings it.
+    if most > 6.0 && c.bar {
+        if to > 0.5 { draw_more(mut u, Rect.new(c.area.x, c.area.y, 11.0, c.area.h), "‹") }
+        if to < most - 0.5 { draw_more(mut u, Rect.new(c.area.x + c.area.w - 11.0, c.area.y, 11.0, c.area.h), "›") }
+    }
+    if most > 0.0 && !c.bar {
+        let h = (c.area.h * c.area.h / content).max(16.0).min(c.area.h)
+        let y = c.area.y + (c.area.h - h) * to / most
+        u.draw.rect(Rect.new(c.area.x + c.area.w - 5.0, y, 3.0, h), 1.5, t.scroll)
+    }
+    u.draw.pop_clip()
+}
+priv fn draw_more(mut u: Ui, r: Rect, arrow: str) {
+    u.draw.rect(r, 0.0, u.theme.strip)
+    u.text_middle(r, arrow, u.theme.name)
+}
+/// How far to scroll, to have `a` to `b` between `c` and `d`; if there is no room for both ends, `a`.
+priv fn scroll_by(a: f32, b: f32, c: f32, d: f32) -> f32 { if a < c || b - a > d - c { a - c } else if b > d { b - d } else { 0.0 } }
+/// Scrolls the panel, if `r` in it is out of view.
+pub fn Ui.bring_into_view(mut u: Ui, r: Rect) {
+    if u.in_menu {
+        let m = u.opened.rect
+        let k = scroll_by(r.y - 6.0, r.y + r.h + 6.0, m.y, m.y + m.h)
+        if k != 0.0 && m.h > 0.0 {
+            u.opened.scroll += k
+            u.again = true
+        }
+        return
+    }
+    if u.columns.is_empty() { return }
+    let i = top(u)
+    let c = u.columns[i]
+    if c.area.h <= 0.0 || c.panel == 0 { return }
+    u.columns[i].jump = if c.bar { scroll_by(r.x - 6.0, r.x + r.w + 6.0, c.area.x, c.area.x + c.area.w) } else { scroll_by(r.y - 6.0, r.y + r.h + 6.0, c.area.y, c.area.y + c.area.h) }
+}
+/// The panel's next widgets belong to `thing`: a drag that began on another's isn't theirs.
+pub fn Ui.about(mut u: Ui, thing: u64) {
+    if u.columns.is_empty() { return }
+    let i = top(u)
+    u.columns[i].seed = u.columns[i].panel ^ thing.wrapping_add(1).wrapping_mul(SPREAD)
+}
+/// The next row of the panel, `h` high.
+pub fn Ui.row(mut u: Ui, h: f32) -> Rect {
+    if u.columns.is_empty() { return nowhere() }
+    let i = top(u)
+    let c = u.columns[i]
+    u.columns[i].placed = 0
+    u.columns[i].cells = 0
+    u.columns[i].y += h + 3.0
+    Rect.new(c.rect.x, c.y, c.rect.w, h)
+}
+/// The next rows are so much shorter at both ends. Less than 0 gives it back.
+priv fn inset_rows(mut u: Ui, by: f32) {
+    if u.columns.is_empty() { return }
+    let i = top(u)
+    u.columns[i].rect.x += by
+    u.columns[i].rect.w = (u.columns[i].rect.w - by * 2.0).max(0.0)
+}
+/// The next rows of this panel end so much earlier, which leaves room for `beside`. Less than 0 gives it back.
+pub fn Ui.narrower(mut u: Ui, by: f32) {
+    if u.columns.is_empty() { return }
+    let i = top(u)
+    if !u.columns[i].bar { u.columns[i].rect.w = (u.columns[i].rect.w - by).max(0.0) }
+}
+/// The place that `narrower` left beside a row: 0 for the last one, 1 for the one before that.
+pub fn Ui.beside(u: Ui, wide: f32, back: u64) -> Rect {
+    if u.columns.is_empty() { return nowhere() }
+    let h = u.theme.row
+    let c = u.columns[top(u)]
+    Rect.new(c.rect.x + c.rect.w + 2.0, c.y - (h + 3.0) * (back.to_f32() + 1.0), wide, h)
+}
+
+/// Which rows of a long list are in view: from `first`, before `end`.
+@derive(Copy, Eq, Show)
+pub struct Rows { pub first: u64, pub end: u64 }
+
+/// Of the next `count` rows, `h` high: those in view. The others' space
+/// is taken without them, so a list of a hundred thousand costs what is seen of it.
+/// Show those rows, then call `end_rows` with what this gave.
+pub fn Ui.rows(mut u: Ui, count: u64, h: f32) -> Rows {
+    let step = h + 3.0
+    if u.columns.is_empty() || !(step > 0.0) { return Rows { first: 0, end: 0 } }
+    let i = top(u)
+    let c = u.columns[i]
+    let first = std.num.min(((c.area.y - c.y) / step).max(0.0).to_u64(), count)
+    // Nothing is counted past the end, however high the panel is.
+    let last = std.num.min(((c.area.y + c.area.h - c.y) / step).max(0.0).to_u64(), count)
+    let end = std.num.max(std.num.min(last + 1, count), first)
+    u.columns[i].y += first.to_f32() * step
+    Rows { first, end }
+}
+pub fn Ui.end_rows(mut u: Ui, count: u64, h: f32, seen: Rows) {
+    if u.columns.is_empty() || count <= seen.end { return }
+    u.columns[top(u)].y += (count - seen.end).to_f32() * (h + 3.0)
+}
+/// The ground of something that can be pressed.
+priv fn draw_ground(mut u: Ui, r: Rect, radius: f32, c: Color) {
+    u.draw.rect(r, radius, c)
+    u.draw.border(r, radius, 1.0, u.theme.edge)
+}
+pub fn Ui.space(mut u: Ui, h: f32) {
+    if u.columns.is_empty() { return }
+    let i = top(u)
+    if u.columns[i].bar { u.columns[i].x += h } else { u.columns[i].y += h }
+}
+priv fn id_of(u: Ui, label: str) -> u64 { hash(if u.columns.is_empty() { 0 } else { u.columns[top(u)].seed }, label) }

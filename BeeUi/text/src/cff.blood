@@ -1,0 +1,373 @@
+/// The outlines of an OpenType font of the PostScript kind ("CFF "), as most Asian fonts are.
+/// Each glyph is a little program; it gets a limited number of steps, and what it reads is checked.
+namespace bee_text
+
+/// Up to four bytes as one number.
+priv fn number(d: [u8], at: u64, bytes: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..std.num.min(bytes, 4) { v = v << 8 | u8_at(d, at + i).to_u64() }
+    v
+}
+priv fn byte(d: [u8], at: u64) -> u64 { u8_at(d, at).to_u64() }
+
+/// Where something begins and ends in the file.
+@derive(Copy)
+priv struct Range { from: u64, to: u64 }
+
+/// A list of pieces of the file.
+@derive(Copy)
+priv struct Index { count: u64 = 0, size: u64 = 1, offsets: u64 = 0, data: u64 = 0 }
+
+/// And where it ends.
+priv fn index(d: [u8], at: u64) -> (Index, u64) {
+    let count = number(d, at, 2)
+    let size = byte(d, at + 2)
+    if count == 0 || size == 0 || size > 4 { return (Index {}, at + 2) }
+    let offsets = at + 3
+    let i = Index { count, size, offsets, data: offsets + (count + 1) * size - 1 }
+    (i, i.data + number(d, offsets + count * size, size))
+}
+
+priv fn piece(x: Index, d: [u8], i: u64) -> Range {
+    if i >= x.count { return Range { from: 0, to: 0 } }
+    let from = std.num.min(x.data + number(d, x.offsets + i * x.size, x.size), d.len())
+    let to = std.num.min(x.data + number(d, x.offsets + (i + 1) * x.size, x.size), d.len())
+    if from <= to { Range { from, to } } else { Range { from: 0, to: 0 } }
+}
+
+/// Subroutines are called by a number that leaves out this much.
+priv fn bias(x: Index) -> i32 { if x.count < 1240 { 107 } else if x.count < 33900 { 1131 } else { 32768 } }
+
+/// The value of an operator in a dictionary, up to two numbers.
+priv fn entry(d: [u8], range: Range, op: u64) -> Option<(u64, u64)> {
+    // A real one has some hundred bytes.
+    if range.to > range.from + 4096 { return .None }
+    let at = range.from
+    let before: u64 = 0
+    let last: u64 = 0
+    while at < range.to {
+        let b = byte(d, at)
+        at += 1
+        let v: i64 = 0
+        if b == 28 {
+            v = number(d, at, 2).to_i64()
+            at += 2
+        } else if b == 29 {
+            v = number(d, at, 4).to_i64()
+            at += 4
+        } else if b == 30 {
+            while at < range.to && byte(d, at) & 15 != 15 && byte(d, at) >> 4 != 15 { at += 1 }
+            at += 1
+        } else if b >= 32 && b <= 246 {
+            v = b.to_i64() - 139
+        } else if b >= 247 && b <= 250 {
+            v = (b.to_i64() - 247) * 256 + byte(d, at).to_i64() + 108
+            at += 1
+        } else if b >= 251 && b <= 254 {
+            v = -(b.to_i64() - 251) * 256 - byte(d, at).to_i64() - 108
+            at += 1
+        } else {
+            let o = b
+            if b == 12 {
+                o = 1200 + byte(d, at)
+                at += 1
+            }
+            if o == op { return .Some((before, last)) }
+            before = 0
+            last = 0
+            continue
+        }
+        // An offset is never below 0, nor beyond what a file can hold.
+        before = last
+        last = std.num.clamp(v, 0, 0x7fffffff).to_u64()
+    }
+    .None
+}
+
+priv struct Cff {
+    chars: Index
+    global: Index
+    /// The subroutines of each part of the font.
+    local: Vec<Index>
+    /// Which part a glyph is of; 0 if there is only one.
+    select: u64
+}
+
+/// The subroutines that a dictionary names.
+priv fn subroutines(d: [u8], base: u64, dict: Range) -> Index {
+    let .Some(private) = entry(d, dict, 18) else { return Index {} }
+    let from = base + private.1
+    let .Some(s) = entry(d, Range { from, to: std.num.min(from + private.0, d.len()) }, 19) else { return Index {} }
+    if s.1 > 0 { index(d, from + s.1).0 } else { Index {} }
+}
+
+priv fn parse_cff(d: [u8], base: u64) -> Option<Cff> {
+    let names = index(d, base + byte(d, base + 2))
+    let tops = index(d, names.1)
+    let strings = index(d, tops.1)
+    let global = index(d, strings.1).0
+    let top = piece(tops.0, d, 0)
+    let chars = index(d, base + entry(d, top, 17)?.1).0
+    if chars.count == 0 { return .None }
+    let local: Vec<Index> = []
+    let select: u64 = 0
+    if entry(d, top, 1236) is .Some(found) {
+        let list = index(d, base + found.1).0
+        for i in 0..std.num.min(list.count, 256) { local.push(subroutines(d, base, piece(list, d, i))) }
+        if entry(d, top, 1237) is .Some(s) { select = base + s.1 }
+    } else { local.push(subroutines(d, base, top)) }
+    .Some(Cff { chars, global, local, select })
+}
+
+/// The subroutines of the part that a glyph is of.
+priv fn part_of(c: Cff, d: [u8], glyph: u64) -> Index {
+    let i: u64 = 0
+    if c.select != 0 {
+        if byte(d, c.select) == 0 { i = byte(d, c.select + 1 + glyph) }
+        else {
+            // Ranges, each with its first glyph.
+            let lo: u64 = 0
+            let hi = number(d, c.select + 1, 2)
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2
+                if number(d, c.select + 3 + mid * 3, 2) <= glyph { lo = mid } else { hi = mid }
+            }
+            i = byte(d, c.select + 5 + lo * 3)
+        }
+    }
+    if i < c.local.len() { c.local[i] } else { Index {} }
+}
+
+priv fn trace_cff(c: Cff, d: [u8], glyph: u32, m: Place, mut out: Outline) {
+    let r = Run { global: c.global, local: part_of(c, d, glyph.to_u64()), m, s: [], x: 0.0, y: 0.0, start: .None, hints: 0, left: 20000 }
+    run(mut r, d, mut out, piece(c.chars, d, glyph.to_u64()), 0)
+    close(mut r, mut out)
+}
+
+/// A glyph's program while it runs.
+priv struct Run {
+    global: Index
+    local: Index
+    m: Place
+    s: Vec<f32>
+    x: f32
+    y: f32
+    /// Where the open contour began.
+    start: Option<Point>
+    hints: u64
+    /// Steps that it may still take.
+    left: u32
+}
+
+priv fn arg(r: Run, i: u64) -> f32 { if i < r.s.len() { r.s[i] } else { 0.0 } }
+/// Counted from the end: 1 is the last.
+priv fn arg_back(r: Run, i: u64) -> f32 { if i <= r.s.len() { r.s[r.s.len() - i] } else { arg(r, 0) } }
+
+priv fn close(mut r: Run, mut out: Outline) {
+    if r.start is .Some(p) {
+        let a = put_at(r.m, r.x, r.y)
+        let b = put_at(r.m, p.x, p.y)
+        if a != b { out.line(a, b) }
+    }
+    r.start = .None
+}
+priv fn go(mut r: Run, mut out: Outline, dx: f32, dy: f32) {
+    close(mut r, mut out)
+    r.x += dx
+    r.y += dy
+    r.start = .Some(Point { x: r.x, y: r.y })
+}
+priv fn line_by(mut r: Run, mut out: Outline, dx: f32, dy: f32) {
+    let a = put_at(r.m, r.x, r.y)
+    r.x += dx
+    r.y += dy
+    out.line(a, put_at(r.m, r.x, r.y))
+}
+
+/// Three steps: to each of two handles, and to the end.
+priv fn curve_by(mut r: Run, mut out: Outline, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx3: f32, dy3: f32) {
+    let x1 = r.x + dx1
+    let y1 = r.y + dy1
+    let x2 = x1 + dx2
+    let y2 = y1 + dy2
+    let x3 = x2 + dx3
+    let y3 = y2 + dy3
+    let a = put_at(r.m, r.x, r.y)
+    let b = put_at(r.m, x1, y1)
+    let c = put_at(r.m, x2, y2)
+    let e = put_at(r.m, x3, y3)
+    let bend = (a.x - 2.0 * b.x + c.x).abs() + (a.y - 2.0 * b.y + c.y).abs() + (b.x - 2.0 * c.x + e.x).abs() + (b.y - 2.0 * c.y + e.y).abs()
+    let n: u64 = if bend > 16.0 { 12 } else if bend > 2.0 { 7 } else { 4 }
+    let last = a
+    for i in 1..n + 1 {
+        let t = i.to_f32() / n.to_f32()
+        let s = 1.0 - t
+        let k0 = s * s * s
+        let k1 = 3.0 * s * s * t
+        let k2 = 3.0 * s * t * t
+        let k3 = t * t * t
+        let p = Point { x: k0 * a.x + k1 * b.x + k2 * c.x + k3 * e.x, y: k0 * a.y + k1 * b.y + k2 * c.y + k3 * e.y }
+        out.line(last, p)
+        last = p
+    }
+    r.x = x3
+    r.y = y3
+}
+
+/// The two curves of a flex, whose operator follows byte 12.
+priv fn flex(mut r: Run, mut out: Outline, kind: u64) {
+    let v0 = arg(r, 0)
+    let v1 = arg(r, 1)
+    let v2 = arg(r, 2)
+    let v3 = arg(r, 3)
+    let v4 = arg(r, 4)
+    let v5 = arg(r, 5)
+    let v6 = arg(r, 6)
+    let v7 = arg(r, 7)
+    let v8 = arg(r, 8)
+    let v9 = arg(r, 9)
+    let v10 = arg(r, 10)
+    match kind {
+        35 => {
+            let v11 = arg(r, 11)
+            curve_by(mut r, mut out, v0, v1, v2, v3, v4, v5)
+            curve_by(mut r, mut out, v6, v7, v8, v9, v10, v11)
+        }
+        34 => {
+            curve_by(mut r, mut out, v0, 0.0, v1, v2, v3, 0.0)
+            curve_by(mut r, mut out, v4, 0.0, v5, -v2, v6, 0.0)
+        }
+        36 => {
+            curve_by(mut r, mut out, v0, v1, v2, v3, v4, 0.0)
+            curve_by(mut r, mut out, v5, 0.0, v6, v7, v8, -(v1 + v3 + v7))
+        }
+        37 => {
+            let x = v0 + v2 + v4 + v6 + v8
+            let y = v1 + v3 + v5 + v7 + v9
+            let flat = x.abs() > y.abs()
+            curve_by(mut r, mut out, v0, v1, v2, v3, v4, v5)
+            curve_by(mut r, mut out, v6, v7, v8, v9, if flat { v10 } else { -x }, if flat { -y } else { v10 })
+        }
+        _ => {}
+    }
+}
+
+/// Lines and curves of one operator, from what is on the stack.
+priv fn draw(mut r: Run, mut out: Outline, b: u64) {
+    let n = r.s.len()
+    let i: u64 = 0
+    match b {
+        5 => {
+            while i + 2 <= n {
+                line_by(mut r, mut out, arg(r, i), arg(r, i + 1))
+                i += 2
+            }
+        }
+        6 | 7 => {
+            for k in 0..n {
+                let v = arg(r, k)
+                if (k % 2 == 0) == (b == 6) { line_by(mut r, mut out, v, 0.0) } else { line_by(mut r, mut out, 0.0, v) }
+            }
+        }
+        8 | 24 | 25 => {
+            if b == 25 {
+                while i + 8 <= n {
+                    line_by(mut r, mut out, arg(r, i), arg(r, i + 1))
+                    i += 2
+                }
+            }
+            while i + 6 <= n {
+                curve_by(mut r, mut out, arg(r, i), arg(r, i + 1), arg(r, i + 2), arg(r, i + 3), arg(r, i + 4), arg(r, i + 5))
+                i += 6
+            }
+            if b == 24 { line_by(mut r, mut out, arg(r, i), arg(r, i + 1)) }
+        }
+        26 | 27 => {
+            i = n % 4 & 1
+            let side = if i == 1 { arg(r, 0) } else { 0.0 }
+            while i + 4 <= n {
+                let p = arg(r, i)
+                let q = arg(r, i + 1)
+                let s = arg(r, i + 2)
+                let t = arg(r, i + 3)
+                if b == 26 { curve_by(mut r, mut out, side, p, q, s, 0.0, t) } else { curve_by(mut r, mut out, p, side, q, s, t, 0.0) }
+                side = 0.0
+                i += 4
+            }
+        }
+        30 | 31 => {
+            let flat = b == 31
+            while i + 4 <= n {
+                let p = arg(r, i)
+                let q = arg(r, i + 1)
+                let s = arg(r, i + 2)
+                let t = arg(r, i + 3)
+                // The last one may end askew.
+                let e = if n - i == 5 { arg(r, i + 4) } else { 0.0 }
+                if flat { curve_by(mut r, mut out, p, 0.0, q, s, e, t) } else { curve_by(mut r, mut out, 0.0, p, q, s, t, e) }
+                flat = !flat
+                i += 4
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `false` once the glyph is done.
+priv fn run(mut r: Run, d: [u8], mut out: Outline, range: Range, depth: u32) -> bool {
+    let at = range.from
+    while at < range.to {
+        if r.left == 0 { return false }
+        r.left -= 1
+        let b = byte(d, at)
+        at += 1
+        if b == 28 || b >= 32 {
+            let v: f32 = 0.0
+            if b == 28 {
+                v = i16_at(d, at).to_f32()
+                at += 2
+            } else if b <= 246 {
+                v = b.to_f32() - 139.0
+            } else if b <= 250 {
+                v = (b.to_f32() - 247.0) * 256.0 + byte(d, at).to_f32() + 108.0
+                at += 1
+            } else if b <= 254 {
+                v = -(b.to_f32() - 251.0) * 256.0 - byte(d, at).to_f32() - 108.0
+                at += 1
+            } else {
+                v = number(d, at, 4).to_u32().to_i32().to_f32() / 65536.0
+                at += 4
+            }
+            if r.s.len() < 64 { r.s.push(v) }
+            continue
+        }
+        match b {
+            1 | 3 | 18 | 23 => r.hints += r.s.len() / 2
+            19 | 20 => {
+                r.hints += r.s.len() / 2
+                at += (r.hints + 7) / 8
+            }
+            21 => go(mut r, mut out, arg_back(r, 2), arg_back(r, 1))
+            22 => go(mut r, mut out, arg_back(r, 1), 0.0)
+            4 => go(mut r, mut out, 0.0, arg_back(r, 1))
+            10 | 29 => {
+                let list = if b == 10 { r.local } else { r.global }
+                let .Some(v) = r.s.try_pop() else { return false }
+                let i = v.to_i32() + bias(list)
+                if i < 0 || depth >= 10 { return false }
+                if !run(mut r, d, mut out, piece(list, d, i.to_u64()), depth + 1) { return false }
+                continue
+            }
+            11 => return true
+            14 => return false
+            12 => {
+                let kind = byte(d, at)
+                at += 1
+                flex(mut r, mut out, kind)
+            }
+            _ => draw(mut r, mut out, b)
+        }
+        r.s.clear()
+    }
+    true
+}
