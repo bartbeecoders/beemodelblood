@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Opens and saves files in BeeModel, by scripts without a window: what is saved comes back, the file before it is kept,
-# nothing is lost without a question, and what isn't ours isn't written over. In a folder of its own.
+# nothing is lost without a question, what isn't ours isn't written over, and a crash leaves a copy. In a folder of its own.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 model="$PWD/build/beemodel"
@@ -59,3 +59,47 @@ said="$(do_it second.bee --do "click Show Cone; shot second.bee; key ctrl+s; dum
 has 'item "Write this scene there"'; has "* second.bee - BeeModel"
 [[ "$(head -c 2 second.bee)" == P6 ]] || fail "it wrote over another program's file"
 echo "ok: a file that another program changed isn't written over"
+
+# A script leaves copies only where it is told to.
+[[ ! -e .local ]] || fail "a script left copies in the user's folder"
+export BEE_COPIES="$HOME/copies"
+count() { ls copies | grep -c "$1" || true; }
+# Runs a script that never ends by itself, waits until there is a copy, and kills it so that it can do nothing more.
+crash() {
+    local n; n="$(ls copies 2>/dev/null | grep -c 'copy$' || true)"
+    "$model" "$@" >/dev/null 2>&1 & local pid=$!
+    for _ in $(seq 200); do [[ "$(ls copies 2>/dev/null | grep -c 'copy$' || true)" -gt "$n" ]] && break; sleep 0.05; done
+    kill -9 $pid 2>/dev/null || fail "it ended before it was killed"
+    wait $pid 2>/dev/null || true
+    [[ "$(count 'copy$')" -gt "$n" ]] || fail "there was no copy"
+}
+rm -rf Models/old; cp Models/first.bee kept.bee; cp kept.bee kept.bee1; sums="$(md5sum kept.bee kept.bee1)"; times="$(stat -c '%n %i %y' kept.bee kept.bee1)"
+same() { [[ "$sums" == "$(md5sum kept.bee kept.bee1)" && "$times" == "$(stat -c '%n %i %y' kept.bee kept.bee1)" ]] || fail "$1 changed the user's file or the one before it"; }
+crash kept.bee --do "run object.add kind=Torus; title; bench 100000"
+same "copying"
+[[ "$(stat -c %a copies/*.copy)" == 600 ]] || fail "others can read the copy"
+echo "ok: a crash leaves a copy, and the user's files as they were"
+said="$(do_it --do "dump; click Bring back kept.bee; title; dump; key ctrl+s; dump")"
+has 'item "Bring back kept.bee" just now'; has "* Untitled - BeeModel"; has 'choice "Torus.001" '; has 'field "File name" kept.bee'
+same "bringing it back"
+[[ "$(count 'copy$')" == 1 ]] || fail "what was brought back and not saved is gone, or there twice"
+echo "ok: it is offered and brought back, and stays until it is saved"
+said="$(do_it --do "key Escape; click File; click Recover…; click Bring back kept.bee; key ctrl+s; key Enter; dump; click Replace it; title; close")"
+has 'item "Replace it"'; has "kept.bee - BeeModel"; line closed
+[[ -z "$(ls copies)" ]] || fail "something was left after it was saved: $(ls copies)"
+cmp -s kept.bee Models/first.bee && fail "it wasn't saved" || true
+cmp -s kept.bee1 Models/first.bee || fail "the one before wasn't kept"
+echo "ok: once saved, the copy goes"
+said="$(do_it --do "click File; click Recover…; dump; click Show Cone; wait 40; close; click Don't save")"; hasnt "Bring back"
+[[ -z "$(ls copies)" ]] || fail "what the user gave up was copied"
+do_it kept.bee --do "click Show Cone; wait 40; key ctrl+z; wait 40; bench 1; close" >/dev/null
+[[ -z "$(ls copies)" ]] || fail "undone changes left a copy"
+crash --do "click Show Cone; bench 100000"; crash kept.bee --do "key Escape; click Show Cone; bench 100000"
+said="$(do_it --do "click Delete the copies; dump; click Keep; click File; click Recover…; dump; click Delete the copies; click Delete; dump; close")"
+has "Bring back Untitled"; line closed
+[[ -z "$(ls copies)" ]] || fail "deleted copies are still there"
+echo "ok: nothing is left of what was given up, undone or deleted"
+printf x >blocked; said="$(BEE_COPIES="$HOME/blocked/x" do_it --do "click Show Cone; title; close; click Don't save")"; line "* Untitled - BeeModel"
+crash --do "click Show Cone; bench 100000"; printf 'BEEMbroken' >"$(ls -d copies/*.copy)"
+said="$(do_it --do "click Bring back Untitled; title")"; line "Untitled - BeeModel"; [[ "$(count 'copy$')" == 1 ]] || fail "a copy that can't be read was thrown away"
+echo "ok: a folder that can't be written, and a copy that can't be read"

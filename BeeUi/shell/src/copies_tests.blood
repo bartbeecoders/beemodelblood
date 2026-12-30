@@ -1,0 +1,62 @@
+/// Copies on a real disk, in a folder of their own.
+namespace bee_shell
+
+priv fn all_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let l = (try std.sys.Fs.list(folder)).ok() ?? []
+    let out = [e.name.clone() for e in l]
+    out.sort()
+    out
+}
+priv fn old_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, bytes(text))? }
+
+test "a copy is found once its window is gone, and not before" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bee_copies")?
+        defer dir.close_quiet()
+        let at = "${dir.path()}/a/copies"
+        let .Ok(n) = take_nook(at) else { assert false; return }
+        let .Ok(other) = take_nook(at) else { assert false; return }
+        assert n.stem != other.stem
+        assert write_copy(n.stem, bytes("one")).is_none() && write_copy(n.stem, bytes("two")).is_none()
+        assert text_of(copy_in(n.stem)) == "two"
+        assert stat(copy_in(n.stem)) is .Some(s) && s.mode & 0o777 == 0o600
+        // It lives: its lock is held.
+        assert find_crashes(at).is_empty() && all_in(at).len() == 3
+        // As the kernel does when a program ends in any way. What it was writing goes too, and nothing of another's.
+        let_go_of(n.lock)
+        old_file("$at/.${name_of(n.stem)}.copy.blood-tmp-1-2", "half")?
+        old_file("$at/.${name_of(other.stem)}.copy.blood-tmp-1-2", "half")?
+        let found = find_crashes(at)
+        assert found.len() == 1 && found[0].nook.stem == n.stem && found[0].head == bytes("two")
+        assert all_in(at).len() == 4
+        // Who found it has it: no other window is offered the same.
+        assert find_crashes(at).is_empty()
+        clear_nooks([found[0].nook.clone()], true)
+        assert kind_of(copy_in(n.stem)) == .None && kind_of(lock_in(n.stem)) == .None && kind_of(lock_in(other.stem)) == .File
+        // Its copy alone goes when all is saved, and its place stays.
+        assert write_copy(other.stem, bytes("x")).is_none()
+        clear_nooks([other.clone()], false)
+        assert kind_of(copy_in(other.stem)) == .None && kind_of(lock_in(other.stem)) == .File
+        let_go_of(other.lock)
+    }
+}
+test "a copy without its lock is found, and only so many at once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bee_copies")?
+        defer dir.close_quiet()
+        let at = dir.path().clone()
+        for i in 0..10 { old_file("$at/$i.copy", "$i")? }
+        old_file("$at/notes.txt", "not ours")?
+        let some = find_crashes(at)
+        assert some.len() == MOST_CRASHES
+        let rest = find_crashes(at)
+        assert rest.len() == 2
+        for c in some { clear_nooks([c.nook.clone()], true) }
+        assert all_in(at).len() == 5
+        for c in rest { let_go_of(c.nook.lock) }
+        assert find_crashes("$at/none").is_empty()
+        assert take_nook("$at/notes.txt/x") is .Err(_)
+        assert write_copy("$at/none/x", bytes("x")).is_some()
+        assert text_of("$at/notes.txt") == "not ours"
+    }
+}

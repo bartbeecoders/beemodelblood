@@ -29,6 +29,8 @@ p=wlr-virtual-pointer-unstable-v1
 wayland-scanner client-header tools/pointer/$p.xml build/$p.h; wayland-scanner private-code tools/pointer/$p.xml build/$p.c
 "${CC:-clang-19}" -std=gnu23 -Wall -Wextra -Ibuild build/$p.c tools/pointer/pointer.c -lwayland-client -o build/pointer
 run="$(mktemp -d)"; app_pid=0
+# Copies for a crash go there, not among the user's own.
+export XDG_STATE_HOME="$run/state"
 export XDG_RUNTIME_DIR="$run" WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
 printf 'output HEADLESS-1 mode 1400x900 position 0 0\noutput * bg #000000 solid_color\ndefault_border none\nfor_window [app_id=".*"] floating enable, resize set 1280 800, move absolute position 0 0\n' >"$run/config"
 sway --unsupported-gpu -c "$run/config" >build/sway.log 2>&1 & sway_pid=$!
@@ -99,3 +101,24 @@ wtype -M ctrl -s 100 -k q -s 100 -m ctrl
 soon gone
 wait $app_pid || fail "BeeModel ended with an error while it rendered"
 echo "ok: a picture grows in the window"
+# Killed at work, and told to end: each time the next window offers what wasn't saved.
+cut_off() {
+    export XDG_STATE_HOME="$run/$1"; copies="$XDG_STATE_HOME/beemodel-blood/copies"
+    "$model" --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
+    soon there; sleep 2
+    # What is active is deleted, by its key in the view and the first item of the question.
+    build/pointer 1400 900  move 400 700  wait 2500 & pointer_pid=$!
+    sleep 1; wtype -s 100 -k x -s 200 -k Return -s 100; wait $pointer_pid
+    [[ "$1" == TERM ]] || soon compgen -G "$copies/*.copy"
+    kill -"$1" $app_pid; soon gone; wait $app_pid 2>/dev/null || true
+    compgen -G "$copies/*.copy" >/dev/null || fail "no copy was left after $1"
+}
+cut_off TERM
+cut_off KILL
+"$model" --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
+soon there; sleep 2; grim build/crash_window.png
+wtype -s 100 -k Return -s 100; sleep 1; grim build/crash_back.png
+swaymsg -t get_tree | grep -q '"[*] Untitled - BeeModel"' || fail "the copy wasn't brought back"
+kill $app_pid; soon gone; wait $app_pid || fail "BeeModel ended with an error when it was told to end"
+[[ "$(compgen -G "$copies/*.copy" | wc -l)" == 1 ]] || fail "it isn't kept once when the system ends BeeModel"
+echo "ok: a window that is killed or told to end leaves a copy, and the next one brings it back"
