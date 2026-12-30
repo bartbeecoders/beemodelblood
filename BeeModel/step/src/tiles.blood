@@ -1,0 +1,420 @@
+/// Cuts a flat area with holes into triangles whose corners are given (Delaunay's, but the outline is kept). Places are whole
+/// numbers, so that which side a place is on is always exact.
+namespace bee_step
+
+const NO: u32 = 0xffff_ffff
+/// No number is farther from 0 than this.
+priv const LIMIT: i64 = 1_073_741_824
+/// `next`: beyond the side that is across from each corner. `kept`: whether that side is a part of the outline.
+@derive(Copy)
+struct Tri { c: [u32; 3], next: [u32; 3], kept: [bool; 3] }
+priv const NONE: Tri = Tri { c: [NO, NO, NO], next: [NO, NO, NO], kept: [false, false, false] }
+
+priv fn sign(v: i64) -> i64 { if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+/// How `p * q` and `r * s` compare, as 1, 0 or -1, also where they don't fit in 64 bits.
+priv fn compare(p: i64, q: i64, r: i64, s: i64) -> i64 {
+    let most = std.num.max(std.num.max(p.abs(), q.abs()), std.num.max(r.abs(), s.abs()))
+    if most < 2_147_483_648 { return sign(p * q - r * s) }
+    let a = sign(p) * sign(q)
+    let b = sign(r) * sign(s)
+    if a != b { return sign(a - b) }
+    if a == 0 { return 0 }
+    let x = std.u64.mul_wide(p.abs().to_u64(), q.abs().to_u64())
+    let y = std.u64.mul_wide(r.abs().to_u64(), s.abs().to_u64())
+    let larger: i64 = if x.hi != y.hi { if x.hi > y.hi { 1 } else { -1 } } else if x.lo != y.lo { if x.lo > y.lo { 1 } else { -1 } } else { 0 }
+    larger * a
+}
+/// 1 if `c` is left of the way from `a` to `b`, -1 if it is right of it, 0 if it is on it.
+priv fn side(a: [i64; 2], b: [i64; 2], c: [i64; 2]) -> i64 { compare(b[0] - a[0], c[1] - a[1], b[1] - a[1], c[0] - a[0]) }
+/// Whether `d` is inside the circle through the others, which go around counterclockwise.
+priv fn is_within(a: [i64; 2], b: [i64; 2], c: [i64; 2], d: [i64; 2]) -> bool {
+    let ax = (a[0] - d[0]).to_f64()
+    let ay = (a[1] - d[1]).to_f64()
+    let bx = (b[0] - d[0]).to_f64()
+    let by = (b[1] - d[1]).to_f64()
+    let cx = (c[0] - d[0]).to_f64()
+    let cy = (c[1] - d[1]).to_f64()
+    let p = ax * ax + ay * ay
+    let q = bx * bx + by * by
+    let r = cx * cx + cy * cy
+    let s = p * (bx * cy - cx * by)
+    let t = q * (ax * cy - cx * ay)
+    let u = r * (ax * by - bx * ay)
+    s - t + u > (s.abs() + t.abs() + u.abs()) * 1.0e-12
+}
+/// The two after `i` of three.
+priv fn after(i: u64) -> (u64, u64) { if i == 0 { (1, 2) } else if i == 1 { (2, 0) } else { (0, 1) } }
+/// Which of three it is, or 3.
+priv fn place_of(a: [u32; 3], v: u32) -> u64 { if a[0] == v { 0 } else if a[1] == v { 1 } else if a[2] == v { 2 } else { 3 } }
+
+/// A corner of a triangle, or the side across from it.
+@derive(Copy)
+struct Nook { t: u32, i: u64 }
+struct Cut {
+    at: Vec<[i64; 2]>
+    all: Vec<Tri>
+    /// One that each place is a corner of.
+    of: Vec<u32>
+    last: u32 = 0
+}
+enum Added { Yes, Is(u32), Lost }
+priv fn Cut.spot(c: Cut, i: u32) -> [i64; 2] { c.at[i.to_u64()] }
+priv fn Cut.tri(c: Cut, t: u32) -> Tri { if t.to_u64() < c.all.len() { c.all[t.to_u64()] } else { NONE } }
+/// Puts it in its place, and says so to those beside it.
+priv fn Cut.put(mut c: Cut, t: u32, v: Tri) {
+    c.all[t.to_u64()] = v
+    for i in 0..3 { c.of[v.c[i].to_u64()] = t }
+}
+priv fn Cut.tell(mut c: Cut, t: u32, old: u32, new: u32) {
+    if t == NO { return }
+    let i = place_of(c.all[t.to_u64()].next, old)
+    if i < 3 { c.all[t.to_u64()].next[i] = new }
+}
+/// The triangle that has this place in it, and across from which corner the side is that it lies on, or 3.
+priv fn Cut.find(c: Cut, p: [i64; 2]) -> Option<Nook> {
+    let t = c.last
+    let turn: u64 = 0
+    for _ in 0..c.all.len() * 2 + 16 {
+        let v = c.tri(t)
+        let on: u64 = 3
+        let gone = false
+        turn += 1
+        for k in 0..3 {
+            // Begins at another side each time: then it can't go around.
+            let i = (k + turn) % 3
+            let (a, b) = after(i)
+            let s = side(c.spot(v.c[a]), c.spot(v.c[b]), p)
+            if s < 0 {
+                if v.next[i] == NO { return .None }
+                t = v.next[i]
+                gone = true
+                break
+            }
+            if s == 0 { on = i }
+        }
+        if !gone { return .Some(Nook { t, i: on }) }
+    }
+    .None
+}
+priv fn Cut.add(mut c: Cut, p: u32) -> Added {
+    let at = c.spot(p)
+    let .Some(f) = c.find(at) else { return .Lost }
+    let t = f.t
+    let v = c.tri(t)
+    for i in 0..3 { if c.spot(v.c[i]) == at { return .Is(v.c[i]) } }
+    let new = c.all.len().to_u32()
+    let look: Vec<Nook> = [Nook { t, i: 0 }, Nook { t: new, i: 0 }]
+    if f.i == 3 {
+        let t1 = new
+        let t2 = new + 1
+        c.all.push(NONE)
+        c.all.push(NONE)
+        c.put(t, Tri { c: [p, v.c[1], v.c[2]], next: [v.next[0], t1, t2], kept: [v.kept[0], false, false] })
+        c.put(t1, Tri { c: [p, v.c[2], v.c[0]], next: [v.next[1], t2, t], kept: [v.kept[1], false, false] })
+        c.put(t2, Tri { c: [p, v.c[0], v.c[1]], next: [v.next[2], t, t1], kept: [v.kept[2], false, false] })
+        c.tell(v.next[1], t, t1)
+        c.tell(v.next[2], t, t2)
+        look.push(Nook { t: t2, i: 0 })
+    } else {
+        // Both beside that side become two.
+        let (j, k) = after(f.i)
+        let o = v.next[f.i]
+        let held = v.kept[f.i]
+        let w = c.tri(o)
+        let i = place_of(w.next, t)
+        if o != NO && i == 3 { return .Lost }
+        let t1 = new
+        c.all.push(NONE)
+        let t2 = if o == NO { NO } else { new + 1 }
+        if o != NO { c.all.push(NONE) }
+        c.put(t, Tri { c: [p, v.c[f.i], v.c[j]], next: [v.next[k], o, t1], kept: [v.kept[k], held, false] })
+        c.put(t1, Tri { c: [p, v.c[k], v.c[f.i]], next: [v.next[j], t, t2], kept: [v.kept[j], false, held] })
+        c.tell(v.next[j], t, t1)
+        if o != NO {
+            // Its corners there are the same two, the other way around.
+            let (m, n) = after(i)
+            c.put(o, Tri { c: [p, v.c[j], w.c[i]], next: [w.next[m], t2, t], kept: [w.kept[m], false, held] })
+            c.put(t2, Tri { c: [p, w.c[i], v.c[k]], next: [w.next[n], t1, o], kept: [w.kept[n], held, false] })
+            c.tell(w.next[n], o, t2)
+            look.push(Nook { t: o, i: 0 })
+            look.push(Nook { t: t2, i: 0 })
+        }
+    }
+    c.last = t
+    c.mend(move look)
+    .Yes
+}
+/// Turns sides over until no place is in the circle of a triangle beside it.
+priv fn Cut.mend(mut c: Cut, move look: Vec<Nook>) {
+    let left = c.all.len() * 20 + 1000
+    while look.try_pop() is .Some(x) {
+        left -= 1
+        if left == 0 { return }
+        let v = c.tri(x.t)
+        let o = v.next[x.i]
+        if o == NO || v.kept[x.i] { continue }
+        let w = c.tri(o)
+        let k = place_of(w.next, x.t)
+        if k == 3 || !is_within(c.spot(v.c[0]), c.spot(v.c[1]), c.spot(v.c[2]), c.spot(w.c[k])) { continue }
+        if c.flip(x.t, x.i) { for t in [x.t, o] { for i in 0..3 { look.push(Nook { t, i }) } } }
+    }
+}
+/// The side across from corner `i` becomes the other one of the two that four corners can have.
+priv fn Cut.flip(mut c: Cut, t: u32, i: u64) -> bool {
+    let v = c.tri(t)
+    let o = v.next[i]
+    if o == NO || v.kept[i] { return false }
+    let w = c.tri(o)
+    let k = place_of(w.next, t)
+    if k == 3 { return false }
+    let (i1, i2) = after(i)
+    let (k1, k2) = after(k)
+    let a = v.c[i]
+    let b = v.c[i1]
+    let e = v.c[i2]
+    let d = w.c[k]
+    // Only if the four are a shape without a dent.
+    if side(c.spot(a), c.spot(b), c.spot(d)) <= 0 || side(c.spot(a), c.spot(d), c.spot(e)) <= 0 { return false }
+    // In v: across from b is ea, and from e is ab. In w the corners after d are e and b: across from e is bd, and from b is de.
+    c.put(t, Tri { c: [a, b, d], next: [w.next[k1], o, v.next[i2]], kept: [w.kept[k1], false, v.kept[i2]] })
+    c.put(o, Tri { c: [a, d, e], next: [w.next[k2], v.next[i1], t], kept: [w.kept[k2], v.kept[i1], false] })
+    c.tell(w.next[k1], o, t)
+    c.tell(v.next[i1], t, o)
+    true
+}
+/// All around a corner: each triangle there, and which of its corners it is.
+priv fn Cut.around(c: Cut, p: u32) -> Vec<Nook> {
+    let out: Vec<Nook> = []
+    let first = c.of[p.to_u64()]
+    let t = first
+    for _ in 0..c.all.len() {
+        let v = c.tri(t)
+        let i = place_of(v.c, p)
+        if i == 3 { break }
+        out.push(Nook { t, i })
+        t = v.next[after(i).0]
+        if t == first || t == NO { break }
+    }
+    out
+}
+priv fn is_ahead(a: [i64; 2], b: [i64; 2], c: [i64; 2]) -> bool { compare(b[0] - a[0], c[0] - a[0], a[1] - b[1], c[1] - a[1]) > 0 }
+/// Makes the way from one to another a side that stays. `false`: something that stays is in its way.
+priv fn Cut.keep(mut c: Cut, from: u32, b: u32) -> bool {
+    let a = from
+    let pb = c.spot(b)
+    for _ in 0..=c.at.len() {
+        if a == b { return true }
+        let pa = c.spot(a)
+        // Where it leaves from: along a side, or across one.
+        let next: Option<Nook> = .None
+        let crossed: Option<Nook> = .None
+        let to = a
+        for n in c.around(a) {
+            let v = c.tri(n.t)
+            let (j, k) = after(n.i)
+            let sp = side(pa, pb, c.spot(v.c[j]))
+            let sq = side(pa, pb, c.spot(v.c[k]))
+            if sp == 0 && is_ahead(pa, pb, c.spot(v.c[j])) {
+                next = .Some(Nook { t: n.t, i: k })
+                to = v.c[j]
+                break
+            }
+            if sq == 0 && is_ahead(pa, pb, c.spot(v.c[k])) {
+                next = .Some(Nook { t: n.t, i: j })
+                to = v.c[k]
+                break
+            }
+            if sp < 0 && sq > 0 { crossed = .Some(n) }
+        }
+        if next is .Some(n) {
+            c.hold(n)
+            a = to
+            continue
+        }
+        let .Some(n) = crossed else { return false }
+        let .Some(end) = c.go_through(a, b, n) else { return false }
+        a = end
+    }
+    false
+}
+/// Turns over what is between `a` and the first place on the way to `b`, which it gives. `n`: where that way sets out.
+priv fn Cut.go_through(mut c: Cut, a: u32, b: u32, n: Nook) -> Option<u32> {
+    let pa = c.spot(a)
+    let pb = c.spot(b)
+    let sides: std.VecDeque<(u32, u32)> = std.VecDeque.new()
+    let t = n.t
+    let i = n.i
+    let end = NO
+    for _ in 0..c.all.len() {
+        let v = c.tri(t)
+        if v.kept[i] { return .None }
+        let (j, k) = after(i)
+        sides.push_back((v.c[j], v.c[k]))
+        let o = v.next[i]
+        let w = c.tri(o)
+        let m = place_of(w.next, t)
+        if o == NO || m == 3 { return .None }
+        let s = side(pa, pb, c.spot(w.c[m]))
+        if s == 0 {
+            end = w.c[m]
+            break
+        }
+        // On to the side that it goes out by: across from the one that is on the same side as that corner.
+        i = place_of(w.c, if s > 0 { v.c[k] } else { v.c[j] })
+        if i == 3 { return .None }
+        t = o
+    }
+    if end == NO { return .None }
+    let left = sides.len() * sides.len() * 2 + 100
+    let turned: Vec<(u32, u32)> = []
+    while sides.pop_front() is .Some(s) {
+        left -= 1
+        if left == 0 { return .None }
+        let .Some(f) = c.across(s.0, s.1) else { continue }
+        let v = c.tri(f.t)
+        let w = c.tri(v.next[f.i])
+        let m = place_of(w.next, f.t)
+        if m == 3 { return .None }
+        let x = v.c[f.i]
+        let y = w.c[m]
+        if !c.flip(f.t, f.i) {
+            sides.push_back(s)
+            continue
+        }
+        if side(pa, pb, c.spot(x)) * side(pa, pb, c.spot(y)) < 0 { sides.push_back((x, y)) } else { turned.push((x, y)) }
+    }
+    c.hold(c.across(a, end)?)
+    let again: Vec<Nook> = []
+    for s in turned { if c.across(s.0, s.1) is .Some(f) { again.push(f) } }
+    c.mend(move again)
+    .Some(end)
+}
+priv fn Cut.hold(mut c: Cut, n: Nook) {
+    c.all[n.t.to_u64()].kept[n.i] = true
+    let o = c.all[n.t.to_u64()].next[n.i]
+    if o == NO { return }
+    let k = place_of(c.all[o.to_u64()].next, n.t)
+    if k < 3 { c.all[o.to_u64()].kept[k] = true }
+}
+/// The triangle that has this side, and the corner across from it.
+priv fn Cut.across(c: Cut, a: u32, b: u32) -> Option<Nook> {
+    for n in c.around(a) {
+        let v = c.tri(n.t)
+        let (j, k) = after(n.i)
+        if v.c[j] == b { return .Some(Nook { t: n.t, i: k }) }
+        if v.c[k] == b { return .Some(Nook { t: n.t, i: j }) }
+    }
+    .None
+}
+
+/// Corners counterclockwise, and what is beside each side, across from each corner: another one, or `NO`.
+struct Tiles { all: Vec<[u32; 3]>, next: Vec<[u32; 3]> }
+struct Ordered { row: i64, x: i64, i: u32 }
+/// `loops`: around the area counterclockwise and around its holes clockwise, by their places in `at`; the others lie in it.
+/// `None`: the outline crosses itself, so that some of it would be missing.
+priv fn tile(at: [[i64; 2]], loops: [Vec<u32>]) -> Option<Tiles> {
+    if at.is_empty() || at.len() >= 50_000_000 { return .None }
+    for p in at { if p[0].abs() >= LIMIT || p[1].abs() >= LIMIT { return .None } }
+    let n = at.len().to_u32()
+    let c = Cut { at: at.to_vec(), all: Vec.with_capacity(at.len() * 2 + 8), of: Vec.filled(at.len() + 3, 0) }
+    let big = LIMIT * 8
+    c.at.push([-big, -big])
+    c.at.push([big, -big])
+    c.at.push([0, big])
+    c.all.push(NONE)
+    c.put(0, Tri { c: [n, n + 1, n + 2], next: [NO, NO, NO], kept: [false, false, false] })
+    // In an order that goes to and fro: then the next one is never far.
+    let low = at[0][1]
+    let high = low
+    for p in at {
+        low = std.num.min(low, p[1])
+        high = std.num.max(high, p[1])
+    }
+    let wide = (at.len().to_f64().sqrt() * 0.7).max(1.0)
+    let band = ((high - low).to_f64() / wide).to_i64() + 1
+    let order: Vec<Ordered> = Vec.with_capacity(at.len())
+    for i in 0..at.len() {
+        let row = (at[i][1] - low) / band
+        order.push(Ordered { row, x: if row % 2 == 0 { at[i][0] } else { -at[i][0] }, i: i.to_u32() })
+    }
+    order.sort_by({ (a: Ordered, b: Ordered) -> Ordering => if a.row != b.row { a.row.cmp(b.row) } else if a.x != b.x { a.x.cmp(b.x) } else { a.i.cmp(b.i) } })
+    // Two at one place are one here.
+    let one: Vec<u32> = [i.to_u32() for i in 0..at.len()]
+    for o in order { match c.add(o.i) {
+        .Yes => {}
+        .Is(k) => {
+            if k >= n { return .None }
+            one[o.i.to_u64()] = k
+        }
+        .Lost => return .None
+    } }
+    for l in loops { for k in 0..l.len() { if !c.keep(one[l[k].to_u64()], one[l[(k + 1) % l.len()].to_u64()]) { return .None } } }
+    .Some(insides(c, loops, n, low, high))
+}
+priv fn row_of(y: i64, low: i64, high: i64, rows: u64) -> u64 { std.num.min(((y - low).to_f64() / std.num.max(high - low, 1).to_f64() * rows.to_f64()).max(0.0).to_u64(), rows - 1) }
+/// Areas between sides that stay, each whole in or whole out: by how often the outline goes around one of its triangles.
+priv fn insides(c: Cut, loops: [Vec<u32>], n: u32, low: i64, high: i64) -> Tiles {
+    // The sides by how high they are, as there can be thousands of areas and of sides.
+    let rows = std.num.min(n.to_u64(), 4096)
+    let across: Vec<Vec<(u32, u32)>> = [[] for _ in 0..rows]
+    for l in loops { for k in 0..l.len() {
+        let a = l[k]
+        let b = l[(k + 1) % l.len()]
+        let p = c.spot(a)[1]
+        let q = c.spot(b)[1]
+        if p == q { continue }
+        for r in row_of(std.num.min(p, q), low, high, rows)..=row_of(std.num.max(p, q), low, high, rows) { across[r].push((a, b)) }
+    } }
+    let state: Vec<u8> = Vec.filled(c.all.len(), 0)
+    let stack: Vec<u32> = []
+    for first in 0..c.all.len() {
+        if state[first] != 0 { continue }
+        let v = c.all[first]
+        let s: u8 = 1
+        if v.c[0] < n && v.c[1] < n && v.c[2] < n {
+            // Its middle, three times as large.
+            let x = c.spot(v.c[0])
+            let y = c.spot(v.c[1])
+            let z = c.spot(v.c[2])
+            let m: [i64; 2] = [x[0] + y[0] + z[0], x[1] + y[1] + z[1]]
+            let turns: i64 = 0
+            for e in across[row_of(m[1] / 3, low, high, rows)] {
+                let a = c.spot(e.0)
+                let b = c.spot(e.1)
+                let p: [i64; 2] = [a[0] * 3, a[1] * 3]
+                let q: [i64; 2] = [b[0] * 3, b[1] * 3]
+                if p[1] <= m[1] { if q[1] > m[1] && side(p, q, m) > 0 { turns += 1 } } else if q[1] <= m[1] && side(p, q, m) < 0 { turns -= 1 }
+            }
+            if turns > 0 { s = 2 }
+        }
+        stack.push(first.to_u32())
+        state[first] = s
+        while stack.try_pop() is .Some(t) {
+            let v = c.tri(t)
+            for i in 0..3 {
+                let o = v.next[i]
+                if o == NO || v.kept[i] || state[o.to_u64()] != 0 { continue }
+                state[o.to_u64()] = s
+                stack.push(o)
+            }
+        }
+    }
+    let number: Vec<u32> = Vec.filled(state.len(), NO)
+    let count: u32 = 0
+    for t in 0..state.len() {
+        let v = c.all[t]
+        if state[t] != 2 || v.c[0] >= n || v.c[1] >= n || v.c[2] >= n { continue }
+        number[t] = count
+        count += 1
+    }
+    let out = Tiles { all: Vec.with_capacity(count.to_u64()), next: Vec.with_capacity(count.to_u64()) }
+    for t in 0..state.len() {
+        if number[t] == NO { continue }
+        let v = c.all[t]
+        out.all.push(v.c)
+        let to: [u32; 3] = [NO, NO, NO]
+        for i in 0..3 { if !v.kept[i] && v.next[i] != NO { to[i] = number[v.next[i].to_u64()] } }
+        out.next.push(to)
+    }
+    out
+}

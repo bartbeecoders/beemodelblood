@@ -37,7 +37,7 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 `BeeModel/scene` has the meshes, places and cameras, `BeeModel/view` gives them to the GPU, and `BeeModel/app` is the window.
 The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag with the middle button to turn, with Shift to pan and with
 Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines. Not yet: pictures and nodes on them, sketches,
-animation, light from the lights, and the view that follows rays.
+animation by keys, light from the lights, and the view that follows rays.
 
 ## Selecting, moving and undo
 
@@ -48,6 +48,7 @@ with its keys. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
 
 `BeeModel/ops/src/table.blood` has every command and key once; menus and scripts use them from there: `run object.move by=1,0,0` in a
 `--do` script, and `run scene.list` prints the objects. `BeeUi/commands` reads them, for any app. `./run.sh editing` tests all this.
+`./run.sh together` tests that editing, importing, pictures and physics work together.
 
 ## Changing the shape of an object
 
@@ -73,6 +74,32 @@ that with the eye in the list of objects. The edges that it makes stay sharp: it
 `./run.sh modifiers` runs four thousand stacks of them here and in beemodelrt and compares what they make. It needs `rustc`
 and a checkout of beemodelrt beside this one.
 
+## Pictures
+
+F12 makes a picture of the scene, seen through its camera, or as the view shows it when there is none. It appears at once and gets finer while
+you watch; Escape or F12 goes back to the model, and F11 shows the last one again. The wheel zooms and a drag moves it. Render in the panel at the side has its size,
+how many rays each point gets, taking noise out, brightness, colours and the light all around: they belong to the scene, so undo and Save cover
+them. Save there writes a PNG. `./run.sh render` starts with a scene that has lights, glass and metal.
+
+`BeeModel/render` follows the rays, on all cores and without the graphics card. Not yet: a photograph as the light all around, pictures and nodes on
+materials, and films. A light or a camera can't be added here yet, but one that came with a file is used.
+`./run.sh rendering` makes the same pictures here and in beemodelrt and compares them, which needs `rustc` and a checkout of beemodelrt beside
+this one; `./run.sh rendering quick` tests the rest.
+
+## Physics
+
+Things fall, slide, roll, pile up and hang on joints. `./run.sh falling` opens a scene to try it with: Space plays and stops, Left and Right go a
+frame back and on, and with Shift to the first and last one. Select an object, and Physics in the panel at the side says
+whether it falls (Active) or is fallen on (Passive), what shape it is taken for, its mass, friction and bounce. The Object menu has it for all
+that are selected, and "Begin here", which leaves them where they have fallen to. A change goes back to the first frame. Undo and saving know of it all.
+
+`BeeModel/physics` has the engine, which knows nothing of scenes, and `BeeModel/scene/src/fall.blood` joins the two.
+`./run.sh physics` plays thirteen worlds here and in beemodelrt, and wants every place to be the same to the last bit after every frame.
+It needs `rustc` and a checkout of beemodelrt beside this one.
+
+Not yet: things that break, cloth, soft bodies, particles, liquid, wind and fields, making a joint (those in a file work), and
+changing gravity or the last frame. The window follows what falls on one thread; the engine can use more.
+
 ## Opening and saving
 
 New, Open, Save and Save as are in the File menu, with Ctrl+N, O, S and Shift+S. The page for choosing a file searches as you
@@ -83,6 +110,21 @@ scene, that the old BeeModel made, or that another program has changed meanwhile
 
 `BeeUi/shell` has all this for any app: `Files` with a `Document`. Disks are read and written on other threads (`src/disk.blood`), so
 a slow one doesn't stop the window. `./run.sh saving` tests it.
+
+## Importing
+
+File, Import… adds the objects of an OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
+faces, colours from the OBJ's .mtl file, and where each corner is in a picture, which this version keeps but doesn't show. At the bottom
+of the page one chooses which axis is up and a scale, as one unit is a metre here. What isn't taken over is listed.
+
+STEP files (.step, .stp) have solids with exact curves and surfaces. They become meshes, in the size that the file says, with the
+place, name and colours of each part; Round says how fine they become: 16, 32 or 64 parts in a circle. Parts that are there more
+than once share a mesh. An assembly comes without its folders, which this version doesn't have yet. `./run.sh FILE.obj` starts
+with that file alone, and `run file.import path=x.stl scale=0.001` does it in a script, with `round=64` for STEP.
+
+`BeeModel/exchange` reads OBJ and STL, and `BeeModel/step` STEP, on another thread, so the window goes on. `./run.sh importing`
+tests it, and `./run.sh exchange` reads thousands of files, whole and damaged, here and in beemodelrt, and compares what was
+found. That one needs `rustc` and a checkout of beemodelrt beside this one.
 
 ## .bee files
 

@@ -1,0 +1,572 @@
+/// One solid as it is put together: its corners and edges first, then its faces between those.
+namespace bee_step
+
+/// A mesh, seen from its middle. The corners of face `i` are those from `starts[i]` to `starts[i + 1]`, counterclockwise.
+pub struct Shape {
+    pub points: Vec<[f32; 3]> = []
+    pub starts: Vec<u32> = [0]
+    pub corners: Vec<u32> = []
+    /// Of each face, or none if all have the first.
+    pub slots: Vec<u32> = []
+    /// Whether any of it is bent.
+    pub smooth: bool = true
+    /// Edges at which it isn't smooth.
+    pub marks: Vec<[u32; 2]> = []
+    /// Where the surface looks at each corner, if any of it is bent.
+    pub looks: Vec<[f32; 3]> = []
+}
+
+/// An edge between two corners, as it is drawn. `finer`: how often it has to be drawn finer.
+struct Edge { ends: (u32, u32), curve: Option<Curve>, on: bool, finer: u32 = 0, path: Vec<u32> = [] }
+struct Face {
+    id: u64
+    /// What it lies on, in the file and among the sheets.
+    on: Option<u64>
+    skin: Option<u64> = .None
+    /// The surface looks the way that the face does.
+    same: bool
+    /// The solid has it the other way around.
+    flip: bool
+    /// Its edges go around the wrong way, by those beside it.
+    doubt: bool = false
+    /// Its edges, and whether each is gone along as it is.
+    loops: Vec<Vec<(u64, bool)>>
+    shell: u64
+}
+struct Maker {
+    u: Units
+    corners: Vec<[f64; 3]> = []
+    vertices: Map<u64, u32> = Map.new()
+    places: Map<(u64, u64, u64), u32> = Map.new()
+    edges: Vec<Edge> = []
+    numbers: Map<u64, (u64, bool)> = Map.new()
+    /// By their corners, in lists: edges can be there twice in the file.
+    twins: Map<(u32, u32), u64> = Map.new()
+    lists: Vec<Vec<u64>> = []
+    faces: Vec<Face> = []
+    /// And whether each looks the other way than the file's.
+    sheets: Vec<(Sheet, bool)> = []
+    lost: bool = false
+    odd: bool = false
+}
+fn Maker.corner(mut m: Maker, p: [f64; 3]) -> u32 {
+    // As 0 and -0 are one.
+    let key = ((p[0] + 0.0).to_bits(), (p[1] + 0.0).to_bits(), (p[2] + 0.0).to_bits())
+    if m.places.lookup(key) is .Some(i) { return i }
+    let i = m.corners.len().to_u32()
+    m.corners.push(p)
+    m.places.insert(key, i)
+    i
+}
+fn Maker.vertex(mut m: Maker, r: Reader, id: u64) -> Option<u32> {
+    if m.vertices.lookup(id) is .Some(i) { return .Some(i) }
+    let v = r.f.one(.Some(id))?
+    if v.name != "VERTEX_POINT" { return .None }
+    let i = m.corner(r.point(v.id(1), m.u.long)?)
+    m.vertices.insert(id, i)
+    .Some(i)
+}
+fn Maker.spot(m: Maker, i: u32) -> [f64; 3] { m.corners[i.to_u64()] }
+fn Maker.half(m: Maker, ends: (u32, u32), c: Option<Curve>, on: bool) -> [f64; 3] {
+    let a = m.spot(ends.0)
+    let b = m.spot(ends.1)
+    if c is .Some(c) { c.middle(a, b, on) } else { halfway(a, b) }
+}
+priv fn pair_of(e: (u32, u32)) -> (u32, u32) { (std.num.min(e.0, e.1), std.num.max(e.0, e.1)) }
+/// Its number, and whether it is the other way around than the one that has that number.
+fn Maker.edge(mut m: Maker, r: Reader, id: u64) -> Option<(u64, bool)> {
+    if m.numbers.lookup(id) is .Some(n) { return .Some(n) }
+    let e = r.f.one(.Some(id))?
+    if e.name != "EDGE_CURVE" { return .None }
+    let first = m.vertex(r, e.id(1)?)?
+    let ends = (first, m.vertex(r, e.id(2)?)?)
+    let curve = r.curve(e.id(3)?, m.u, 8)
+    if curve.is_none() { m.odd = true }
+    let on = r.f.yes(e, 4)
+    // Some programs write each edge for each face.
+    if m.twin(ends, curve, on) is .Some(n) {
+        m.numbers.insert(id, n)
+        return .Some(n)
+    }
+    let i = m.edges.len()
+    m.edges.push(Edge { ends, curve, on })
+    m.list(pair_of(ends), i)
+    m.numbers.insert(id, (i, false))
+    .Some((i, false))
+}
+fn Maker.twin(m: Maker, ends: (u32, u32), curve: Option<Curve>, on: bool) -> Option<(u64, bool)> {
+    let l = m.twins.lookup(pair_of(ends))?
+    let mine = m.half(ends, curve, on)
+    let size = far(m.spot(ends.0), mine)
+    for i in m.lists[l] {
+        let e: view Edge = m.edges[i]
+        if !(far(m.half(e.ends, e.curve, e.on), mine) <= size * 1.0e-6) { continue }
+        if ends.0 != ends.1 { return .Some((i, e.ends != ends)) }
+        // Those that go all around are told apart by which way they set out.
+        if curve is .Some(c) && e.curve is .Some(d) {
+            let a = m.spot(ends.0)
+            let b = m.spot(e.ends.0)
+            let mine = c.part(a, a, on, 0.25)
+            return .Some((i, far(d.part(b, b, e.on, 0.75), mine) < far(d.part(b, b, e.on, 0.25), mine)))
+        }
+        return .Some((i, false))
+    }
+    .None
+}
+fn Maker.list(mut m: Maker, key: (u32, u32), i: u64) {
+    if m.twins.lookup(key) is .Some(l) { m.lists[l].push(i) } else {
+        m.twins.insert(key, m.lists.len())
+        m.lists.push([i])
+    }
+}
+/// A straight one, which is made if it isn't there.
+fn Maker.straight(mut m: Maker, a: u32, b: u32) -> (u64, bool) {
+    let key = pair_of((a, b))
+    if m.twins.lookup(key) is .Some(l) { for i in m.lists[l] { if m.edges[i].curve.is_none() { return (i, m.edges[i].ends == (a, b)) } } }
+    let i = m.edges.len()
+    m.edges.push(Edge { ends: (a, b), curve: .None, on: true })
+    m.list(key, i)
+    (i, true)
+}
+/// What goes around a face, or around a hole in it; and whether all of that is there. `None`: nothing that goes around.
+fn Maker.loop_of(mut m: Maker, r: Reader, l: Record) -> Option<(Vec<(u64, bool)>, bool)> {
+    let along: Vec<(u64, bool)> = []
+    let whole = true
+    if l.name == "EDGE_LOOP" {
+        for i in l.ids(1) {
+            let .Some(o) = r.f.one(.Some(i)) else {
+                whole = false
+                continue
+            }
+            let oriented = o.name == "ORIENTED_EDGE"
+            let e: Option<u64> = if oriented { o.id(3) } else { .Some(i) }
+            let same = !oriented || r.f.yes(o, 4)
+            if e is .Some(e) && m.edge(r, e) is .Some(n) { along.push((n.0, same != n.1)) } else { whole = false }
+        }
+        return .Some((along, whole))
+    }
+    if l.name != "POLY_LOOP" { return .None }
+    let c: Vec<u32> = []
+    for i in l.ids(1) {
+        let .Some(p) = r.point(.Some(i), m.u.long) else {
+            whole = false
+            continue
+        }
+        let v = m.corner(p)
+        if c.is_empty() || c[c.len() - 1] != v { c.push(v) }
+    }
+    if c.len() > 1 && c[0] == c[c.len() - 1] { let _ = c.try_pop() }
+    for i in 0..c.len() { along.push(m.straight(c[i], c[(i + 1) % c.len()])) }
+    .Some((along, whole))
+}
+fn Maker.face(mut m: Maker, r: Reader, id: u64, flip: bool, shell: u64, deep: u64) {
+    let .Some(f) = r.f.one(.Some(id)) else {
+        m.lost = true
+        return
+    }
+    if f.name == "ORIENTED_FACE" {
+        let to: Option<u64> = .None
+        for v in f.values { if v.id() is .Some(i) { to = .Some(i) } }
+        if to is .Some(i) && deep > 0 { m.face(r, i, flip != !r.f.yes(f, f.values.len() - 1), shell, deep - 1) }
+        return
+    }
+    let loops: Vec<Vec<(u64, bool)>> = []
+    for b in f.ids(1) {
+        let .Some(b) = r.f.one(.Some(b)) else {
+            m.lost = true
+            continue
+        }
+        let .Some(l) = r.f.one(b.id(1)) else {
+            m.lost = true
+            continue
+        }
+        // One place, which is on the surface but no edge of it.
+        if l.name == "VERTEX_LOOP" { continue }
+        let .Some(got) = m.loop_of(r, l) else {
+            m.lost = true
+            continue
+        }
+        let (along, whole) = got
+        if !whole { m.lost = true }
+        if !r.f.yes(b, 2) {
+            along.reverse()
+            for i in 0..along.len() { along[i] = (along[i].0, !along[i].1) }
+        }
+        loops.push(along)
+    }
+    m.faces.push(Face { id, on: f.id(2), same: f.id(2).is_none() || r.f.yes(f, 3), flip, loops, shell })
+}
+fn Maker.shell(mut m: Maker, r: Reader, id: u64, flip: bool, number: u64, deep: u64) {
+    let .Some(s) = r.f.one(.Some(id)) else {
+        m.lost = true
+        return
+    }
+    if deep == 0 { return }
+    match s.name {
+        "ORIENTED_CLOSED_SHELL" | "ORIENTED_OPEN_SHELL" => if s.id(2) is .Some(i) { m.shell(r, i, flip != !r.f.yes(s, 3), number, deep - 1) }
+        "CLOSED_SHELL" | "OPEN_SHELL" | "CONNECTED_FACE_SET" => for f in s.ids(1) { m.face(r, f, flip, number, 4) }
+        "ADVANCED_FACE" | "FACE_SURFACE" | "ORIENTED_FACE" => m.face(r, id, flip, number, 4)
+        _ => m.lost = true
+    }
+}
+/// Places along the edges that are bent: a circle has one corner, and goes far from there.
+fn Maker.between(m: Maker) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    let at: [f64; 3] = [0.25, 0.5, 0.75]
+    for e in m.edges { if e.curve is .Some(c) && !c.is_line() { for k in at {
+        let p = c.part(m.spot(e.ends.0), m.spot(e.ends.1), e.on, k)
+        if sound(p) { out.push(p) }
+    } } }
+    out
+}
+/// What each face lies on, once all corners are there. Many can lie on one surface.
+fn Maker.dress(mut m: Maker, r: Reader, closed: bool, stop: () -> bool) {
+    let size: f64 = 0.0
+    for p in m.corners { size = size.max(long(p)) }
+    for p in m.between() { size = size.max(long(p)) }
+    let known: Map<u64, u64> = Map.new()
+    for i in 0..m.faces.len() {
+        if stop() { break }
+        let on = m.faces[i].on
+        let had: Option<u64> = if on is .Some(k) { known.lookup(k) } else { .None }
+        let k = m.sheets.len()
+        if had is .Some(h) { k = h } else {
+            let .Some(s) = m.sheet(r, m.faces[i], size) else {
+                m.lost = true
+                continue
+            }
+            let (sheet, turned, shared) = s
+            m.sheets.push((sheet, turned))
+            if on is .Some(o) && shared { known.insert(o, k) }
+        }
+        m.faces[i].skin = .Some(k)
+        if m.sheets[k].1 { m.faces[i].same = !m.faces[i].same }
+    }
+    if closed { m.doubts() }
+}
+struct Use { edge: u64, face: u64, on: bool }
+struct Joint { a: u64, b: u64, bad: bool }
+/// Two faces go along the edge between them in opposite ways. Some programs write a ring the wrong way around: that one is at
+/// odds with all beside it.
+fn Maker.doubts(mut m: Maker) {
+    let uses: Vec<Use> = []
+    for n in 0..m.faces.len() { for l in m.faces[n].loops { for e in l { uses.push(Use { edge: e.0, face: n, on: e.1 != m.faces[n].flip }) } } }
+    uses.sort_by({ (a: Use, b: Use) -> Ordering => if a.edge != b.edge { a.edge.cmp(b.edge) } else if a.face != b.face { a.face.cmp(b.face) } else if a.on == b.on { .Equal } else if b.on { .Less } else { .Greater } })
+    let pairs: Vec<Joint> = []
+    let odd = false
+    let i: u64 = 0
+    while i < uses.len() {
+        let j = i + 1
+        while j < uses.len() && uses[j].edge == uses[i].edge { j += 1 }
+        if j == i + 2 && uses[i].face != uses[i + 1].face {
+            let bad = uses[i].on == uses[i + 1].on
+            if bad { odd = true }
+            pairs.push(Joint { a: uses[i].face, b: uses[i + 1].face, bad })
+        }
+        i = j
+    }
+    if !odd { return }
+    // The one that is most at odds is turned first.
+    for _ in 0..100 {
+        let odds: Vec<i64> = Vec.filled(m.faces.len(), 0)
+        for p in pairs {
+            let k: i64 = if p.bad { 1 } else { -1 }
+            odds[p.a] += k
+            odds[p.b] += k
+        }
+        let most: i64 = 0
+        let worst: u64 = 0
+        for f in 0..odds.len() { if odds[f] > most && m.faces[f].skin is .Some(s) && !m.sheets[s].0.skin.is_plane() {
+            most = odds[f]
+            worst = f
+        } }
+        if most <= 0 { return }
+        m.faces[worst].doubt = !m.faces[worst].doubt
+        for i in 0..pairs.len() { if pairs[i].a == worst || pairs[i].b == worst { pairs[i].bad = !pairs[i].bad } }
+    }
+}
+/// A ring that goes through itself: whether its corners say that the inner part of it is meant.
+fn Maker.is_inner(m: Maker, f: Axes, big: f64, small: f64, loops: [Vec<(u64, bool)>]) -> Option<bool> {
+    let out: f64 = 0.0
+    let back: f64 = 0.0
+    for l in loops { for e in l { for i in [m.edges[e.0].ends.0, m.edges[e.0].ends.1] {
+        let p = f.of(m.spot(i))
+        let l = (p[0] * p[0] + p[1] * p[1]).sqrt()
+        out += (((l - big) * (l - big) + p[2] * p[2]).sqrt() - small).abs()
+        back += (((l + big) * (l + big) + p[2] * p[2]).sqrt() - small).abs()
+    } } }
+    if (out - back).abs() > small * 1.0e-9 { .Some(back < out) } else { .None }
+}
+/// How far a surface goes from the middle by itself. `bare`: there are no corners that say it.
+priv fn own_size(s: Skin, bare: bool) -> f64 {
+    match s {
+        .Free(n) => if bare { n.reach() } else { 0.0 }
+        .Spun { c, f } => if bare {
+            let most: f64 = 0.0
+            if c.range() is .Some(r) { for i in 0u64..=16 { most = most.max(far(f.o, c.at(r.0 + (r.1 - r.0) * i.to_f64() / 16.0))) } }
+            long(f.o) + most
+        } else { 0.0 }
+        .Ball { f, r } => long(f.o) + r
+        .Ring { f, big, small, .. } => long(f.o) + big + small
+        _ => 0.0
+    }
+}
+/// And whether that looks the other way than the file's; and whether it is as good for another face.
+fn Maker.sheet(m: Maker, r: Reader, f: Face, size: f64) -> Option<(Sheet, bool, bool)> {
+    if f.on is .Some(on) {
+        let (s, turned) = simpler(r.skin(on, m.u, 8)?, size)
+        let shared = true
+        if s is .Ring { f: a, big, small, inner } && big < small {
+            shared = false
+            s = .Ring { f: a, big, small, inner: m.is_inner(a, big, small, f.loops) ?? inner }
+        }
+        // How large it is itself counts, if it has no corners.
+        let own = own_size(s, m.corners.len() < 3)
+        return .Some((Sheet.new(s, size.max(own)), turned, shared))
+    }
+    // Its corners say how it lies.
+    if f.loops.is_empty() || f.loops[0].is_empty() { return .None }
+    let l: Vec<[f64; 3]> = [m.spot(if e.1 { m.edges[e.0].ends.0 } else { m.edges[e.0].ends.1 }) for e in f.loops[0]]
+    let n = NOWHERE
+    for i in 1..l.len() { n = plus(n, cross(minus(l[i - 1], l[0]), minus(l[i], l[0])), 1.0) }
+    .Some((Sheet.new(.Plane { f: Axes.new(l[0], unit(n)?, NOWHERE) }, size), false, false))
+}
+/// Whether it has no width: two edges with nothing between them.
+fn Maker.is_sliver(m: Maker, f: Face, size: f64) -> bool {
+    if f.loops.len() != 1 { return false }
+    let all: Vec<[f64; 3]> = []
+    for x in f.loops[0] {
+        let e: view Edge = m.edges[x.0]
+        all.push(m.spot(e.ends.0))
+        all.push(m.half(e.ends, e.curve, e.on))
+    }
+    if all.is_empty() { return true }
+    // All on one line.
+    let a = all[0]
+    let b = a
+    for p in all { if far(p, a) > far(b, a) { b = p } }
+    let .Some(d) = unit(minus(b, a)) else { return true }
+    for p in all { if !(long(cross(minus(p, a), d)) <= size * 1.0e-5) { return false } }
+    true
+}
+
+struct Box { low: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY], high: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY] }
+fn Box.grow(mut b: Box, p: [f64; 3]) { for i in 0..3 {
+    b.low[i] = b.low[i].min(p[i])
+    b.high[i] = b.high[i].max(p[i])
+} }
+/// From where to where a surface goes one way, if it has ends there or closes.
+priv fn all_of(s: Sheet, way: u64) -> Option<(f64, f64)> { if s.range[way] is .Some(r) { .Some(r) } else if s.period[way] is .Some(p) { .Some((0.0, p)) } else { .None } }
+fn Maker.extent(m: Maker) -> Box {
+    let b = Box {}
+    for p in m.corners { b.grow(p) }
+    for p in m.between() { b.grow(p) }
+    for f in m.faces {
+        let .Some(i) = f.skin else { continue }
+        let s: view Sheet = m.sheets[i].0
+        let edges: u64 = 0
+        for l in f.loops { edges += l.len() }
+        if edges == 0 { for q in s.seeds { b.grow(q.p) } }
+        // What is closed by itself has no edges that say how far it goes.
+        if m.corners.len() >= 3 { continue }
+        if s.skin is .Ball { f, r } {
+            b.grow(plus(f.o, [1.0, 1.0, 1.0], r))
+            b.grow(plus(f.o, [1.0, 1.0, 1.0], 0.0 - r))
+        }
+        if s.skin is .Ring { f, big, .. } {
+            b.grow(plus(f.o, [1.0, 1.0, 1.0], big))
+            b.grow(plus(f.o, [1.0, 1.0, 1.0], 0.0 - big))
+        }
+        if all_of(s, 0) is .Some(u) && all_of(s, 1) is .Some(v) { for k in 0u64..=64 {
+            let p = s.at(u.0 + (u.1 - u.0) * (k % 8).to_f64() / 8.0, v.0 + (v.1 - v.0) * (k / 8).to_f64() / 8.0)
+            if sound(p) { b.grow(p) }
+        } }
+    }
+    b
+}
+priv fn finer_than(g: Grain, n: u32) -> Grain {
+    let k = (1u64 << std.num.min(n, 5).to_u64()).to_f64()
+    Grain { angle: g.angle / k, off: g.off / (k * k) }
+}
+/// Draws each edge that isn't drawn.
+fn Maker.draw(mut m: Maker, g: Grain, mut points: Vec<[f64; 3]>) {
+    for i in 0..m.edges.len() {
+        if !m.edges[i].path.is_empty() { continue }
+        let path: Vec<u32> = [m.edges[i].ends.0]
+        if m.edges[i].curve is .Some(c) {
+            let l = c.path(m.spot(m.edges[i].ends.0), m.spot(m.edges[i].ends.1), m.edges[i].on, finer_than(g, m.edges[i].finer))
+            for k in 1..l.len() - 1 { if sound(l[k]) {
+                path.push(points.len().to_u32())
+                points.push(l[k])
+            } }
+        }
+        path.push(m.edges[i].ends.1)
+        m.edges[i].path = path
+    }
+}
+/// What goes around a face, as points.
+fn Maker.outline(m: Maker, f: Face) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for l in f.loops {
+        let c: Vec<u32> = []
+        for x in l {
+            let e: view Edge = m.edges[x.0]
+            let n = e.path.len() - 1
+            // An edge of no length is one place.
+            if n == 1 && e.ends.0 == e.ends.1 { continue }
+            for k in 0..n {
+                let v = e.path[if x.1 { k } else { n - k }]
+                if c.is_empty() || c[c.len() - 1] != v { c.push(v) }
+            }
+        }
+        if !f.same { c.reverse() }
+        if c.len() > 1 { out.push(c) }
+    }
+    out
+}
+priv fn turned_over(l: [Vec<Seen>]) -> Vec<Vec<Seen>> {
+    let out: Vec<Vec<Seen>> = []
+    for f in l {
+        let o: Vec<Seen> = [Seen { v: c.v, n: minus(NOWHERE, c.n) } for c in f]
+        o.reverse()
+        out.push(o)
+    }
+    out
+}
+/// Each face as flat ones, or `None` for those that couldn't be made; and that for all if it was stopped.
+fn Maker.covers(mut m: Maker, g: Grain, mut points: Vec<[f64; 3]>, stop: () -> bool) -> Option<Vec<Option<Vec<Vec<Seen>>>>> {
+    let done: Vec<Option<Vec<Vec<Seen>>>> = [.None for _ in 0..m.faces.len()]
+    for turn in 0u64..6 {
+        m.draw(g, mut points)
+        let again: Vec<u64> = []
+        for i in 0..m.faces.len() {
+            if done[i].is_some() { continue }
+            if stop() { return .None }
+            let f: view Face = m.faces[i]
+            let .Some(k) = f.skin else { continue }
+            // Finer edges help where some cross; finer in between doesn't.
+            let deepest: u32 = 0
+            for l in f.loops { for e in l { deepest = std.num.max(deepest, m.edges[e.0].finer) } }
+            if cover(m.sheets[k].0, m.outline(f), f.doubt, mut points, finer_than(g, std.num.min(deepest, 1))) is .Some(c) { done[i] = .Some(if f.same != f.flip { c.clone() } else { turned_over(c) }) } else { for l in f.loops { for e in l { again.push(e.0) } } }
+        }
+        if again.is_empty() || turn == 5 { break }
+        // Drawn finer, edges that crossed may not any more. All that have them are made again.
+        again.sort()
+        let any = false
+        for i in 0..again.len() {
+            let k = again[i]
+            if i > 0 && again[i - 1] == k { continue }
+            if m.edges[k].curve is .Some(c) && !c.is_line() {
+                m.edges[k].finer = m.edges[k].finer + 1
+                m.edges[k].path = []
+                any = true
+            }
+        }
+        if !any { break }
+        for i in 0..m.faces.len() { for l in m.faces[i].loops { for e in l { if m.edges[e.0].path.is_empty() { done[i] = .None } } } }
+    }
+    .Some(done)
+}
+struct Side { a: u32, b: u32, on: bool }
+/// Whether a shell is closed and inside out: the first is the outside, others are hollows.
+fn Maker.is_inside_out(m: Maker, shell: u64, done: [Option<Vec<Vec<Seen>>>], points: [[f64; 3]], middle: [f64; 3]) -> bool {
+    let volume: f64 = 0.0
+    let sides: Vec<Side> = []
+    for i in 0..m.faces.len() {
+        if m.faces[i].shell != shell { continue }
+        if done[i] is .Some(l) { for c in l {
+            let a = minus(points[c[0].v.to_u64()], middle)
+            for k in 0..c.len() {
+                let p = c[k].v
+                let q = c[(k + 1) % c.len()].v
+                volume += dot(a, cross(minus(points[p.to_u64()], middle), minus(points[q.to_u64()], middle)))
+                sides.push(Side { a: std.num.min(p, q), b: std.num.max(p, q), on: p < q })
+            }
+        } }
+    }
+    if sides.is_empty() || sides.len() % 2 != 0 || (volume < 0.0) != (shell == 0) { return false }
+    sides.sort_by({ (a: Side, b: Side) -> Ordering => if a.a != b.a { a.a.cmp(b.a) } else if a.b != b.b { a.b.cmp(b.b) } else if a.on == b.on { .Equal } else if b.on { .Less } else { .Greater } })
+    for i in 0..sides.len() / 2 {
+        let a: view Side = sides[i * 2]
+        let b: view Side = sides[i * 2 + 1]
+        if a.a != b.a || a.b != b.b || a.on == b.on { return false }
+    }
+    true
+}
+/// The mesh, in metres, about its middle, and where that is. `round`: into how many parts a whole circle goes. `slots`: the
+/// colour of each face.
+fn Maker.mesh(mut m: Maker, round: f64, slots: Map<u64, u32>, stop: () -> bool) -> Option<(Shape, [f64; 3])> {
+    let b = m.extent()
+    let size = far(b.low, b.high)
+    if !size.is_finite() || !(size > 0.0) { return .None }
+    let points = m.corners.clone()
+    let done = m.covers(Grain { angle: TAU / round.max(8.0), off: size * 0.02 / round.max(8.0) }, mut points, stop)?
+    let middle = halfway(b.low, b.high)
+    let shells: u64 = 0
+    for f in m.faces { shells = std.num.max(shells, f.shell + 1) }
+    let turned: Vec<bool> = [m.is_inside_out(n, done, points, middle) for n in 0..shells]
+    let s = Shape {}
+    // Only the points that a face has.
+    let number: Vec<u32> = Vec.filled(points.len(), NO)
+    let bent = false
+    let plain = true
+    for i in 0..m.faces.len() {
+        let f: view Face = m.faces[i]
+        if f.skin is .Some(k) && !m.sheets[k].0.skin.is_plane() { bent = true }
+        let .Some(l) = done[i] else {
+            if !m.is_sliver(f, size) { m.lost = true }
+            continue
+        }
+        let slot = slots.lookup(f.id) ?? 0
+        let turn = turned[f.shell]
+        for c in l {
+            for k in 0..c.len() {
+                let x = c[if turn { c.len() - 1 - k } else { k }]
+                let v = x.v.to_u64()
+                if number[v] == NO {
+                    number[v] = s.points.len().to_u32()
+                    s.points.push(narrow(minus(points[v], middle), 1.0))
+                }
+                s.corners.push(number[v])
+                s.looks.push(narrow(x.n, if turn { -1.0 } else { 1.0 }))
+            }
+            s.starts.push(s.corners.len().to_u32())
+            s.slots.push(slot)
+            if slot != 0 { plain = false }
+        }
+    }
+    if s.corners.is_empty() { return .None }
+    if bent { s.marks = sharp_edges(s) } else {
+        s.smooth = false
+        s.looks = []
+    }
+    if plain { s.slots = [] }
+    .Some((s, middle))
+}
+priv fn narrow(p: [f64; 3], k: f64) -> [f32; 3] { [(p[0] * k).to_f32(), (p[1] * k).to_f32(), (p[2] * k).to_f32()] }
+priv fn wide_of(p: [f32; 3]) -> [f64; 3] { [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()] }
+/// A side between two points, and which corners are at those.
+struct Rim { a: u32, b: u32, i: u32, j: u32 }
+/// The edges at which two faces look elsewhere.
+priv fn sharp_edges(s: Shape) -> Vec<[u32; 2]> {
+    let all: Vec<Rim> = Vec.with_capacity(s.corners.len())
+    for f in 1..s.starts.len() {
+        let from = s.starts[f - 1]
+        let to = s.starts[f]
+        for i in from..to {
+            let j = if i + 1 == to { from } else { i + 1 }
+            let a = s.corners[i.to_u64()]
+            let b = s.corners[j.to_u64()]
+            all.push(if a < b { Rim { a, b, i, j } } else { Rim { a: b, b: a, i: j, j: i } })
+        }
+    }
+    all.sort_by({ (a: Rim, b: Rim) -> Ordering => if a.a != b.a { a.a.cmp(b.a) } else if a.b != b.b { a.b.cmp(b.b) } else if a.i != b.i { a.i.cmp(b.i) } else { a.j.cmp(b.j) } })
+    let out: Vec<[u32; 2]> = []
+    for k in 1..all.len() {
+        let a: view Rim = all[k - 1]
+        let b: view Rim = all[k]
+        if a.a != b.a || a.b != b.b || (!out.is_empty() && out[out.len() - 1] == [a.a, a.b]) { continue }
+        if dot(wide_of(s.looks[a.i.to_u64()]), wide_of(s.looks[b.i.to_u64()])) < 0.985 || dot(wide_of(s.looks[a.j.to_u64()]), wide_of(s.looks[b.j.to_u64()])) < 0.985 { out.push([a.a, a.b]) }
+    }
+    out
+}

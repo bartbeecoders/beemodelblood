@@ -1,0 +1,537 @@
+/// STEP in (ISO 10303-21; AP203, AP214 and AP242): solids and surfaces with their exact sides, as meshes; assemblies as folders.
+namespace bee_step
+
+/// What one file can have at most, in all.
+const PARTS: u64 = 200_000
+const DEEP: u64 = 64
+const GONE: str = "faces that couldn't be made: there are holes instead"
+const STOPPED: str = "it was stopped"
+priv const SOLIDS: [str; 5] = ["MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "FACETED_BREP", "SHELL_BASED_SURFACE_MODEL", "FACE_BASED_SURFACE_MODEL"]
+priv fn is_one_of(name: str, all: [str]) -> bool {
+    for a in all { if a == name { return true } }
+    false
+}
+
+/// Adds to what is known of a record.
+priv fn put_under(mut t: Map<u64, Vec<u64>>, k: u64, v: u64) {
+    let l = t.remove(k) ?? []
+    l.push(v)
+    t.insert(k, l)
+}
+priv fn under(t: Map<u64, Vec<u64>>, k: u64) -> Vec<u64> { if t.get_view(k) is .Some(l) { l.to_owned() } else { [] } }
+
+/// The first that there is.
+priv fn either(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a.is_some() { a } else { b } }
+
+/// Which colour each thing has, and whether that goes before others.
+struct Worn { of: Map<u64, (bool, u64)> = Map.new() }
+fn Worn.by(w: Worn, id: u64) -> Option<u64> { if w.of.lookup(id) is .Some(x) { .Some(x.1) } else { .None } }
+fn Worn.put(mut w: Worn, id: u64, over: bool, n: u64) {
+    let had = w.of.lookup(id)
+    if had is .Some(x) && (x.0 || !over) { return }
+    w.of.insert(id, (over, n))
+}
+
+/// One part of a product: a solid, or a surface, and where it lies there.
+struct Piece {
+    id: u64
+    /// A surface without an inside.
+    loose: bool
+    /// Others beside it, which are one with it.
+    more: Vec<u64> = []
+    name: str
+    at: [f64; 16]
+    u: Units
+    /// The colour of this use of it.
+    paint: Option<u64>
+}
+/// Loose surfaces that lie the same way are one thing.
+priv fn together(move all: Vec<Piece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for p in move all {
+        let had: Option<u64> = .None
+        if p.loose { for i in 0..out.len() { if out[i].loose && out[i].at == p.at && out[i].u == p.u && out[i].paint == p.paint {
+            had = .Some(i)
+            break
+        } } }
+        if had is .Some(i) { if out[i].id != p.id { out[i].more.push(p.id) } } else { out.push(move p) }
+    }
+    out
+}
+struct Lie { how: u64, one: u64, two: u64 }
+struct Tree {
+    r: view Reader
+    /// Of each product (by its definition) the representations with its shape, and of each of those the products; and those that
+    /// are the same as another.
+    shapes: Map<u64, Vec<u64>> = Map.new()
+    owners: Map<u64, Vec<u64>> = Map.new()
+    same: Map<u64, Vec<u64>> = Map.new()
+    /// Of each product those in it: which use of it that is, and which product.
+    uses: Map<u64, Vec<u64>> = Map.new()
+    child: Map<u64, u64> = Map.new()
+    /// How each use of one lies: what says so.
+    lies: Map<u64, Vec<Lie>> = Map.new()
+    worn: view Worn
+}
+fn Tree.units(t: Tree, rep: u64) -> Units {
+    for r in t.r.f.get(rep) {
+        let c: Option<u64> = .None
+        for v in r.values { if v.id().is_some() { c = v.id() } }
+        if c.is_some() { return t.r.units(c) ?? t.r.usual }
+    }
+    t.r.usual
+}
+/// All representations of a product.
+fn Tree.reps(t: Tree, product: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in under(t.shapes, product) { if !out.contains(r) { out.push(r) } }
+    let i: u64 = 0
+    while i < out.len() {
+        for o in under(t.same, out[i]) {
+            if out.len() >= 1000 { break }
+            let of = under(t.owners, o)
+            if !out.contains(o) && (of.is_empty() || of.contains(product)) { out.push(o) }
+        }
+        i += 1
+    }
+    out
+}
+/// The solids of a representation, also those that it has from others. `left`: so many more may be looked at.
+fn Tree.pieces(t: Tree, rep: u64, at: [f64; 16], paint: Option<u64>, mut out: Vec<Piece>, deep: u64, mut left: u64) {
+    if deep == 0 || left == 0 { return }
+    let u = t.units(rep)
+    for i in items_of(t.r.f.get(rep)) {
+        // A part in it can have used up the rest.
+        left = if left > 0 { left - 1 } else { 0 }
+        if left == 0 { return }
+        let kind = plain(t.r.f.name(i))
+        if is_one_of(kind, SOLIDS) {
+            let name = if t.r.f.one(.Some(i)) is .Some(r) { t.r.f.text(r, 0) } else { "" }
+            out.push(Piece { id: i, loose: kind.ends_with("MODEL"), name, at, u, paint })
+        } else if kind == "MAPPED_ITEM" && t.map_of(i, u) is .Some(m) {
+            t.pieces(m.0, times(at, m.1), either(paint, t.worn.by(i)), mut out, deep - 1, mut left)
+        }
+    }
+}
+/// The first list in it.
+priv fn items_of(all: [Record]) -> Vec<u64> {
+    for r in all { for i in 0..r.values.len() { if r.values[i] is .List(l) && !l.is_empty() { return r.ids(i) } } }
+    []
+}
+/// Which representation is used there, and how it lies.
+fn Tree.map_of(t: Tree, id: u64, u: Units) -> Option<(u64, [f64; 16])> {
+    let m = t.r.f.one(.Some(id))?
+    let map = t.r.f.one(m.id(1))?
+    let from = map.id(0)?
+    let rep = map.id(1)?
+    let a = t.r.place(from, t.units(rep).long)?
+    .Some((rep, times(t.r.place(m.id(2)?, u.long)?, back(a))))
+}
+/// Where a placement is; or what an operation does, which may also make it larger.
+fn Reader.place(r: Reader, id: u64, k: f64) -> Option<[f64; 16]> {
+    if r.axes(.Some(id), k) is .Some(a) { return .Some(a.matrix()) }
+    for o in r.f.get(id) { if o.name.starts_with("CARTESIAN_TRANSFORMATION_OPERATOR") { return r.operator(o, id, k) } }
+    .None
+}
+fn Reader.operator(r: Reader, o: Record, id: u64, k: f64) -> Option<[f64; 16]> {
+    // Its values go on from one part to the next: the name, the description, three axes with the place and the size among them.
+    let i: u64 = 0
+    while i < o.values.len() && !(o.id(i) is .Some(p) && r.is_a(p, "CARTESIAN_POINT")) { i += 1 }
+    if i == o.values.len() { return .None }
+    let x = r.three(o.id(if i > 2 { i - 2 } else { 0 })) ?? [1.0, 0.0, 0.0]
+    let y = r.three(o.id(if i > 1 { i - 1 } else { 0 })) ?? [0.0, 1.0, 0.0]
+    let s = o.number(i + 1) ?? 1.0
+    if !(s > 0.0) { s = 1.0 }
+    let third: Option<u64> = .None
+    for p in r.f.get(id) { for j in i + 2..std.num.max(p.values.len(), i + 2) { if third.is_none() { third = p.id(j) } } }
+    let a = Axes.new(r.point(o.id(i), k)?, r.three(third) ?? cross(x, y), x)
+    let m = a.matrix()
+    let turn: f64 = if dot(a.y, y) < 0.0 { -1.0 } else { 1.0 }
+    for c in 0..3 { for w in 0..3 { m[c * 4 + w] = m[c * 4 + w] * s * (if c == 1 { turn } else { 1.0 }) } }
+    .Some(m)
+}
+/// Whether a representation has this among its items.
+fn Reader.has_item(r: Reader, rep: u64, item: u64) -> bool {
+    for p in r.f.get(rep) { for i in 0..p.values.len() { if p.ids(i).contains(item) { return true } } }
+    false
+}
+/// How a use of a product lies in the one that it is in.
+fn Tree.lie(t: Tree, usage: u64, child: u64) -> Option<[f64; 16]> {
+    let mine = t.reps(child)
+    if t.lies.get_view(usage) is .Some(all) { for l in all {
+        let .Some(r) = t.r.f.one(.Some(l.how)) else { continue }
+        if r.name != "ITEM_DEFINED_TRANSFORMATION" {
+            if t.r.place(l.how, t.r.usual.long) is .Some(m) { return .Some(m) }
+            continue
+        }
+        if r.id(2) is .Some(a) && r.id(3) is .Some(b) {
+            // From the first to the second. Some have the outer one first.
+            let turned = !mine.contains(l.one) && mine.contains(l.two)
+            // And some name the two places the wrong way around: then the product has the other one.
+            let own = if turned { l.two } else { l.one }
+            let its = if turned { b } else { a }
+            let other = if turned { a } else { b }
+            let swap = !t.r.has_item(own, its) && t.r.has_item(own, other)
+            let p = t.r.place(if swap { b } else { a }, t.units(l.one).long)
+            let q = t.r.place(if swap { a } else { b }, t.units(l.two).long)
+            if p is .Some(p) && q is .Some(q) { return .Some(if turned { times(p, back(q)) } else { times(q, back(p)) }) }
+        }
+    } }
+    .None
+}
+fn Reader.product(r: Reader, id: u64) -> Option<Record> {
+    let d = r.f.one(.Some(id))?
+    let f = r.f.one(d.id(2))?
+    r.f.one(f.id(2))
+}
+fn Reader.name_of(r: Reader, product: u64) -> str {
+    let .Some(p) = r.product(product) else { return "" }
+    let n = r.f.text(p, 1)
+    if n.is_empty() { r.f.text(p, 0) } else { n }
+}
+
+/// The colour that a style leads to, as a screen has it, and how clear it is. `left`: so many records may be looked at.
+priv fn color_of(f: Text, id: u64, deep: u64, mut clear: f64, mut left: u64) -> Option<[f64; 3]> {
+    if deep == 0 || left == 0 { return .None }
+    left -= 1
+    let r = f.one(.Some(id))?
+    match r.name {
+        "COLOUR_RGB" => return .Some([r.number(1)?, r.number(2)?, r.number(3)?])
+        "DRAUGHTING_PRE_DEFINED_COLOUR" | "PRE_DEFINED_COLOUR" => return match f.text(r, 0) {
+            "red" => .Some([1.0, 0.0, 0.0]), "green" => .Some([0.0, 1.0, 0.0]), "blue" => .Some([0.0, 0.0, 1.0]), "yellow" => .Some([1.0, 1.0, 0.0])
+            "magenta" => .Some([1.0, 0.0, 1.0]), "cyan" => .Some([0.0, 1.0, 1.0]), "black" => .Some([0.0, 0.0, 0.0]), "white" => .Some([1.0, 1.0, 1.0])
+            _ => .None
+        }
+        // Those of lines and points say nothing of a face.
+        "CURVE_STYLE" | "POINT_STYLE" | "SURFACE_STYLE_BOUNDARY" | "SURFACE_STYLE_PARAMETER_LINE" | "SURFACE_STYLE_SILHOUETTE" | "SURFACE_STYLE_SEGMENTATION_CURVE" | "SURFACE_STYLE_CONTROL_GRID" => return .None
+        "SURFACE_STYLE_TRANSPARENT" => {
+            if r.number(0) is .Some(t) { clear = t.max(0.0).min(1.0) }
+            return .None
+        }
+        _ => {}
+    }
+    let found: Option<[f64; 3]> = .None
+    for i in 0..r.values.len() {
+        let next = r.ids(i)
+        if r.id(i) is .Some(k) { next.push(k) }
+        for k in next {
+            let c = color_of(f, k, deep - 1, mut clear, mut left)
+            if found.is_none() { found = c }
+        }
+    }
+    found
+}
+
+/// Where the records of each kind are.
+struct Kinds {
+    contexts: Vec<u64> = []
+    defined: Vec<u64> = []
+    linked: Vec<u64> = []
+    uses: Vec<u64> = []
+    lies: Vec<u64> = []
+    styled: Vec<u64> = []
+    reps: Vec<u64> = []
+    solids: Vec<u64> = []
+    loose: bool = false
+    tessellated: bool = false
+    hidden: bool = false
+    others: bool = false
+}
+fn Kinds.of(f: Text) -> Kinds {
+    let k = Kinds {}
+    for x in f.all {
+        let id = x.0
+        let name = plain(name_from(f.data, x.1))
+        match name {
+            "" => k.contexts.push(id)
+            "CARTESIAN_POINT" | "DIRECTION" | "VERTEX_POINT" | "EDGE_CURVE" | "ORIENTED_EDGE" | "LINE" | "VECTOR" => {}
+            "SHAPE_DEFINITION_REPRESENTATION" => k.defined.push(id)
+            "SHAPE_REPRESENTATION_RELATIONSHIP" => k.linked.push(id)
+            "NEXT_ASSEMBLY_USAGE_OCCURRENCE" => k.uses.push(id)
+            "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" => k.lies.push(id)
+            "STYLED_ITEM" | "OVER_RIDING_STYLED_ITEM" | "CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM" => k.styled.push(id)
+            "GEOMETRIC_CURVE_SET" | "GEOMETRIC_SET" => k.loose = true
+            "TESSELLATED_SOLID" | "TESSELLATED_SHELL" | "TRIANGULATED_FACE" | "COMPLEX_TRIANGULATED_FACE" | "TRIANGULATED_SURFACE_SET" | "COMPLEX_TRIANGULATED_SURFACE_SET" => k.tessellated = true
+            "EXTRUDED_AREA_SOLID" | "REVOLVED_AREA_SOLID" | "EXTRUDED_FACE_SOLID" | "REVOLVED_FACE_SOLID" | "SWEPT_DISK_SOLID" | "CSG_SOLID" => k.others = true
+            "INVISIBILITY" => k.hidden = true
+            _ => if is_one_of(name, SOLIDS) { k.solids.push(id) } else if name.ends_with("SHAPE_REPRESENTATION") { k.reps.push(id) }
+        }
+    }
+    k
+}
+/// What a use or a definition says something of.
+fn Reader.of_shape(r: Reader, id: Option<u64>) -> Option<u64> {
+    let d = r.f.one(id)?
+    if d.name == "PRODUCT_DEFINITION_SHAPE" { d.id(2) } else { .None }
+}
+priv fn tree_of(r: Reader, k: Kinds, w: Worn) -> Tree {
+    let t = Tree { r, worn: w }
+    for d in k.defined { if r.f.one(.Some(d)) is .Some(d) && r.of_shape(d.id(0)) is .Some(p) && d.id(1) is .Some(rep) && plain(r.f.name(p)).starts_with("PRODUCT_DEFINITION") {
+        put_under(mut t.shapes, p, rep)
+        put_under(mut t.owners, rep, p)
+    } }
+    for l in k.linked { if r.f.one(.Some(l)) is .Some(l) && l.id(2) is .Some(a) && l.id(3) is .Some(b) {
+        put_under(mut t.same, a, b)
+        put_under(mut t.same, b, a)
+    } }
+    for u in k.uses { if r.f.one(.Some(u)) is .Some(n) && n.id(3) is .Some(a) && n.id(4) is .Some(b) {
+        put_under(mut t.uses, a, u)
+        t.child.insert(u, b)
+    } }
+    for l in k.lies { if r.f.one(.Some(l)) is .Some(l) && r.of_shape(l.id(1)) is .Some(usage) && l.id(0) is .Some(i) {
+        let all = r.f.get(i)
+        if part(all, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") is .Some(h) && part(all, "REPRESENTATION_RELATIONSHIP") is .Some(b) && all[h].id(0) is .Some(how) && all[b].id(2) is .Some(one) && all[b].id(3) is .Some(two) {
+            let l = t.lies.remove(usage) ?? []
+            l.push(Lie { how, one, two })
+            t.lies.insert(usage, l)
+        }
+    } }
+    t
+}
+/// Which colour each thing has: as its number among the materials.
+fn Reader.colors(r: Reader, k: Kinds, mut w: Worn, mut stuffs: Vec<Stuff>, mut lost: Losses) {
+    let solids: Set<u64> = Set.new()
+    for s in k.solids { let _ = solids.insert(s) }
+    let paints: Vec<([f64; 3], f64)> = []
+    for id in k.styled {
+        let .Some(s) = r.f.one(.Some(id)) else { continue }
+        let clear: f64 = 0.0
+        let left: u64 = 500
+        let c: Option<[f64; 3]> = .None
+        for i in s.ids(1) { if c.is_none() { c = color_of(r.f, i, 10, mut clear, mut left) } }
+        if c is .Some(c) && s.id(2) is .Some(i) {
+            let n: u64 = 0
+            while n < paints.len() && !(paints[n].0 == c && paints[n].1 == clear) { n += 1 }
+            if n == paints.len() {
+                paints.push((c, clear))
+                stuffs.push(Stuff { color: [c[0].max(0.0).min(1.0).to_f32(), c[1].max(0.0).min(1.0).to_f32(), c[2].max(0.0).min(1.0).to_f32()], alpha: 1.0 - clear.to_f32() })
+            }
+            if s.name != "CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM" {
+                w.put(i, s.name == "OVER_RIDING_STYLED_ITEM", n)
+                continue
+            }
+            // One that counts only for one use of a part names that use.
+            let uses: Vec<u64> = []
+            for c in s.ids(4) { if r.f.one(.Some(c)) is .Some(c) {
+                if c.name == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" && r.of_shape(c.id(1)) is .Some(u) { uses.push(u) }
+                if c.name == "NEXT_ASSEMBLY_USAGE_OCCURRENCE" { uses.push(0) }
+            } }
+            if uses.len() == 1 && solids.contains(i) { w.put(uses[0], true, n) } else { lost.miss("colours of some uses of a part") }
+        }
+    }
+}
+
+struct Found { p: Piece, folder: Option<u64>, name: str, group: str }
+struct Finds { called: str, all: Vec<Found> = [], groups: u64 = 0 }
+fn Finds.take(mut f: Finds, move pieces: Vec<Piece>, folder: Option<u64>, name: str) {
+    // Several of one product belong together.
+    let several = pieces.len() > 1
+    let base = if name.is_empty() { f.called.clone() } else { name.clone() }
+    let group = ""
+    if several {
+        f.groups += 1
+        group = if f.groups > 1 { "$base (${f.groups})" } else { base.clone() }
+    }
+    for p in move pieces {
+        let own = !p.name.is_empty() && (several || name.is_empty())
+        f.all.push(Found { name: if own { p.name.clone() } else { base.clone() }, p, folder, group: group.clone() })
+    }
+}
+struct Visit { p: u64, at: [f64; 16], folder: Option<u64>, deep: u64, paint: Option<u64> }
+const TOO_MANY: str = "it has more parts in parts than can be read"
+/// The products from the top down: which, where, in which folder, through how many, and in which colour.
+fn Tree.walk(t: Tree, mut f: Finds, mut folders: Vec<Folder>, mut lost: Losses, mut left: u64, stop: () -> bool) -> Result<(), str> {
+    let children: Set<u64> = Set.new()
+    t.child.for_each { _, c => let _ = children.insert(c) }
+    let tops: Set<u64> = Set.new()
+    let roots: Vec<u64> = []
+    for of in 0..2 {
+        let keys: Vec<u64> = (if of == 0 { t.uses.keys_view() } else { t.shapes.keys_view() }).to_vec()
+        keys.sort()
+        for k in keys { if !children.contains(k) && !tops.contains(k) {
+            let _ = tops.insert(k)
+            roots.push(k)
+        } }
+    }
+    roots.reverse()
+    let todo: Vec<Visit> = [Visit { p, at: ONE, folder: .None, deep: 0, paint: .None } for p in roots]
+    // What was found out of each product and each use, as those can be there often.
+    let seen: Map<u64, u64> = Map.new()
+    let all: Vec<(str, Vec<Piece>)> = []
+    let ways: Map<u64, [f64; 16]> = Map.new()
+    let visited: u64 = 0
+    while todo.try_pop() is .Some(v) {
+        if stop() { return .Err(STOPPED) }
+        visited += 1
+        if v.deep > DEEP { return .Err("some of its parts are inside themselves") }
+        if visited > PARTS || f.all.len() > PARTS { return .Err("it has more than 200000 parts") }
+        let i = all.len()
+        if seen.lookup(v.p) is .Some(k) { i = k } else {
+            let pieces: Vec<Piece> = []
+            for r in t.reps(v.p) { t.pieces(r, ONE, .None, mut pieces, 16, mut left) }
+            if left == 0 { return .Err(TOO_MANY) }
+            all.push((t.r.name_of(v.p), together(move pieces)))
+            seen.insert(v.p, i)
+        }
+        let name = all[i].0.clone()
+        let pieces: Vec<Piece> = [Piece { at: times(v.at, q.at), paint: either(v.paint, q.paint), id: q.id, loose: q.loose, more: q.more.clone(), name: q.name.clone(), u: q.u } for q in all[i].1]
+        let uses = under(t.uses, v.p)
+        let folder = v.folder
+        if !uses.is_empty() {
+            folder = .Some(folders.len())
+            folders.push(Folder { name: if name.is_empty() { f.called.clone() } else { name.clone() }, inside: v.folder })
+        }
+        f.take(move pieces, folder, name)
+        uses.reverse()
+        for u in uses {
+            let child = t.child.lookup(u) ?? 0
+            let m = ONE
+            if ways.lookup(u) is .Some(w) { m = w } else {
+                if t.lie(u, child) is .Some(w) { m = w } else {
+                    lost.now = t.r.name_of(child)
+                    lost.miss("where it lies (it is at the middle of what it is in)")
+                    lost.now = ""
+                }
+                ways.insert(u, m)
+            }
+            todo.push(Visit { p: child, at: times(v.at, m), folder, deep: v.deep + 1, paint: either(v.paint, t.worn.by(u)) })
+        }
+    }
+    .Ok(())
+}
+/// Those that no product has.
+fn Tree.rest(t: Tree, k: Kinds, mut f: Finds, mut lost: Losses, mut left: u64) -> Result<(), str> {
+    let had: Set<u64> = Set.new()
+    for x in f.all {
+        let _ = had.insert(x.p.id)
+        for i in x.p.more { let _ = had.insert(i) }
+    }
+    let none = f.all.is_empty()
+    if none {
+        let all: Vec<Piece> = []
+        for r in k.reps {
+            let pieces: Vec<Piece> = []
+            t.pieces(r, ONE, .None, mut pieces, 16, mut left)
+            if left == 0 { return .Err(TOO_MANY) }
+            let before = had.clone()
+            for p in move pieces { if !before.contains(p.id) {
+                let _ = had.insert(p.id)
+                all.push(move p)
+            } }
+        }
+        f.take(together(move all), .None, "")
+    }
+    let rest: Vec<Piece> = []
+    for s in k.solids { if !had.contains(s) {
+        let name = if t.r.f.one(.Some(s)) is .Some(r) { t.r.f.text(r, 0) } else { "" }
+        rest.push(Piece { id: s, loose: false, name, at: ONE, u: t.r.usual, paint: .None })
+    } }
+    let unread = !none || !k.uses.is_empty()
+    if !unread { for c in k.contexts { if part(t.r.f.get(c), "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION").is_some() { unread = true } } }
+    if unread && !rest.is_empty() { lost.miss("where some solids lie, as no part has them (they are at the origin)") }
+    f.take(move rest, .None, "")
+    .Ok(())
+}
+/// A solid that was read: its shape among all, where its middle is, and its materials; also whether each is that of the whole,
+/// which one use of it can have otherwise.
+struct Cast { shape: u64, middle: [f64; 3], stuffs: Vec<(Option<u64>, bool)> }
+fn Reader.solid(r: Reader, p: Piece, round: f64, worn: Worn, mut shapes: Vec<Shape>, mut lost: Losses, stop: () -> bool) -> Option<Cast> {
+    let s = r.f.one(.Some(p.id))?
+    let m = Maker { u: p.u }
+    let open = s.name.ends_with("MODEL")
+    // And which of those surfaces that are one thing here each is from.
+    let shells: Vec<(u64, u64)> = []
+    if open {
+        for i in s.ids(1) { shells.push((i, p.id)) }
+        for x in p.more { if r.f.one(.Some(x)) is .Some(o) { for i in o.ids(1) { shells.push((i, x)) } } }
+    } else {
+        if s.id(1) is .Some(i) { shells.push((i, p.id)) }
+        if s.name == "BREP_WITH_VOIDS" { for i in s.ids(2) { shells.push((i, p.id)) } }
+    }
+    let own = worn.by(p.id)
+    let stuffs: Vec<(Option<u64>, bool)> = []
+    let slots: Map<u64, u32> = Map.new()
+    for n in 0..shells.len() {
+        let (id, from) = shells[n]
+        let first = m.faces.len()
+        // Those of a surface are each an outside.
+        m.shell(r, id, false, if open { 0 } else { n }, 6)
+        let c = worn.by(id)
+        if c.is_none() && from != p.id { c = worn.by(from) }
+        for k in first..m.faces.len() {
+            let f = m.faces[k].id
+            let c = either(worn.by(f), c)
+            let stuff = if c.is_some() { (c, false) } else { (own, true) }
+            let i: u64 = 0
+            while i < stuffs.len() && stuffs[i] != stuff { i += 1 }
+            if i == stuffs.len() { stuffs.push(stuff) }
+            if !slots.contains(f) { slots.insert(f, i.to_u32()) }
+        }
+    }
+    m.dress(r, !open, stop)
+    let made = m.mesh(round, slots, stop)
+    if stop() { return .None }
+    if m.lost { lost.miss(GONE) }
+    if m.odd { lost.miss("edges of an unknown kind (they are straight here)") }
+    if made is .Some(x) {
+        shapes.push(x.0.clone())
+        return .Some(Cast { shape: shapes.len() - 1, middle: x.1, stuffs })
+    }
+    let size: f64 = 0.0
+    for c in m.corners { size = size.max(long(c)) }
+    let nothing = p.loose
+    for f in m.faces { if !m.is_sliver(f, size) { nothing = false } }
+    if !nothing { lost.miss("solids that can't be read") }
+    .None
+}
+
+/// `called`: for what has no name. `round`: into how many parts a whole circle goes. `stop`: whether it isn't wanted any more.
+pub fn read_step(move data: Vec<u8>, called: str, round: f64, stop: () -> bool) -> Result<World, str> {
+    let f = match Text.open(move data) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+    let k = Kinds.of(f)
+    if k.solids.is_empty() {
+        return .Err(if k.tessellated { "its shapes are there as triangles only, which can't be read yet: export it as AP214 or AP242 with solids" } else if k.others { "its solids are there only as how they were made, which can't be read: export it with their faces (as B-rep)" } else if k.loose { "it has only loose lines, points or surfaces without edges" } else { "there are no solids or surfaces in it" })
+    }
+    let lost = Losses {}
+    if k.loose { lost.miss("loose lines, points and surfaces without edges") }
+    if k.others { lost.miss("solids that are there only as how they were made") }
+    if k.tessellated { lost.miss("shapes that are there as triangles") }
+    if k.hidden { lost.miss("that some things are hidden") }
+    let r = Reader { f, usual: Units { long: 0.001, angle: 1.0 } }
+    // Of what says nothing itself: as the first that says something.
+    let first: Option<Units> = .None
+    for c in k.contexts { if first.is_none() { first = r.units(.Some(c)) } }
+    if first is .Some(u) { r.usual = u } else { lost.miss("in what it is measured (taken for millimetres)") }
+
+    let w = World {}
+    let worn = Worn {}
+    r.colors(k, mut worn, mut w.stuffs, mut lost)
+    let finds = Finds { called: called.clone() }
+    let t = tree_of(r, k, worn)
+    // For each part it and its place, at most: files that have parts in parts in parts can't take for ever.
+    let left = PARTS * 2
+    if t.walk(mut finds, mut w.folders, mut lost, mut left, stop) is .Err(why) { return .Err(why.clone()) }
+    if t.rest(k, mut finds, mut lost, mut left) is .Err(why) { return .Err(why.clone()) }
+
+    // Each solid once, however often it is there.
+    let known: Map<u64, u64> = Map.new()
+    let made: Vec<Option<Cast>> = []
+    let Finds { all, .. } = move finds
+    for x in move all {
+        if stop() { return .Err(STOPPED) }
+        let Found { p, folder, name, group } = move x
+        lost.now = name.clone()
+        let i = made.len()
+        if known.lookup(p.id) is .Some(h) { i = h } else {
+            made.push(r.solid(p, round, worn, mut w.shapes, mut lost, stop))
+            known.insert(p.id, i)
+        }
+        let .Some(c) = made[i] else { continue }
+        let stuffs: Vec<Option<u64>> = [if s.1 { either(p.paint, s.0) } else { s.0 } for s in c.stuffs]
+        w.things.push(Thing { name, group, folder, shape: c.shape, matrix: times(p.at, moved(c.middle)), stuffs })
+    }
+    if stop() { return .Err(STOPPED) }
+    if w.things.is_empty() { return .Err("none of its solids can be read") }
+    w.lost = lost.list
+    .Ok(w)
+}

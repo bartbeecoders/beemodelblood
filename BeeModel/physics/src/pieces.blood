@@ -1,0 +1,512 @@
+/// A shape with dents and holes, cut into pieces that have none: a cup, a chair, a ring. What falls hits others with those.
+namespace bee_physics
+
+/// A triangle; and whether it is of the shape itself, or closes a cut.
+@derive(Copy) struct Facet { p: [[f64; 3]; 3], own: bool }
+/// `solid`: closed all around, so that it has a volume of its own. `from`: which whole it was cut from; `inner`: its corners
+/// in there, where cuts meet inside of it. `excess`: how much more its hull holds than itself.
+struct Piece { t: Vec<Facet>, solid: bool, hull: Hull, excess: f64, from: u64, inner: Vec<V3> }
+struct Shell { t: Vec<Facet>, solid: bool }
+
+// Of a mesh with more triangles, corners that lie close together count as one.
+const LARGE: u64 = 6000
+const FAR64: f64 = 1.7976931348623157e308
+// Between two of these it is seen how wide a piece is.
+const WAYS: [[f64; 3]; 9] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.70710678, 0.70710678, 0.0], [0.70710678, -0.70710678, 0.0], [0.70710678, 0.0, 0.70710678], [0.70710678, 0.0, -0.70710678], [0.0, 0.70710678, 0.70710678], [0.0, 0.70710678, -0.70710678]]
+
+/// Six times what it holds.
+fn six(t: [Facet]) -> f64 {
+    if t.is_empty() { return 0.0 }
+    let o = t[0].p[0]
+    let sum: f64 = 0.0
+    for k in t { sum += dot3(less3(k.p[0], o), cross3(less3(k.p[1], o), less3(k.p[2], o))) }
+    sum
+}
+fn across_facet(k: Facet) -> [f64; 3] { cross3(less3(k.p[1], k.p[0]), less3(k.p[2], k.p[0])) }
+fn area_of(t: [Facet]) -> f64 {
+    let sum: f64 = 0.0
+    for k in t { if k.own { sum += long3(across_facet(k)) * 0.5 } }
+    sum
+}
+/// Its farthest points in many directions: enough to know how large its hull is.
+fn outer(t: [Facet], looks: [[f64; 3]], ways: [[f64; 3]; 3]) -> Vec<V3> {
+    // As if it were as wide as it is long: or else all looks at something thin see the same few corners.
+    let low: [f64; 3] = [FAR64; 3]
+    let high: [f64; 3] = [-FAR64; 3]
+    for k in t { if k.own { for p in k.p { for i in 0..3 {
+        let d = dot3(p, ways[i])
+        low[i] = least64(low[i], d)
+        high[i] = most64(high[i], d)
+    } } } }
+    let long: f64 = 1.0e-300
+    for i in 0..3 { long = most64(long, high[i] - low[i]) }
+    let by: [f64; 3] = [long / most64(high[0] - low[0], long * 0.001), long / most64(high[1] - low[1], long * 0.001), long / most64(high[2] - low[2], long * 0.001)]
+    let mine: Vec<[f64; 3]> = []
+    for l in looks {
+        let w: [f64; 3] = [0.0; 3]
+        for i in 0..3 { for j in 0..3 { w[j] += ways[i][j] * l[i] * by[i] } }
+        mine.push(w)
+    }
+    let far: Vec<f64> = Vec.filled(mine.len(), -FAR64)
+    let best: Vec<[f64; 3]> = Vec.filled(mine.len(), [0.0; 3])
+    for k in t { if k.own { for p in k.p { for i in 0..mine.len() {
+        let d = dot3(p, mine[i])
+        if d > far[i] {
+            far[i] = d
+            best[i] = p
+        }
+    } } } }
+    [slim3(best[i]) for i in 0..best.len() if far[i] > -FAR64]
+}
+/// Evenly all around.
+fn looks_of(n: u64) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    for i in 0..n {
+        let z = 1.0 - (2.0 * i.to_f64() + 1.0) / n.to_f64()
+        let r = std.f64.sqrt(1.0 - z * z)
+        let a = i.to_f64() * 2.399963229728653
+        out.push([r * std.f64.cos(a), r * std.f64.sin(a), z])
+    }
+    out
+}
+fn volume_of(p: [V3]) -> f64 { if Hull.around(p) is .Some(h) { h.weight().volume.to_f64() } else { 0.0 } }
+
+fn Piece.of(move t: Vec<Facet>, solid: bool, looks: [[f64; 3]], shells: Vec<Vec<Facet>>, from: u64) -> Option<Piece> {
+    // All corners if there are few, or else the outer ones.
+    let points: Vec<V3> = []
+    if t.len() <= 40 { for k in t { if k.own { for p in k.p { points.push(slim3(p)) } } } } else { points = outer(t, looks, own_ways(t)) }
+    let .Some(hull) = Hull.around(points) else { return .None }
+    let inner = inside_corners(t, points, hull, looks, shells[from])
+    if !inner.is_empty() {
+        points.append_copy(inner)
+        let .Some(h) = Hull.around(points) else { return .None }
+        hull = h
+    }
+    let all = hull.weight().volume.to_f64()
+    // A sheet is taken to be as thick as a hundredth of its size.
+    let holds = if solid { most64(six(t) / 6.0, 0.0) } else { area_of(t) * hull.radius.to_f64() * 0.02 }
+    .Some(Piece { t, solid, excess: most64(all - holds, 0.0), hull, from, inner })
+}
+/// What closes it may stick out where there is nothing: only what was inside before is one of its corners.
+fn inside_corners(t: [Facet], points: [V3], hull: Hull, looks: [[f64; 3]], whole: [Facet]) -> Vec<V3> {
+    let inner: Vec<V3> = []
+    let near = hull.radius * 1.0e-3
+    let out: Vec<[f64; 3]> = []
+    for k in t { if !k.own { for p in k.p { if sticks_out(hull, slim3(p), near) { out.push(p) } } } }
+    if out.is_empty() { return inner }
+    let sum = ZERO
+    for p in points { sum = sum.plus(p) }
+    let mid = wide3(sum.times(1.0 / points.len().to_f32()))
+    let step = std.num.max(looks.len() / 32, 1)
+    for i in 0..std.num.min(32, looks.len()) {
+        let best: [f64; 3] = [0.0; 3]
+        if i * step < looks.len() {
+            let far = -FAR64
+            for p in out { let d = dot3(p, looks[i * step]); if d > far { far = d; best = p } }
+        }
+        let q = slim3(best)
+        let had = false
+        for k in inner { if k.is(q) { had = true } }
+        if had { continue }
+        if is_in(whole, [best[0] + (mid[0] - best[0]) * 0.02, best[1] + (mid[1] - best[1]) * 0.02, best[2] + (mid[2] - best[2]) * 0.02]) { inner.push(q) }
+    }
+    inner
+}
+fn sticks_out(h: Hull, p: V3, near: f32) -> bool {
+    for f in h.faces { if f.normal.dot(p) > f.far + near { return true } }
+    false
+}
+/// Both sides of a plane, each closed there if it was closed before; and how long the cut is.
+struct Halves { up: Vec<Facet>, down: Vec<Facet>, long: f64 }
+@inline fn on_way(p: [f64; 3], q: [f64; 3], x: f64, y: f64) -> [f64; 3] { let k = x / (x - y); [p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k, p[2] + (q[2] - p[2]) * k] }
+fn halves_of(t: [Facet], n: [f64; 3], far: f64, solid: bool) -> Halves {
+    let h = Halves { up: Vec.with_capacity(t.len()), down: Vec.with_capacity(t.len()), long: 0.0 }
+    let any = false
+    let o: [f64; 3] = [0.0; 3]
+    for k in t {
+        let d: [f64; 3] = [dot3(k.p[0], n) - far, dot3(k.p[1], n) - far, dot3(k.p[2], n) - far]
+        let x = d[0] >= 0.0
+        let y = d[1] >= 0.0
+        let z = d[2] >= 0.0
+        if x && y && z { h.up.push(k); continue }
+        if !x && !y && !z { h.down.push(k); continue }
+        // The one that is alone on its side, and the two others in order.
+        let i: u64 = if y == z { 0 } else if z == x { 1 } else { 2 }
+        let j = (i + 1) % 3
+        let l = (i + 2) % 3
+        let a = k.p[i]
+        let b = k.p[j]
+        let e = k.p[l]
+        let p = on_way(a, b, d[i], d[j])
+        let q = on_way(a, e, d[i], d[l])
+        if k.own { h.long += long3(less3(p, q)) }
+        if !any && solid {
+            any = true
+            o = p
+        }
+        let alone: [Facet; 2] = [Facet { p: [a, p, q], own: k.own }, Facet { p: [o, q, p], own: false }]
+        let others: [Facet; 3] = [Facet { p: [p, b, e], own: k.own }, Facet { p: [p, e, q], own: k.own }, Facet { p: [o, p, q], own: false }]
+        let m: u64 = if solid { 1 } else { 0 }
+        if d[i] >= 0.0 {
+            for f in alone[..1 + m] { h.up.push(f) }
+            for f in others[..2 + m] { h.down.push(f) }
+        } else {
+            for f in alone[..1 + m] { h.down.push(f) }
+            for f in others[..2 + m] { h.up.push(f) }
+        }
+    }
+    h
+}
+/// The three ways in which it is longest and thinnest, by where its surface is.
+fn own_ways(t: [Facet]) -> [[f64; 3]; 3] {
+    let sum: f64 = 0.0
+    let mid: [f64; 3] = [0.0; 3]
+    for k in t { if k.own {
+        let a = long3(across_facet(k))
+        let p = middle_of(k)
+        sum += a
+        for i in 0..3 { mid[i] += a * p[i] }
+    } }
+    for i in 0..3 { mid[i] /= most64(sum, 1.0e-300) }
+    let m: [[f64; 3]; 3] = [[0.0; 3], [0.0; 3], [0.0; 3]]
+    for k in t { if k.own {
+        let a = long3(across_facet(k))
+        let d = less3(middle_of(k), mid)
+        for i in 0..3 { for j in 0..3 { m[i][j] += a * d[i] * d[j] } }
+    } }
+    // Turned about one axis after the other, until nothing is left beside the middle line.
+    let v: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let pairs: [(u64, u64); 3] = [(0, 1), (0, 2), (1, 2)]
+    for _ in 0..8 { for pq in pairs {
+        let (p, q) = pq
+        if std.f64.abs(m[p][q]) < 1.0e-12 * (m[0][0] + m[1][1] + m[2][2]) { continue }
+        let k = (m[q][q] - m[p][p]) / (2.0 * m[p][q])
+        let t = (if k >= 0.0 { 1.0 } else { -1.0 }) / (std.f64.abs(k) + std.f64.sqrt(k * k + 1.0))
+        let c = 1.0 / std.f64.sqrt(t * t + 1.0)
+        let s = t * c
+        for i in 0..3 {
+            let a = m[i][p]
+            let b = m[i][q]
+            m[i][p] = c * a - s * b
+            m[i][q] = s * a + c * b
+        }
+        for i in 0..3 {
+            let a = m[p][i]
+            let b = m[q][i]
+            m[p][i] = c * a - s * b
+            m[q][i] = s * a + c * b
+        }
+        for i in 0..3 {
+            let a = v[p][i]
+            let b = v[q][i]
+            v[p][i] = c * a - s * b
+            v[q][i] = s * a + c * b
+        }
+    } }
+    v
+}
+fn middle_of(k: Facet) -> [f64; 3] { [(k.p[0][0] + k.p[1][0] + k.p[2][0]) / 3.0, (k.p[0][1] + k.p[1][1] + k.p[2][1]) / 3.0, (k.p[0][2] + k.p[1][2] + k.p[2][2]) / 3.0] }
+fn has_own(t: [Facet]) -> bool { for k in t { if k.own { return true } }; false }
+/// Where to cut it: so that what comes of it leaves the least empty.
+@derive(Copy) struct Cut { any: bool, bad: f64, n: [f64; 3], far: f64 }
+fn try_cut(p: Piece, few: [[f64; 3]], ways: [[f64; 3]; 3], all: f64, n: [f64; 3], far: f64, mut best: Cut) {
+    let h = halves_of(p.t, n, far, false)
+    if !has_own(h.up) || !has_own(h.down) { return }
+    let u = volume_of(outer(h.up, few, ways))
+    let v = volume_of(outer(h.down, few, ways))
+    // Nothing comes of a side that is flat.
+    if !(u > all * 1.0e-6) || !(v > all * 1.0e-6) { return }
+    // Of those that are as good, the shortest one: across a ring, and not along it. And one that makes two alike.
+    let bad = u + v + all * 0.01 * h.long / p.hull.radius.to_f64() + std.f64.abs(u - v) * 0.03 + (if n[0] == 1.0 || n[1] == 1.0 || n[2] == 1.0 { 0.0 } else { all * 0.01 })
+    if !best.any || bad < best.bad { best = Cut { any: true, bad, n, far } }
+}
+fn cut_of(p: Piece, few: [[f64; 3]]) -> Cut {
+    let all = p.hull.weight().volume.to_f64()
+    let best = Cut { any: false, bad: 0.0, n: [0.0; 3], far: 0.0 }
+    let ways = own_ways(p.t)
+    let every: Vec<[f64; 3]> = []
+    for w in WAYS { every.push(w) }
+    for w in ways { every.push(w) }
+    for n in every {
+        let low = FAR64
+        let high = -FAR64
+        for k in p.t { if k.own { for c in k.p {
+            let d = dot3(c, n)
+            low = least64(low, d)
+            high = most64(high, d)
+        } } }
+        let wide = high - low
+        if !(wide > 0.0) { continue }
+        // Along its larger flat sides: there a leg ends and a seat begins.
+        let flat = flat_sides(p.t, n, low, high)
+        for i in 0..std.num.min(flat.len(), 6) { try_cut(p, few, ways, all, n, flat[i].0, mut best) }
+        for i in 1..6 { try_cut(p, few, ways, all, n, low + wide * i.to_f64() / 6.0, mut best) }
+    }
+    best
+}
+/// How far along `n` its flat sides across that lie, and how large they are, the largest first.
+fn flat_sides(t: [Facet], n: [f64; 3], low: f64, high: f64) -> Vec<(f64, f64)> {
+    let wide = high - low
+    let flat: Vec<(f64, f64)> = []
+    for k in t {
+        if !k.own { continue }
+        let m = across_facet(k)
+        let size = long3(m)
+        let d = dot3(k.p[0], n)
+        if std.f64.abs(dot3(m, n)) < size * 0.9999 || d - low < wide * 0.01 || high - d < wide * 0.01 { continue }
+        let at = flat.len()
+        for i in 0..flat.len() { if std.f64.abs(flat[i].0 - d) < wide * 1.0e-3 { at = i; break } }
+        if at < flat.len() { flat[at] = (flat[at].0, flat[at].1 + size) } else if flat.len() < 200 { flat.push((d, size)) }
+    }
+    flat.sort_by({ (a: (f64, f64), b: (f64, f64)) -> Ordering => order64(b.1, a.1) })
+    flat
+}
+/// Those that hang together, each apart; and whether each is closed.
+fn loose_parts(points: [[f64; 3]], corners: [u32]) -> Vec<Shell> {
+    let top: Vec<u32> = [i.to_u32() for i in 0..points.len()]
+    let many = corners.len() / 3
+    for t in 0..many { for k in 1..3 { tie_up(mut top, corners[t * 3], corners[t * 3 + k]) } }
+    let sides: Map<(u32, u32), i32> = Map.new()
+    for t in 0..many { for k in 0..3 {
+        let a = corners[t * 3 + k]
+        let b = corners[t * 3 + (k + 1) % 3]
+        let had = sides.lookup(in_order(a, b)) ?? 0
+        sides.insert(in_order(a, b), had + (if a < b { 1 } else { -1 }))
+    } }
+    let of: Map<u32, u64> = Map.new()
+    let out: Vec<Shell> = []
+    for t in 0..many {
+        let r = top_of(mut top, corners[t * 3])
+        let i = of.lookup(r) ?? out.len()
+        if i == out.len() {
+            of.insert(r, i)
+            out.push(Shell { t: [], solid: true })
+        }
+        out[i].t.push(Facet { p: [points[corners[t * 3].to_u64()], points[corners[t * 3 + 1].to_u64()], points[corners[t * 3 + 2].to_u64()]], own: true })
+        for k in 0..3 { if (sides.lookup(in_order(corners[t * 3 + k], corners[t * 3 + (k + 1) % 3])) ?? 0) != 0 { out[i].solid = false } }
+    }
+    out
+}
+fn span_of(t: [Facet]) -> ([f64; 3], [f64; 3]) {
+    let low: [f64; 3] = [FAR64; 3]
+    let high: [f64; 3] = [-FAR64; 3]
+    for k in t { for p in k.p { for i in 0..3 {
+        low[i] = least64(low[i], p[i])
+        high[i] = most64(high[i], p[i])
+    } } }
+    (low, high)
+}
+/// Whether a closed one goes round this place: by how much of all that is seen from there it covers.
+fn is_in(t: [Facet], p: [f64; 3]) -> bool {
+    let (low, high) = span_of(t)
+    for i in 0..3 { if p[i] < low[i] || p[i] > high[i] { return false } }
+    let all: f64 = 0.0
+    for k in t {
+        let a = less3(k.p[0], p)
+        let b = less3(k.p[1], p)
+        let c = less3(k.p[2], p)
+        let x = long3(a)
+        let y = long3(b)
+        let z = long3(c)
+        all += 2.0 * std.f64.atan2(dot3(a, cross3(b, c)), x * y * z + dot3(a, b) * z + dot3(b, c) * x + dot3(c, a) * y)
+    }
+    std.f64.abs(all) > 6.2831853
+}
+fn cell_of(q: [f64; 3], grid: f64) -> (i64, i64, i64) { (std.f64.round(q[0] / grid).to_i64(), std.f64.round(q[1] / grid).to_i64(), std.f64.round(q[2] / grid).to_i64()) }
+fn sorted3(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    let (x, y) = in_order(a, b)
+    if c <= x { (c, x, y) } else if c <= y { (x, c, y) } else { (x, y, c) }
+}
+/// The same with fewer triangles: corners that lie close together are one. Finer where something thin would vanish. Nothing
+/// if it can't be done.
+fn rough(t: [Facet]) -> Vec<Facet> {
+    let (low, high) = span_of(t)
+    let size = long3(less3(high, low)) * 0.5
+    if !(size > 0.0) { return [] }
+    let fines: [f64; 3] = [28.0, 56.0, 112.0]
+    for fine in fines {
+        let grid = size / fine
+        let had: Map<(i64, i64, i64), u32> = Map.new()
+        let places: Vec<[f64; 3]> = []
+        let new: Vec<[u32; 3]> = []
+        for k in t {
+            let c: [u32; 3] = [0; 3]
+            for i in 0..3 {
+                let key = cell_of(k.p[i], grid)
+                if had.lookup(key) is .Some(n) { c[i] = n } else {
+                    c[i] = places.len().to_u32()
+                    had.insert(key, c[i])
+                    places.push(k.p[i])
+                }
+            }
+            if c[0] != c[1] && c[1] != c[2] && c[2] != c[0] { new.push(c) }
+        }
+        // Two that lie back to back are what is left of something thin.
+        let sides: Map<(u32, u32, u32), u32> = Map.new()
+        for c in new {
+            let key = sorted3(c[0], c[1], c[2])
+            let n = sides.lookup(key) ?? 0
+            sides.insert(key, n + 1)
+        }
+        let used: Vec<bool> = Vec.filled(places.len(), false)
+        for c in new { if (sides.lookup(sorted3(c[0], c[1], c[2])) ?? 0) == 1 { for i in c { used[i.to_u64()] = true } } }
+        let gone: u64 = 0
+        for u in used { if !u { gone += 1 } }
+        if gone * 100 <= used.len() { return [Facet { p: [places[c[0].to_u64()], places[c[1].to_u64()], places[c[2].to_u64()]], own: true } for c in new] }
+    }
+    []
+}
+fn turn_over(mut t: Vec<Facet>) { for i in 0..t.len() { let k = t[i].p; t[i].p = [k[0], k[2], k[1]] } }
+/// Very many crumbs: those beside each other are one.
+fn fewer_shells(mut all: Vec<Shell>, many: u64) {
+    while all.len() > std.num.max(many, 1) {
+        let mids: Vec<[f64; 3]> = []
+        for a in all {
+            let n = a.t.len().to_f64()
+            let s: [f64; 3] = [0.0; 3]
+            for k in a.t { for i in 0..3 { s[i] += k.p[0][i] } }
+            mids.push([s[0] / n, s[1] / n, s[2] / n])
+        }
+        let axis: u64 = 0
+        let wide = -1.0
+        for i in 0..3 {
+            let low = FAR64
+            let high = -FAR64
+            for m in mids { low = least64(low, m[i]); high = most64(high, m[i]) }
+            if high - low > wide {
+                wide = high - low
+                axis = i
+            }
+        }
+        let order: Vec<(f64, u64)> = [(mids[i][axis], i) for i in 0..mids.len()]
+        order.sort_by({ (a: (f64, u64), b: (f64, u64)) -> Ordering => match order64(a.0, b.0) { .Equal => a.1.cmp(b.1), k => k } })
+        let left = all.len() - std.num.max(many, 1)
+        let next: Vec<Shell> = []
+        let k: u64 = 0
+        while k < order.len() {
+            let a = std.mem.replace(mut all[order[k].1], Shell { t: [], solid: true })
+            if left > 0 && k + 1 < order.len() {
+                let b = std.mem.replace(mut all[order[k + 1].1], Shell { t: [], solid: true })
+                a.t.append_copy(b.t)
+                a.solid = a.solid && b.solid
+                left -= 1
+                k += 1
+            }
+            next.push(a)
+            k += 1
+        }
+        all = next
+    }
+}
+/// What hangs together, each the right way round and closed or not. None if there is nothing of it.
+fn shells_of(points: [V3], corners: [u32], size: f32, many: u64) -> Vec<Shell> {
+    // The same place twice is one corner: what is cut along its seams hangs together after all.
+    let grid = most(size, 1.0e-20).to_f64() * 1.0e-5
+    let p: Vec<[f64; 3]> = [wide3(k) for k in points]
+    let had: Map<(i64, i64, i64), u32> = Map.new()
+    let same: Vec<u32> = []
+    for i in 0..p.len() {
+        let key = cell_of(p[i], grid)
+        let k = had.lookup(key) ?? i.to_u32()
+        if k == i.to_u32() { had.insert(key, k) }
+        same.push(k)
+    }
+    let c: Vec<u32> = []
+    for t in 0..corners.len() / 3 {
+        let x = same[corners[t * 3].to_u64()]
+        let y = same[corners[t * 3 + 1].to_u64()]
+        let z = same[corners[t * 3 + 2].to_u64()]
+        if x == y || y == z || z == x { continue }
+        c.push(x)
+        c.push(y)
+        c.push(z)
+    }
+    let all = loose_parts(p, c)
+    if corners.len() / 3 > LARGE { for i in 0..all.len() { if all[i].t.len() > 200 {
+        let r = rough(all[i].t)
+        if !r.is_empty() { all[i].t = r }
+    } } }
+    // Inside out as a whole, or only a hollow in another one.
+    let sum: f64 = 0.0
+    for a in all { if a.solid { sum += six(a.t) } }
+    if sum < 0.0 { for i in 0..all.len() { turn_over(mut all[i].t) } }
+    // Two sides back to back, with nothing between them, are a sheet.
+    for i in 0..all.len() {
+        let (low, high) = span_of(all[i].t)
+        let d = less3(high, low)
+        if all[i].solid && std.f64.abs(six(all[i].t)) < std.f64.pow(dot3(d, d), 1.5) * 1.0e-9 { all[i].solid = false }
+    }
+    let turned: Vec<u64> = [i for i in 0..all.len() if all[i].solid && six(all[i].t) < 0.0]
+    let hollow: Vec<bool> = Vec.filled(all.len(), false)
+    for i in turned {
+        let q = all[i].t[0].p[0]
+        for a in all { if a.solid && six(a.t) > 0.0 && is_in(a.t, q) { hollow[i] = true; break } }
+    }
+    for i in turned { turn_over(mut all[i].t) }
+    let left: Vec<Shell> = []
+    for i in 0..all.len() { if !hollow[i] { left.push(std.mem.replace(mut all[i], Shell { t: [], solid: true })) } }
+    fewer_shells(mut left, many)
+    left
+}
+/// The corners of each piece: at most so many of them, and fewer if they leave no more than `near` of the whole empty.
+/// Empty if it is about as large as its hull: then that is what it is.
+pub fn pieces(points: [V3], corners: [u32], many: u64, near: f32) -> Vec<Vec<V3>> {
+    if corners.len() < 3 { return [] }
+    for c in corners { if c.to_u64() >= points.len() { return [] } }
+    for p in points { if !p.is_finite() { return [] } }
+    let used: Vec<V3> = [points[corners[i].to_u64()] for i in 0..corners.len() / 3 * 3]
+    let .Some(one) = Hull.around(used) else { return [] }
+    let whole = one.weight().volume.to_f64()
+    if !(whole > 0.0) { return [] }
+    let looks = looks_of(60)
+    let few = looks_of(32)
+    let shells: Vec<Vec<Facet>> = []
+    let l: Vec<Piece> = []
+    for s in shells_of(points, corners, one.radius, many) {
+        shells.push(s.t.clone())
+        if Piece.of(s.t.clone(), s.solid, looks, shells, shells.len() - 1) is .Some(p) { l.push(p) }
+    }
+    while l.len() < many { if !cut_worst(mut l, shells, looks, few, whole, near.to_f64(), one.radius.to_f64()) { break } }
+    // One that is all but its hull is that.
+    if l.len() <= 1 { return [] }
+    let out: Vec<Vec<V3>> = []
+    for p in l {
+        let mine: Vec<V3> = []
+        for k in p.t { if k.own { for q in k.p { mine.push(slim3(q)) } } }
+        mine.append_copy(p.inner)
+        if Hull.simple(mine, 48) is .Some(h) { out.push(h.points.clone()) }
+    }
+    out
+}
+/// Cuts the piece that is least like its hull in two. Or not, if all are good enough.
+fn cut_worst(mut l: Vec<Piece>, shells: Vec<Vec<Facet>>, looks: [[f64; 3]], few: [[f64; 3]], whole: f64, near: f64, size: f64) -> bool {
+    let i: u64 = 0
+    let worst: f64 = -1.0
+    let left: f64 = 0.0
+    for k in 0..l.len() {
+        // What is wide and thin counts for more than its volume says: it would be a lid over a hole.
+        let thick = 2.0 * l[k].hull.weight().volume.to_f64() / most(l[k].hull.surface(), 1.0e-30).to_f64()
+        let bad = l[k].excess * size / most64(thick, size * 0.02)
+        if bad > worst {
+            worst = bad
+            i = k
+        }
+        left += l[k].excess
+    }
+    if worst < whole * near * 0.05 || (left < whole * near && worst < whole * near * 0.3) { return false }
+    let c = cut_of(l[i], few)
+    if !c.any {
+        l[i].excess = 0.0
+        return true
+    }
+    let solid = l[i].solid
+    let from = l[i].from
+    let h = halves_of(l[i].t, c.n, c.far, solid)
+    let a = Piece.of(h.up, solid, looks, shells, from)
+    let b = Piece.of(h.down, solid, looks, shells, from)
+    if a is .Some(x) && b is .Some(y) {
+        l[i] = x
+        l.push(y)
+    } else { l[i].excess = 0.0 }
+    true
+}

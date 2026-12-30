@@ -1,0 +1,231 @@
+/// The curves and surfaces that a STEP file says, in metres.
+namespace bee_step
+
+/// How long one is there in metres, and how much an angle of one.
+@derive(Copy, Eq)
+struct Units { long: f64, angle: f64 }
+struct Reader { f: Text, usual: Units }
+
+/// The numbers of a list. `none`: for what isn't one.
+fn Record.numbers(r: Record, i: u64, none: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if i < r.values.len() && r.values[i] is .List(l) { for v in l { out.push(v.number() ?? none) } }
+    out
+}
+fn Reader.three(r: Reader, id: Option<u64>) -> Option<[f64; 3]> {
+    let n = r.f.one(id)?.numbers(1, std.f64.NAN)
+    if n.len() != 2 && n.len() != 3 { return .None }
+    let p: [f64; 3] = [n[0], n[1], if n.len() == 3 { n[2] } else { 0.0 }]
+    if sound(p) { .Some(p) } else { .None }
+}
+fn Reader.is_a(r: Reader, id: u64, name: str) -> bool { is_named(r.f.name(id), name) }
+fn Reader.point(r: Reader, id: Option<u64>, k: f64) -> Option<[f64; 3]> {
+    if !r.is_a(id?, "CARTESIAN_POINT") { return .None }
+    let p = r.three(id)?
+    .Some([p[0] * k, p[1] * k, p[2] * k])
+}
+fn Reader.axes(r: Reader, id: Option<u64>, k: f64) -> Option<Axes> {
+    let a = r.f.one(id)?
+    let whole = a.name == "AXIS2_PLACEMENT_3D"
+    if !whole && a.name != "AXIS1_PLACEMENT" { return .None }
+    let o = r.point(a.id(1), k)?
+    .Some(Axes.new(o, r.three(a.id(2)) ?? [0.0, 0.0, 1.0], if whole { r.three(a.id(3)) ?? NOWHERE } else { NOWHERE }))
+}
+/// A direction, as long as it says.
+fn Reader.vector(r: Reader, id: Option<u64>, k: f64) -> Option<[f64; 3]> {
+    let v = r.f.one(id)?
+    let d = unit(r.three(v.id(1))?)?
+    let l = v.number(2) ?? 1.0
+    .Some(plus(NOWHERE, d, if l != 0.0 && l * k != 0.0 { l * k } else { k }))
+}
+priv fn prefix_of(w: str) -> f64 {
+    match w {
+        "EXA" => 1.0e18, "PETA" => 1.0e15, "TERA" => 1.0e12, "GIGA" => 1.0e9, "MEGA" => 1.0e6, "KILO" => 1.0e3, "HECTO" => 100.0, "DECA" => 10.0
+        "DECI" => 0.1, "CENTI" => 0.01, "MILLI" => 0.001, "MICRO" => 1.0e-6, "NANO" => 1.0e-9
+        _ => 1.0
+    }
+}
+/// The number of one thing in a unit that is said in others.
+fn Reader.unit_of(r: Reader, id: u64, deep: u64) -> Option<f64> {
+    if deep == 0 { return .None }
+    let all = r.f.get(id)
+    if part(all, "CONVERSION_BASED_UNIT") is .Some(c) {
+        // The last value: so many of another unit.
+        let n = all[c].values.len()
+        if n == 0 { return .None }
+        for m in r.f.get(all[c].id(n - 1)?) { if m.values.len() >= 2 && m.id(1) is .Some(i) { return .Some(m.number(0)? * r.unit_of(i, deep - 1)?) } }
+        return .None
+    }
+    let s = part(all, "SI_UNIT")?
+    let n = all[s].values.len()
+    .Some(if n > 0 { prefix_of(r.f.word(all[s].values[if n > 2 { n - 2 } else { 0 }])) } else { 1.0 })
+}
+/// What a representation is measured in, by its context.
+fn Reader.units(r: Reader, context: Option<u64>) -> Option<Units> {
+    let all = r.f.get(context?)
+    let u = Units { long: 0.0, angle: 1.0 }
+    for id in all[part(all, "GLOBAL_UNIT_ASSIGNED_CONTEXT")?].ids(0) {
+        let .Some(v) = r.unit_of(id, 8) else { continue }
+        if !(v > 0.0) || !v.is_finite() { continue }
+        let of = r.f.get(id)
+        if part(of, "LENGTH_UNIT").is_some() { u.long = v } else if part(of, "PLANE_ANGLE_UNIT").is_some() { u.angle = v }
+    }
+    if u.long > 0.0 { .Some(u) } else { .None }
+}
+/// The knots of a spline. `many`: how often each is there.
+priv fn knots_of(r: Record, many: u64, at: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = r.numbers(many, 0.0)
+    let k = r.numbers(at, std.f64.NAN)
+    for i in 0..std.num.min(n.len(), k.len()) { for _ in 0..n[i].max(0.0).min(100.0).to_u64() { out.push(k[i]) } }
+    out
+}
+/// Those of one that doesn't say them: Bézier's, in pieces that each end at a point; evenly; or whole at both ends.
+priv fn usual_knots(name: str, degree: u64, n: u64) -> Vec<f64> {
+    let bezier = name.starts_with("BEZIER")
+    let even = name.starts_with("UNIFORM")
+    [(if bezier { std.num.min(if i > 0 { i - 1 } else { 0 }, if n > 0 { n - 1 } else { 0 }) / degree } else if even { i } else { std.num.min(std.num.max(i, degree), n) }).to_f64() for i in 0..n + degree + 1]
+}
+fn Reader.weighed(r: Reader, id: u64, w: f64, k: f64) -> Option<[f64; 4]> {
+    let p = r.point(.Some(id), k)?
+    .Some([p[0] * w, p[1] * w, p[2] * w, w])
+}
+/// What a spline is made of: which part has the kind's own values, and which has its points; and how many values of others are
+/// before them. In one part all values stand after the name; in several each has its own.
+@derive(Copy)
+struct Body { own: u64, base: u64, skip: u64, whole: bool }
+priv fn body_of(all: [Record], kinds: [str; 5]) -> Option<Body> {
+    for k in kinds {
+        if all.len() == 1 && all[0].name == k { return .Some(Body { own: 0, base: 0, skip: 1, whole: true }) }
+        if part(all, k) is .Some(own) { return .Some(Body { own, base: part(all, kinds[4])?, skip: 0, whole: false }) }
+    }
+    .None
+}
+const CURVES: [str; 5] = ["B_SPLINE_CURVE_WITH_KNOTS", "BEZIER_CURVE", "QUASI_UNIFORM_CURVE", "UNIFORM_CURVE", "B_SPLINE_CURVE"]
+const SKINS: [str; 5] = ["B_SPLINE_SURFACE_WITH_KNOTS", "BEZIER_SURFACE", "QUASI_UNIFORM_SURFACE", "UNIFORM_SURFACE", "B_SPLINE_SURFACE"]
+priv fn degree_of(x: f64) -> Option<u64> { let n = x.to_u64()
+    if n >= 1 && n <= MOST { .Some(n) } else { .None } }
+fn Reader.polyline(r: Reader, points: [u64], k: f64) -> Option<Curve> {
+    let out: Vec<[f64; 4]> = []
+    for i in points {
+        let p = r.weighed(i, 1.0, k)?
+        if out.is_empty() || out[out.len() - 1] != p { out.push(p) }
+    }
+    // As fast everywhere: then none of its parts is overlooked.
+    let knots: Vec<f64> = [0.0]
+    let t: f64 = 0.0
+    for i in 1..out.len() {
+        knots.push(t)
+        t += far(flat(out[i - 1]), flat(out[i]))
+    }
+    knots.push(t)
+    knots.push(t)
+    if fits(knots, 1, out.len()) { .Some(.Free(Spline { degree: 1, points: out, knots })) } else { .None }
+}
+fn Reader.curve(r: Reader, id: u64, u: Units, deep: u64) -> Option<Curve> {
+    if deep == 0 { return .None }
+    let all = r.f.get(id)
+    if all.len() == 1 {
+        let c: view Record = all[0]
+        match c.name {
+            "LINE" => return .Some(.Line { o: r.point(c.id(1), u.long)?, d: r.vector(c.id(2), u.long)? })
+            "CIRCLE" => {
+                let a = c.number(2)? * u.long
+                return if a > 0.0 { .Some(.Round { f: r.axes(c.id(1), u.long)?, a, b: a }) } else { .None }
+            }
+            "ELLIPSE" => {
+                let a = c.number(2)? * u.long
+                let b = c.number(3)? * u.long
+                return if a > 0.0 && b > 0.0 { .Some(.Round { f: r.axes(c.id(1), u.long)?, a, b }) } else { .None }
+            }
+            "HYPERBOLA" => return .Some(.Hyper { f: r.axes(c.id(1), u.long)?, a: c.number(2)? * u.long, b: c.number(3)? * u.long })
+            "PARABOLA" => return .Some(.Para { f: r.axes(c.id(1), u.long)?, k: c.number(2)? * u.long })
+            "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "TRIMMED_CURVE" => return r.curve(c.id(1)?, u, deep - 1)
+            "POLYLINE" => return r.polyline(c.ids(1), u.long)
+            _ => {}
+        }
+    }
+    let b = body_of(all, CURVES)?
+    let base: view Record = all[b.base]
+    let degree = degree_of(base.number(b.skip)?)?
+    let points = base.ids(b.skip + 1)
+    let weights: Vec<f64> = if part(all, "RATIONAL_B_SPLINE_CURVE") is .Some(w) { all[w].numbers(0, 0.0) } else { Vec.filled(points.len(), 1.0) }
+    if weights.len() != points.len() { return .None }
+    for w in weights { if !(w > 0.0) { return .None } }
+    let own: view Record = all[b.own]
+    let at: u64 = if b.whole { 6 } else { 0 }
+    let knots = if own.name == CURVES[0] { knots_of(own, at, at + 1) } else { usual_knots(own.name, degree, points.len()) }
+    if !fits(knots, degree, points.len()) { return .None }
+    let out: Vec<[f64; 4]> = Vec.with_capacity(points.len())
+    for i in 0..points.len() { out.push(r.weighed(points[i], weights[i], u.long)?) }
+    .Some(.Free(Spline { degree, points: out, knots }))
+}
+priv fn size_at(s: Record, i: u64, k: f64) -> Option<f64> {
+    let v = s.number(i)? * k
+    if v > 0.0 { .Some(v) } else { .None }
+}
+fn Reader.skin(r: Reader, id: u64, u: Units, deep: u64) -> Option<Skin> {
+    if deep == 0 { return .None }
+    let all = r.f.get(id)
+    if all.len() == 1 {
+        let s: view Record = all[0]
+        match s.name {
+            "PLANE" => return .Some(.Plane { f: r.axes(s.id(1), u.long)? })
+            "CYLINDRICAL_SURFACE" => return .Some(.Cylinder { f: r.axes(s.id(1), u.long)?, r: size_at(s, 2, u.long)? })
+            "CONICAL_SURFACE" => {
+                let k = (s.number(3)? * u.angle).tan()
+                if !k.is_finite() { return .None }
+                let f = r.axes(s.id(1), u.long)?
+                return .Some(if k == 0.0 { .Cylinder { f, r: size_at(s, 2, u.long)? } } else { .Cone { f, r: s.number(2)? * u.long, k } })
+            }
+            "SPHERICAL_SURFACE" => return .Some(.Ball { f: r.axes(s.id(1), u.long)?, r: size_at(s, 2, u.long)? })
+            "TOROIDAL_SURFACE" | "DEGENERATE_TOROIDAL_SURFACE" => {
+                let big = s.number(2)? * u.long
+                if !(big >= 0.0) { return .None }
+                return .Some(.Ring { f: r.axes(s.id(1), u.long)?, big, small: size_at(s, 3, u.long)?, inner: s.name == "DEGENERATE_TOROIDAL_SURFACE" && !r.f.yes(s, 4) })
+            }
+            "SURFACE_OF_LINEAR_EXTRUSION" => return .Some(.Along { c: r.curve(s.id(1)?, u, 8)?, d: r.vector(s.id(2), u.long)? })
+            "SURFACE_OF_REVOLUTION" => return .Some(.Spun { c: r.curve(s.id(1)?, u, 8)?, f: r.axes(s.id(2), u.long)? })
+            "RECTANGULAR_TRIMMED_SURFACE" | "CURVE_BOUNDED_SURFACE" => return r.skin(s.id(1)?, u, deep - 1)
+            "OFFSET_SURFACE" => return .Some(.Off { of: r.skin(s.id(1)?, u, deep - 1)?, by: s.number(2)? * u.long })
+            _ => {}
+        }
+    }
+    r.net(all, u)
+}
+fn Reader.net(r: Reader, all: [Record], u: Units) -> Option<Skin> {
+    let b = body_of(all, SKINS)?
+    let base: view Record = all[b.base]
+    let p = degree_of(base.number(b.skip)?)?
+    let q = degree_of(base.number(b.skip + 1)?)?
+    let i = b.skip + 2
+    if i >= base.values.len() { return .None }
+    let .List(rows) = base.values[i] else { return .None }
+    let m = rows.len()
+    let points: Vec<[f64; 4]> = []
+    let n: u64 = 0
+    let heavy = part(all, "RATIONAL_B_SPLINE_SURFACE")
+    for k in 0..m {
+        let l = rows[k].ids()
+        if k == 0 { n = l.len() } else if l.len() != n { return .None }
+        let w: Vec<f64> = if heavy is .Some(h) { row_at(all[h], k, m)? } else { Vec.filled(n, 1.0) }
+        if w.len() != n { return .None }
+        for j in 0..n { points.push(r.weighed(l[j], w[j], u.long)?) }
+    }
+    let own: view Record = all[b.own]
+    let at: u64 = if b.whole { 8 } else { 0 }
+    let given = own.name == SKINS[0]
+    let us = if given { knots_of(own, at, at + 2) } else { usual_knots(own.name, p, m) }
+    let vs = if given { knots_of(own, at + 1, at + 3) } else { usual_knots(own.name, q, n) }
+    let g = Net { degrees: [p, q], counts: [m, n], points, us, vs }
+    if g.is_whole() { .Some(.Free(g)) } else { .None }
+}
+/// One of `m` rows of weights.
+priv fn row_at(r: Record, k: u64, m: u64) -> Option<Vec<f64>> {
+    if r.values.is_empty() { return .None }
+    let .List(l) = r.values[0] else { return .None }
+    if l.len() != m { return .None }
+    let out: Vec<f64> = []
+    if l[k] is .List(w) { for x in w { out.push(x.number() ?? 0.0) } }
+    .Some(out)
+}

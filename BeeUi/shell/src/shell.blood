@@ -35,6 +35,8 @@ pub trait App {
     fn command(mut _a: Self, _text: str, mut _u: bee_ui.Ui) -> Result<str, str> { .Err("this app has no commands") }
     /// Something is being written: it must not end before that is done.
     fn holds(_a: Self) -> bool { false }
+    /// Threads of its own are at something that a script waits for.
+    fn works(_a: Self) -> bool { false }
 }
 
 /// Why it ended, if not because someone wanted that.
@@ -240,13 +242,14 @@ priv fn draw<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, unde
 }
 
 /// Hands on what the app wants of disks, and tells it what came of that. `true` if there was an answer.
-priv fn trade<A: App>(mut r: Runner, d: Desk, mut app: A) -> bool {
+priv fn trade<A: App>(mut r: Runner, d: Desk, mut app: A, carry: (mut A) -> ()) -> bool {
     let any = false
-    while d.told.try_recv().ok() is .Some(t) { any = true; tell(mut r, mut app, move t) }
-    send(mut r, d, mut app)
+    while d.told.try_recv().ok() is .Some(t) { any = true; tell(mut r, mut app, move t, carry) }
+    send(mut r, d, mut app, carry)
     any
 }
-priv fn send<A: App>(mut r: Runner, d: Desk, mut app: A) {
+priv fn send<A: App>(mut r: Runner, d: Desk, mut app: A, carry: (mut A) -> ()) {
+    carry(mut app)
     for a in move app.wants() {
         match a {
             .Halt { id } => { end_up_to(d.halted, id); continue }
@@ -256,30 +259,33 @@ priv fn send<A: App>(mut r: Runner, d: Desk, mut app: A) {
             _ => {}
         }
         r.due += 1
+        // The app's own threads have it already.
+        if a is .Other { .. } { continue }
         let _ = d.asks.send(move a)
     }
 }
-priv fn tell<A: App>(mut r: Runner, mut app: A, move t: Told) {
+priv fn tell<A: App>(mut r: Runner, mut app: A, move t: Told, carry: (mut A) -> ()) {
     // A walk gives more than one.
     if !(t is .Found { over, .. } && !over) { r.due -= 1 }
+    if t is .Other { .. } { carry(mut app) }
     app.hear(move t, mut r.ui)
 }
 /// Until nothing is awaited from a disk any more, for so many seconds at most: for a script, and at the end.
-priv fn settle<A: App>(mut r: Runner, d: Desk, mut win: bee_window.Window, mut app: A, most: u64) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } {
+priv fn settle<A: App>(mut r: Runner, d: Desk, mut win: bee_window.Window, mut app: A, most: u64, carry: (mut A) -> ()) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } {
     let until = std.sys.Clock.now() + most * 1_000_000_000
     loop {
-        send(mut r, d, mut app)
+        send(mut r, d, mut app, carry)
         let now = std.sys.Clock.now()
         if r.due == 0 || now >= until { break }
         if (d.told.recv_timeout(until - now)).ok() is .Some(t) {
-            tell(mut r, mut app, move t)
+            tell(mut r, mut app, move t, carry)
             pass(mut r, mut win, mut app)
         }
     }
 }
 
 /// In a window, until it is closed or the app is done.
-priv fn live<A: App>(mut r: Runner, d: Desk, mut win: bee_window.Window, mut app: A, under: (mut A, f32) -> ()) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
+priv fn live<A: App>(mut r: Runner, d: Desk, mut win: bee_window.Window, mut app: A, under: (mut A, f32) -> (), carry: (mut A) -> ()) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stopped } {
     let dirty = true
     let wait: i32 = 0
     // When the UI asked to be shown again, as for a tip.
@@ -301,10 +307,10 @@ priv fn live<A: App>(mut r: Runner, d: Desk, mut win: bee_window.Window, mut app
             take(mut r, mut win, mut app, if e is .Move { x, y } { bee_window.Event.Move { x: x / z, y: y / z } } else { e })
             dirty = true
         }
-        if trade(mut r, d, mut app) { dirty = true }
+        if trade(mut r, d, mut app, carry) { dirty = true }
         if bee_window.told_to_end() {
             if r.ui.types() { finish_field(mut r, mut win, mut app) }
-            if app.holds() { settle(mut r, d, mut win, mut app, 20) }
+            if app.holds() { settle(mut r, d, mut win, mut app, 20, carry) }
             return
         }
         if due is .Some(d) && now(r) >= d {
@@ -323,7 +329,7 @@ priv fn live<A: App>(mut r: Runner, d: Desk, mut win: bee_window.Window, mut app
                 .Yes => {
                     dirty = false
                     // A pass can want something new.
-                    send(mut r, d, mut app)
+                    send(mut r, d, mut app, carry)
                     due = if r.ui.wake is .Some(s) { .Some(now(r) + s.to_f64()) } else { .None }
                     win.cursor(r.ui.cursor)
                     tell_field(r, mut win)
@@ -433,16 +439,18 @@ pub fn run<A: App>(title: str, folder: str, mut app: A) -> u8 needs { bee_window
     let d = office.desk()
     scope {
         let hands = fork { serve(d) }
-        let code = run_over(title, folder, std.os.args(), d, mut app, { (mut _a: A, _scale: f32) -> () => {} })
+        let code = run_over(title, folder, std.os.args(), d, mut app, { (mut _a: A, _scale: f32) -> () => {} }, { (mut _a: A) -> () => {} })
         std.tasks.Task.join_ok(move hands)
         code
     }
 }
 /// The same for an app with content of its own under the UI, such as a 3D view (`bee_gpu.h` of the window).
 /// `under` runs before each frame is drawn, and gets how many pixels are in a point. `args` is the command line
-/// without what the app took for itself. `d` is the desk of an `Office` that `serve` works at on another thread: see `run`. That
+/// without what the app took for itself. `carry` is for work on threads of the app's own: it runs after each pass and
+/// each `bee_window.wake`, to give them what the app has for them, and the app what they made. The app can't hold their channels itself:
+/// Blood 0.0.27 refuses an app with a `view` in it here. `d` is the desk of an `Office` that `serve` works at on another thread: see `run`. That
 /// isn't done here, as what may run on several threads can't be given a `under` with C of the app's.
-pub fn run_over<A: App>(title: str, folder: str, args: [str], d: Desk, mut app: A, under: (mut A, f32) -> ()) -> u8 needs { bee_window.Shim, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn run_over<A: App>(title: str, folder: str, args: [str], d: Desk, mut app: A, under: (mut A, f32) -> (), carry: (mut A) -> ()) -> u8 needs { bee_window.Shim, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let stuck = false
     let code: u8 = try {
         let o = options_of(args)?
@@ -462,11 +470,11 @@ pub fn run_over<A: App>(title: str, folder: str, args: [str], d: Desk, mut app: 
         prefer(mut r, mut app)
         r.layout.text = app.layout()
         r.preferences.text = preferences_of(r, app)
-        let end = if o.script is .Some(s) { try script(mut r, d, mut win, mut app, s, under) } else { try live(mut r, d, mut win, mut app, under) }
+        let end = if o.script is .Some(s) { try script(mut r, d, mut win, mut app, s, under, carry) } else { try live(mut r, d, mut win, mut app, under, carry) }
         keep(mut r, app)
         end_up_to(d.halted, std.u64.MAX)
         // Those that a disk holds for ever would hold us too.
-        settle(mut r, d, mut win, mut app, 1)
+        settle(mut r, d, mut win, mut app, 1, carry)
         stuck = r.due > 0
         end?
         0

@@ -5,8 +5,8 @@ namespace bee_shell
 /// Which files are shown.
 @derive(Eq)
 pub struct Sort {
-    /// As in ".bee", in small letters.
-    pub end: str
+    /// How their names end, as in ".bee", in small letters.
+    pub ends: Vec<str>
     /// Those with a 1 at their end too.
     pub backups: bool = false
     pub hidden: bool = false
@@ -51,10 +51,12 @@ pub enum Ask {
     Write { id: u64, what: Write },
     /// Nobody waits for writing any more, up to that one: what didn't take its place yet doesn't.
     Drop { id: u64 },
+    /// Work that a thread of the app's own does. It says with `Desk.tell` when it is done.
+    Other { id: u64 },
 }
 pub struct Way {
-    /// How files end. A name without that gets it.
-    pub end: str
+    /// How files end. A name without any of these gets one: the first, to save.
+    pub ends: Vec<str>
     /// To save, not to open.
     pub saving: bool
     /// It may be a folder to go to.
@@ -82,6 +84,8 @@ pub enum Told {
     Made { id: u64, path: str, why: Option<str> },
     Read { id: u64, got: Result<Loaded, str> },
     Written { id: u64, how: Wrote },
+    /// The app's own work is done.
+    Other { id: u64 },
 }
 pub struct Loaded { pub data: Vec<u8>, pub stamp: Stamp }
 pub enum Wrote {
@@ -132,6 +136,13 @@ pub fn Office.close(move o: Office) {
     let _ = std.sync.Atomic.into_inner(move halted)
     let _ = std.sync.Atomic.into_inner(move dropped)
 }
+/// For a thread of the app's own: that work is done, whatever came of it.
+pub fn Desk.tell(d: Desk, id: u64) needs { bee_window.Waker } {
+    let _ = d.told.send(Told.Other { id })
+    bee_window.wake()
+}
+/// Nobody waits for that work any more.
+pub fn Desk.is_dropped(d: Desk, id: u64) -> bool { is_over(d.dropped, id) }
 /// All up to `id` are over.
 priv fn end_up_to(cell: std.sync.Atomic<u64>, id: u64) { cell.store(id, .Release) }
 priv fn is_over(cell: std.sync.Atomic<u64>, id: u64) -> bool { cell.load(.Acquire) >= id }
@@ -171,7 +182,7 @@ priv fn work(d: Desk) needs { bee_window.Waker, std.os.Libc, std.sys.Clock, std.
             .Read { id, path } => Told.Read { id, got: read_file(path) }
             .Write { id, what } => Told.Written { id, how: write_file(d, id, what) }
             // Those that don't wait for a disk were heard at once.
-            .Halt { .. } | .Drop { .. } => continue
+            .Halt { .. } | .Drop { .. } | .Other { .. } => continue
         }
         let _ = d.told.send(move t)
         bee_window.wake()
@@ -212,7 +223,8 @@ priv fn kind_of(path: str) -> Kind needs { std.sys.Fs } {
 // ---- looking around
 priv fn takes(s: Sort, name: str) -> bool {
     let n = std.text.lower(name)
-    n.ends_with(s.end) || s.backups && n.ends_with("${s.end}1")
+    for e in s.ends { if n.ends_with(e) || s.backups && n.ends_with("${e}1") { return true } }
+    false
 }
 priv fn entry(folder: str, e: std.sys.DirEntry, way: str, depth: u32, sort: Sort) -> Option<Entry> needs { std.sys.Fs } {
     if !sort.hidden && e.name.starts_with(".") { return .None }
@@ -325,13 +337,15 @@ priv fn mounts(text: str) -> Vec<str> {
 priv fn look(path: str, how: Way) -> (str, There) needs { std.sys.Fs } {
     let kind = kind_of(path)
     if kind == .Folder && how.folders { return (path.clone(), .Folder) }
-    let ends = std.text.lower(path).ends_with(how.end)
+    let low = std.text.lower(path)
+    let ends = false
+    for e in how.ends { if low.ends_with(e) { ends = true } }
     if !how.saving {
         if kind == .File { return (path.clone(), .File) }
-        if kind == .None && !ends && !path.ends_with("/") && kind_of("$path${how.end}") == .File { return ("$path${how.end}", .File) }
+        if kind == .None && !ends && !path.ends_with("/") { for e in how.ends { if kind_of("$path$e") == .File { return ("$path$e", .File) } } }
         return (path.clone(), .Nothing)
     }
-    let f = if ends { path.clone() } else { "$path${how.end}" }
+    let f = if ends { path.clone() } else { "$path${how.ends[0]}" }
     let there: There = match kind_of(f) {
         .File => .File
         .None => if kind_of(folder_of(f)) == .Folder { .Nothing } else { .NoFolder }

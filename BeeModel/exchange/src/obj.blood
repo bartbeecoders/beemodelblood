@@ -1,0 +1,269 @@
+/// OBJ: lines of text, each with a word that says what it is.
+namespace bee_exchange
+
+const NO: u32 = 0xffff_ffff
+/// Materials of one object.
+const MOST: u64 = 1000
+
+/// An object while it is read, with corners that count through the whole file.
+priv struct Open {
+    name: str
+    starts: Vec<u32> = [0]
+    corners: Vec<u32> = []
+    /// For each corner, which place in a picture; or `NO`.
+    places: Vec<u32> = []
+    materials: Vec<str>
+    /// For each face, which of those; and whether it is flat.
+    slots: Vec<u16> = []
+    flat: Vec<bool> = []
+}
+/// Which slot a material has, which the last face had most often.
+priv fn slot(mut o: Open, material: str) -> u16 {
+    if !o.slots.is_empty() {
+        let k = o.slots[o.slots.len() - 1]
+        if o.materials[k.to_u64()] == material { return k }
+    }
+    if o.materials.find_index({ m => m == material }) is .Some(k) { return k.to_u16() }
+    if o.materials.len() >= MOST { return (MOST - 1).to_u16() }
+    o.materials.push(material.clone())
+    (o.materials.len() - 1).to_u16()
+}
+
+/// Which point a corner names: from 1, or from the last one back. A corner may name its texture and its normal too, as in
+/// 3/1/2. `NO` for none.
+priv fn corner(d: [u8], count: u64) -> u32 {
+    let minus = !d.is_empty() && d[0] == '-'
+    let i: u64 = if minus { 1 } else { 0 }
+    let from = i
+    let v: u64 = 0
+    while i < d.len() && d[i] != '/' {
+        if !is_digit(d[i]) { return NO }
+        v = std.num.min(v * 10 + (d[i] - '0').to_u64(), 1_000_000_000_000)
+        i += 1
+    }
+    if i == from || v == 0 || (minus && v > count) { return NO }
+    let at = if minus { count - v } else { v - 1 }
+    if at < NO.to_u64() { at.to_u32() } else { NO }
+}
+/// The second number of a corner: which place in a picture.
+priv fn second(d: [u8], count: u64) -> u32 {
+    for i in 0..d.len() { if d[i] == '/' { return corner(d[i + 1..], count) } }
+    NO
+}
+
+/// A file while it is read.
+priv struct Reading {
+    called: str
+    points: Vec<[f32; 3]> = []
+    map: Vec<[f32; 2]> = []
+    open: Vec<Open> = []
+    now: Open
+    libraries: Vec<str> = []
+    lost: Vec<str> = []
+    /// There was something in it that only an OBJ has.
+    known: bool = false
+    // As the file says now, whatever object is being read; and whether it has any.
+    material: str = ""
+    smooth: bool = false
+    named: bool = false
+    /// Those of the last face.
+    face: Vec<u32> = []
+    face_at: Vec<u32> = []
+}
+/// `called`: the name of an object that has none in the file. `Err` if it doesn't hold anything.
+pub fn read_obj(data: [u8], called: str) -> Result<Found, str> {
+    let r = Reading { called: called.clone(), now: Open { name: called.clone(), materials: [""] } }
+    let text = unmarked(data)
+    // Lines that end with \ go on in the next.
+    let joined: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let (all, _) = line(text[at..])
+        at = after_line(text, at + all.len())
+        let l = trim(all)
+        let (what, args) = word(l)
+        // But a name may end with one.
+        let names = joined.is_empty() && (same(what, "o") || same(what, "g") || same(what, "usemtl"))
+        if !names && !l.is_empty() && l[l.len() - 1] == '\\' {
+            for b in l[..l.len() - 1] { joined.push(b) }
+            joined.push(' ')
+            if at < text.len() { continue }
+            take_line(mut r, joined)
+        } else if joined.is_empty() { take(mut r, what, args) } else {
+            for b in l { joined.push(b) }
+            take_line(mut r, joined)
+            joined.clear()
+        }
+    }
+    end_reading(move r)
+}
+priv fn take_line(mut r: Reading, l: [u8]) {
+    let (what, args) = word(l)
+    take(mut r, what, args)
+}
+priv fn take(mut r: Reading, what: [u8], args: [u8]) {
+    if same(what, "v") {
+        r.points.push(three(args))
+        r.known = true
+    } else if same(what, "f") {
+        r.known = true
+        take_face(mut r, args)
+    } else if same(what, "vt") {
+        let (x, more) = word(args)
+        let (y, _) = word(more)
+        let u = number(x)
+        let v: f32 = if y.is_empty() { 0.0 } else { number(y) }
+        r.map.push(if u.abs() < 1.0e6 && v.abs() < 1.0e6 { [u, v] } else { [0.0, 0.0] })
+    } else if same(what, "o") {
+        let n = name(args)
+        r.named = true
+        let old = std.mem.replace(mut r.now, Open { name: if n.is_empty() { r.called.clone() } else { n }, materials: [r.material.clone()] })
+        if !old.corners.is_empty() { r.open.push(move old) }
+    } else if same(what, "usemtl") {
+        r.material = name(args)
+        if r.now.corners.is_empty() { r.now.materials = [r.material.clone()] }
+    } else if same(what, "s") {
+        let (w, _) = word(args)
+        r.smooth = !(same(w, "0") || same(w, "off"))
+    } else if same(what, "g") { if !r.named && !r.now.corners.is_empty() { lose(mut r.lost, "groups") } }
+    else if same(what, "mtllib") {
+        let n = name(args)
+        if !n.is_empty() && r.libraries.len() < 100 { r.libraries.push(n) }
+    } else if same(what, "l") || same(what, "p") { lose(mut r.lost, "lines and loose points") }
+    else if same(what, "curv") || same(what, "curv2") || same(what, "surf") { lose(mut r.lost, "curves and curved surfaces") }
+}
+priv fn take_face(mut r: Reading, args: [u8]) {
+    r.face.clear()
+    r.face_at.clear()
+    let good = true
+    let i: u64 = 0
+    while i < args.len() {
+        let (w, more) = word(args[i..])
+        if w.is_empty() { break }
+        i = args.len() - more.len()
+        let c = corner(w, r.points.len())
+        if c == NO { good = false } else if r.face.is_empty() || r.face[r.face.len() - 1] != c {
+            r.face.push(c)
+            r.face_at.push(second(w, r.map.len()))
+        }
+    }
+    let n = r.face.len()
+    if n > 1 && r.face[0] == r.face[n - 1] {
+        r.face.truncate(n - 1)
+        r.face_at.truncate(n - 1)
+    }
+    if !good { lose(mut r.lost, "faces with corners that aren't there") }
+    else if !close(mut r.now.starts, mut r.now.corners, r.face) { lose(mut r.lost, "faces with fewer than three corners") }
+    else {
+        r.now.places.append_copy(r.face_at)
+        let k = slot(mut r.now, r.material)
+        r.now.slots.push(k)
+        r.now.flat.push(!r.smooth)
+    }
+}
+priv fn end_reading(move r: Reading) -> Result<Found, str> {
+    let Reading { points, map, open, now, libraries, lost, known, .. } = move r
+    if !now.corners.is_empty() { open.push(move now) }
+    if open.is_empty() { return .Err(if known { "there are no faces in it" } else { "it isn't an OBJ file" }) }
+    // Each object gets the points that it uses, and this is where one is there.
+    let places: Vec<u32> = Vec.filled(points.len(), 0)
+    let parts: Vec<Part> = []
+    for o in move open {
+        let p = part_of(move o, points, map, mut places, mut lost)
+        if !p.corners.is_empty() { parts.push(move p) }
+    }
+    if parts.is_empty() { return .Err("its faces are damaged") }
+    .Ok(Found { parts, libraries, lost })
+}
+/// Where the next line begins. `at`: where one ends.
+priv fn after_line(d: [u8], at: u64) -> u64 {
+    if at + 1 < d.len() && d[at] == '\r' && d[at + 1] == '\n' { at + 2 } else { std.num.min(at + 1, d.len()) }
+}
+priv fn part_of(move o: Open, points: [[f32; 3]], map: [[f32; 2]], mut places: Vec<u32>, mut lost: Vec<str>) -> Part {
+    let Open { name, starts, corners, places: at, materials, slots, flat } = move o
+    let smooth = false
+    for f in flat { if !f { smooth = true } }
+    let mapped = false
+    for i in at { if i != NO { mapped = true } }
+    let p = Part { name, smooth, materials }
+    let some_flat = false
+    for f in 0..starts.len() - 1 {
+        let from = starts[f].to_u64()
+        let to = starts[f + 1].to_u64()
+        let there = true
+        for c in corners[from..to] { if c.to_u64() >= points.len() || !sound(points[c.to_u64()]) { there = false } }
+        if !there {
+            lose(mut lost, "faces with corners that aren't there")
+            continue
+        }
+        for c in corners[from..to] { p.corners.push(c) }
+        if mapped { for i in at[from..to] { p.map.push(if i.to_u64() < map.len() { map[i.to_u64()] } else { [0.0, 0.0] }) } }
+        p.starts.push(p.corners.len().to_u32())
+        p.flat.push(flat[f])
+        p.slots.push(slots[f])
+        if flat[f] { some_flat = true }
+    }
+    if !smooth || !some_flat { p.flat = [] }
+    if p.materials.len() < 2 { p.slots = [] }
+    // In the order of the file, which other programs count on.
+    let used = p.corners.clone()
+    used.sort()
+    let last = NO
+    for c in used {
+        if c == last { continue }
+        last = c
+        places[c.to_u64()] = p.points.len().to_u32()
+        p.points.push(points[c.to_u64()])
+    }
+    for i in 0..p.corners.len() { p.corners[i] = places[p.corners[i].to_u64()] }
+    p
+}
+
+/// What a file of materials says of one.
+@derive(Copy, Eq)
+pub struct Paint {
+    pub color: [f32; 3] = [0.8, 0.8, 0.8]
+    pub metallic: Option<f32> = .None
+    pub roughness: Option<f32> = .None
+    /// What it glows in, and how much is seen of it.
+    pub glow: [f32; 3] = [0.0, 0.0, 0.0]
+    pub alpha: f32 = 1.0
+}
+pub struct Colors {
+    pub all: Vec<(str, Paint)>
+    /// Which of them have a picture for their colour.
+    pub pictures: Vec<str>
+}
+/// The colours in a file of materials, by name. They are light, not as a screen has them.
+pub fn read_colors(data: [u8]) -> Colors {
+    let out: Vec<(str, Paint)> = []
+    let pictures: Vec<str> = []
+    let text = unmarked(data)
+    let at: u64 = 0
+    while at < text.len() {
+        let (l, _) = line(text[at..])
+        at = after_line(text, at + l.len())
+        let (what, args) = word(l)
+        if same(what, "newmtl") {
+            if out.len() < 100_000 { out.push((name(args), Paint {})) }
+            continue
+        }
+        if out.is_empty() { continue }
+        let k = out.len() - 1
+        let (first, _) = word(args)
+        let v = number(first)
+        if same(what, "Kd") {
+            // One number is for all three.
+            let c = three(args)
+            if !sound(c) { c = [v, v, v] }
+            if sound(c) { out[k].1.color = [c[0].max(0.0).min(1.0), c[1].max(0.0).min(1.0), c[2].max(0.0).min(1.0)] }
+        } else if same(what, "Pm") { if v >= 0.0 && v <= 1.0 { out[k].1.metallic = .Some(v + 0.0) } }
+        else if same(what, "Pr") { if v >= 0.0 && v <= 1.0 { out[k].1.roughness = .Some(v + 0.0) } }
+        else if same(what, "Ke") {
+            let c = three(args)
+            if sound(c) { out[k].1.glow = [c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)] }
+        } else if same(what, "d") { if v >= 0.0 && v <= 10.0 { out[k].1.alpha = v.min(1.0) } }
+        else if same(what, "map_Kd") { if pictures.is_empty() || pictures[pictures.len() - 1] != out[k].0 { pictures.push(out[k].0.clone()) } }
+    }
+    Colors { all: out, pictures }
+}

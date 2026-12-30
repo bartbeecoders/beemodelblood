@@ -88,3 +88,14 @@ wtype -M ctrl -s 100 -k q -s 100 -m ctrl
 soon gone
 wait $app_pid || fail "BeeModel ended with an error after a save"
 echo "ok: a scene is saved from the window"
+# A picture grows in the window by itself, and closing it doesn't wait for the rest.
+"$model" --still --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
+soon there; sleep 2
+wtype -s 100 -k F12 -s 100; sleep 3
+grim build/picture_window.png; sleep 3; grim build/picture_grows.png
+[[ "$(colours build/picture_window.png 1000x560+10+140)" -gt 2000 ]] || fail "F12 shows no picture"
+differs build/picture_window.png build/picture_grows.png || fail "the picture doesn't grow by itself"
+wtype -M ctrl -s 100 -k q -s 100 -m ctrl
+soon gone
+wait $app_pid || fail "BeeModel ended with an error while it rendered"
+echo "ok: a picture grows in the window"
