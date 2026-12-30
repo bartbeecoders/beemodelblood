@@ -8,7 +8,7 @@ fn main() {
     let scene = m.scene().clone();
     let set = scene.setup().clone();
     let t = std::time::Instant::now();
-    let made = bee_render::Making::start(scene, bee_scene::Camera::new(), false, 0, bee_scene::Finer::new(), no);
+    let made = bee_render::Making::start(scene, m.eye.camera, false, 0, bee_scene::Finer::new(), no);
     while !made.is_over() { std::thread::sleep(std::time::Duration::from_millis(1)); }
     let took = t.elapsed().as_secs_f32();
     let p = made.film().develop(&set.tone, set.denoise);
