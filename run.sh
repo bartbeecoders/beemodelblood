@@ -15,6 +15,7 @@
 #   ./run.sh window             test the window itself, without a screen (tools/test_window.sh)
 #   ./run.sh saving             test opening and saving in BeeModel, without a window (tools/test_saving.sh)
 #   ./run.sh editing            test selecting, moving, edit mode and undo in BeeModel, without a window (tools/test_editing.sh)
+#   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh importing          test importing OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
@@ -69,6 +70,7 @@ case "$what" in
     window) build; build_model; tools/test_window.sh ;;
     saving) build_model; tools/test_saving.sh ;;
     editing) build_model; tools/test_editing.sh ;;
+    materials) build_model; tools/test_materials.sh ;;
     importing) build_model; tools/test_importing.sh ;;
     together) build_model; tools/test_together.sh ;;
     files) exec tools/test_files.sh "$@" ;;

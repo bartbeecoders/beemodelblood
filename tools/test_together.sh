@@ -95,6 +95,7 @@ wait $pid 2>/dev/null || true
 said="$(do_it --size 1280x1200 --do "click Bring back crates.bee; ${look//%s/now}; title")"
 unset BEE_COPIES
 has "* Untitled - BeeModel"; [[ -n "$(line "Rope Weight" 1)" ]] || fail "the joint isn't back: $said"
+said="${said//(out of view) /}"; before="${before//(out of view) /}"  # The panel is longer than the window.
 [[ "$(grep -E '^("|fact "Parts")' <<<"$said" | grep -v 'title')" == "$(grep -E '^("|fact "Parts")' <<<"$before")" ]] || fail "not all is back: $before --- $said"
 [[ "$(grep '^fact "Parts"' <<<"$said")" =~ ,\ [1-9][0-9]*\ loose ]] || fail "the crate doesn't break: $said"
 for k in 1 60 r; do view was$k.ppm now$k.ppm same || fail "it looks different after a crash (now$k.ppm)"; done

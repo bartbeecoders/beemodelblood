@@ -1,0 +1,237 @@
+/// Materials: shared by their name, and several on one object, each in a slot. Slots are counted from 1 here.
+namespace bee_ops
+
+/// Which one it says, from 0; the first if it doesn't.
+priv fn slot(g: bee_commands.Given, o: bee_scene.Object) -> Result<u64, str> {
+    let .Some(v) = g.number("slot") else { return .Ok(0) }
+    let n = o.looks.len()
+    if v >= 1.0 && v <= n.to_f32() && v.floor() == v { return .Ok(v.to_u64() - 1) }
+    .Err(if n == 1 { "${o.name} has one slot: material.slot_add gives it another" } else { "${o.name} has $n slots" })
+}
+/// What a command for materials is about: what is selected and has a surface. A panel can show another one, which `only` says.
+priv fn shapes(mut e: Editor) -> Result<Vec<u64>, str> {
+    let only = std.mem.take(mut e.only)
+    let ids = if only is .Some(i) && e.scene.is_there(i) { [i].to_vec() } else { match some(e.scene) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) } }
+    ids = [i for i in ids if e.scene.objects[i].what == .Mesh]
+    if ids.is_empty() { .Err("lights and cameras have no material") } else { .Ok(ids) }
+}
+priv const NO_NAME: str = "a name needs 1 to 200 characters"
+priv const NO_COLOR: str = "colours go from 0 to 1"
+
+/// The values that are given take the place of those that a surface has.
+priv fn made_of(g: bee_commands.Given, l: bee_scene.Look) -> Result<bee_scene.Look, str> {
+    let v = l.values()
+    for i in 0..bee_scene.PAINTS.len() {
+        let (name, low, high) = bee_scene.PAINTS[i]
+        if g.number(name) is .Some(n) {
+            if !(n >= low && n <= high) { return .Err("$name goes from ${plain(low, 0.0005, 3)} to ${plain(high, 0.0005, 3)}") }
+            v[i] = n
+        }
+    }
+    let out = l.with_values(v)
+    out.color = g.vector("color") ?? l.color
+    if g.vector("glow") is .Some(c) {
+        out.glow = c
+        // Who gives something a colour to glow in wants it to glow.
+        if g.number("strength").is_none() && out.strength == 0.0 { out.strength = 1.0 }
+    }
+    for c in [out.color, out.glow] { for x in c { if !(x >= 0.0 && x <= 1.0) { return .Err(NO_COLOR) } } }
+    let (wrap, size, turn) = (g.text("wrap"), g.number("picture_size"), g.number("picture_turn"))
+    if wrap.is_some() || size.is_some() || turn.is_some() {
+        let .Some(c) = out.cover else { return .Err("there is no picture on it: file.texture puts one there") }
+        if wrap is .Some(name) && bee_scene.WRAPS.find_index({ w => w.0 == name }) is .Some(n) { c.wrap = bee_scene.WRAPS[n].1 }
+        c.size = size ?? c.size
+        c.turn = turn ?? c.turn
+        if !c.is_sound() { return .Err("a picture is from 0.0001 to a million metres wide") }
+        out.cover = .Some(c)
+    }
+    .Ok(out)
+}
+/// Something of a surface is given.
+priv fn has_paint(g: bee_commands.Given) -> bool {
+    for p in bee_scene.PAINTS { if g.number(p.0).is_some() { return true } }
+    g.vector("color").is_some() || g.vector("glow").is_some() || g.text("wrap").is_some() || g.number("picture_size").is_some() || g.number("picture_turn").is_some()
+}
+/// Gives an object what is said of its surface.
+priv fn set_paint(mut s: bee_scene.Scene, i: u64, g: bee_commands.Given) -> Result<str, str> {
+    if s.objects[i].what != .Mesh { return .Err("${s.objects[i].name} has no material") }
+    let k = match slot(g, s.objects[i]) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) }
+    match made_of(g, s.objects[i].looks[k]) {
+        .Ok(l) => s.paint(i, k, l)
+        .Err(why) => return .Err(why.clone())
+    }
+    .Ok("")
+}
+
+priv fn material(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    let name = (g.text("name") ?? "").trim()
+    match id {
+        "material.rename" => {
+            let to = (g.text("to") ?? "").trim()
+            if !is_name(to) { return .Err(NO_NAME) }
+            let ids = e.scene.made_of(name)
+            if ids.is_empty() { return .Err("no material \"$name\"") }
+            if name == to { return .Ok("") }
+            if !e.scene.made_of(to).is_empty() { return .Err("there is a material \"$to\" already") }
+            for i in ids { for k in e.scene.objects[i].slots_of(name) {
+                let l = e.scene.objects[i].looks[k]
+                e.scene.put_material(i, k, l, to)
+            } }
+            return .Ok("")
+        }
+        "material.select" => {
+            if e.is_editing() { return .Err("that is for whole objects: Tab leaves edit mode") }
+            let all = e.scene.made_of(name)
+            if all.is_empty() { return .Err("no material \"$name\"") }
+            let ids = [i for i in all if e.scene.is_there(i) && e.scene.objects[i].visible]
+            if ids.is_empty() { return .Err("it is hidden") }
+            if g.flag("extend") == .Some(true) {
+                for i in ids { e.scene.select(i, true) }
+                e.scene.set_active(.Some(ids[ids.len() - 1]))
+            } else { e.scene.select_only(ids) }
+            return .Ok("")
+        }
+        "material.put" | "material.faces" => return of_faces(mut e, id, g)
+        _ => {}
+    }
+    let ids = match shapes(mut e) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    if id == "material.slot_add" { return add_slots(mut e.scene, ids, g) }
+    let at: Vec<u64> = []
+    for i in ids { match slot(g, e.scene.objects[i]) { .Ok(k) => at.push(k), .Err(why) => return .Err(why.clone()) } }
+    match id {
+        "material.assign" => {
+            if !is_name(name) { return .Err(NO_NAME) }
+            // A new one is made of what the active one looks like.
+            let from: u64 = 0
+            for n in 0..ids.len() { if e.scene.active == .Some(ids[n]) { from = n } }
+            let l = e.scene.material(name) ?? e.scene.objects[ids[from]].looks[at[from]]
+            for n in 0..ids.len() { e.scene.put_material(ids[n], at[n], l, name) }
+            .Ok("")
+        }
+        "material.clear" => {
+            let any = false
+            for n in 0..ids.len() {
+                if e.scene.objects[ids[n]].material(at[n]).is_empty() { continue }
+                any = true
+                let l = e.scene.objects[ids[n]].looks[at[n]]
+                e.scene.put_material(ids[n], at[n], l, "")
+            }
+            if any { .Ok("") } else { .Err("what is selected shares no material") }
+        }
+        "material.slot_remove" => {
+            let done: Set<u64> = Set.new()
+            for n in 0..ids.len() {
+                if done.contains(ids[n]) { continue }
+                if e.scene.objects[ids[n]].looks.len() < 2 { return .Err("${e.scene.objects[ids[n]].name} has one slot, and needs that") }
+                for i in e.scene.remove_slot(ids[n], at[n]) { let _ = done.insert(i) }
+            }
+            .Ok("")
+        }
+        "material.list" => {
+            let out: Vec<str> = []
+            for i in ids {
+                let many = e.scene.slot_faces(i)
+                for k in 0..many.len() { out.push("${bee_commands.quoted(e.scene.objects[i].name)} slot=${k + 1} faces=${many[k]} ${surface_of(e.scene, i, k)}") }
+            }
+            .Ok(std.text.join(out, "\n"))
+        }
+        _ => .Err("no command \"$id\"")
+    }
+}
+priv fn surface_of(s: bee_scene.Scene, i: u64, k: u64) -> str {
+    let l = s.objects[i].looks[k]
+    let out = "material=${bee_commands.quoted(s.objects[i].material(k))} color=${three(bee_scene.Vec3.of(l.color))}"
+    let v = l.values()
+    for n in 0..v.len() { out.push(" ${bee_scene.PAINTS[n].0}=${plain(v[n], 0.0005, 3)}") }
+    if l.strength > 0.0 { out.push(" glow=${three(bee_scene.Vec3.of(l.glow))}") }
+    if l.cover is .Some(c) {
+        let wrap = ""
+        for w in bee_scene.WRAPS { if w.1 == c.wrap { wrap = w.0.clone() } }
+        out.push(" picture=${bee_commands.quoted(s.pictures[c.picture].name)} wrap=$wrap picture_size=${plain(c.size, 0.0005, 3)} picture_turn=${plain(c.turn, 0.0005, 3)}")
+    }
+    out
+}
+/// One more, of a material that is there, or of a new one.
+priv fn add_slots(mut s: bee_scene.Scene, ids: [u64], g: bee_commands.Given) -> Result<str, str> {
+    let name = ""
+    let l = bee_scene.Look { color: [0.72, 0.72, 0.72] }
+    if g.text("name") is .Some(t) {
+        if !is_name(t) { return .Err(NO_NAME) }
+        name = t.trim()
+        l = s.material(name) ?? l
+    }
+    match made_of(g, l) {
+        .Ok(new) => l = new
+        .Err(why) => return .Err(why.clone())
+    }
+    let says = ""
+    for i in ids {
+        let n = s.objects[i].looks.len()
+        if n >= bee_scene.SLOTS { return .Err("${bee_scene.SLOTS} slots at most") }
+        s.add_slot(i, l, name)
+        // What else was said of it changes the material, if it was there already.
+        s.paint(i, n, l)
+        if says.is_empty() || s.active == .Some(i) { says = "Slot ${n + 1} is new${if n == 1 { ": in edit mode, faces can be put on it" } else { "" }}" }
+    }
+    .Ok(says)
+}
+/// The two about the faces in edit mode.
+priv fn of_faces(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    let .Some(i) = e.edited() else { return .Err("Tab starts edit mode first") }
+    let k = match slot(g, e.scene.objects[i]) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) }
+    let count = e.scene.meshes[e.scene.objects[i].mesh].count()
+    let on = e.chosen().faces(e.scene.meshes[e.scene.objects[i].mesh], e.net)
+    if id == "material.faces" {
+        let keep = g.flag("extend") == .Some(true)
+        let all: Vec<u32> = [f.to_u32() for f in 0..count if (keep && on[f]) || e.scene.slot_at(i, f) == k]
+        if all.is_empty() { return .Err("nothing is on slot ${k + 1}") }
+        let level = e.level()
+        let c = bee_scene.Chosen { level: .Face, on: all }.to(level, e.scene.meshes[e.scene.objects[i].mesh], e.net)
+        e.scene.choose_in(i, c)
+        return .Ok("")
+    }
+    let n: u64 = 0
+    for f in on { if f { n += 1 } }
+    if n == 0 { return .Err(NO_FACES) }
+    if g.flag("new") == .Some(true) {
+        // It begins as what the first of them was made of.
+        if g.number("slot").is_some() { return .Err("a new slot or one that is there, not both") }
+        k = e.scene.objects[i].looks.len()
+        if k >= bee_scene.SLOTS { return .Err("${bee_scene.SLOTS} slots at most") }
+        let first: u64 = 0
+        while !on[first] { first += 1 }
+        let l = e.scene.objects[i].looks[e.scene.slot_at(i, first)]
+        e.scene.add_slot(i, l, "")
+    }
+    let was: Vec<u16> = [e.scene.slot_at(i, f).to_u16() for f in 0..count]
+    let to: Vec<u16> = [if on[f] { k.to_u16() } else { was[f] } for f in 0..count]
+    if to == was { return .Ok("") }
+    e.scene.put_slots(i, to)
+    .Ok("${counted(n, "face")} on slot ${k + 1}")
+}
+
+/// Puts a picture on these, or with `None` takes it off, as one step. `slot`: from 0; those that haven't so many stay as they are.
+pub fn Editor.cover(mut e: Editor, ids: [u64], slot: u64, move p: Option<bee_scene.Picture>) -> Result<str, str> {
+    if e.transform.is_some() { return .Err("finish or cancel the move first") }
+    e.end_open("Edit")
+    let all = [i for i in ids if e.scene.is_there(i) && e.scene.objects[i].what == .Mesh && slot < e.scene.objects[i].looks.len()]
+    if all.is_empty() { return .Err("what it was for is gone") }
+    let name = ""
+    let at: Option<u64> = .None
+    if move p is .Some(q) {
+        name = q.name.clone()
+        at = .Some(e.scene.keep_picture(move q))
+    }
+    for i in all { e.scene.put_picture(i, slot, at) }
+    if e.keep("Picture") is .Err(why) { return .Err(why.clone()) }
+    .Ok(if name.is_empty() { "The picture is gone" } else { "$name is on ${many(all.len())} now" })
+}
+/// Which ones a picture is for: `slot`, from 1, of what is selected, or of the one that a panel shows.
+pub fn Editor.to_cover(mut e: Editor, given: Option<f32>) -> Result<(Vec<u64>, u64), str> {
+    let n = given ?? 1.0
+    if !(n >= 1.0 && n <= bee_scene.SLOTS.to_f32() && n.floor() == n) { return .Err("slots are counted from 1") }
+    let ids = match shapes(mut e) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let k = n.to_u64() - 1
+    ids = [i for i in ids if k < e.scene.objects[i].looks.len()]
+    if ids.is_empty() { .Err("nothing that is selected has a slot ${k + 1}") } else { .Ok((ids, k)) }
+}

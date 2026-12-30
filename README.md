@@ -39,9 +39,7 @@ The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag with 
 Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines. Not yet: nodes on materials, sketches,
 and animation by keys.
 
-Materials can have a picture (PNG or JPEG) by which their colour is multiplied, with holes where it is clear. It lies by the mesh's own map, as a box,
-flat, or around a ball, as the file says. `./run.sh crates` opens a sample, which is an OBJ file with its pictures in `BeeModel/exchange/samples`.
-A picture can't be put on something here yet.
+`./run.sh crates` opens a sample with pictures on its materials, which is an OBJ file with its pictures in `BeeModel/exchange/samples`.
 
 Shading, at the top of the panel at the side, has Wire, Solid, Material and Rendered. Rendered shows the scene in its own light: lamps, things that glow, the
 sky, shadows, mirrors and glass. It gets finer while nothing changes, as fine as the panel says for F12. The graphics card has to know Vulkan's ray
@@ -69,6 +67,20 @@ under the right button too, has the rest: sharp edges, creases, flat and smooth 
 Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand. Seams and
 bone weights that came with a file stay when points move; an edit that makes other faces drops them, and says so. Places in a picture go on over
 new faces, and through the modifiers; only Decimate and Remesh make a mesh without them, as in beemodelrt.
+
+## Materials
+
+Materials, in the panel at the side, has what the active object is made of: its colour, metallic, roughness, glass, coat, opacity and glow. "Made of" gives it a
+material that others have too, or a new one with a name. All that is made of one material changes together, and one that nothing is made of any more is gone.
+
+Picture puts a PNG or JPEG on it, by which its colour is multiplied, with holes where it is clear. It lies as a box, flat, around a ball, or by the mesh's own
+map if that came with a file; its size and turn are below. The picture becomes a part of the scene and its file.
+
+An object can have several materials, each in a slot. In edit mode, select faces and click "New material for these faces", or put them on a slot that is there.
+A Boolean gives the faces that it cuts the slot with the same material as the other object, or else the one with the same number.
+
+In scripts: `run object.set color=1,0,0 roughness=0.2`, `run material.assign name=Oak`, `run file.texture path=wood.png`, and `run material.list`, which prints them.
+`BeeModel/scene/src/paint.blood` has how they are shared. `./run.sh materials` tests all this. Not yet: nodes, which stay in the file, making a map (UV) here, and painting on a mesh.
 
 ## Modifiers
 
