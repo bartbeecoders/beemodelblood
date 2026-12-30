@@ -1,0 +1,477 @@
+/// Work with disks, on other threads: a disk may be slow, asleep or gone, and the window never waits for it. An app says
+/// what it wants (`App.wants`) and is told what came of it (`App.hear`). `id`: a number of the app's own for each wish.
+namespace bee_shell
+
+/// Which files are shown.
+@derive(Eq)
+pub struct Sort {
+    /// As in ".bee", in small letters.
+    pub end: str
+    /// Those with a 1 at their end too.
+    pub backups: bool = false
+    pub hidden: bool = false
+}
+/// `name` is the way to it from the folder that is shown. `when`: nanoseconds since 1970. `depth`: folders in between.
+pub struct Entry { pub name: str, pub folder: bool, pub size: u64, pub when: i64, pub depth: u32 = 0 }
+pub struct Place { pub name: str, pub path: str, pub icon: bee_ui.Icon }
+/// Which file it was when it was read or written last: another program may have written it since.
+@derive(Copy, Eq)
+pub struct Stamp { size: u64, when: i64, file: u64 }
+
+/// A file that is to be written. The one that is replaced stays beside it with a 1 after its name, as in Blender. Until the new one is
+/// whole and on the disk, neither of them changes.
+pub struct Write {
+    pub path: str
+    pub data: Vec<u8>
+    /// Only if it is still this one, or none: otherwise it is `Wrote.Changed`.
+    pub only: Option<Option<Stamp>> = .None
+    /// Not this one, by whatever name.
+    pub never: Option<str> = .None
+    /// Which files may be replaced, by how they begin: the first of these that fits says it. An empty one always may.
+    pub rules: Vec<Rule>
+}
+/// Files that begin with `start` (up to 64 bytes) must not be replaced because of `why`; or they may, if that is "".
+@derive(Eq)
+pub struct Rule { pub start: Vec<u8>, pub why: str }
+
+pub enum Ask {
+    /// What is in a folder.
+    List { id: u64, folder: str, sort: Sort },
+    /// Everything below a folder, the nearest first. A later one ends it, and so does `Halt`.
+    Walk { id: u64, folder: str, sort: Sort },
+    /// All walks up to that one end.
+    Halt { id: u64 },
+    /// The user's folders and the disks, and which of these folders aren't there.
+    Places { id: u64, favourites: Vec<str> },
+    /// What a path that was typed means.
+    Look { id: u64, path: str, how: Way },
+    /// A new folder.
+    Make { id: u64, path: str },
+    Read { id: u64, path: str },
+    Write { id: u64, what: Write },
+    /// Nobody waits for writing any more, up to that one: what didn't take its place yet doesn't.
+    Drop { id: u64 },
+}
+pub struct Way {
+    /// How files end. A name without that gets it.
+    pub end: str
+    /// To save, not to open.
+    pub saving: bool
+    /// It may be a folder to go to.
+    pub folders: bool
+}
+@derive(Copy, Eq, Show)
+pub enum There {
+    Folder,
+    File,
+    Nothing,
+    /// The folder that it would be in isn't there.
+    NoFolder,
+    /// It is a folder, or can't be written over.
+    Blocked,
+}
+
+pub enum Told {
+    /// `now`: when it was read.
+    Listed { id: u64, all: Result<Vec<Entry>, str>, now: i64 },
+    /// More of a walk. `cut`: there was more than it looked at.
+    Found { id: u64, more: Vec<Entry>, over: bool, cut: bool },
+    Placed { id: u64, own: Vec<Place>, disks: Vec<Place>, gone: Vec<str> },
+    /// `means`: the path with the ending that it lacked.
+    Looked { id: u64, means: str, there: There },
+    Made { id: u64, path: str, why: Option<str> },
+    Read { id: u64, got: Result<Loaded, str> },
+    Written { id: u64, how: Wrote },
+}
+pub struct Loaded { pub data: Vec<u8>, pub stamp: Stamp }
+pub enum Wrote {
+    /// `kept`: the one before is there with a 1 after its name, if there was one.
+    Done { stamp: Option<Stamp>, kept: bool },
+    /// Another program has written or moved it: nothing was done.
+    Changed,
+    Failed(str),
+}
+
+/// Threads that wait for disks. One that never answers takes one of them for good.
+const HANDS: u64 = 12
+/// A folder with more than this isn't shown whole, and a search doesn't find more.
+const MOST_ENTRIES: u64 = 100_000
+const MOST_FOUND: u64 = 200_000
+
+/// Between the window and those threads.
+pub linear struct Office {
+    priv asks: std.sync.Channel<Ask>
+    priv told: std.sync.Channel<Told>
+    /// Walks and writes up to these are over.
+    priv halted: std.sync.Atomic<u64>
+    priv dropped: std.sync.Atomic<u64>
+    /// The user's own folder, or "", and the one with their configuration.
+    priv home: str
+    priv config: str
+}
+/// The same for whoever works with it, on any thread.
+pub struct Desk {
+    priv asks: view std.sync.Channel<Ask>
+    priv told: view std.sync.Channel<Told>
+    priv halted: view std.sync.Atomic<u64>
+    priv dropped: view std.sync.Atomic<u64>
+    priv home: view str
+    priv config: view str
+}
+pub fn Office.new() -> Office needs { std.sys.Env } {
+    let home = home_folder()
+    let config = "$home/.config"
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(c) && c.starts_with("/") { config = c.clone() }
+    Office { asks: std.sync.Channel.unbounded<Ask>(), told: std.sync.Channel.unbounded<Told>(), halted: std.sync.Atomic.new(0u64), dropped: std.sync.Atomic.new(0u64), home, config }
+}
+pub fn Office.desk(o: Office) -> Desk { Desk { asks: o.asks, told: o.told, halted: o.halted, dropped: o.dropped, home: o.home, config: o.config } }
+pub fn Office.close(move o: Office) {
+    let Office { asks, told, halted, dropped, .. } = o
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move told)
+    let _ = std.sync.Atomic.into_inner(move halted)
+    let _ = std.sync.Atomic.into_inner(move dropped)
+}
+/// All up to `id` are over.
+priv fn end_up_to(cell: std.sync.Atomic<u64>, id: u64) { cell.store(id, .Release) }
+priv fn is_over(cell: std.sync.Atomic<u64>, id: u64) -> bool { cell.load(.Acquire) >= id }
+
+/// Does what is asked at a desk, on so many threads, until the app that runs with it has ended.
+pub fn serve(d: Desk) needs { bee_window.Waker, std.os.Libc, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..HANDS { hands.push_linear(fork { work(d) }) }
+        Vec.drain_with(move hands, { move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+priv fn work(d: Desk) needs { bee_window.Waker, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    while (try d.asks.recv()).ok() is .Some(a) {
+        let t: Told = match move a {
+            .List { id, folder, sort } => {
+                let all = list(folder, sort)
+                Told.Listed { id, all, now: std.sys.Clock.wall().ns }
+            }
+            .Walk { id, folder, sort } => {
+                let cut = walk(d, id, folder, sort)
+                Told.Found { id, more: [], over: true, cut }
+            }
+            .Places { id, favourites } => {
+                let gone: Vec<str> = []
+                for f in favourites { if kind_of(f) != .Folder { gone.push(f.clone()) } }
+                Told.Placed { id, own: own_folders(d.home.to_owned(), d.config.to_owned()), disks: disks(), gone }
+            }
+            .Look { id, path, how } => {
+                let (means, there) = look(path, how)
+                Told.Looked { id, means, there }
+            }
+            .Make { id, path } => {
+                let why: Option<str> = if (try std.sys.Fs.create_dir(path)) is .Err(e) { .Some(says(e)) } else { .None }
+                Told.Made { id, path, why }
+            }
+            .Read { id, path } => Told.Read { id, got: read_file(path) }
+            .Write { id, what } => Told.Written { id, how: write_file(d, id, what) }
+            // Those that don't wait for a disk were heard at once.
+            .Halt { .. } | .Drop { .. } => continue
+        }
+        let _ = d.told.send(move t)
+        bee_window.wake()
+    }
+}
+
+/// An error in a person's words, after "can't be read: ".
+priv fn says(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "it isn't there"
+        .Denied | .NotPermitted => "you may not do that there"
+        .Exists => "there is one already"
+        .NotDir => "there is no such folder"
+        .IsDir => "it is a folder"
+        .Other { code } => match code {
+            28 => "the disk is full"
+            122 => "you have no room left on that disk"
+            30 => "that disk can only be read"
+            5 => "the disk has an error"
+            36 => "the name is too long"
+            _ => "error $code"
+        }
+        _ => "it didn't work"
+    }
+}
+priv fn stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() }
+priv fn stamp_of(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let .Some(s) = stat(path) else { return .None }
+    .Some(Stamp { size: s.len, when: s.modified.ns, file: s.inode })
+}
+@derive(Copy, Eq)
+priv enum Kind { None, Folder, File, Other }
+priv fn kind_of(path: str) -> Kind needs { std.sys.Fs } {
+    let .Some(s) = stat(path) else { return .None }
+    match s.kind { .Dir => .Folder, .File => .File, _ => .Other }
+}
+
+// ---- looking around
+priv fn takes(s: Sort, name: str) -> bool {
+    let n = std.text.lower(name)
+    n.ends_with(s.end) || s.backups && n.ends_with("${s.end}1")
+}
+priv fn entry(folder: str, e: std.sys.DirEntry, way: str, depth: u32, sort: Sort) -> Option<Entry> needs { std.sys.Fs } {
+    if !sort.hidden && e.name.starts_with(".") { return .None }
+    for b in std.bytes.of_str(e.name) { if b < 32 { return .None } }
+    if e.kind == .File && !takes(sort, e.name) { return .None }
+    // Through links; one that leads nowhere is left out.
+    let .Some(s) = stat(std.path.join(folder, e.name)) else { return .None }
+    if s.kind != .Dir && !(s.kind == .File && takes(sort, e.name)) { return .None }
+    .Some(Entry { name: "$way${e.name}", folder: s.kind == .Dir, size: s.len, when: s.modified.ns, depth })
+}
+priv fn list(folder: str, sort: Sort) -> Result<Vec<Entry>, str> needs { std.sys.Fs } {
+    match try std.sys.Fs.list(folder) {
+        .Ok(all) => {
+            let out: Vec<Entry> = []
+            for e in all {
+                if entry(folder, e, "", 0, sort) is .Some(got) { out.push(got) }
+                if out.len() >= MOST_ENTRIES { break }
+            }
+            .Ok(out)
+        }
+        .Err(e) => .Err(if e.kind == .NotFound { "This folder isn't there" } else { "This folder can't be read: ${says(e)}" })
+    }
+}
+/// `true` if there was more than it looked at.
+priv fn walk(d: Desk, id: u64, folder: str, sort: Sort) -> bool needs { bee_window.Waker, std.sys.Clock, std.sys.Fs } {
+    let began = std.sys.Clock.now()
+    let sent = began
+    let some: Vec<Entry> = []
+    let found: u64 = 0
+    let looked: u64 = 0
+    let depth: u32 = 0
+    // Each with the way to it.
+    let level: Vec<str> = [""]
+    while !level.is_empty() {
+        let next: Vec<str> = []
+        for way in level {
+            if is_over(d.halted, id) { return false }
+            let at = std.path.join(folder, way)
+            let .Some(all) = (try std.sys.Fs.list(at)).ok() else { continue }
+            for e in all {
+                looked += 1
+                let .Some(got) = entry(at, e, way, depth, sort) else { continue }
+                // Not through links, which may lead round in circles, nor into what the kernel makes up.
+                if got.folder && e.kind != .Symlink && !is_made_up(std.path.join(folder, got.name)) { next.push("${got.name}/") }
+                some.push(got)
+                found += 1
+            }
+            let now = std.sys.Clock.now()
+            let cut = found > MOST_FOUND || looked > 3_000_000 || now - began > 20_000_000_000
+            if !some.is_empty() && (cut || now - sent > 50_000_000) {
+                sent = now
+                let _ = d.told.send(Told.Found { id, more: std.mem.replace(mut some, []), over: false, cut: false })
+                bee_window.wake()
+            }
+            if cut { return true }
+        }
+        level = next
+        depth += 1
+    }
+    let _ = d.told.send(Told.Found { id, more: some, over: false, cut: false })
+    false
+}
+priv fn is_made_up(path: str) -> bool { path == "/proc" || path == "/sys" || path == "/dev" }
+pub fn home_folder() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var("HOME") ?? ""
+    if h.starts_with("/") { tidy(h) } else { "" }
+}
+priv fn own_folders(h: str, config: str) -> Vec<Place> needs { std.sys.Fs } {
+    let out: Vec<Place> = []
+    if h.is_empty() { return out }
+    out.push(Place { name: "Home", path: h.clone(), icon: .Home })
+    let text = (try std.sys.Fs.read("$config/user-dirs.dirs")).ok() ?? []
+    for p in user_folders(std.text.from_utf8_lossy(text), h) {
+        if kind_of(p) != .Folder { continue }
+        out.push(Place { name: name_of(p), path: p.clone(), icon: .Folder })
+    }
+    out
+}
+/// Those that the desktop knows, but for some that hold no models.
+priv fn user_folders(text: str, h: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let t = l.trim()
+        if !t.starts_with("XDG_") || t.contains("TEMPLATES") || t.contains("PUBLICSHARE") || t.contains("MUSIC") || t.contains("VIDEOS") { continue }
+        let .Some(i) = (try t.find("=")).ok() else { continue }
+        let v = t[i + 1..].trim().replace("\"", "")
+        let p = tidy(if v.starts_with("$$HOME") { "$h${v[5..]}" } else { v })
+        if p.starts_with("/") && p != h && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+priv fn disks() -> Vec<Place> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read("/proc/mounts")).ok() ?? []
+    let out: Vec<Place> = [Place { name: name_of(p), path: p.clone(), icon: .Drive } for p in mounts(std.text.from_utf8_lossy(text))]
+    out.push(Place { name: "This computer", path: "/", icon: .Drive })
+    out
+}
+/// Where disks are that a person put in.
+priv fn mounts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let w = l.split(" ")
+        if w.len() < 2 { continue }
+        let p = w[1].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+        if (p.starts_with("/run/media/") || p.starts_with("/media/") || p.starts_with("/mnt/") || p == "/mnt") && !out.contains(p) { out.push(p) }
+    }
+    out.sort_by({ (a: str, b: str) -> Ordering => std.text.lower(name_of(a)).cmp(std.text.lower(name_of(b))) })
+    out
+}
+priv fn look(path: str, how: Way) -> (str, There) needs { std.sys.Fs } {
+    let kind = kind_of(path)
+    if kind == .Folder && how.folders { return (path.clone(), .Folder) }
+    let ends = std.text.lower(path).ends_with(how.end)
+    if !how.saving {
+        if kind == .File { return (path.clone(), .File) }
+        if kind == .None && !ends && !path.ends_with("/") && kind_of("$path${how.end}") == .File { return ("$path${how.end}", .File) }
+        return (path.clone(), .Nothing)
+    }
+    let f = if ends { path.clone() } else { "$path${how.end}" }
+    let there: There = match kind_of(f) {
+        .File => .File
+        .None => if kind_of(folder_of(f)) == .Folder { .Nothing } else { .NoFolder }
+        _ => .Blocked
+    }
+    (f, there)
+}
+
+// ---- files
+/// The whole path of a file that someone named from the folder where the program was started.
+pub fn whole_path(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return tidy(path) }
+    let folder = (try std.path.parent(path)).ok() ?? "."
+    let .Some(there) = (try std.sys.Fs.resolve(if folder.is_empty() { "." } else { folder })).ok() else { return path.clone() }
+    tidy("$there/${name_of(path)}")
+}
+/// It waits for the disk: from a window, use `Ask.Read`.
+pub fn read_file(path: str) -> Result<Loaded, str> needs { std.sys.Fs } {
+    // A pipe or a device could keep us waiting for ever.
+    match kind_of(path) {
+        .None => return .Err("it isn't there")
+        .Folder => return .Err("it is a folder")
+        .Other => return .Err("it isn't a file")
+        .File => {}
+    }
+    // Before it is read: what is written while we read is another.
+    let .Some(stamp) = stamp_of(path) else { return .Err("it isn't there") }
+    match try std.sys.Fs.read(path) {
+        .Ok(data) => .Ok(Loaded { data, stamp })
+        .Err(e) => .Err(says(e))
+    }
+}
+/// Why a file can't be replaced, if so.
+priv fn why_not(path: str, rules: [Rule]) -> Option<str> needs { std.sys.Fs } {
+    match kind_of(path) {
+        .None => return .None
+        .File => {}
+        _ => return .Some("it isn't a file")
+    }
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, 64, mut head)?
+    } catch { std.sys.IoError { kind, path: p } => return .Some(says(std.sys.IoError { kind, path: p })) }
+    if head.is_empty() { return .None }
+    for r in rules { if head.view_of().starts_with(r.start) { return if r.why.is_empty() { .None } else { .Some(r.why.clone()) } } }
+    .None
+}
+priv fn write_file(d: Desk, id: u64, w: Write) -> Wrote needs { std.os.Libc, std.sys.Fs } {
+    if w.only is .Some(was) && stamp_of(w.path) != was { return .Changed }
+    try {
+        // A link stays a link: what it leads to is written.
+        let is_link = if (try std.sys.Fs.lstat(w.path)).ok() is .Some(s) { s.kind == .Symlink } else { false }
+        if is_link && kind_of(w.path) == .None { return .Failed("it is a link to something that isn't there") }
+        let to = std.sys.Fs.resolve(w.path)?
+        if w.never is .Some(n) && (try std.sys.Fs.resolve(n)).ok() == .Some(to.clone()) { return .Failed("it holds more than this program can keep: choose another name") }
+        if why_not(to, w.rules) is .Some(why) { return .Failed(why) }
+        let mode: Option<u32> = if stat(to) is .Some(s) { .Some((s.mode & 0o777).to_u32()) } else { .None }
+        if mode is .Some(m) && m & 0o222 == 0 { return .Failed("it may only be read") }
+        let kept = true
+        let f = std.sys.AtomicFile.create(to, mode ?? 0o644)?
+        {
+            errdefer f.abort()
+            // Whoever could read or write the old one still can.
+            if mode is .Some(m) { let _ = try std.os.fchmod(f.borrow_fd().raw_fd(), m) }
+            f.write_all(w.data)?
+            if mode.is_some() { kept = keep_old(to, w.rules) }
+            // The disk may have woken after nobody waited any more.
+            if is_over(d.dropped, id) { fail std.sys.IoError { kind: .TimedOut, path: "" } }
+        }
+        f.commit_durable(.Stable)?
+        .Done { stamp: stamp_of(to), kept }
+    } catch { std.sys.IoError { kind, path } => .Failed(if kind == .TimedOut { "it was stopped" } else { says(std.sys.IoError { kind, path }) }) }
+}
+/// The one that is there gets a 1 after its name, and stays there too.
+priv fn keep_old(path: str, rules: [Rule]) -> bool needs { std.sys.Fs } {
+    let old = "${path}1"
+    if why_not(old, rules).is_some() { return false }
+    let seed = std.sys.Fs.temp_seed(old)
+    let part = std.path.join(folder_of(path), ".${name_of(path)}.${seed.0}.${seed.1}.old")
+    let a = std.path.OsPath.from_str(path)
+    let b = std.path.OsPath.from_str(part)
+    // Not every disk has links.
+    let there = (try std.sys.Fs.link_os(a, b)).is_ok() || (try std.sys.Fs.copy_file(path, part)).is_ok()
+    let done = there && (try std.sys.Fs.rename(part, old)).is_ok()
+    // Two names of one file stay as they are when one takes the other's place.
+    if there { let _ = try std.sys.Fs.remove(part) }
+    done
+}
+
+// ---- paths, as text
+priv fn name_of(path: str) -> str { (try std.path.file_name(path)).ok() ?? "/" }
+priv fn folder_of(path: str) -> str {
+    let d = (try std.path.parent(path)).ok() ?? "/"
+    if d.is_empty() { "/" } else { d }
+}
+/// Without `..`, `.` and a slash at the end.
+priv fn tidy(path: str) -> str { std.path.normalize(path) }
+/// As people write it: `~/Models/x`.
+priv fn short(path: str, h: str) -> str {
+    if h.len() > 1 && path == h { return "~" }
+    if h.len() > 1 && path.starts_with("$h/") { "~${path[h.len()..]}" } else { path.clone() }
+}
+priv fn is_in(path: str, folder: str) -> bool { path == folder || folder == "/" || path.starts_with("$folder/") }
+/// How long ago something was, in a word or two.
+priv fn ago(then: i64, now: i64) -> str {
+    let s = std.num.max(now - then, 0) / 1_000_000_000
+    if s < 60 { "just now" }
+    else if s < 3600 { "${s / 60} min ago" }
+    else if s < 86400 { many_ago(s / 3600, "hour") }
+    else if s < 86400 * 60 { many_ago(s / 86400, "day") }
+    else if s < 86400 * 730 { many_ago(s / (86400 * 30), "month") }
+    else { many_ago(s / (86400 * 365), "year") }
+}
+priv fn many_ago(n: i64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }} ago" }
+priv fn size_text(n: u64) -> str {
+    if n < 1000 { "$n B" }
+    else if n < 1_000_000 { "${n / 1000} kB" }
+    else if n < 1_000_000_000 { "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / 1.0e6, 1)} MB" }
+    else { "${std.text.fmt_f64_fixed_ties_even(n.to_f64() / 1.0e9, 1)} GB" }
+}
+/// As people sort: without capitals, and `part 2` before `part 10`.
+priv fn sort_key(name: str) -> str {
+    let out = ""
+    let digits = ""
+    for c in std.text.lower(name).chars() {
+        if c >= '0' && c <= '9' {
+            digits.push_char(c)
+            continue
+        }
+        push_padded(mut out, mut digits)
+        out.push_char(c)
+    }
+    push_padded(mut out, mut digits)
+    out
+}
+priv fn push_padded(mut out: str, mut digits: str) {
+    if digits.is_empty() { return }
+    for _ in std.num.min(digits.len(), 12)..12 { out.push("0") }
+    out.push(digits)
+    digits = ""
+}

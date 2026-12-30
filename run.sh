@@ -9,6 +9,7 @@
 #   ./run.sh build              only build, into build/
 #   ./run.sh test               the packages' tests
 #   ./run.sh window             test the window itself, without a screen (tools/test_window.sh)
+#   ./run.sh saving             test opening and saving in BeeModel, without a window (tools/test_saving.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
 set -euo pipefail
@@ -51,6 +52,7 @@ case "$what" in
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
     window) build; build_model; tools/test_window.sh ;;
+    saving) build_model; tools/test_saving.sh ;;
     files) exec tools/test_files.sh "$@" ;;
     modifiers) exec tools/test_modifiers.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;
