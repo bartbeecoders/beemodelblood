@@ -48,6 +48,7 @@ with its keys. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
 
 `BeeModel/ops/src/table.blood` has every command and key once; menus and scripts use them from there: `run object.move by=1,0,0` in a
 `--do` script, and `run scene.list` prints the objects. `BeeUi/commands` reads them, for any app. `./run.sh editing` tests all this.
+`./run.sh together` tests that editing, importing, pictures and physics work together.
 
 ## Changing the shape of an object
 
