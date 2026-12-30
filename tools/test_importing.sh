@@ -73,7 +73,7 @@ assert wood > 3000 and many > 3000, (wood, many)
 off = sum(1 for p, q in zip(a, b) if max(abs(i - j) for i, j in zip(p, q)) > 3); assert off < 50, off
 P
 mkdir alone; cp "$crates"/crates.{obj,mtl} "$crates/tiles.png" alone/; printf 'no picture' > alone/lattice.png
-said="$(do_it alone/crates.obj --do "dump")"; has 'item "Close"'; has '"Show crates"'
+said="$(do_it alone/crates.obj --do "dump")"; has 'item "Close"'; has '"Show Crate"'
 echo "ok: pictures on things, also from the saved scene"
 
 # STEP: in metres, whatever the file is in, as fine as chosen; and parts that are there twice have one mesh.
