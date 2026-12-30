@@ -28,6 +28,12 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 `workspace.blood` finds them by itself. In a package: `package.blood`, and `src/` with the tests beside the code in
 `*_tests.blood`.
 
+## .bee files
+
+`BeeModel/files` reads and writes them as beemodelrt does; `src/form.blood` describes the format. beemodelrt proves that no
+file makes its reader panic. Blood has no such proof, so tests with cut off and damaged files stand in for it, and
+`./run.sh files` compares both versions on thousands of files. It needs `rustc` and a checkout of beemodelrt beside this one.
+
 ## Blood and C
 
 `BeeUi/window` is the only package with C, which is beemodelrt's `BeeUi/window/c` unchanged. `extern service Shim`

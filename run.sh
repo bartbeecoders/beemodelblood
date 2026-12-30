@@ -6,6 +6,7 @@
 #   ./run.sh build              only build, into build/
 #   ./run.sh test               the packages' tests
 #   ./run.sh window             test the window itself, without a screen (tools/test_window.sh)
+#   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 set -euo pipefail
 from="$PWD"
 cd "$(dirname "$0")"
@@ -26,5 +27,6 @@ case "$what" in
     build) build ;;
     test) blood check; blood lint; blood test "$@" ;;
     window) build; tools/test_window.sh ;;
+    files) exec tools/test_files.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;
 esac

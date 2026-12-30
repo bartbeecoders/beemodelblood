@@ -1,0 +1,209 @@
+/// The Zig version's files (its bee.zig): objects, meshes and the view. There Y is up, and here Z is, as
+/// in Blender, so everything is turned: (x, y, z) becomes (x, -z, y).
+namespace bee_files
+
+// The parts that are read, or told of when they hold something. MESH, FOLD, VIEW, OBJS, MATS and MODS are
+// called the same in version 3, but hold something else.
+priv const OMAT: u32 = 0x5441_4d4f
+priv const UIDS: u32 = 0x5344_4955
+priv const MUVS: u32 = 0x5356_554d
+priv const MVCL: u32 = 0x4c43_564d
+priv const ANIM: u32 = 0x4d49_4e41
+priv const LAND: u32 = 0x444e_414c
+priv const SKCH: u32 = 0x4843_4b53
+priv const PRNT: u32 = 0x544e_5250
+priv const IMGS: u32 = 0x5347_4d49
+priv const MSHK: u32 = 0x4b48_534d
+priv const MWGT: u32 = 0x5447_574d
+priv const MRES: u32 = 0x5345_524d
+priv const CURV: u32 = 0x5652_5543
+priv const TEXT: u32 = 0x5458_4554
+priv const CADD: u32 = 0x4444_4143
+priv const PSYS: u32 = 0x5359_5350
+priv const WRLP: u32 = 0x504c_5257
+/// Not told of: LCAM, NTRE, MGRF, RNDR, WRLD, ZCHK, IMGD, ILAY, SIMC, MPIN, PRBE, LMAP, VGEO, WSPC, THMB, ARMT, FLDS.
+priv const QUIET: [u32; 17] = [0x4d41434c, 0x4552544e, 0x4652474d, 0x52444e52, 0x444c5257, 0x4b48435a, 0x44474d49, 0x59414c49, 0x434d4953, 0x4e49504d, 0x45425250, 0x50414d4c, 0x4f454756, 0x43505357, 0x424d4854, 0x544d5241, 0x53444c46]
+
+priv fn up(v: [f32; 3]) -> [f32; 3] { [v[0], 0.0 - v[2], v[1]] }
+
+priv const DEGREES: f32 = 57.29578
+
+/// Radians in the old axes, as degrees in the new.
+priv fn turned(v: [f32; 3]) -> [f32; 3] {
+    if v[0] == 0.0 && v[1] == 0.0 && v[2] == 0.0 { return [0.0, 0.0, 0.0] }
+    let (sx, cx) = v[0].sin_cos()
+    let (sy, cy) = v[1].sin_cos()
+    let (sz, cz) = v[2].sin_cos()
+    // The turn as a matrix, its rows and columns in the new axes.
+    let n00 = cy * cz
+    let n01 = 0.0 - (cx * sy * cz + sx * sz)
+    let n10 = sy
+    let n11 = cx * cy
+    let n20 = cy * sz
+    let n21 = sx * cz - cx * sy * sz
+    let n22 = sx * sy * sz + cx * cz
+    let b = std.f32.clamp(0.0 - n20, -1.0, 1.0).asin()
+    let a: f32 = 0.0
+    let c: f32 = 0.0
+    if n20.abs() > 0.99999 {
+        c = std.f32.atan2(0.0 - n01, n11)
+    } else {
+        a = std.f32.atan2(n21, n22)
+        c = std.f32.atan2(n10, n00)
+    }
+    [a * DEGREES + 0.0, b * DEGREES + 0.0, c * DEGREES + 0.0]
+}
+
+/// Whether an object has something in this list, which begins with how many there are.
+priv fn any(c: [u8]) -> bool {
+    for i in 4..c.len() {
+        if c[i] != 0 { return true }
+    }
+    false
+}
+
+/// How many folders, and each of them: 48 bytes.
+priv fn folders_of(c: [u8]) -> Vec<Folder> fails { Wrong } {
+    let out: Vec<Folder> = []
+    if c.len() < 4 { return out }
+    let n = std.num.min(word(c, 0)?.to_u64(), (c.len() - 4) / 48)
+    for i in 0..n {
+        let r = part(c, 4 + i * 48, 48)?
+        out.push(Folder { id: word(r, 0)?, inside: word(r, 4)?, color: word(r, 12)?, name: name(before_zero(r[16..48])) })
+    }
+    out
+}
+
+/// After the folders: pairs of an object's own number, which `uids` has, and its folder's.
+priv fn folder_of(uids: [u8], c: [u8], i: u64) -> u32 {
+    let n = (word(c, 0) ?? 0).to_u64()
+    if n == 0 || i * 4 + 8 > uids.len() { return 0 }
+    let me = std.bytes.load_u32_le(uids, i * 4 + 4)
+    let at = n * 48 + 8
+    while at + 8 <= c.len() {
+        if std.bytes.load_u32_le(c, at) == me { return std.bytes.load_u32_le(c, at + 4) }
+        at += 8
+    }
+    0
+}
+
+/// Light, as the screen shows it.
+priv fn shown(c: [f32; 3]) -> [f32; 3] { color([shown_one(c[0]), shown_one(c[1]), shown_one(c[2])]) }
+
+priv fn shown_one(v: f32) -> f32 { if v > 0.0 { std.f32.pow(v, 0.4545) } else { 0.0 } }
+
+/// What a part holds that isn't kept, if it does; `.None` too for the ones that say nothing about the scene.
+priv fn left_out(kind: u32, c: [u8]) -> Option<str> {
+    let full = c.len() > 8
+    match kind {
+        MUVS => if full { .Some("texture coordinates") } else { .None },
+        MVCL => if full { .Some("painted colours") } else { .None },
+        ANIM => if full { .Some("animation") } else { .None },
+        LAND => if full { .Some("landscapes") } else { .None },
+        SKCH => if full { .Some("sketches") } else { .None },
+        MODS => if any(c) { .Some("modifiers") } else { .None },
+        PRNT => if any(c) { .Some("parents (everything stays in its place)") } else { .None },
+        IMGS => if full { .Some("images") } else { .None },
+        MSHK => if full { .Some("shape keys") } else { .None },
+        MWGT => if full { .Some("bones") } else { .None },
+        MRES => if full { .Some("sculpted detail") } else { .None },
+        CURV | TEXT => if full { .Some("curves and texts (only their shapes)") } else { .None },
+        CADD => if c.len() > 20 { .Some("CAD parameters") } else { .None },
+        PSYS => if full { .Some("particles") } else { .None },
+        WRLP => if c.len() > 4 { .Some("OBJECTS THAT ARE IN OTHER FILES (its world is in cells)") } else { .None },
+        _ => {
+            for q in QUIET {
+                if q == kind { return .None }
+            }
+            if c.len() > 4 { .Some("other things") } else { .None }
+        }
+    }
+}
+
+priv fn read_old(d: [u8]) -> File fails { Wrong } {
+    let f = File { old: true }
+    // Which shapes have all their faces.
+    let whole: Vec<bool> = []
+    let objects: Option<[u8]> = .None
+    let of = d[0..0]
+    let materials = d[0..0]
+    let look = d[0..0]
+    let folders = d[0..0]
+    let uids = d[0..0]
+    let at: u64 = 8
+    while at < d.len() {
+        let kind = word(d, at)?
+        let size = word(d, at + 4)?.to_u64()
+        let c = part(d, at + 8, size)?
+        at += 8 + size
+        match kind {
+            MESH => {
+                let m = mesh(c)?
+                if !m.near { lose(mut f.lost, FAR) }
+                whole.push(m.whole)
+                for i in 0..m.shape.points.len() { m.shape.points[i] = up(m.shape.points[i]) }
+                f.shapes.push(move m.shape)
+            }
+            OBJS => { objects = .Some(c) }
+            OMAT => { of = c }
+            MATS => { materials = c }
+            VIEW => { look = c }
+            FOLD => { folders = c }
+            UIDS => { uids = c }
+            _ => {
+                if left_out(kind, c) is .Some(what) { lose(mut f.lost, what) }
+            }
+        }
+    }
+    let .Some(c) = objects else { fail .Damaged }
+    let n = word(c, 0)?
+    let active: Option<u32> = if look.len() >= 4 { .Some(word(look, 0)?) } else { .None }
+    f.folders = folders_of(folders)?
+    for i in 0..n {
+        let r = part(c, 4 + i.to_u64() * 84, 84)?
+        // 0 a mesh, 1 a light, 2 a camera, 3 a sketch, 4 bones, 5 a field.
+        let kind = word(r, 72)?
+        if kind != 0 && kind != 3 {
+            lose(mut f.lost, if kind == 1 || kind == 2 { "lights and cameras" } else if kind == 4 { "bones" } else { "force fields" })
+            continue
+        }
+        let shape = word(r, 80)?
+        if shape >= f.shapes.len() {
+            lose(mut f.lost, "objects without a shape")
+            continue
+        }
+        if !whole[shape.to_u64()] { lose(mut f.lost, "faces that weren't whole") }
+        let marks = word(r, 76)?
+        let rgb = word(r, 68)?
+        let paint = [(rgb >> 16 & 255).to_f32() / 255.0, (rgb >> 8 & 255).to_f32() / 255.0, (rgb & 255).to_f32() / 255.0]
+        // Its material's colour, if it has one: that is what was seen.
+        let m = (word(of, i.to_u64() * 4 + 4) ?? 0).to_u64()
+        if m > 0 {
+            lose(mut f.lost, "materials (all but their colour)")
+            let from = (m - 1) * 128 + 36
+            if from + 12 <= materials.len() { paint = shown(three(materials, from)?) }
+        }
+        let s = sound(three(r, 56)?, 1.0)
+        if active == .Some(i) { f.active = .Some(f.things.len().to_u32()) }
+        f.things.push(Thing {
+            name: name(before_zero(r[0..32])),
+            shape,
+            at: up(sound(three(r, 32)?, 0.0)),
+            turn: turned(sound(three(r, 44)?, 0.0)),
+            scale: [s[0], s[2], s[1]],
+            color: paint,
+            selected: marks & 1 != 0,
+            visible: marks & 0x200 == 0,
+            locked: marks & 0x400 != 0,
+            absent: marks & 0x800 != 0,
+            folder: folder_of(uids, folders, i.to_u64()),
+        })
+    }
+    if look.len() >= 36 {
+        let yaw = real(look, 12)?
+        let pitch = real(look, 16)?
+        let v = Look { target: up(sound(three(look, 24)?, 0.0)), distance: real(look, 20)?, yaw: (yaw * DEGREES - 90.0) % 360.0, pitch: pitch * DEGREES, fov: 40.0, flat: false }
+        f.look = checked(v)
+    }
+    f
+}
