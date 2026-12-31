@@ -1,0 +1,197 @@
+/// A sketch: lines, circles and arcs on a plane, the rules that they keep to, and the solid that is made of them. The solid is
+/// always made anew from the sketch, so that a size can be changed afterwards. The plane is the object's own XY; lengths are in
+/// metres and in twice the usual precision.
+namespace bee_sketch
+
+/// By the numbers of points. Of a circle its middle, and how wide it is; of an arc its middle, and counterclockwise from here to
+/// there.
+@derive(Copy, Eq)
+pub enum Draft { Line { from: u32, to: u32 }, Circle { middle: u32, radius: f64 }, Arc { middle: u32, from: u32, to: u32 } }
+pub fn Draft.is_line(d: Draft) -> bool { d is .Line { .. } }
+/// `guide`: it is there to hold on to, and no part of the shape.
+@derive(Copy, Eq)
+pub struct Trait { pub draft: Draft, pub guide: bool = false }
+/// What a rule says. `a` and `b` are the numbers of traits, or of points where that is said.
+/// `Fixed`: point `a` is at `value`, `more`. `On`: point `a` is on `b`; `Middle`: in the middle of line `b`. `Long`: how long line `a`
+/// is. `Far`: between points `a` and `b`; `Across`, `Up`: only sideways, or up. `Off`: from point `a` to line `b`. `Radius`: of a
+/// circle or an arc. `Angle`: between lines, in degrees. `Round`, `Chamfer`: the corner at point `a` is an arc as wide as this, or cut off
+/// as far from it; nothing moves for that.
+@derive(Copy, Eq)
+pub enum Law { Level, Upright, Parallel, Square, Equal, Touch, Fixed, On, Middle, Long, Far, Across, Up, Off, Radius, Angle, Round, Chamfer }
+pub const LAWS: [str; 18] = ["Level", "Upright", "Parallel", "Square", "Equal", "Touch", "Fixed", "On", "Middle", "Long", "Far", "Across", "Up", "Off", "Radius", "Angle", "Round", "Chamfer"]
+priv const EACH_LAW: [Law; 18] = [.Level, .Upright, .Parallel, .Square, .Equal, .Touch, .Fixed, .On, .Middle, .Long, .Far, .Across, .Up, .Off, .Radius, .Angle, .Round, .Chamfer]
+pub fn Law.of(name: str) -> Option<Law> {
+    for i in 0..18 { if LAWS[i] == name { return .Some(EACH_LAW[i]) } }
+    .None
+}
+pub fn Law.number(l: Law) -> u32 {
+    for i in 0..18 { if EACH_LAW[i] == l { return i.to_u32() } }
+    0
+}
+pub fn Law.name(l: Law) -> str { LAWS[l.number().to_u64()].clone() }
+/// It has a value that can be set.
+pub fn Law.is_size(l: Law) -> bool { l is .Long | .Far | .Across | .Up | .Off | .Radius | .Angle | .Round | .Chamfer }
+/// It says what a corner of the solid is like, and nothing about where the lines are.
+pub fn Law.is_edge(l: Law) -> bool { l is .Round | .Chamfer }
+/// What `a` and `b` are the numbers of: 0 nothing, 1 a point, 2 a trait.
+pub fn Law.takes(l: Law) -> (u8, u8) {
+    match l {
+        .Level | .Upright | .Long | .Radius => (2, 0)
+        .Parallel | .Square | .Equal | .Touch | .Angle => (2, 2)
+        .Fixed | .Round | .Chamfer => (1, 0)
+        .On | .Middle | .Off => (1, 2)
+        .Far | .Across | .Up => (1, 1)
+    }
+}
+@derive(Copy, Eq)
+pub struct Rule { pub law: Law, pub a: u32, pub b: u32 = 0, pub value: f64 = 0.0, pub more: f64 = 0.0 }
+
+/// `Flat`: one flat side. `Turn`: around an axis.
+@derive(Copy, Eq)
+pub enum Make { Flat, Extrude, Turn }
+pub const MAKES: [str; 3] = ["Flat", "Extrude", "Turn"]
+priv const EACH_MAKE: [Make; 3] = [.Flat, .Extrude, .Turn]
+pub fn Make.of(name: str) -> Option<Make> {
+    for i in 0..3 { if MAKES[i] == name { return .Some(EACH_MAKE[i]) } }
+    .None
+}
+pub fn Make.number(m: Make) -> u32 { match m { .Flat => 0, .Extrude => 1, .Turn => 2 } }
+pub fn Make.name(m: Make) -> str { MAKES[m.number().to_u64()].clone() }
+@derive(Copy, Eq)
+pub struct Body {
+    pub make: Make = .Extrude
+    /// Less than none: to the other side.
+    pub depth: f64 = 1.0
+    /// Half of it to each side.
+    pub both: bool = false
+    /// How far around, in degrees.
+    pub angle: f64 = 360.0
+    /// Around the sketch's own X, or Y.
+    pub around_x: bool = false
+    /// In how many straight parts a circle is shown.
+    pub steps: u32 = 64
+    /// Of a solid with a depth: how far its edges are rounded where it ends, and where it begins.
+    pub top: f64 = 0.0
+    pub bottom: f64 = 0.0
+    /// They are cut off straight instead.
+    pub slant: bool = false
+    /// Also those of holes.
+    pub holes: bool = true
+}
+
+@derive(Eq)
+pub struct Sketch { pub points: Vec<[f64; 2]> = [], pub traits: Vec<Trait> = [], pub rules: Vec<Rule> = [], pub body: Body = Body {} }
+/// Why something of a sketch can't be. Then nothing of it is changed.
+pub struct SketchWhy { pub text: str }
+
+/// More than this would take long to solve.
+const MOST: u64 = 300
+const WIDEST: f64 = 1.0e5
+priv fn in_reach(v: f64) -> bool { v.abs() <= WIDEST }
+
+pub fn Sketch.new() -> Sketch { Sketch {} }
+/// Every number is one that can be used, and everything that something is of is there.
+pub fn Sketch.is_sound(s: Sketch) -> bool {
+    let p = s.points.len().to_u32()
+    if s.points.len() > MOST || s.traits.len() > MOST || s.rules.len() > MOST * 2 { return false }
+    for q in s.points { if !in_reach(q[0]) || !in_reach(q[1]) { return false } }
+    for u in s.traits {
+        let ok = match u.draft {
+            .Line { from, to } => from < p && to < p && from != to
+            .Circle { middle, radius } => middle < p && radius > 0.0 && in_reach(radius)
+            .Arc { middle, from, to } => middle < p && from < p && to < p && from != to && from != middle && to != middle
+        }
+        if !ok { return false }
+    }
+    for r in s.rules { if !s.fits(r) || !in_reach(r.value) || !in_reach(r.more) { return false } }
+    let b = s.body
+    in_reach(b.depth) && b.angle > 0.0 && b.angle <= 360.0 && b.steps >= 3 && b.steps <= 1024 && b.top >= 0.0 && in_reach(b.top) && b.bottom >= 0.0 && in_reach(b.bottom)
+}
+priv fn has_point(s: Sketch, i: u32) -> bool { i.to_u64() < s.points.len() }
+priv fn has_line(s: Sketch, i: u32) -> bool { i.to_u64() < s.traits.len() && s.traits[i.to_u64()].draft.is_line() }
+priv fn has_round(s: Sketch, i: u32) -> bool { i.to_u64() < s.traits.len() && !s.traits[i.to_u64()].draft.is_line() }
+/// A rule is of points and traits that are there, and of a kind that it can be of.
+pub fn Sketch.fits(s: Sketch, r: Rule) -> bool {
+    match r.law {
+        .Level | .Upright | .Long => has_line(s, r.a)
+        .Radius => has_round(s, r.a)
+        .Parallel | .Square | .Angle => r.a != r.b && has_line(s, r.a) && has_line(s, r.b)
+        .Equal => r.a != r.b && ((has_line(s, r.a) && has_line(s, r.b)) || (has_round(s, r.a) && has_round(s, r.b)))
+        .Touch => r.a != r.b && ((has_round(s, r.a) && (has_line(s, r.b) || has_round(s, r.b))) || (has_line(s, r.a) && has_round(s, r.b)))
+        .Fixed | .Round | .Chamfer => has_point(s, r.a)
+        .On => has_point(s, r.a) && (has_line(s, r.b) || has_round(s, r.b)) && !s.ends(r.b).contains(r.a)
+        .Off | .Middle => has_point(s, r.a) && has_line(s, r.b) && !s.ends(r.b).contains(r.a)
+        .Far | .Across | .Up => r.a != r.b && has_point(s, r.a) && has_point(s, r.b)
+    }
+}
+/// The points of a trait.
+pub fn Sketch.ends(s: Sketch, t: u32) -> Vec<u32> {
+    if t.to_u64() >= s.traits.len() { return [] }
+    match s.traits[t.to_u64()].draft {
+        .Line { from, to } => [from, to]
+        .Circle { middle, .. } => [middle]
+        .Arc { middle, from, to } => [middle, from, to]
+    }
+}
+pub fn Sketch.at(s: Sketch, p: u32) -> [f64; 2] { if has_point(s, p) { s.points[p.to_u64()] } else { [0.0, 0.0] } }
+/// How long a line is, or how wide a circle from its middle.
+pub fn Sketch.size(s: Sketch, t: u32) -> f64 {
+    if t.to_u64() >= s.traits.len() { return 0.0 }
+    match s.traits[t.to_u64()].draft {
+        .Line { from, to } => long(less(s.at(from), s.at(to)))
+        .Circle { radius, .. } => radius
+        .Arc { middle, from, .. } => long(less(s.at(from), s.at(middle)))
+    }
+}
+/// How large it is at least one way; never nothing.
+pub fn Sketch.extent(s: Sketch) -> f64 {
+    let a: [f64; 2] = [std.f64.INFINITY, std.f64.INFINITY]
+    let b: [f64; 2] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    for p in s.points { for i in 0..2 {
+        a[i] = a[i].min(p[i])
+        b[i] = b[i].max(p[i])
+    } }
+    for t in s.traits { if t.draft is .Circle { middle, radius } {
+        let p = s.at(middle)
+        for i in 0..2 {
+            a[i] = a[i].min(p[i] - radius)
+            b[i] = b[i].max(p[i] + radius)
+        }
+    } }
+    let d = (b[0] - a[0]).max(b[1] - a[1])
+    if d > 1.0e-6 && d.is_finite() { d } else { 1.0 }
+}
+/// The point at this place, or a new one.
+pub fn Sketch.point(mut s: Sketch, p: [f64; 2]) -> u32 {
+    let near = s.extent() * 1.0e-7
+    for i in 0..s.points.len() { if long(less(s.points[i], p)) <= near { return i.to_u32() } }
+    s.points.push(p)
+    s.points.len().to_u32() - 1
+}
+pub fn Sketch.draw(mut s: Sketch, draft: Draft, guide: bool) -> u32 {
+    s.traits.push(Trait { draft, guide })
+    s.traits.len().to_u32() - 1
+}
+pub fn Sketch.line(mut s: Sketch, from: u32, to: u32) -> u32 { s.draw(.Line { from, to }, false) }
+pub fn Sketch.circle(mut s: Sketch, at: [f64; 2], radius: f64) -> u32 {
+    let middle = s.point(at)
+    s.draw(.Circle { middle, radius }, false)
+}
+/// An arc from `a` to `b` through `by`; `None` if they are in one line.
+pub fn Sketch.arc(mut s: Sketch, a: [f64; 2], b: [f64; 2], by: [f64; 2], guide: bool) -> Option<u32> {
+    let p = less(b, a)
+    let q = less(by, a)
+    let d = 2.0 * turn(p, q)
+    let wide = long(p).max(long(q))
+    if !(d.abs() > 1.0e-9 * (wide * wide)) { return .None }
+    let c: [f64; 2] = [a[0] + (q[1] * dot(p, p) - p[1] * dot(q, q)) / d, a[1] + (p[0] * dot(q, q) - q[0] * dot(p, p)) / d]
+    let from = s.point(a)
+    let to = s.point(b)
+    // It is a point of its own, also where another is.
+    s.points.push(c)
+    let middle = s.points.len().to_u32() - 1
+    // `d` is more than none if `by` is to the left of the way from a to b: then the arc goes clockwise.
+    .Some(s.draw(if d > 0.0 { .Arc { middle, from: to, to: from } } else { .Arc { middle, from, to } }, guide))
+}
+/// Whether this differs from another only in how large the solid is and what its edges are like.
+pub fn Sketch.only_edges(s: Sketch, o: Sketch) -> bool { s.points == o.points && s.traits == o.traits && s.body.make == o.body.make && s.body.angle == o.body.angle && s.body.around_x == o.body.around_x }

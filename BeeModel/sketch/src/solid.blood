@@ -1,0 +1,329 @@
+/// What is made of a sketch: a flat shape, one that goes up, or one that turns around an axis.
+namespace bee_sketch
+
+/// Instead of an outline: the face at an end.
+pub const CAP: u32 = 0xffff_ffff
+/// Where the seams of whole circles are, in radians: not where one would cut them.
+pub const ASKEW: f64 = 0.2973
+/// What a sketch has become: places, and faces as runs of corners, from `starts[f]` to `starts[f + 1]`.
+pub struct Built {
+    pub points: Vec<[f64; 3]> = []
+    pub starts: Vec<u32> = [0]
+    pub corners: Vec<u32> = []
+    /// For each face its region, which outline of that, which side of it, and in which layer; or CAP, and 0 or 1 for the first or the
+    /// last end.
+    pub of: Vec<[u32; 4]> = []
+    pub regions: Vec<Region> = []
+    /// How many layers of points there are, and whether the last goes on into the first.
+    pub layers: u64 = 0
+    pub closed: bool = false
+    /// In which layer it goes straight up; what is before it is the edge below.
+    pub wall: u64 = 0
+}
+/// Without corners that are one; and nothing if that leaves no face.
+priv fn put_face(mut b: Built, c: [u32], of: [u32; 4]) {
+    let from = b.corners.len()
+    for i in c { if b.corners.len() == from || b.corners[b.corners.len() - 1] != i { b.corners.push(i) } }
+    while b.corners.len() > from + 1 && b.corners[b.corners.len() - 1] == b.corners[from] { let _ = b.corners.try_pop() }
+    if b.corners.len() < from + 3 { b.corners.truncate(from) } else {
+        b.starts.push(b.corners.len().to_u32())
+        b.of.push(of)
+    }
+}
+priv fn put_point(mut b: Built, p: [f64; 3]) -> u32 {
+    b.points.push(p)
+    b.points.len().to_u32() - 1
+}
+
+/// Two sides for an arc that is more than half a circle; or a quarter, if it becomes a ball.
+priv fn halved(s: Side, ball: bool) -> Vec<Side> {
+    let .Arc { middle, radius, from, to, left } = s else { return [s] }
+    let far = sweep(middle, from, to, left)
+    if !(far > std.f64.PI * (if ball { 0.51 } else { 1.0 }) + 1.0e-9) { return [s] }
+    if from == to {
+        let p = on_round(middle, radius, ASKEW)
+        let q = on_round(middle, radius, ASKEW + std.f64.PI)
+        return [Side.Arc { middle, radius, from: p, to: q, left }, Side.Arc { middle, radius, from: q, to: p, left }]
+    }
+    let a = less(from, middle)
+    let half = on_round(middle, radius, a[1].atan2(a[0]) + far * (if left { 0.5 } else { -0.5 }))
+    [Side.Arc { middle, radius, from, to: half, left }, Side.Arc { middle, radius, from: half, to, left }]
+}
+priv fn on_round(middle: [f64; 2], radius: f64, t: f64) -> [f64; 2] {
+    let (sin, cos) = t.sin_cos()
+    [middle[0] + radius * cos, middle[1] + radius * sin]
+}
+priv fn all_halved(s: Sketch, l: [Side]) -> Vec<Side> {
+    let out: Vec<Side> = []
+    for a in l { for h in halved(a, s.is_ball(a)) { out.push(h) } }
+    out
+}
+/// An arc that turns around its own middle.
+pub fn Sketch.is_ball(s: Sketch, a: Side) -> bool { if a is .Arc { middle, .. } { s.body.make == .Turn && (if s.body.around_x { middle[1] } else { middle[0] }).abs() <= s.extent() * 1.0e-6 } else { false } }
+
+/// The heights at which a solid with rounded edges has corners, from below, with how far its outline is inward there.
+priv fn floors_of(s: Sketch, corners: u64, curved: bool) -> Vec<(f64, f64)> fails { SketchWhy } {
+    let (low, high) = s.span()
+    let (b, t) = s.rims()
+    if !(high - low > 1.0e-9) { fail why("a solid needs a depth") }
+    if b + t > 0.0 && !(b + t < (high - low) * (1.0 - 1.0e-6)) { fail why("the edges above and below together have to be less than the depth, which is ${std.text.fmt_f64_fixed_ties_even(high - low, 4)}") }
+    // As round as the circles are, but not beyond what one can see or hold.
+    // What is cut off straight has none between, but where it meets a round wall at a corner: that goes along a curve.
+    let slant = s.body.slant
+    let n = if slant && !curved { 1 } else { std.num.max(std.num.min(std.num.clamp(s.body.steps.to_u64() / 4, 1, 32), 1_000_000 / std.num.max(corners, 1)), 1) }
+    let out: Vec<(f64, f64)> = []
+    if b > 0.0 { for k in 0..n {
+        let f = k.to_f64() / n.to_f64()
+        let (sin, cos) = (f * std.f64.HALF_PI).sin_cos()
+        out.push(if slant { (low + b * f, b * (1.0 - f)) } else { (low + b * (1.0 - cos), b * (1.0 - sin)) })
+    } }
+    out.push((low + b, 0.0))
+    out.push((high - t, 0.0))
+    if t > 0.0 { for k in 1..n + 1 {
+        let f = k.to_f64() / n.to_f64()
+        let (sin, cos) = (f * std.f64.HALF_PI).sin_cos()
+        out.push(if k == n { (high, t) } else if slant { (high - t + t * f, t * f) } else { (high - t + t * sin, t * (1.0 - cos)) })
+    } }
+    out
+}
+/// For each corner of a ring the first of those that follow each other at the same place.
+priv fn owners(r: [[f64; 2]]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(r.len())
+    for i in 0..r.len() { out.push(if i > 0 && r[i] == r[i - 1] { out[i - 1] } else { i }) }
+    let i = r.len()
+    while i > 1 && r[i - 1] == r[0] {
+        i -= 1
+        out[i] = 0
+    }
+    out
+}
+/// Rings without corners that are at one place, and which corner of all of them each is.
+priv fn apart(rings: [Vec<[f64; 2]>]) -> (Vec<Vec<[f64; 2]>>, Vec<u64>) {
+    let out: Vec<Vec<[f64; 2]>> = []
+    let to: Vec<u64> = []
+    let at: u64 = 0
+    for r in rings {
+        let own: Vec<[f64; 2]> = []
+        let l = owners(r)
+        for i in 0..l.len() { if l[i] == i {
+            own.push(r[i])
+            to.push(at + i)
+        } }
+        at += r.len()
+        out.push(move own)
+    }
+    (out, to)
+}
+priv fn strung(rings: [Vec<[f64; 2]>]) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for r in rings { for p in r { out.push(p) } }
+    out
+}
+/// Whether a round side meets another one at a corner.
+priv fn is_curved(l: [Side]) -> bool {
+    if l.len() < 2 { return false }
+    for i in 0..l.len() {
+        let p = l[(i + l.len() - 1) % l.len()]
+        if !(p.is_line() && l[i].is_line()) && !smooth(p, l[i]) { return true }
+    }
+    false
+}
+/// The height of a layer, and its rings.
+priv struct Layer { z: f64, rings: Vec<Vec<[f64; 2]>> }
+/// What is done with one of its regions.
+priv struct Work { number: u32, rings: Vec<Vec<[f64; 2]>>, all: Vec<[f64; 2]>, counts: Vec<Vec<u64>>, heights: Vec<Layer> = [], layers: Vec<Vec<u32>> = [] }
+
+/// The solid, or the flat shape. `halves`: an arc of more than half a circle is two sides.
+pub fn Sketch.built(s: Sketch, halves: bool) -> Built fails { SketchWhy } {
+    let out = Built {}
+    let regions = s.regions()?
+    if halves { for i in 0..regions.len() {
+        regions[i].outer = all_halved(s, regions[i].outer)
+        for h in 0..regions[i].holes.len() { regions[i].holes[h] = all_halved(s, regions[i].holes[h]) }
+    } }
+    let b = s.body
+    let floors: Vec<(f64, f64)> = []
+    if b.make == .Extrude {
+        let curved = false
+        let corners: u64 = 0
+        for r in regions { for i in 0..r.count() {
+            if is_curved(r.ring(i)) { curved = true }
+            for n in counts_of(r.ring(i), b.steps) { corners += n }
+        } }
+        floors = floors_of(s, corners, curved)?
+        for f in 0..floors.len() { if floors[f].1 == 0.0 {
+            out.wall = f
+            break
+        } }
+    }
+    let edge = s.extent() * 1.0e-7
+    if b.make == .Turn { keep_beside(s, regions, edge)? }
+    // The layers of points, from the first to the last: they go towards +Z.
+    out.closed = b.make == .Turn && b.angle >= 360.0
+    out.layers = match b.make {
+        .Flat => 1
+        .Extrude => floors.len()
+        .Turn => if out.closed { std.num.max(b.steps.to_u64(), 3) } else { std.num.max((b.steps.to_f64() * b.angle / 360.0).ceil().to_u64() + 1, 2) }
+    }
+    for i in 0..regions.len() {
+        let r: view Region = regions[i]
+        // Each height has the same corners, also where they have come to one place.
+        let (bottom, top) = s.rims()
+        if bottom > 0.0 { let _ = s.rim(r, bottom)? }
+        if top > 0.0 { let _ = s.rim(r, top)? }
+        let counts: Vec<Vec<u64>> = [counts_of(r.ring(k), b.steps) for k in 0..r.count()]
+        let rings: Vec<Vec<[f64; 2]>> = [ring_of(r.ring(k), counts[k]) for k in 0..r.count()]
+        let all = strung(rings)
+        let w = Work { number: i.to_u32(), rings, all, counts }
+        for f in floors { w.heights.push(Layer { z: f.0, rings: if f.1 == 0.0 { w.rings.clone() } else { inward(s, r, f.1, w.counts)? } }) }
+        for k in 0..out.layers { put_layer(s, k, halves, edge, mut w, mut out) }
+        put_walls(w, mut out)
+        put_ends(s, w, mut out)
+    }
+    out.regions = move regions
+    if out.starts.len() < 2 { fail why("nothing comes of it") }
+    out
+}
+/// By its true circles: an arc may reach over the axis between two of its corners.
+priv fn keep_beside(s: Sketch, regions: [Region], edge: f64) fails { SketchWhy } {
+    let one = false
+    let two = false
+    for r in regions { for p in ring(r.outer, std.num.max(s.body.steps, ROUND)) {
+        let v = if s.body.around_x { p[1] } else { p[0] }
+        if v > edge { one = true }
+        if v < -edge { two = true }
+    } }
+    if one && two { fail why("the outline has to stay on one side of the ${if s.body.around_x { "X" } else { "Y" }} axis to turn around it") }
+}
+priv fn inward(s: Sketch, r: Region, d: f64, counts: [Vec<u64>]) -> Vec<Vec<[f64; 2]>> fails { SketchWhy } {
+    let .Some(n) = s.within(r, d) else { fail why("there is no room to round the edge above or below") }
+    [ring_of(n.ring(k), counts[k]) for k in 0..n.count()]
+}
+priv fn put_layer(s: Sketch, k: u64, halves: bool, edge: f64, mut w: Work, mut out: Built) {
+    let b = s.body
+    let layer: Vec<u32> = Vec.with_capacity(w.all.len())
+    if b.make == .Extrude {
+        for r in w.heights[k].rings {
+            let from = layer.len()
+            let l = owners(r)
+            for i in 0..r.len() {
+                // What has come to one place is one corner.
+                if l[i] != i {
+                    let same = layer[from + l[i]]
+                    layer.push(same)
+                } else { layer.push(put_point(mut out, [r[i][0], r[i][1], w.heights[k].z])) }
+            }
+        }
+    } else if b.make == .Flat { for p in w.all { layer.push(put_point(mut out, [p[0], p[1], 0.0])) } } else {
+        let (sin, cos) = (radians(b.angle * k.to_f64() / (if out.closed { out.layers } else { out.layers - 1 }).to_f64()) + (if halves && out.closed { ASKEW } else { 0.0 })).sin_cos()
+        for i in 0..w.all.len() {
+            let p = w.all[i]
+            // On the axis it stays where it is.
+            if (if b.around_x { p[1] } else { p[0] }).abs() <= edge {
+                layer.push(if k > 0 { w.layers[0][i] } else { put_point(mut out, if b.around_x { [p[0], 0.0, 0.0] } else { [0.0, p[1], 0.0] }) })
+            } else { layer.push(put_point(mut out, if b.around_x { [p[0], p[1] * cos, p[1].abs() * sin] } else { [p[0] * cos, p[1], p[0].abs() * sin] })) }
+        }
+    }
+    w.layers.push(move layer)
+}
+priv fn put_walls(w: Work, mut out: Built) {
+    let count = out.layers
+    for k in 0..if out.closed { count } else { count - 1 } {
+        let l: view Vec<u32> = w.layers[k]
+        let h: view Vec<u32> = w.layers[(k + 1) % count]
+        let from: u64 = 0
+        for n in 0..w.rings.len() {
+            let len = w.rings[n].len()
+            let side: u64 = 0
+            let before: u64 = 0
+            for i in 0..len {
+                while i >= before + w.counts[n][side] {
+                    before += w.counts[n][side]
+                    side += 1
+                }
+                let a = from + i
+                let b = from + (i + 1) % len
+                put_face(mut out, [l[a], l[b], h[b], h[a]], [w.number, n.to_u32(), side.to_u32(), k.to_u32()])
+            }
+            from += len
+        }
+    }
+}
+priv fn put_ends(s: Sketch, w: Work, mut out: Built) {
+    if s.body.make == .Flat {
+        for f in tiled(w.rings) { put_face(mut out, [w.layers[0][i.to_u64()] for i in f], [w.number, CAP, 0, 0]) }
+        return
+    }
+    if out.closed { return }
+    let (bottom, top) = s.rims()
+    for (k, d) in [(0u64, bottom), (out.layers - 1, top)] {
+        let of: [u32; 4] = [w.number, CAP, if k == 0 { 0 } else { 1 }, k.to_u32()]
+        // Where the edge is rounded the face at the end is a smaller one.
+        let (rings, to) = if d > 0.0 { apart(w.heights[k].rings) } else { (w.rings.clone(), [i for i in 0..w.all.len()]) }
+        for f in tiled(rings) {
+            let c: Vec<u32> = [w.layers[k][to[i.to_u64()]] for i in f]
+            if k == 0 { c.reverse() }
+            put_face(mut out, c, of)
+        }
+    }
+}
+
+/// Faces for an outline with holes: one, or triangles.
+priv fn tiled(rings: [Vec<[f64; 2]>]) -> Vec<Vec<u32>> {
+    let poly: Vec<u32> = [i.to_u32() for i in 0..rings[0].len()]
+    if rings.len() == 1 { return [poly] }
+    let all = strung(rings)
+    let holes: Vec<Vec<u32>> = []
+    let from = rings[0].len()
+    for k in 1..rings.len() {
+        let r: view Vec<[f64; 2]> = rings[k]
+        // Each begins at its rightmost corner.
+        let right: u64 = 0
+        for i in 0..r.len() { if r[i][0] > r[right][0] { right = i } }
+        holes.push([(from + (right + i) % r.len()).to_u32() for i in 0..r.len()])
+        from += r.len()
+    }
+    holes.sort_by({ (a: Vec<u32>, b: Vec<u32>) -> Ordering => by_number(all[b[0].to_u64()][0], all[a[0].to_u64()][0]) })
+    for h in 0..holes.len() {
+        let best = way_in(all, poly, holes, h)
+        let new: Vec<u32> = poly[..best + 1].to_vec()
+        for i in holes[h] { new.push(i) }
+        new.push(holes[h][0])
+        for i in poly[best..] { new.push(i) }
+        poly = move new
+    }
+    let cut: Vec<[u32; 3]> = []
+    let flat: Vec<(f64, f64)> = [(all[i.to_u64()][0], all[i.to_u64()][1]) for i in poly]
+    let _ = ears(move flat, mut cut)
+    [[poly[t[0].to_u64()], poly[t[1].to_u64()], poly[t[2].to_u64()]] for t in cut]
+}
+/// The nearest corner of a polygon from which a line to a hole crosses nothing.
+priv fn way_in(all: [[f64; 2]], poly: [u32], holes: [Vec<u32>], h: u64) -> u64 {
+    let p = all[holes[h][0].to_u64()]
+    let far: Vec<(f64, u64)> = [(long(less(all[poly[i].to_u64()], p)), i) for i in 0..poly.len()]
+    far.sort_by({ (a: (f64, u64), b: (f64, u64)) -> Ordering => by_number(a.0, b.0) })
+    for f in far { if opens(all, poly, f.1, p) && is_clear(all, poly, holes, h, p, all[poly[f.1].to_u64()]) { return f.1 } }
+    if far.is_empty() { 0 } else { far[0].1 }
+}
+/// It comes from inside the polygon there: a corner that is there twice has two sides.
+priv fn opens(all: [[f64; 2]], poly: [u32], i: u64, p: [f64; 2]) -> bool {
+    let n = poly.len()
+    let b = all[poly[i].to_u64()]
+    let x = less(b, all[poly[(i + n - 1) % n].to_u64()])
+    let y = less(all[poly[(i + 1) % n].to_u64()], b)
+    let d = less(p, b)
+    if turn(x, y) > 0.0 { turn(x, d) > 0.0 && turn(y, d) > 0.0 } else { turn(x, d) > 0.0 || turn(y, d) > 0.0 }
+}
+priv fn is_clear(all: [[f64; 2]], poly: [u32], holes: [Vec<u32>], h: u64, p: [f64; 2], q: [f64; 2]) -> bool {
+    if !passes(all, poly, p, q) { return false }
+    for k in h..holes.len() { if !passes(all, holes[k], p, q) { return false } }
+    true
+}
+priv fn passes(all: [[f64; 2]], l: [u32], p: [f64; 2], q: [f64; 2]) -> bool {
+    for k in 0..l.len() {
+        let a = all[l[k].to_u64()]
+        let b = all[l[(k + 1) % l.len()].to_u64()]
+        if a != p && b != p && a != q && b != q && cross(p, q, a, b) { return false }
+    }
+    true
+}

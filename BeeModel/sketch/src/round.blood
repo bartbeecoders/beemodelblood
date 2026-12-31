@@ -1,0 +1,313 @@
+/// Rounded and cut edges of what is made of a sketch: a corner of an outline that becomes an arc, and an outline that is moved inward, as
+/// it is at each height of a rounded rim.
+namespace bee_sketch
+
+/// One side of an outline, exactly. `left`: counterclockwise. A whole circle has `from` and `to` at the same place.
+@derive(Copy, Eq)
+pub enum Side { Line { from: [f64; 2], to: [f64; 2] }, Arc { middle: [f64; 2], radius: f64, from: [f64; 2], to: [f64; 2], left: bool } }
+/// Sides that meet at less than this angle go on smoothly. Those that touch by a rule do so to about a tenth of it.
+const SMOOTH: f64 = 1.0e-3
+/// A line without an end, or a whole circle.
+@derive(Copy)
+priv enum Track { Straight { p: [f64; 2], d: [f64; 2] }, Round { c: [f64; 2], r: f64 } }
+
+pub fn Side.from(s: Side) -> [f64; 2] { match s { .Line { from, .. } => from, .Arc { from, .. } => from } }
+pub fn Side.to(s: Side) -> [f64; 2] { match s { .Line { to, .. } => to, .Arc { to, .. } => to } }
+pub fn Side.is_line(s: Side) -> bool { s is .Line { .. } }
+/// The same side the other way around.
+pub fn Side.back(s: Side) -> Side {
+    match s {
+        .Line { from, to } => .Line { from: to, to: from }
+        .Arc { middle, radius, from, to, left } => .Arc { middle, radius, from: to, to: from, left: !left }
+    }
+}
+/// With other ends.
+priv fn between(s: Side, from: [f64; 2], to: [f64; 2]) -> Side {
+    match s {
+        .Line { .. } => .Line { from, to }
+        .Arc { middle, radius, left, .. } => .Arc { middle, radius, from, to, left }
+    }
+}
+/// Which way a side goes at a place on it.
+priv fn way(s: Side, p: [f64; 2]) -> [f64; 2] {
+    match s {
+        .Line { from, to } => unit(less(to, from))
+        .Arc { middle, left, .. } => {
+            let d = left_of(unit(less(p, middle)))
+            if left { d } else { [-d[0], -d[1]] }
+        }
+    }
+}
+/// How wide an arc is that is moved to its left by `d`.
+priv fn wide_beside(radius: f64, left: bool, d: f64) -> f64 { if left { radius - d } else { radius + d } }
+/// A side that is moved to its left by `d`. `None`: an arc would have less than no radius.
+priv fn beside(s: Side, d: f64) -> Option<Track> {
+    match s {
+        .Line { from, to } => {
+            let w = unit(less(to, from))
+            .Some(.Straight { p: along(from, left_of(w), d), d: w })
+        }
+        .Arc { middle, radius, left, .. } => {
+            let r = wide_beside(radius, left, d)
+            if r >= 0.0 { .Some(.Round { c: middle, r }) } else { .None }
+        }
+    }
+}
+priv fn nearer(p: [f64; 2], q: [f64; 2], by: [f64; 2]) -> [f64; 2] { if long(less(p, by)) <= long(less(q, by)) { p } else { q } }
+/// Where two of them meet: of two such places the one that is nearer to `by`.
+priv fn meet(a: Track, b: Track, by: [f64; 2]) -> Option<[f64; 2]> {
+    match (a, b) {
+        (.Straight { p, d }, .Straight { p: q, d: e }) => {
+            let k = turn(d, e)
+            if k.abs() < 1.0e-9 { .None } else { .Some(along(p, d, turn(less(q, p), e) / k)) }
+        }
+        (.Straight { p, d }, .Round { c, r }) => meet_round(p, d, c, r, by)
+        (.Round { c, r }, .Straight { p, d }) => meet_round(p, d, c, r, by)
+        (.Round { c, r }, .Round { c: m, r: s }) => {
+            let l = long(less(m, c))
+            if !(l > 1.0e-12) { return .None }
+            let d = unit(less(m, c))
+            let x = (l * l + r * r - s * s) / (2.0 * l)
+            let h = r * r - x * x
+            if h < 0.0 { return .None }
+            let foot = along(c, d, x)
+            .Some(nearer(along(foot, left_of(d), h.sqrt()), along(foot, left_of(d), -h.sqrt()), by))
+        }
+    }
+}
+priv fn meet_round(p: [f64; 2], d: [f64; 2], c: [f64; 2], r: f64, by: [f64; 2]) -> Option<[f64; 2]> {
+    let foot = along(p, d, dot(less(c, p), d))
+    let h = r * r - dot(less(foot, c), less(foot, c))
+    if h < 0.0 { return .None }
+    .Some(nearer(along(foot, d, h.sqrt()), along(foot, d, -h.sqrt()), by))
+}
+/// Whether one side goes on into the next without a corner.
+pub fn smooth(a: Side, b: Side) -> bool {
+    let p = b.from()
+    let d = way(a, p)
+    let e = way(b, p)
+    turn(d, e).abs() < SMOOTH && dot(d, e) > 0.0
+}
+/// Where the corner between two sides goes when both are moved to their left by `d`.
+pub fn corner(a: Side, b: Side, d: f64) -> Option<[f64; 2]> {
+    let p = b.from()
+    let n = left_of(way(a, p))
+    let m = left_of(way(b, p))
+    let both: [f64; 2] = [n[0] + m[0], n[1] + m[1]]
+    if smooth(a, b) { return .Some(along(p, unit(both), d)) }
+    let k = 1.0 + dot(n, m)
+    // They go back along each other.
+    if k < 1.0e-6 { return .None }
+    let .Some(x) = beside(a, d) else { return .None }
+    let .Some(y) = beside(b, d) else { return .None }
+    meet(x, y, along(p, both, d / k))
+}
+/// How far around an arc goes from one place on it to another, in its own way: between -half and half a turn; and between none and a
+/// whole one.
+priv fn swing(middle: [f64; 2], left: bool, from: [f64; 2], to: [f64; 2]) -> f64 {
+    let a = less(from, middle)
+    let b = less(to, middle)
+    let t = turn(a, b).atan2(dot(a, b))
+    if left { t } else { -t }
+}
+priv fn swept(middle: [f64; 2], left: bool, from: [f64; 2], to: [f64; 2]) -> f64 { full(swing(middle, left, from, to)) }
+
+/// A closed outline, all of it moved to its left by `d`. Each side stays: an arc may shrink to one place, and is there with no radius then.
+/// `None`: there is no room for that.
+pub fn inset(l: [Side], d: f64) -> Option<Vec<Side>> {
+    if d == 0.0 { return .Some(l.to_vec()) }
+    if l.len() == 1 && l[0] is .Arc { middle, radius, from, left, .. } {
+        let r = wide_beside(radius, left, d)
+        if !(r > radius * 1.0e-5) { return .None }
+        let p = along(middle, unit(less(from, middle)), r)
+        return .Some([Side.Arc { middle, radius: r, from: p, to: p, left }])
+    }
+    let n = l.len()
+    let wide: Vec<f64> = Vec.filled(n, 0.0)
+    // An arc that is as wide as it is moved by has nothing left.
+    for i in 0..n { if l[i] is .Arc { radius, left, .. } {
+        let r = wide_beside(radius, left, d)
+        if r < -d.abs() * 1.0e-6 { return .None }
+        wide[i] = if r > d.abs() * 1.0e-6 { r } else { 0.0 }
+    } }
+    let at: Vec<[f64; 2]> = Vec.with_capacity(n)
+    for i in 0..n {
+        let was = (i + n - 1) % n
+        let p: Option<[f64; 2]> = match (gone(l[was], wide[was]), gone(l[i], wide[i])) {
+            (.Some(_), .Some(_)) => .None
+            (.Some(m), .None) => .Some(m)
+            (.None, .Some(m)) => .Some(m)
+            _ => corner(l[was], l[i], d)
+        }
+        let .Some(q) = p else { return .None }
+        at.push(q)
+    }
+    let out: Vec<Side> = Vec.with_capacity(n)
+    for i in 0..n {
+        let from = at[i]
+        let to = at[(i + 1) % n]
+        match l[i] {
+            .Line { from: p, to: q } => {
+                let w = less(q, p)
+                if !(dot(less(to, from), w) > dot(w, w) * 1.0e-9) { return .None }
+                out.push(.Line { from, to })
+            }
+            .Arc { middle, left, from: p, to: q, .. } => {
+                if wide[i] > 0.0 && !(swept(middle, left, p, q) - swing(middle, left, p, from) + swing(middle, left, q, to) > 1.0e-9) { return .None }
+                out.push(.Arc { middle, radius: wide[i], from, to, left })
+            }
+        }
+    }
+    .Some(out)
+}
+/// The place that an arc without a radius has come to.
+priv fn gone(s: Side, wide: f64) -> Option<[f64; 2]> { if s is .Arc { middle, .. } && wide == 0.0 { .Some(middle) } else { .None } }
+
+priv fn is_on(s: Side, p: [f64; 2]) -> bool {
+    match s {
+        .Line { from, to } => {
+            let w = less(to, from)
+            let t = dot(less(p, from), w)
+            t >= 0.0 && t <= dot(w, w)
+        }
+        .Arc { middle, left, from, to, .. } => from == to || swept(middle, left, from, p) <= swept(middle, left, from, to)
+    }
+}
+priv fn on_both(a: Side, b: Side, p: [f64; 2], q: [f64; 2]) -> bool { (is_on(a, p) && is_on(b, p)) || (is_on(a, q) && is_on(b, q)) }
+/// Whether two sides have a place in common, by their true circles.
+priv fn touch(a: Side, b: Side) -> bool {
+    match (a, b) {
+        (.Line { from: p, to: q }, .Line { from: r, to: s }) => cross(p, q, r, s)
+        (.Line { from, to }, .Arc { middle, radius, .. }) => touch_round(a, b, from, to, middle, radius)
+        (.Arc { middle, radius, .. }, .Line { from, to }) => touch_round(a, b, from, to, middle, radius)
+        (.Arc { middle: c, radius: r, from, .. }, .Arc { middle: m, radius: s, from: other, .. }) => {
+            if r <= 0.0 || s <= 0.0 { return false }
+            let l = long(less(m, c))
+            if l > r + s || l < (r - s).abs() { return false }
+            // One and the same circle.
+            if l <= r * 1.0e-9 { return is_on(b, from) || is_on(a, other) }
+            let d = unit(less(m, c))
+            let x = (l * l + r * r - s * s) / (2.0 * l)
+            let h = (r * r - x * x).max(0.0).sqrt()
+            let foot = along(c, d, x)
+            on_both(a, b, along(foot, left_of(d), h), along(foot, left_of(d), -h))
+        }
+    }
+}
+priv fn touch_round(a: Side, b: Side, from: [f64; 2], to: [f64; 2], middle: [f64; 2], radius: f64) -> bool {
+    let w = unit(less(to, from))
+    let foot = along(from, w, dot(less(middle, from), w))
+    let far = long(less(foot, middle))
+    if radius <= 0.0 || far > radius { return false }
+    let h = (radius * radius - far * far).sqrt()
+    on_both(a, b, along(foot, w, h), along(foot, w, -h))
+}
+
+/// What a corner of an outline gets: how large, and whether it is cut off straight. `side`: of the outline, the one that begins there.
+@derive(Copy)
+priv struct Cut { side: u64, size: f64, flat: bool }
+/// Of a side: how much of it is gone where it begins and where it ends, and by which cut.
+@derive(Copy)
+priv struct Lost { first: f64 = 0.0, last: f64 = 0.0, by_last: u64 = 0, by_first: u64 = 0 }
+/// A closed outline with these corners rounded: an arc that touches both sides, or a line that begins as far from the corner on both.
+/// Gives which of the sides are new. `Err`: for which of the cuts there is no room.
+priv fn rounded(l: [Side], cuts: [Cut]) -> Result<(Vec<Side>, Vec<bool>), u64> {
+    let n = l.len()
+    if n < 2 || cuts.is_empty() { return .Ok((l.to_vec(), Vec.filled(n, false))) }
+    // Where each side begins and ends then.
+    let now: Vec<Side> = l.to_vec()
+    let lost: Vec<Lost> = Vec.filled(n, Lost {})
+    let new: Vec<Option<Side>> = Vec.filled(n, .None)
+    for k in 0..cuts.len() {
+        let c = cuts[k]
+        let i = c.side
+        if i >= n { continue }
+        let was = (i + n - 1) % n
+        let a = l[was]
+        let b = l[i]
+        if smooth(a, b) { continue }
+        let p = b.from()
+        let .Some(made) = instead(a, b, c) else { return .Err(k) }
+        new[i] = .Some(made)
+        now[was] = between(now[was], now[was].from(), made.from())
+        now[i] = between(now[i], made.to(), now[i].to())
+        let x = taken(a, p, made.from(), false)
+        let y = taken(b, p, made.to(), true)
+        if !(x > 0.0 && y > 0.0) { return .Err(k) }
+        lost[was].last = x
+        lost[was].by_last = k
+        lost[i].first = y
+        lost[i].by_first = k
+    }
+    let out: Vec<Side> = Vec.with_capacity(n * 2)
+    let fresh: Vec<bool> = Vec.with_capacity(n * 2)
+    for i in 0..n {
+        if new[i] is .Some(s) {
+            out.push(s)
+            fresh.push(true)
+        }
+        let whole = match l[i] { .Line { from, to } => long(less(to, from)), .Arc { middle, left, from, to, .. } => swept(middle, left, from, to) }
+        let g = lost[i]
+        // The one that takes more of it.
+        if g.first + g.last > whole * (1.0 + 1.0e-7) { return .Err(if g.first > g.last { g.by_first } else { g.by_last }) }
+        // Two arcs that meet in its middle leave nothing of it.
+        if g.first + g.last >= whole * (1.0 - 1.0e-7) { continue }
+        out.push(now[i])
+        fresh.push(false)
+    }
+    // Where a side is gone, both arcs end at one and the same place.
+    let m = out.len()
+    for i in 0..m {
+        let p = out[i].to()
+        let j = (i + 1) % m
+        out[j] = between(out[j], p, out[j].to())
+    }
+    .Ok((out, fresh))
+}
+/// What comes instead of the corner between two sides. `None`: there is no such.
+priv fn instead(a: Side, b: Side, c: Cut) -> Option<Side> {
+    let p = b.from()
+    if c.flat {
+        let .Some(from) = away(a, p, -c.size) else { return .None }
+        let .Some(to) = away(b, p, c.size) else { return .None }
+        return .Some(.Line { from, to })
+    }
+    let left = turn(way(a, p), way(b, p)) > 0.0
+    let .Some(middle) = corner(a, b, if left { c.size } else { -c.size }) else { return .None }
+    let .Some(from) = foot_on(a, p, middle) else { return .None }
+    let .Some(to) = foot_on(b, p, middle) else { return .None }
+    .Some(.Arc { middle, radius: c.size, from, to, left })
+}
+/// The place on a side that is so far from its end `p`, in a straight line.
+priv fn away(s: Side, p: [f64; 2], by: f64) -> Option<[f64; 2]> {
+    match s {
+        .Line { .. } => .Some(along(p, way(s, p), by))
+        .Arc { middle, radius, left, .. } => {
+            let h = by / (2.0 * radius)
+            if !(h.abs() < 1.0) { return .None }
+            let (sin, cos) = (2.0 * h.asin() * (if left { 1.0 } else { -1.0 })).sin_cos()
+            let r = less(p, middle)
+            .Some([middle[0] + r[0] * cos - r[1] * sin, middle[1] + r[0] * sin + r[1] * cos])
+        }
+    }
+}
+/// Where a circle around `m` touches a side that has the end `p`.
+priv fn foot_on(s: Side, p: [f64; 2], m: [f64; 2]) -> Option<[f64; 2]> {
+    match s {
+        .Line { .. } => {
+            let w = way(s, p)
+            .Some(along(p, w, dot(less(m, p), w)))
+        }
+        .Arc { middle, radius, .. } => {
+            let d = less(m, middle)
+            if long(d) > radius * 1.0e-9 { .Some(along(middle, unit(d), radius)) } else { .None }
+        }
+    }
+}
+/// How much of a side goes between its end `p` and `q`: along a line, or around an arc.
+priv fn taken(s: Side, p: [f64; 2], q: [f64; 2], ahead: bool) -> f64 {
+    match s {
+        .Line { .. } => dot(less(q, p), way(s, p)) * (if ahead { 1.0 } else { -1.0 })
+        .Arc { middle, left, .. } => if ahead { swept(middle, left, p, q) } else { swept(middle, left, q, p) }
+    }
+}

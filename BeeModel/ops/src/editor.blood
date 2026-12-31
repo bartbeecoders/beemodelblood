@@ -40,6 +40,8 @@ pub struct Editor {
     pub weigh: Weigh = Weigh {}
     priv weighing: Option<Weighing> = .None
     priv weighs_bone: Option<u64> = .None
+    /// Drawing on a sketch: see `drafting.blood`.
+    pub drafting: Drafting
     /// In edit mode: what is behind other parts is shown and selected too.
     pub through: bool = false
     /// In edit mode: what is near goes along with what is moved, turned or scaled, and how near that is, in metres.
@@ -76,7 +78,7 @@ pub struct Editor {
     pub most: u64 = 0xffff_ffff_ffff_ffff
 }
 
-pub fn Editor.new(move scene: bee_scene.Scene) -> Editor { Editor { camera: scene.camera ?? bee_scene.Camera.new(), scene, history: bee_scene.History.new(), net: bee_scene.Mesh.empty().topo(), net_of: (0, 0) } }
+pub fn Editor.new(move scene: bee_scene.Scene) -> Editor { Editor { camera: scene.camera ?? bee_scene.Camera.new(), scene, history: bee_scene.History.new(), net: bee_scene.Mesh.empty().topo(), net_of: (0, 0), drafting: no_drafting() } }
 /// Another scene in place of this one.
 pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
     e.camera = scene.camera ?? bee_scene.Camera.new()
@@ -91,6 +93,7 @@ pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
     e.masked += 1
     e.weighing = .None
     e.weighs_bone = .None
+    e.drafting = no_drafting()
     e.net_of = (0, 0)
     e.chart = .None
     e.ring = []
@@ -125,14 +128,18 @@ pub fn Editor.end_open(mut e: Editor, name: str) {
 /// A command as text, as in `object.move by=1,0,0`. What it says is kept in `said`.
 pub fn Editor.run(mut e: Editor, order: str) -> Result<str, str> {
     e.stroke_end()
+    if e.draft_pulls() { e.draft_release() }
     // What a panel began is another step, with keys of its own.
     if e.transform.is_none() { e.end_open("Edit") }
     e.warns = .None
     e.follows = .Moving
     for p in MOVES { if order.starts_with(p) { e.follows = .All } }
-    for p in ["key.", "time.", "material.", "select.", "folder.", "edit.", "uv.", "node.", "paint.", "sculpt.", "weight."] { if order.starts_with(p) { e.follows = .Nothing } }
+    for p in ["key.", "time.", "material.", "select.", "folder.", "edit.", "uv.", "node.", "paint.", "sculpt.", "weight.", "sketch."] { if order.starts_with(p) { e.follows = .Nothing } }
+    let drawn: Vec<u64> = if ["sketch.", "edit.", "view.", "time."].any({ p => order.starts_with(p) }) { [] } else { [i for i in 0..e.scene.objects.len() if e.scene.is_there(i) && e.scene.objects[i].sketch.is_some()] }
     let r = run_order(mut e, order)
     e.follows = .All
+    e.draft_fresh()
+    if r is .Ok(t) && undrawn(e.scene, drawn) is .Some(w) { r = .Ok(if t.is_empty() { w.clone() } else { "$t. $w" }) }
     if std.mem.take(mut e.warns) is .Some(t) && r.is_ok() {
         e.say(t, false)
         return .Ok(t)
@@ -143,6 +150,11 @@ pub fn Editor.run(mut e: Editor, order: str) -> Result<str, str> {
     }
     r
 }
+/// Of these sketches, some may be ordinary meshes now: that is said.
+priv fn undrawn(s: bee_scene.Scene, had: [u64]) -> Option<str> {
+    let gone = [i for i in had if s.is_there(i) && s.objects[i].sketch.is_none()].len()
+    if gone == 0 { .None } else { .Some("${if gone == 1 { "It isn't made of its sketch any more, but an ordinary mesh" } else { "They aren't made of their sketches any more, but ordinary meshes" }}: Ctrl+Z brings that back") }
+}
 const MOVES: [str; 5] = ["object.move", "object.rotate", "object.scale", "object.set", "object.clear"]
 priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
     let (id, rest) = bee_commands.parted(order)
@@ -150,6 +162,14 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
     let g = match COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
     if e.transform.is_some() { return .Err("finish or cancel the move first") }
     e.end_open("Edit")
+    if id == "mesh.edit" && !e.is_editing() {
+        // What is made of a sketch is changed there.
+        if e.drafts() {
+            e.draft_end()
+            return .Ok("")
+        }
+        if e.scene.active is .Some(i) && e.scene.is_there(i) && e.scene.objects[i].sketch.is_some() { return e.draft_start() }
+    }
     if id.starts_with("mesh.") { return on_mesh(mut e, id, COMMANDS[k].label, g) }
     let whole = id.starts_with("object.") || id.starts_with("select.") || id.starts_with("physics.") || id.starts_with("joint.") || id.starts_with("field.") || id.starts_with("particles.") || id.starts_with("liquid.") || id.starts_with("bone.")
     if id.starts_with("folder.") || id == "select.folder" {
@@ -170,6 +190,12 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
     if id.starts_with("sculpt.") || id.starts_with("weight.") {
         if e.is_editing() && id != "weight.put" && !id.ends_with(".brush") { return .Err("that is for whole objects: Tab leaves edit mode") }
         let r = if id.starts_with("sculpt.") { sculpt_order(mut e, id, g) } else { weigh_order(mut e, id, g) }
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
+    if id.starts_with("sketch.") {
+        if e.is_editing() && id != "sketch.new" { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let r: Result<str, str> = match try sketch_order(mut e, id, g) { .Ok(t) => .Ok(t.clone()), .Err(w) => .Err(w.text.clone()) }
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
         return r
     }

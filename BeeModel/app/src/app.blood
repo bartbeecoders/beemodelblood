@@ -5,9 +5,9 @@ const BAR: f32 = 28.0
 
 /// What a button that is down does. `Press`: the left one, until it is clear whether that is a click or a drag from there;
 /// `alt` was held. `Tool`: what is selected follows the pointer until it is let go.
-/// `Paint`: a stroke of the brush.
+/// `Paint`: a stroke of the brush. `Draft`: something of a sketch is pulled, or the button is down there.
 @derive(Copy, Eq)
-enum Drag { None, Orbit, Pan, Zoom, Press { x: f32, y: f32, alt: bool }, Box { x: f32, y: f32 }, Tool, Paint }
+enum Drag { None, Orbit, Pan, Zoom, Press { x: f32, y: f32, alt: bool }, Box { x: f32, y: f32 }, Tool, Paint, Draft }
 
 struct Model {
     doc: Doc
@@ -43,6 +43,8 @@ struct Model {
     uv: Unfolded = Unfolded {}
     /// The brush.
     brush: Brushing = Brushing {}
+    /// What is known of the active sketch.
+    sketch: Sketching = Sketching {}
     /// Nodes of materials, in the node editor.
     nodes: Weaving
     /// When a pass left what falls to go on before the next drawing; and whether a script runs, which doesn't wait for that.
@@ -85,6 +87,13 @@ fn Model.run(mut m: Model, u: bee_ui.Ui, order: str) -> Result<str, str> {
         }
         return r
     }
+    if sketcher_order(mut m, order) is .Some(r) {
+        match r {
+            .Ok(t) => if !t.is_empty() { m.doc.ed.say(t, false) }
+            .Err(t) => m.doc.ed.say(t, true)
+        }
+        return r
+    }
     if node_order(mut m, order) is .Some(r) {
         if r is .Err(why) { m.doc.ed.say(why, true) }
         return r
@@ -105,6 +114,7 @@ fn Model.end_all(mut m: Model) {
     m.time.pull = .None
     m.uv.pull = .None
     m.doc.ed.stroke_end()
+    if m.doc.ed.draft_pulls() { m.doc.ed.draft_release() }
     m.brush.gauge = .None
     m.nodes.leave()
     if m.curve.pull != .None { curve_drop(mut m) }
@@ -181,10 +191,16 @@ priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
             u.picture(icons[k])
             if u.item(bee_scene.PRIMITIVES[k], "") { let _ = m.run(u, "object.add kind=${bee_scene.PRIMITIVES[k]}") }
         }
+        new_sketches(mut m, mut u)
         add_moving(mut m, mut u)
         u.end_menu()
     }
-    if !edits && u.menu("Object") {
+    if m.doc.ed.drafts() {
+        if u.menu("Sketch") {
+            of_sketch(mut m, mut u)
+            u.end_menu()
+        }
+    } else if !edits && u.menu("Object") {
         of_object(mut m, mut u)
         u.end_menu()
     }
@@ -257,7 +273,10 @@ priv fn add_moving(mut m: Model, mut u: bee_ui.Ui) {
 priv fn of_object(mut m: Model, mut u: bee_ui.Ui) {
     let ids = m.doc.ed.scene.selected()
     let any = !ids.is_empty()
-    entry(mut m, mut u, "mesh.edit", any)
+    if active_sketch(m).is_some() {
+        if u.item("Draw on the sketch", bee_ops.hint("mesh.edit")) { let _ = m.run(u, "mesh.edit") }
+        entry(mut m, mut u, "sketch.apply", true)
+    } else { entry(mut m, mut u, "mesh.edit", any) }
     for c in ["transform.move", "transform.rotate", "transform.scale", "object.duplicate_move", "object.duplicate_linked_move", "object.delete"] { entry(mut m, mut u, c, any) }
     if u.item_if("Shade smooth", "", any, false) { let _ = m.run(u, "object.shade smooth=true") }
     if u.item_if("Shade smooth by angle", "", any, false) { let _ = m.run(u, "object.shade smooth=true angle=30") }
@@ -311,7 +330,7 @@ priv fn named(m: Model, mut u: bee_ui.Ui, wide: f32) {
     let half = ((wide - x) * 0.5).max(0.0)
     u.text_fit(bee_ui.Rect.new(x, 0.0, (half - 8.0).max(0.0), BAR), m.files.label(m.doc), u.theme.text)
     let ink = if m.doc.ed.bad { u.theme.accent } else { u.theme.dim }
-    let said = if !m.doc.ed.said.is_empty() { m.doc.ed.said.clone() } else if shown_area(m, m.desk.here) is .Some(a) && has_keys(a.kind) { if a.kind == CURVES { curve_hint(m) } else { time_hint(m) } } else if shown_area(m, m.desk.here) is .Some(a) && ((a.kind == UV && m.doc.ed.brushes()) || (a.kind == VIEW && strokes_here(m))) { stroke_hint(m) } else if shown_area(m, m.desk.here) is .Some(a) && a.kind == UV { uv_hint() } else if shown_area(m, m.desk.here) is .Some(a) && a.kind == NODES { node_hint(m) } else { HOW }
+    let said = if !m.doc.ed.said.is_empty() { m.doc.ed.said.clone() } else if shown_area(m, m.desk.here) is .Some(a) && has_keys(a.kind) { if a.kind == CURVES { curve_hint(m) } else { time_hint(m) } } else if shown_area(m, m.desk.here) is .Some(a) && ((a.kind == UV && m.doc.ed.brushes()) || (a.kind == VIEW && strokes_here(m))) { stroke_hint(m) } else if shown_area(m, m.desk.here) is .Some(a) && a.kind == VIEW && m.doc.ed.drafts() { sketch_hint(m) } else if shown_area(m, m.desk.here) is .Some(a) && a.kind == UV { uv_hint() } else if shown_area(m, m.desk.here) is .Some(a) && a.kind == NODES { node_hint(m) } else { HOW }
     u.text_fit(bee_ui.Rect.new(x + half, 0.0, (half - 8.0).max(0.0), BAR), said, ink)
 }
 /// What is written over the scene.
@@ -319,13 +338,14 @@ priv fn over(m: Model, mut u: bee_ui.Ui) {
     let r = m.at
     u.draw.push_clip(r)
     lines(m, mut u)
+    sketch_ghosts(m, mut u)
     let w = (r.w - 120.0).max(0.0)
     let name = if m.doc.ed.camera.flat { "Orthographic" } else { "Perspective" }
     if m.doc.ed.scene.editing is .Some(i) {
         let c = m.doc.ed.chosen()
         name = "$name    Edit mode: ${m.doc.ed.scene.objects[i].name}, ${c.on.len()} of ${m.doc.ed.how_many_there()} ${bee_ops.level_name(c.level).lower()}"
     } else if m.doc.ed.scene.plays || m.doc.ed.scene.frame() != m.doc.ed.scene.film.first { name = "$name      Frame ${m.doc.ed.scene.frame()} of ${m.doc.ed.scene.film.last}      Space: ${if m.doc.ed.scene.plays { "stop" } else { "play" }}" }
-    if stroked_name(m) is .Some(t) { name = "$name    $t" }
+    if stroked_name(m) is .Some(t) { name = "$name    $t" } else if sketched_name(m) is .Some(t) { name = "$name    $t" }
     if m.doc.ed.shading == .Rendered && !m.blind {
         let t: view bee_view.Traced = m.view.traced
         name = "$name    ${if !t.can { "As Material: this graphics card can't follow light" } else if t.crowded { "As Material: there is no room on the graphics card to follow light" } else { "${t.rays} of ${t.of} rays${if t.lit { "    No lights in the scene: it is lit as in a studio" } else { "" }}" }}"
@@ -410,6 +430,7 @@ impl bee_shell.App for Model {
             m.doc.fit = false
         }
         paint_frame(mut m)
+        sketch_frame(mut m)
         // A script has it at once, and a window before it draws.
         if m.scripted { if m.doc.ed.play(u.now) { m.view.changed() } } else { m.falls = .Some(u.now) }
         m.doc.ed.most = if m.scripted { std.u64.MAX } else { 100_000_000 }
@@ -438,6 +459,7 @@ impl bee_shell.App for Model {
         uv_menus(mut m, mut u)
         paint_menus(mut m, mut u)
         node_menus(mut m, mut u)
+        sketch_menus(mut m, mut u)
         missing_list(m, mut u)
         end_step(mut m, mut u)
         m.files.questions(mut u, mut m.doc)
@@ -464,6 +486,7 @@ impl bee_shell.App for Model {
                 hover(mut m)
                 m.point(x, y)
                 drag(mut m, dx, dy)
+                sketch_move(mut m)
             }
             .Scroll { x, .. } => {
                 if m.doc.ed.transform.is_some() { wheel(mut m, -x / 15.0) } else { m.doc.ed.camera.zoom(-x / 15.0) }
@@ -471,6 +494,7 @@ impl bee_shell.App for Model {
             }
             .Leave => {
                 m.doc.ed.stroke_end()
+                if m.drag == .Draft { m.doc.ed.draft_release() }
                 if m.drag != .Tool { m.drag = .None }
             }
             .Key { sym, down, mods } => {
@@ -486,12 +510,19 @@ impl bee_shell.App for Model {
                         m.drag = .None
                         m.view.changed()
                     }
-                } else if down { key(mut m, mut u, sym, mods) }
+                } else {
+                    let ctrl = if sym == 0xffe3 || sym == 0xffe4 { down } else { mods & bee_window.CTRL != 0 }
+                    if m.doc.ed.drafting.snap != ctrl {
+                        m.doc.ed.drafting.snap = ctrl
+                        sketch_move(mut m)
+                    }
+                    if down { key(mut m, mut u, sym, mods) }
+                }
             }
             // Held down, undo goes on; and so does taking back what was typed.
             .Repeat { sym, mods } => {
                 let c = bee_commands.chord(sym, mods)
-                if m.drag == .Paint {} else if m.doc.ed.transform.is_some() { if c == "Backspace" { m.doc.ed.transform_key(c) } }
+                if m.drag == .Paint {} else if m.doc.ed.drafts() && c == "Backspace" { let _ = m.doc.ed.draft_key(c) } else if m.doc.ed.transform.is_some() { if c == "Backspace" { m.doc.ed.transform_key(c) } }
                 else if bee_commands.order_for(bee_ops.KEYS, c) is .Some(o) && (o.starts_with("edit.") || o.contains("way=") || o.starts_with("time.step") || o == "time.next" || o == "time.previous") { let _ = m.run(u, o) }
             }
             _ => {}
@@ -539,7 +570,7 @@ priv fn wheel(mut m: Model, by: f32) {
 }
 /// What was dragged or typed in a panel is one step, once it is done.
 fn end_step(mut m: Model, mut u: bee_ui.Ui) {
-    if u.holds() || u.types() || m.curve.pull != .None || m.doc.ed.strokes() || m.doc.ed.transform.is_some() || !m.doc.ed.scene.is_open() { return }
+    if u.holds() || u.types() || m.curve.pull != .None || m.doc.ed.strokes() || m.doc.ed.draft_pulls() || m.doc.ed.transform.is_some() || !m.doc.ed.scene.is_open() { return }
     m.doc.ed.end_open(m.tweak)
     m.view.changed()
     u.again = true
@@ -575,6 +606,7 @@ priv fn button(mut m: Model, mut u: bee_ui.Ui, which: i32, down: bool, mods: i32
         m.view.changed()
         return
     }
+    if (which != 0 || !alt || m.drag == .Draft) && sketch_button(mut m, mut u, which, down, shift) { return }
     if !down {
         m.drag = .None
         if which != 0 { return }
@@ -587,7 +619,7 @@ priv fn button(mut m: Model, mut u: bee_ui.Ui, which: i32, down: bool, mods: i32
     } else if was != .None { return } else if which == 0 && strokes_here(m) {
         // For those without a middle button; and with bones that takes the one that is there.
         if alt && m.doc.ed.weights() { let _ = m.run(u, "weight.pick") } else if alt { m.drag = .Orbit } else { paint_press(mut m, mut u, ctrl, shift) }
-    } else if which == 0 {
+    } else if which == 0 && m.doc.ed.drafts() { m.drag = .Orbit } else if which == 0 {
         m.drag = .Press { x: m.x, y: m.y, alt }
     } else if which == 2 {
         // As in Blender.
@@ -639,6 +671,10 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
         "ctrl+Space" => { let _ = m.run(u, "app.fill") }
         _ => {
             let over: Option<bee_ui.Area> = shown_area(m, m.desk.here)
+            if sketch_key(mut m, c) is .Some(o) {
+                if !o.is_empty() { let _ = m.run(u, o) }
+                return
+            }
             if paint_key(m, c) is .Some(o) {
                 if !o.is_empty() { let _ = m.run(u, o) }
                 return
@@ -698,7 +734,7 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     // A word for a scene to try something with: see `run.sh`.
     let word = if args.is_empty() { "" } else { args[0].clone() }
     let bends = bee_ops.SAMPLES.find_index({ n => n == word }).is_some()
-    let tries = bends || (match word { "falling" | "breaking" | "moving" | "bones" | "nodes" | "paint" | "shaping" | "sculpt" | "weights" => true, _ => false })
+    let tries = bends || (match word { "falling" | "breaking" | "moving" | "bones" | "nodes" | "paint" | "shaping" | "sculpt" | "weights" | "sketch" | "cad" | "cuts" => true, _ => false })
     let path: Option<str> = if !tries && !word.is_empty() && !word.starts_with("--") { .Some(bee_shell.whole_path(word)) } else { .None }
     // A scene to make a picture of, with lights and a camera.
     let still = word == "--still"
@@ -722,6 +758,7 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
             "shaping" => bee_ops.shaped_file()
             "sculpt" => bee_ops.sculpted_file()
             "weights" => bee_ops.weighed_file()
+            "sketch" | "cad" | "cuts" => bee_ops.parts_file(word)
             _ => bee_scene.sample_file()
         }
     }
@@ -732,12 +769,14 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     m.desk.animates = word == "moving" || word == "bones" || word == "weights"
     m.desk.weaves = word == "nodes"
     m.desk.paints = word == "paint"
-    if word == "nodes" || word == "paint" || word == "bones" || word == "sculpt" || word == "weights" || bends { m.doc.ed.shading = .Material }
+    if word == "nodes" || word == "paint" || word == "bones" || word == "sculpt" || word == "weights" || word == "sketch" || word == "cad" || word == "cuts" || bends { m.doc.ed.shading = .Material }
     if word == "paint" { m.doc.ed.tool = .Paint }
     if word == "sculpt" {
         m.doc.ed.tool = .Sculpt
         m.doc.ed.chisel.adds = true
     }
+    // The bracket, to draw on.
+    if word == "sketch" { let _ = m.doc.ed.draft_start() }
     if word == "weights" {
         m.doc.ed.tool = .Weigh
         if m.doc.ed.scene.named("Chest") is .Some(b) { m.doc.ed.weigh_take(b) }

@@ -1,0 +1,478 @@
+/// The rules of a sketch: what moves so that all of them hold.
+namespace bee_sketch
+
+const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+/// The numbers that are looked for: the places of the points, and how wide the circles are.
+/// `wide`: where a circle's is. `sign`: for each rule, to which side its size is.
+priv struct Numbers { x: Vec<f64>, wide: Vec<u64>, sign: Vec<f64> = [] }
+/// One equation: rule `r`, its part `k`; or what holds of an arc by itself.
+@derive(Copy)
+priv enum Must { Rule { r: u64, k: u8 }, Arc { t: u64 } }
+/// How an equation changes with one of the numbers.
+@derive(Copy)
+priv struct Slope { i: u64, by: f64 }
+
+priv fn numbers_of(s: Sketch) -> Numbers {
+    let n = Numbers { x: [], wide: Vec.filled(s.traits.len(), NOWHERE) }
+    for p in s.points {
+        n.x.push(p[0])
+        n.x.push(p[1])
+    }
+    for i in 0..s.traits.len() { if s.traits[i].draft is .Circle { radius, .. } {
+        n.wide[i] = n.x.len()
+        n.x.push(radius)
+    } }
+    // On which side something is now: it stays there, and at nothing between the two it begins on the left.
+    let sign: Vec<f64> = [if sided(s, n, r) < 0.0 { -1.0 } else { 1.0 } for r in s.rules]
+    n.sign = sign
+    n
+}
+priv fn musts_of(s: Sketch) -> Vec<Must> {
+    let out: Vec<Must> = []
+    for t in 0..s.traits.len() { if s.traits[t].draft is .Arc { .. } { out.push(.Arc { t }) } }
+    for r in 0..s.rules.len() {
+        if s.rules[r].law.is_edge() { continue }
+        out.push(.Rule { r, k: 0 })
+        if s.rules[r].law is .Fixed | .Middle { out.push(.Rule { r, k: 1 }) }
+    }
+    out
+}
+/// The numbers that an equation is about.
+priv fn about(s: Sketch, n: Numbers, m: Must) -> Vec<u64> {
+    let points: Vec<u32> = []
+    let of: Vec<u32> = []
+    match m {
+        .Arc { t } => of.push(t.to_u32())
+        .Rule { r, .. } => {
+            let q = s.rules[r]
+            let (a, b) = q.law.takes()
+            if a == 1 { points.push(q.a) } else { of.push(q.a) }
+            if b == 1 { points.push(q.b) } else if b == 2 { of.push(q.b) }
+        }
+    }
+    let out: Vec<u64> = []
+    for t in of {
+        for p in s.ends(t) { points.push(p) }
+        if n.wide[t.to_u64()] != NOWHERE { out.push(n.wide[t.to_u64()]) }
+    }
+    for p in points {
+        out.push(p.to_u64() * 2)
+        out.push(p.to_u64() * 2 + 1)
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+priv fn spot_now(n: Numbers, p: u32) -> [f64; 2] { [n.x[p.to_u64() * 2], n.x[p.to_u64() * 2 + 1]] }
+/// Where a trait is, and which way it goes from there; of an arc from its middle to where it begins.
+priv fn line_now(s: Sketch, n: Numbers, t: u32) -> ([f64; 2], [f64; 2]) {
+    match s.traits[t.to_u64()].draft {
+        .Line { from, to } => (spot_now(n, from), less(spot_now(n, to), spot_now(n, from)))
+        .Circle { middle, .. } => (spot_now(n, middle), [0.0, 0.0])
+        .Arc { middle, from, .. } => (spot_now(n, middle), less(spot_now(n, from), spot_now(n, middle)))
+    }
+}
+priv fn size_now(s: Sketch, n: Numbers, t: u32) -> f64 { if n.wide[t.to_u64()] != NOWHERE { n.x[n.wide[t.to_u64()]] } else { long(line_now(s, n, t).1) } }
+/// From a point to a line, to its left or right.
+priv fn off_line(s: Sketch, n: Numbers, p: [f64; 2], t: u32) -> f64 {
+    let (a, d) = line_now(s, n, t)
+    turn(d, less(p, a)) / long(d).max(1.0e-12)
+}
+/// For sizes that are the same to both sides: with which side it is.
+priv fn sided(s: Sketch, n: Numbers, r: Rule) -> f64 {
+    match r.law {
+        .Touch => if has_line(s, r.a) { off_line(s, n, line_now(s, n, r.b).0, r.a) } else if has_line(s, r.b) { off_line(s, n, line_now(s, n, r.a).0, r.b) } else { 0.0 }
+        .Across => spot_now(n, r.b)[0] - spot_now(n, r.a)[0]
+        .Up => spot_now(n, r.b)[1] - spot_now(n, r.a)[1]
+        .Off => off_line(s, n, spot_now(n, r.a), r.b)
+        .Angle => {
+            let d = line_now(s, n, r.a).1
+            let e = line_now(s, n, r.b).1
+            if r.more == 1.0 { d = [-d[0], -d[1]] }
+            turn(d, e).atan2(dot(d, e))
+        }
+        _ => 0.0
+    }
+}
+/// The angle between two lines as one sees it, in the corner where they meet: whether one of them counts as drawn the other way for that.
+pub fn Sketch.angle(s: Sketch, a: u32, b: u32) -> Rule {
+    let r = Rule { law: .Angle, a, b }
+    if !has_line(s, a) || !has_line(s, b) { return r }
+    let l = s.ends(a)
+    let m = s.ends(b)
+    let d = less(s.at(l[1]), s.at(l[0]))
+    let e = less(s.at(m[1]), s.at(m[0]))
+    let k = turn(d, e)
+    let turned = if l[0] == m[0] || l[1] == m[1] { false } else if l[0] == m[1] || l[1] == m[0] { true } else if k.abs() <= 1.0e-9 * long(d) * long(e) { dot(d, e) < 0.0 } else {
+        // Each counts from where they would meet.
+        let from = less(s.at(m[0]), s.at(l[0]))
+        (turn(from, e) / k > 0.5) != (turn(from, d) / k > 0.5)
+    }
+    if turned { r.more = 1.0 }
+    r
+}
+/// How far from right an equation is, as a length. `scale`: how long something of the sketch is, for angles.
+priv fn wrong(s: Sketch, n: Numbers, m: Must, scale: f64) -> f64 {
+    match m {
+        .Arc { t } => match s.traits[t].draft {
+            .Arc { middle, from, to } => long(less(spot_now(n, from), spot_now(n, middle))) - long(less(spot_now(n, to), spot_now(n, middle)))
+            _ => 0.0
+        }
+        .Rule { r, k } => rule_wrong(s, n, r, k, scale)
+    }
+}
+priv fn rule_wrong(s: Sketch, n: Numbers, i: u64, k: u8, scale: f64) -> f64 {
+    let r = s.rules[i]
+    match r.law {
+        .Level => line_now(s, n, r.a).1[1]
+        .Upright => line_now(s, n, r.a).1[0]
+        .Parallel | .Square => {
+            let d = line_now(s, n, r.a).1
+            let e = line_now(s, n, r.b).1
+            (if r.law == .Square { dot(d, e) } else { turn(d, e) }) / long(d).max(1.0e-12)
+        }
+        .Equal => size_now(s, n, r.a) - size_now(s, n, r.b)
+        .Touch => {
+            if has_line(s, r.a) || has_line(s, r.b) { return n.sign[i] * sided(s, n, r) - size_now(s, n, if has_line(s, r.a) { r.b } else { r.a }) }
+            // Beside each other, or one in the other: whichever is nearer.
+            let d = long(less(line_now(s, n, r.a).0, line_now(s, n, r.b).0))
+            let a = size_now(s, n, r.a)
+            let b = size_now(s, n, r.b)
+            let x = d - (a + b)
+            let y = d - (a - b).abs()
+            if x.abs() <= y.abs() { x } else { y }
+        }
+        .Fixed => if k == 0 { spot_now(n, r.a)[0] - r.value } else { spot_now(n, r.a)[1] - r.more }
+        .On => if has_line(s, r.b) { off_line(s, n, spot_now(n, r.a), r.b) } else { long(less(spot_now(n, r.a), line_now(s, n, r.b).0)) - size_now(s, n, r.b) }
+        .Middle => {
+            let (a, d) = line_now(s, n, r.b)
+            spot_now(n, r.a)[k.to_u64()] - a[k.to_u64()] - d[k.to_u64()] * 0.5
+        }
+        .Long | .Radius => size_now(s, n, r.a) - r.value
+        .Far => long(less(spot_now(n, r.b), spot_now(n, r.a))) - r.value
+        .Across | .Up | .Off => n.sign[i] * sided(s, n, r) - r.value
+        .Round | .Chamfer => 0.0
+        .Angle => {
+            let v = n.sign[i] * sided(s, n, r) - radians(r.value)
+            let pi = std.f64.PI
+            (if v > pi { v - 2.0 * pi } else if v < -pi { v + 2.0 * pi } else { v }) * scale
+        }
+    }
+}
+/// How each equation changes with each of its numbers.
+priv fn slopes(s: Sketch, mut n: Numbers, all: [Must], of: [Vec<u64>], scale: f64) -> Vec<Vec<Slope>> {
+    let h = scale * 1.0e-6
+    let out: Vec<Vec<Slope>> = Vec.with_capacity(all.len())
+    for k in 0..all.len() {
+        let row: Vec<Slope> = Vec.with_capacity(of[k].len())
+        for i in of[k] {
+            let was = n.x[i]
+            n.x[i] = was + h
+            let a = wrong(s, n, all[k], scale)
+            n.x[i] = was - h
+            let b = wrong(s, n, all[k], scale)
+            n.x[i] = was
+            row.push(Slope { i, by: (a - b) / (2.0 * h) })
+        }
+        out.push(move row)
+    }
+    out
+}
+priv fn squares(w: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in w { sum += v * v }
+    sum
+}
+priv fn all_within(w: [f64], most: f64) -> bool {
+    for v in w { if !(v.abs() <= most) { return false } }
+    true
+}
+/// Moves everything as little as it takes to keep to the rules. `false`, and nothing is changed, if that can't be.
+pub fn Sketch.solve(mut s: Sketch) -> bool { solve_for(mut s, []) }
+/// These points stay where they are if anything else can move instead.
+priv fn solve_for(mut s: Sketch, held: [u32]) -> bool {
+    let all = musts_of(s)
+    let n = numbers_of(s)
+    let of: Vec<Vec<u64>> = [about(s, n, m) for m in all]
+    let ease: Vec<f64> = Vec.filled(n.x.len(), 1.0)
+    for p in held { if has_point(s, p) { for i in 0..2 { ease[p.to_u64() * 2 + i] = 1.0e-4 } } }
+    let scale = s.extent()
+    let close = scale * 1.0e-9
+    let w: Vec<f64> = [wrong(s, n, m, scale) for m in all]
+    let soft: f64 = 1.0e-9
+    for _ in 0..200 {
+        if all_within(w, close * 1.0e-3) { break }
+        let j = slopes(s, mut n, all, of, scale)
+        let better = false
+        while soft < 1.0e6 {
+            // The smallest step that puts all of them right: J x = -w, with x = transposed J times y.
+            let .Some(step) = shortest(j, w, ease, soft) else {
+                soft *= 10.0
+                continue
+            }
+            let was = n.x.clone()
+            for i in 0..step.len() { n.x[i] += step[i] }
+            let new: Vec<f64> = [wrong(s, n, m, scale) for m in all]
+            if squares(new) < squares(w) {
+                w = move new
+                soft = (soft * 0.1).max(1.0e-12)
+                better = true
+                break
+            }
+            n.x = move was
+            soft *= 10.0
+        }
+        if !better { break }
+    }
+    if !all_within(w, close) || !all_within(n.x, WIDEST) { return false }
+    // A line that has shrunk to nothing keeps to many a rule, but that isn't meant.
+    let points = s.points.clone()
+    let traits = s.traits.clone()
+    for i in 0..s.points.len() { s.points[i] = [n.x[i * 2], n.x[i * 2 + 1]] }
+    for i in 0..s.traits.len() { if s.traits[i].draft is .Circle { middle, .. } { s.traits[i].draft = .Circle { middle, radius: n.x[n.wide[i]] } } }
+    for t in 0..s.traits.len() { if !(s.size(t.to_u32()) > scale * 1.0e-6) {
+        s.points = move points
+        s.traits = move traits
+        return false
+    } }
+    true
+}
+/// The shortest x with J x = -w, as far as `soft` lets it: (J Jt + soft) y = -w, and x = Jt y. `ease`: how easily each number changes.
+priv fn shortest(j: [Vec<Slope>], w: [f64], ease: [f64], soft: f64) -> Option<Vec<f64>> {
+    let m = j.len()
+    let count = ease.len()
+    let a: Vec<f64> = Vec.filled(m * m, 0.0)
+    let wide: Vec<f64> = Vec.filled(count, 0.0)
+    for r in 0..m {
+        for v in j[r] { wide[v.i] = v.by }
+        for c in 0..r + 1 {
+            let sum: f64 = 0.0
+            for v in j[c] { sum += wide[v.i] * v.by * ease[v.i] }
+            a[r * m + c] = sum
+        }
+        for v in j[r] { wide[v.i] = 0.0 }
+    }
+    let most: f64 = 1.0e-30
+    for i in 0..m { most = most.max(a[i * m + i]) }
+    for i in 0..m { a[i * m + i] += soft * most }
+    // Cholesky's way.
+    for r in 0..m { for c in 0..r + 1 {
+        let s = a[r * m + c]
+        for k in 0..c { s -= a[r * m + k] * a[c * m + k] }
+        if r == c {
+            if !(s > 0.0) { return .None }
+            a[r * m + r] = s.sqrt()
+        } else { a[r * m + c] = s / a[c * m + c] }
+    } }
+    let y: Vec<f64> = Vec.filled(m, 0.0)
+    for r in 0..m {
+        let s = -w[r]
+        for k in 0..r { s -= a[r * m + k] * y[k] }
+        y[r] = s / a[r * m + r]
+    }
+    for back in 0..m {
+        let r = m - 1 - back
+        let s = y[r]
+        for k in r + 1..m { s -= a[k * m + r] * y[k] }
+        y[r] = s / a[r * m + r]
+    }
+    let x: Vec<f64> = Vec.filled(count, 0.0)
+    for r in 0..m { for v in j[r] { x[v.i] += v.by * y[r] * ease[v.i] } }
+    for v in x { if !v.is_finite() { return .None } }
+    .Some(x)
+}
+/// In how many ways it can still be moved, and which points can't be any more.
+pub fn Sketch.freedom(s: Sketch) -> (u64, Vec<bool>) {
+    let all = musts_of(s)
+    let n = numbers_of(s)
+    let count = n.x.len()
+    let of: Vec<Vec<u64>> = [about(s, n, m) for m in all]
+    let rows: Vec<Vec<f64>> = []
+    for r in slopes(s, mut n, all, of, s.extent()) {
+        let out: Vec<f64> = Vec.filled(count, 0.0)
+        let k: f64 = 1.0e-12
+        for v in r { k = k.max(v.by.abs()) }
+        for v in r { out[v.i] = v.by / k }
+        rows.push(move out)
+    }
+    // Row by row, the largest number first.
+    let owner: Vec<u64> = Vec.filled(count, NOWHERE)
+    let rank: u64 = 0
+    for _ in 0..rows.len() {
+        let best: (f64, u64, u64) = (1.0e-6, 0, 0)
+        for r in rank..rows.len() { for c in 0..count { if owner[c] == NOWHERE && rows[r][c].abs() > best.0 { best = (rows[r][c].abs(), r, c) } } }
+        if best.0 <= 1.0e-6 { break }
+        let row = std.mem.take(mut rows[best.1])
+        let other = std.mem.take(mut rows[rank])
+        rows[best.1] = move other
+        let top = row[best.2]
+        for i in 0..count { row[i] /= top }
+        for r in 0..rows.len() {
+            if r == rank || rows[r].is_empty() || rows[r][best.2] == 0.0 { continue }
+            let k = rows[r][best.2]
+            for i in 0..count { rows[r][i] -= k * row[i] }
+        }
+        rows[rank] = move row
+        owner[best.2] = rank
+        rank += 1
+    }
+    // One that depends on none of the free ones is where it has to be.
+    let still: Vec<bool> = [is_still(rows, owner, c) for c in 0..s.points.len() * 2]
+    (count - rank, [still[p * 2] && still[p * 2 + 1] for p in 0..s.points.len()])
+}
+priv fn is_still(rows: [Vec<f64>], owner: [u64], c: u64) -> bool {
+    if owner[c] == NOWHERE { return false }
+    for f in 0..owner.len() { if owner[f] == NOWHERE && !(rows[owner[c]][f].abs() < 1.0e-6) { return false } }
+    true
+}
+
+priv fn too(law: Law, v: f64) -> SketchWhy { SketchWhy { text: if law == .Angle { "an angle is more than 0 and at most 180 degrees" } else if v > 0.0 { "that is too large for a sketch" } else { "a size is more than 0" } } }
+priv fn is_size_for(law: Law, v: f64) -> bool { v > 0.0 && v <= (if law == .Angle { 180.0 } else { WIDEST }) }
+/// With another rule.
+pub fn Sketch.keep_to(mut s: Sketch, r: Rule) fails { SketchWhy } {
+    if !s.fits(r) { fail SketchWhy { text: match r.law {
+        .Level | .Upright | .Long => "that is for a line"
+        .Radius => "that is for a circle or an arc"
+        .Touch => "that is for a circle or an arc, and what it touches"
+        .Equal => "that is for two lines, or two circles or arcs"
+        .Parallel | .Square | .Angle => "that is for two lines"
+        _ => "that is for a point and a line that it isn't an end of"
+    } } }
+    if r.law.is_size() && !is_size_for(r.law, r.value) { fail too(r.law, r.value) }
+    if r.law.is_edge() {
+        put_edge(mut s, r)?
+        return
+    }
+    let old = s.clone()
+    let free = s.freedom().0
+    s.rules.push(r)
+    if !s.solve() {
+        s = move old
+        fail SketchWhy { text: "that goes against the other rules, so nothing was changed" }
+    }
+    if s.freedom().0 >= free {
+        s = move old
+        fail SketchWhy { text: "that is so already, by the other rules" }
+    }
+}
+/// A corner that is rounded or cut off, instead of what it was.
+priv fn put_edge(mut s: Sketch, r: Rule) fails { SketchWhy } {
+    let there = false
+    for t in s.traits { if !t.guide {
+        match t.draft {
+            .Line { from, to } | .Arc { from, to, .. } => if from == r.a || to == r.a { there = true }
+            _ => {}
+        }
+    } }
+    if !there { fail SketchWhy { text: "that is for a corner of the outline" } }
+    // The others keep their numbers.
+    if s.rules.find_index({ q => q.law.is_edge() && q.a == r.a }) is .Some(i) { s.rules[i] = r } else { s.rules.push(r) }
+}
+/// A point has one corner: the first that is said of it counts.
+priv fn one_edge_each(mut s: Sketch) {
+    let had: Vec<u32> = []
+    let kept: Vec<Rule> = []
+    for r in s.rules {
+        if r.law.is_edge() {
+            if had.contains(r.a) { continue }
+            had.push(r.a)
+        }
+        kept.push(r)
+    }
+    s.rules = move kept
+}
+pub fn Sketch.set_size(mut s: Sketch, rule: u64, value: f64) fails { SketchWhy } {
+    if rule >= s.rules.len() || !s.rules[rule].law.is_size() { fail SketchWhy { text: "there is no such size" } }
+    let law = s.rules[rule].law
+    if !is_size_for(law, value) { fail too(law, value) }
+    if law.is_edge() {
+        s.rules[rule].value = value
+        return
+    }
+    let old = s.clone()
+    // In steps, so that a large change doesn't turn anything over.
+    let from = s.rules[rule].value
+    let steps = ((value / from).ln().abs() * 8.0).ceil().max(1.0).min(200.0).to_u64()
+    for i in 1..steps + 1 {
+        s.rules[rule].value = if i == steps { value } else { from * (value / from).pow(i.to_f64() / steps.to_f64()) }
+        if !s.solve() {
+            s = move old
+            fail SketchWhy { text: "the other rules don't allow that size" }
+        }
+    }
+}
+/// A trait with other numbers for its points.
+priv fn renumbered(d: Draft, to: [u32]) -> Draft {
+    match d {
+        .Line { from, to: end } => .Line { from: to[from.to_u64()], to: to[end.to_u64()] }
+        .Circle { middle, radius } => .Circle { middle: to[middle.to_u64()], radius }
+        .Arc { middle, from, to: end } => .Arc { middle: to[middle.to_u64()], from: to[from.to_u64()], to: to[end.to_u64()] }
+    }
+}
+/// Two points become one: `b` goes to where `a` is. `false`, and nothing is changed, if that can't be.
+pub fn Sketch.join(mut s: Sketch, a: u32, b: u32) -> bool {
+    if a == b || !has_point(s, a) || !has_point(s, b) { return false }
+    let old = s.clone()
+    let to: Vec<u32> = [if i.to_u32() == b { a } else { i.to_u32() } for i in 0..s.points.len()]
+    for i in 0..s.traits.len() { s.traits[i].draft = renumbered(s.traits[i].draft, to) }
+    for i in 0..s.rules.len() {
+        let (x, y) = s.rules[i].law.takes()
+        if x == 1 { s.rules[i].a = to[s.rules[i].a.to_u64()] }
+        if y == 1 { s.rules[i].b = to[s.rules[i].b.to_u64()] }
+    }
+    one_edge_each(mut s)
+    // One of the two may have been fixed elsewhere.
+    let had = false
+    let kept: Vec<Rule> = []
+    for r in s.rules {
+        if r.law == .Fixed && r.a == a {
+            if had { continue }
+            had = true
+        }
+        kept.push(r)
+    }
+    s.rules = move kept
+    let gone: Vec<u32> = [i.to_u32() for i in 0..s.rules.len() if !s.fits(s.rules[i])]
+    s.drop([], gone)
+    if s.is_sound() && s.solve() { return true }
+    s = move old
+    false
+}
+/// These points go where the pointer pulls them, as far as the rules allow.
+pub fn Sketch.pull(mut s: Sketch, points: [u32], by: [f64; 2]) -> bool {
+    let old = s.points.clone()
+    for p in points { if has_point(s, p) { s.points[p.to_u64()] = [s.points[p.to_u64()][0] + by[0], s.points[p.to_u64()][1] + by[1]] } }
+    if solve_for(mut s, points) { return true }
+    s.points = move old
+    false
+}
+/// Without these traits and rules, and without the points that nothing has then.
+pub fn Sketch.drop(mut s: Sketch, traits: [u32], rules: [u32]) {
+    let to: Vec<u32> = []
+    let left: Vec<Trait> = []
+    for i in 0..s.traits.len() {
+        to.push(left.len().to_u32())
+        if !holds(traits, i.to_u32()) { left.push(s.traits[i]) }
+    }
+    s.traits = move left
+    let used: Vec<bool> = Vec.filled(s.points.len(), false)
+    for t in 0..s.traits.len() { for p in s.ends(t.to_u32()) { used[p.to_u64()] = true } }
+    let spot: Vec<u32> = []
+    let points: Vec<[f64; 2]> = []
+    for i in 0..used.len() {
+        spot.push(points.len().to_u32())
+        if used[i] { points.push(s.points[i]) }
+    }
+    s.points = move points
+    for i in 0..s.traits.len() { s.traits[i].draft = renumbered(s.traits[i].draft, spot) }
+    let kept: Vec<Rule> = []
+    for i in 0..s.rules.len() {
+        let r = s.rules[i]
+        let (a, b) = r.law.takes()
+        if holds(rules, i.to_u32()) || (a == 2 && holds(traits, r.a)) || (b == 2 && holds(traits, r.b)) || (a == 1 && !used[r.a.to_u64()]) || (b == 1 && !used[r.b.to_u64()]) { continue }
+        r.a = if a == 1 { spot[r.a.to_u64()] } else { to[r.a.to_u64()] }
+        if b == 1 { r.b = spot[r.b.to_u64()] } else if b == 2 { r.b = to[r.b.to_u64()] }
+        kept.push(r)
+    }
+    s.rules = move kept
+}

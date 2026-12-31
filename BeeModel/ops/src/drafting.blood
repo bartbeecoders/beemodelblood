@@ -1,0 +1,852 @@
+/// Sketching with the pointer: pens, what is chosen, sizes that are typed, and what the view draws over the sketch. Nothing of
+/// that is in the file; what is drawn is a step to undo, each.
+namespace bee_ops
+
+@derive(Copy, Eq)
+pub enum Pen { Choose, Line, Box, Circle, Arc }
+pub const PENS: [str; 5] = ["Choose", "Line", "Rectangle", "Circle", "Arc"];
+pub const EACH_PEN: [Pen; 5] = [.Choose, .Line, .Box, .Circle, .Arc]
+pub fn Pen.of(name: str) -> Option<Pen> {
+    for i in 0..5 { if PENS[i] == name { return .Some(EACH_PEN[i]) } }
+    .None
+}
+/// Points and lines this near to the pointer, in points of the screen, are what it means.
+priv const BY_POINT: f32 = 9.0
+priv const BY_LINE: f32 = 7.0
+priv const FIRST: str = "select a sketch first"
+
+/// Where the pointer is on the sketch, with what it holds on to there: a point, or a line or circle. `level`, `upright`: seen from
+/// the last click.
+@derive(Copy, Eq)
+pub struct Grasp { pub at: [f64; 2], pub point: Option<u32> = .None, pub on: Option<u32> = .None, pub level: bool = false, pub upright: bool = false }
+/// What is pulled, from where, and the sketch as it was before. `round`: the circle whose edge it is.
+priv struct Pull { points: Vec<u32>, from: [f64; 2], was: bee_sketch.Sketch, round: Option<u32> }
+pub struct Drafting {
+    /// One draws on the sketch of this object.
+    on: bool = false
+    pub id: u64 = 0
+    pub pen: Pen = .Choose
+    /// The places that were clicked for what is being drawn.
+    pub clicks: Vec<[f64; 2]> = []
+    /// What is chosen.
+    pub points: Vec<u32> = []
+    pub traits: Vec<u32> = []
+    pub typed: str = ""
+    /// A size that waits for its value.
+    pub asks: Option<bee_sketch.Rule> = .None
+    priv pull: Option<Pull> = .None
+    pub hold: Option<Grasp> = .None
+    /// How wide the rectangle that is drawn has to be, if that was typed.
+    pub wide: Option<f64> = .None
+    /// Places go in steps of 0.1.
+    pub snap: bool = false
+    /// The sketch that all this is about.
+    seen: bee_sketch.Sketch
+    /// How the view was before, and how it was put.
+    back: Option<(bee_scene.Camera, bee_scene.Camera)> = .None
+}
+priv fn no_drafting() -> Drafting { Drafting { seen: bee_sketch.Sketch.new() } }
+
+/// What the view draws over the sketch, in points of the view.
+pub struct Overlay {
+    /// Lines, each in one manner: 0 free, 1 can't move, 2 a guide, 3 chosen, 4 being drawn.
+    pub lines: Vec<(Vec<(f32, f32)>, u8)>
+    pub dots: Vec<((f32, f32), u8)>
+    pub notes: Vec<Note>
+}
+/// A size or a rule, and where it is. `rule`: its number, or one of those here. `size`: a click asks for another one.
+pub struct Note { pub x: f32, pub y: f32, pub text: str, pub rule: u32, pub size: bool = false }
+/// What is typed or asked; and how long what is drawn is now.
+pub const ASKED: u32 = 0xffff_ffff
+pub const MEASURED: u32 = 0xffff_fffe
+
+/// One draws on a sketch, as long as that is there and active.
+pub fn Editor.drafts(e: Editor) -> bool {
+    let i = e.drafting.id
+    e.drafting.on && e.scene.active == .Some(i) && e.scene.is_there(i) && e.scene.objects[i].sketch.is_some() && e.scene.objects[i].visible && !e.is_editing()
+}
+/// Something of it is being pulled.
+pub fn Editor.draft_pulls(e: Editor) -> bool { e.drafting.pull.is_some() }
+/// The sketch that one draws on.
+pub fn Editor.drafted(e: Editor) -> Option<bee_sketch.Sketch> { if e.drafts() { e.scene.objects[e.drafting.id].sketch.clone() } else { .None } }
+priv fn to_result(move r: Result<(), bee_sketch.SketchWhy>) -> Result<str, str> { match move r { .Ok(_) => .Ok(""), .Err(w) => .Err(w.text) } }
+priv fn need_sketch(e: Editor) -> bee_sketch.Sketch fails { bee_sketch.SketchWhy } { e.drafted() ?? fail no(FIRST) }
+
+pub fn Editor.draft_start(mut e: Editor) -> Result<str, str> {
+    let .Some(i) = e.scene.active else { return .Err(FIRST) }
+    if !e.scene.is_there(i) || e.is_editing() { return .Err(FIRST) }
+    let .Some(k) = e.scene.objects[i].sketch.clone() else { return .Err(FIRST) }
+    if !e.scene.objects[i].visible { return .Err("it is hidden: Alt+H shows it") }
+    e.end_open("Edit")
+    let snap = e.drafting.snap
+    e.drafting = no_drafting()
+    e.drafting.on = true
+    e.drafting.id = i
+    e.drafting.pen = if k.traits.is_empty() { .Line } else { .Choose }
+    e.drafting.snap = snap
+    e.drafting.seen = move k
+    e.tool = .Select
+    // From aside there is little to see of it: it is turned to, and back when that is over.
+    let n = e.scene.objects[i].place.direction(bee_scene.Vec3.axis(2)).unit()
+    if e.camera.axes().back.dot(n) < 0.97 {
+        let was = e.camera
+        let _ = e.draft_view()
+        e.drafting.back = .Some((was, e.camera))
+    }
+    .Ok("")
+}
+pub fn Editor.draft_end(mut e: Editor) {
+    if !e.drafting.on { return }
+    if e.drafting.pull.is_some() { e.scene.roll_back() }
+    if e.drafting.back is .Some(b) && e.camera.to_look() == b.1.to_look() { e.camera = b.0 }
+    e.drafting = no_drafting()
+}
+/// Ends it if its sketch is no longer what one works on.
+pub fn Editor.draft_check(mut e: Editor) { if e.drafting.on { if e.drafts() { e.draft_fresh() } else { e.draft_end() } } }
+/// Something else may have changed the sketch, as undo does: what was chosen may not be there any more, or be another line.
+fn Editor.draft_fresh(mut e: Editor) {
+    let .Some(k) = e.drafted() else { return }
+    if k == e.drafting.seen { return }
+    // Lines that only came or went at the end leave the others their numbers.
+    let same = true
+    for t in 0..std.num.min(k.traits.len(), e.drafting.seen.traits.len()) { if !is_same_line(k.traits[t].draft, e.drafting.seen.traits[t].draft) { same = false } }
+    if !same {
+        e.drafting.points.clear()
+        e.drafting.traits.clear()
+        e.drafting.asks = .None
+        e.drafting.typed = ""
+        e.drafting.hold = .None
+    }
+    let points = k.points.len()
+    let traits = k.traits.len()
+    e.drafting.points = [p for p in e.drafting.points if p.to_u64() < points]
+    e.drafting.traits = [t for t in e.drafting.traits if t.to_u64() < traits]
+    if e.drafting.asks is .Some(r) && !k.fits(r) {
+        e.drafting.asks = .None
+        e.drafting.typed = ""
+    }
+    if e.drafting.hold is .Some(h) && ((h.point ?? 0).to_u64() >= std.num.max(points, 1) || (h.on ?? 0).to_u64() >= std.num.max(traits, 1)) { e.drafting.hold = .None }
+    e.drafting.seen = move k
+}
+priv fn is_same_line(a: bee_sketch.Draft, b: bee_sketch.Draft) -> bool { if a is .Circle { middle: c, .. } && b is .Circle { middle: d, .. } { c == d } else { a == b } }
+/// The view looks straight at it, with all of it in sight.
+pub fn Editor.draft_view(mut e: Editor) -> Result<str, str> {
+    let .Some(k) = e.drafted() else { return .Err(FIRST) }
+    let to = e.scene.objects[e.drafting.id].place
+    let n = to.direction(bee_scene.Vec3.axis(2)).unit()
+    let low: [f64; 2] = [0.0, 0.0]
+    let high: [f64; 2] = [0.0, 0.0]
+    for t in 0..k.traits.len() { for p in trait_row(k, t.to_u32()) { for i in 0..2 {
+        low[i] = low[i].min(p[i])
+        high[i] = high[i].max(p[i])
+    } } }
+    let m = halved(low, high)
+    let wide = (high[0] - low[0]).max(high[1] - low[1]).max(if k.traits.is_empty() { 4.0 } else { 0.01 }).to_f32()
+    e.camera.target = to.point(bee_scene.Vec3.new(m[0].to_f32(), m[1].to_f32(), 0.0))
+    e.camera.pitch = n.z.max(-1.0).min(1.0).asin() * (180.0 / std.f32.PI)
+    e.camera.yaw = if n.z.abs() > 0.9999 { -90.0 } else { n.y.atan2(n.x) * (180.0 / std.f32.PI) }
+    e.camera.flat = true
+    e.camera.distance = wide * 2.2
+    .Ok("")
+}
+pub fn Editor.draft_pen(mut e: Editor, p: Pen) -> Result<str, str> {
+    if !e.drafts() { return .Err("Tab on a sketch first") }
+    e.drafting.pen = p
+    e.drafting.clicks.clear()
+    e.drafting.typed = ""
+    e.drafting.asks = .None
+    e.drafting.wide = .None
+    if p != .Choose { let _ = e.unchoose() }
+    .Ok("")
+}
+fn Editor.unchoose(mut e: Editor) -> bool {
+    let any = !e.drafting.points.is_empty() || !e.drafting.traits.is_empty()
+    e.drafting.points.clear()
+    e.drafting.traits.clear()
+    any
+}
+/// Nothing waits for its value any more.
+fn Editor.asked(mut e: Editor) {
+    e.drafting.asks = .None
+    e.drafting.typed = ""
+}
+
+// ---- from a panel, as one drags a value: the app ends that as one step
+/// `false`: it can't be, and `said` says why.
+fn Editor.sketch_tweak(mut e: Editor, i: u64, k: bee_sketch.Sketch) -> bool {
+    if e.transform.is_some() { return false }
+    if (try put_sketch(mut e.scene, i, k)) is .Err(w) {
+        e.say(w.text, true)
+        return false
+    }
+    true
+}
+pub fn Editor.sketch_body(mut e: Editor, i: u64, b: bee_sketch.Body) {
+    let .Some(k) = e.scene.objects[i].sketch.clone() else { return }
+    // Dragged too far, an edge stops where there is no more room.
+    let more = b.top > k.body.top || b.bottom > k.body.bottom
+    k.body = b
+    if more && b.make == .Extrude && bee_scene.mesh_of_sketch(k).is_err() && k.eased() is .Some(l) { k.body = l }
+    let _ = e.sketch_tweak(i, k)
+}
+pub fn Editor.sketch_size(mut e: Editor, i: u64, rule: u64, value: f64) {
+    let .Some(k) = e.scene.objects[i].sketch.clone() else { return }
+    if (try k.set_size(rule, value)) is .Err(w) { e.say(w.text, true) } else { let _ = e.sketch_tweak(i, k) }
+}
+
+// ---- where the pointer is
+/// Where a place of the view is on the sketch, in its own lengths.
+fn Editor.draft_flat(e: Editor, x: f32, y: f32) -> Option<[f64; 2]> {
+    let .Some(back) = e.scene.objects[e.drafting.id].place.inverse() else { return .None }
+    let r = e.sight().ray(x, y)
+    let p = back.point(r.from)
+    let v = back.direction(r.dir)
+    if v.z.abs() < 1.0e-6 * v.length() { return .None }
+    let t = -p.z.to_f64() / v.z.to_f64()
+    if !(t > 0.0) { return .None }
+    .Some([p.x.to_f64() + v.x.to_f64() * t, p.y.to_f64() + v.y.to_f64() * t])
+}
+priv fn seen_at(s: bee_scene.Sight, to: bee_scene.Mat4, p: [f64; 2]) -> Option<(f32, f32)> { s.pixel(to.point(bee_scene.Vec3.new(p[0].to_f32(), p[1].to_f32(), 0.0))) }
+/// How far from the pointer a place of the sketch is, in points of the view.
+fn Editor.draft_far(e: Editor, p: [f64; 2]) -> f32 { if seen_at(e.sight(), e.scene.objects[e.drafting.id].place, p) is .Some(q) { ((q.0 - e.x) * (q.0 - e.x) + (q.1 - e.y) * (q.1 - e.y)).sqrt() } else { std.f32.INFINITY } }
+/// What is under the pointer: a point first, and then a line. Seen from the last click it may be level or upright.
+fn Editor.draft_under(e: Editor, k: bee_sketch.Sketch) -> Option<Grasp> {
+    let .Some(raw) = e.draft_flat(e.x, e.y) else { return .None }
+    let h = Grasp { at: raw }
+    let best = BY_POINT
+    for i in 0..k.points.len() {
+        let f = e.draft_far(k.points[i])
+        if f < best {
+            best = f
+            h.point = .Some(i.to_u32())
+            h.at = k.points[i]
+        }
+    }
+    let clicks = e.drafting.clicks.len()
+    let last: Option<[f64; 2]> = if e.drafting.pen == .Line && clicks > 0 { .Some(e.drafting.clicks[clicks - 1]) } else { .None }
+    if h.point.is_some() {
+        // The last line of an outline is level or upright too, if it is nearly so.
+        if last is .Some(l) {
+            let x = (h.at[0] - l[0]).abs()
+            let y = (h.at[1] - l[1]).abs()
+            h.level = y < x * 0.05
+            h.upright = x < y * 0.05
+        }
+        return .Some(h)
+    }
+    // The origin, and what is being drawn.
+    if e.draft_far([0.0, 0.0]) < BY_POINT { return .Some(Grasp { at: [0.0, 0.0] }) }
+    for i in 0..clicks { if e.draft_far(e.drafting.clicks[i]) < BY_POINT { return .Some(Grasp { at: e.drafting.clicks[i] }) } }
+    best = BY_LINE
+    for t in 0..k.traits.len() {
+        let p = nearest_on(k, t.to_u32(), raw)
+        let f = e.draft_far(p)
+        if f < best {
+            best = f
+            h.on = .Some(t.to_u32())
+            h.at = p
+        }
+    }
+    if h.on.is_some() { return .Some(h) }
+    if e.drafting.snap { h.at = [(raw[0] / 0.1).round() * 0.1, (raw[1] / 0.1).round() * 0.1] }
+    if last is .Some(l) {
+        let x = h.at[0] - l[0]
+        let y = h.at[1] - l[1]
+        if y.abs() < x.abs() * 0.05 {
+            h.at[1] = l[1]
+            h.level = true
+        } else if x.abs() < y.abs() * 0.05 {
+            h.at[0] = l[0]
+            h.upright = true
+        }
+    }
+    .Some(h)
+}
+/// Whether a line or an arc ends there: the middle of a circle may lie where it likes.
+priv fn is_end(k: bee_sketch.Sketch, i: u32) -> bool {
+    for t in k.traits { match t.draft {
+        .Line { from, to } | .Arc { from, to, .. } => if from == i || to == i { return true }
+        _ => {}
+    } }
+    false
+}
+/// The other point that a pulled one is over, where it would become one with it.
+fn Editor.draft_meets(e: Editor) -> Option<(u32, [f64; 2])> {
+    let .Some(q) = e.drafting.pull else { return .None }
+    if q.points.len() != 1 || q.round.is_some() { return .None }
+    let p = q.points[0]
+    let .Some(k) = e.drafted() else { return .None }
+    if !is_end(k, p) { return .None }
+    let best = BY_POINT
+    let out: Option<(u32, [f64; 2])> = .None
+    for i in 0u32..k.points.len().to_u32() {
+        if i == p || !is_end(k, i) { continue }
+        let f = e.draft_far(k.at(i))
+        if f < best {
+            best = f
+            out = .Some((i, k.at(i)))
+        }
+    }
+    out
+}
+/// The pointer is there now.
+pub fn Editor.draft_to(mut e: Editor, x: f32, y: f32) {
+    e.x = x
+    e.y = y
+    if !e.drafts() { return }
+    e.draft_fresh()
+    let .Some(k) = e.drafted() else { return }
+    e.drafting.hold = if e.draft_meets() is .Some(m) { .Some(Grasp { at: m.1, point: .Some(m.0) }) } else { e.draft_under(k) }
+    let .Some(raw) = e.draft_flat(x, y) else { return }
+    let .Some(p) = e.drafting.pull else { return }
+    // From how it was, so that nothing adds up; what the rules don't allow stays as it was last.
+    let new = p.was.clone()
+    if p.round is .Some(t) {
+        // The edge of a circle: that is how wide it is.
+        if new.traits[t.to_u64()].draft is .Circle { middle, .. } {
+            let radius = bee_sketch.long(bee_sketch.less(raw, new.at(middle)))
+            if radius > 1.0e-6 { new.traits[t.to_u64()].draft = .Circle { middle, radius } }
+        }
+        if !new.solve() { return }
+    } else if !new.pull(p.points, bee_sketch.less(raw, p.from)) { return }
+    let _ = try put_sketch(mut e.scene, e.drafting.id, new)
+}
+
+// ---- drawing
+/// The sketch that is drawn on, as one step.
+fn Editor.draft_keep(mut e: Editor, name: str, k: bee_sketch.Sketch) fails { bee_sketch.SketchWhy } {
+    let i = e.drafting.id
+    e.end_open("Edit")
+    match try put_sketch(mut e.scene, i, k) {
+        .Err(w) => {
+            e.scene.roll_back()
+            fail no(w.text)
+        }
+        .Ok(w) => {
+            e.follows = .Nothing
+            let r = e.keep(name)
+            e.follows = .All
+            if r is .Err(text) { fail no(text) }
+            e.say(if w is .Some(t) { "No solid yet: $t" } else { "" }, false)
+        }
+    }
+}
+/// What was done with the sketch, or why it wasn't: `said` tells that. `true` if it was.
+fn Editor.told(mut e: Editor, r: Result<(), bee_sketch.SketchWhy>) -> bool {
+    if r is .Err(w) {
+        e.say(w.text, true)
+        return false
+    }
+    true
+}
+/// The button went down. `more`: with what is chosen already.
+pub fn Editor.draft_press(mut e: Editor, more: bool) {
+    let (x, y) = (e.x, e.y)
+    e.draft_to(x, y)
+    let .Some(h) = e.drafting.hold else { return }
+    if e.drafting.pen != .Choose {
+        e.draft_click(h, .None)
+        return
+    }
+    let .Some(k) = e.drafted() else { return }
+    let raw = e.draft_flat(x, y) ?? h.at
+    e.asked()
+    let had = if h.point is .Some(p) { e.drafting.points.contains(p) } else if h.on is .Some(t) { e.drafting.traits.contains(t) } else { false }
+    if !more && !had { let _ = e.unchoose() }
+    if h.point is .Some(p) { if had && more { e.drafting.points = [q for q in e.drafting.points if q != p] } else if !had { e.drafting.points.push(p) } } else if h.on is .Some(t) { if had && more { e.drafting.traits = [q for q in e.drafting.traits if q != t] } else if !had { e.drafting.traits.push(t) } } else { return }
+    if more { return }
+    let points: Vec<u32> = if h.point is .Some(p) { [p] } else { k.ends(h.on ?? 0) }
+    let round: Option<u32> = if h.point.is_none() && h.on is .Some(t) && k.traits[t.to_u64()].draft is .Circle { .. } { .Some(t) } else { .None }
+    e.end_open("Edit")
+    e.drafting.pull = .Some(Pull { points, from: raw, was: move k, round })
+}
+pub fn Editor.draft_release(mut e: Editor) {
+    let name = "Move in the sketch"
+    // An end that is let go on another one is joined to it.
+    if e.draft_meets() is .Some(m) && e.drafting.pull is .Some(q) && e.drafted() is .Some(now) {
+        let k = now.clone()
+        if k.join(m.0, q.points[0]) && (try put_sketch(mut e.scene, e.drafting.id, k)).is_ok() {
+            name = "Join in the sketch"
+            let _ = e.unchoose()
+            e.drafting.hold = .None
+        }
+    }
+    if std.mem.take(mut e.drafting.pull) is .Some(p) {
+        if p.round.is_some() { name = "Radius in the sketch" }
+        e.follows = .Nothing
+        e.end_open(name)
+    }
+    e.draft_fresh()
+}
+/// What holds on to something becomes a rule; one that is so already isn't needed.
+priv fn hold_on(mut k: bee_sketch.Sketch, p: [f64; 2], on: Option<u32>) {
+    let a = k.point(p)
+    if on is .Some(b) { let _ = try k.keep_to(bee_sketch.Rule { law: .On, a, b }) }
+    if p == [0.0, 0.0] { let _ = try k.keep_to(bee_sketch.Rule { law: .Fixed, a }) }
+}
+/// To the same side of `a` as `v` is, and as far as `by`.
+priv fn as_far(a: f64, v: f64, by: f64) -> f64 { if v < a { a - by } else { a + by } }
+/// A place for what is being drawn. `long`: how long it has to be, if that was typed.
+fn Editor.draft_click(mut e: Editor, at: Grasp, long: Option<f64>) {
+    let h = at
+    let pen = e.drafting.pen
+    let n = e.drafting.clicks.len()
+    let wide: Option<f64> = if pen == .Box { e.drafting.wide } else { .None }
+    if n > 0 && (long.is_some() || wide.is_some()) {
+        let l = e.drafting.clicks[n - 1]
+        if pen == .Box {
+            if wide is .Some(v) { h.at[0] = as_far(l[0], h.at[0], v) }
+            if long is .Some(v) { h.at[1] = as_far(l[1], h.at[1], v) }
+        } else if long is .Some(v) {
+            let d = bee_sketch.less(h.at, l)
+            let f = bee_sketch.long(d)
+            if !(f > 0.0) {
+                e.say("move the pointer to where it goes first", true)
+                return
+            }
+            h.at = [l[0] + d[0] / f * v, l[1] + d[1] / f * v]
+        }
+        h.point = .None
+        h.on = .None
+    }
+    if n + 1 < (if pen == .Arc { 3 } else { 2 }) {
+        e.drafting.clicks.push(h.at)
+        e.drafting.typed = ""
+        return
+    }
+    let a = e.drafting.clicks[0]
+    let b = if n > 1 { e.drafting.clicks[1] } else { h.at }
+    let r = try e.draw_with(pen, a, b, h, wide, long)
+    if !e.told(r) { return }
+    // Lines go on from the last one, until they come to a point that was there.
+    e.drafting.clicks.clear()
+    if pen == .Line && h.point.is_none() { e.drafting.clicks.push(b) }
+    e.drafting.typed = ""
+    e.drafting.wide = .None
+    e.draft_fresh()
+}
+fn Editor.draw_with(mut e: Editor, pen: Pen, a: [f64; 2], b: [f64; 2], h: Grasp, wide: Option<f64>, long: Option<f64>) fails { bee_sketch.SketchWhy } {
+    let k = need_sketch(e)?
+    let zero: [f64; 2] = [0.0, 0.0]
+    match pen {
+        .Line => {
+            let t = draw_line(mut k, a, b, false)?
+            hold_on(mut k, b, h.on)
+            if a == zero { hold_on(mut k, a, .None) }
+            if h.level { let _ = try k.keep_to(bee_sketch.Rule { law: .Level, a: t }) }
+            if h.upright { let _ = try k.keep_to(bee_sketch.Rule { law: .Upright, a: t }) }
+            if long is .Some(value) { k.keep_to(bee_sketch.Rule { law: .Long, a: t, value })? }
+        }
+        .Box => {
+            let t = four_lines(mut k, a, b, false)?
+            if wide is .Some(value) { k.keep_to(bee_sketch.Rule { law: .Long, a: t, value })? }
+            if long is .Some(value) { k.keep_to(bee_sketch.Rule { law: .Long, a: t + 1, value })? }
+            if a == zero { hold_on(mut k, a, .None) }
+            if b == zero { hold_on(mut k, b, .None) }
+        }
+        .Circle => {
+            let radius = long ?? bee_sketch.long(bee_sketch.less(a, b))
+            if !(radius > 1.0e-6) { fail no("move the pointer away first") }
+            let middle = k.point(a)
+            if a == zero { hold_on(mut k, a, .None) }
+            let t = k.draw(.Circle { middle, radius }, false)
+            if long.is_some() { k.keep_to(bee_sketch.Rule { law: .Radius, a: t, value: radius })? }
+        }
+        .Arc => if k.arc(a, b, h.at, false).is_none() { fail no(IN_LINE) }
+        .Choose => return
+    }
+    e.draft_keep(match pen { .Line => "Line", .Box => "Rectangle", .Circle => "Circle", _ => "Arc" }, k)?
+}
+
+// ---- keys
+/// Whether a key was for this: digits for a length, Enter, Backspace, Escape. `chord`: as `bee_commands.chord` writes it.
+pub fn Editor.draft_key(mut e: Editor, chord: str) -> bool {
+    if !e.drafts() { return false }
+    e.draft_fresh()
+    if chord == "Escape" { return e.draft_leave() }
+    if e.drafting.clicks.is_empty() && e.drafting.asks.is_none() { return false }
+    if chord == "Backspace" {
+        let n = e.drafting.typed.len()
+        // All that is typed is of one byte each.
+        if n > 0 { e.drafting.typed = e.drafting.typed[..n - 1].clone() }
+        return true
+    }
+    // All of it, as in a field: what is typed next takes its place.
+    if chord == "ctrl+A" {
+        e.drafting.typed = ""
+        return true
+    }
+    let bare = chord.replace("shift+", "").replace("Num ", "")
+    // From the width of a rectangle to its height.
+    if bare == "Enter" || (chord == "Tab" && e.drafting.pen == .Box && e.drafting.asks.is_none() && !e.drafting.typed.is_empty()) {
+        e.draft_enter()
+        return true
+    }
+    if chord.contains("ctrl+") || chord.contains("alt+") || bare.len() != 1 { return false }
+    let digit = "0123456789.,+-*/()".contains(bare)
+    if !digit && (e.drafting.typed.is_empty() || !"ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(bare)) { return false }
+    e.drafting.typed = "${e.drafting.typed}${if bare == "," { "." } else { bare.lower() }}"
+    true
+}
+/// One thing after another. `false`: there was nothing to leave.
+fn Editor.draft_leave(mut e: Editor) -> bool {
+    if std.mem.take(mut e.drafting.pull).is_some() {
+        e.scene.roll_back()
+        e.draft_fresh()
+        return true
+    }
+    if e.drafting.asks.is_some() || !e.drafting.typed.is_empty() { e.asked() } else if e.drafting.wide.is_some() { e.drafting.wide = .None } else if !e.drafting.clicks.is_empty() { e.drafting.clicks.clear() } else if e.drafting.pen != .Choose { e.drafting.pen = .Choose } else { return e.unchoose() }
+    true
+}
+fn Editor.draft_enter(mut e: Editor) {
+    let typed = e.drafting.typed.clone()
+    let hold = e.drafting.hold
+    let asks = e.drafting.asks
+    if typed.is_empty() && asks.is_none() {
+        if e.drafting.wide.is_none() { e.drafting.clicks.clear() } else if hold is .Some(h) { e.draft_click(h, .None) }
+        return
+    }
+    let v: f64 = 0.0
+    if typed.is_empty() {
+        // What is proposed for a corner is taken.
+        if asks is .Some(r) && r.law.is_edge() { v = r.value } else {
+            e.asked()
+            e.drafting.clicks.clear()
+            return
+        }
+    } else {
+        match try length_in(typed) {
+            .Ok(n) => v = n
+            .Err(w) => {
+                e.say(w.text, true)
+                return
+            }
+        }
+    }
+    let edge = if asks is .Some(r) { r.law.is_edge() } else { false }
+    if !(v > 0.0) && !(v == 0.0 && edge) {
+        e.say("a size is more than 0", true)
+        return
+    }
+    if asks is .Some(r) {
+        let done = try e.draft_answer(r, v)
+        if e.told(done) { e.asked() }
+    } else if e.drafting.pen == .Box && e.drafting.wide.is_none() {
+        e.drafting.wide = .Some(v)
+        e.drafting.typed = ""
+    } else if hold is .Some(h) { e.draft_click(h, .Some(v)) }
+}
+/// The size that was asked has this value.
+fn Editor.draft_answer(mut e: Editor, r: bee_sketch.Rule, value: f64) fails { bee_sketch.SketchWhy } {
+    let k = need_sketch(e)?
+    let p = e.drafting.points.clone()
+    if r.law.is_edge() {
+        // Sharp again.
+        if value == 0.0 {
+            k.rules = [q for q in k.rules if !q.law.is_edge() || !p.contains(q.a)]
+            e.draft_keep("Sharp", k)?
+            return
+        }
+        for a in p { k.keep_to(bee_sketch.Rule { law: r.law, a, value })? }
+        e.draft_keep(r.law.name(), k)?
+        return
+    }
+    let (x, y) = r.law.takes()
+    if k.rules.find_index({ q => q.law == r.law && ((q.a == r.a && q.b == r.b) || (q.a == r.b && q.b == r.a && x == y)) }) is .Some(i) { k.set_size(i, value)? } else { give_size(mut k, r, value)? }
+    e.draft_keep("Size", k)?
+}
+
+// ---- what is done with what is chosen
+/// A rule for it.
+pub fn Editor.draft_rule(mut e: Editor, law: bee_sketch.Law) -> Result<str, str> { to_result(try e.rule_for(law)) }
+fn Editor.rule_for(mut e: Editor, law: bee_sketch.Law) fails { bee_sketch.SketchWhy } {
+    let k = need_sketch(e)?
+    let p = e.drafting.points.clone()
+    let t = e.drafting.traits.clone()
+    if law.is_edge() {
+        let all = corners_of(k, p, t)
+        if all.is_empty() { fail no("choose a corner of the outline first") }
+        let a = all[0]
+        e.drafting.points = move all
+        e.drafting.traits.clear()
+        e.draft_ask(k, bee_sketch.Rule { law, a })?
+        return
+    }
+    let (x, y) = law.takes()
+    let all: Vec<bee_sketch.Rule> = if law == .Angle && t.len() == 2 { [k.angle(t[0], t[1])] } else if x == 2 && y == 0 { [bee_sketch.Rule { law, a } for a in t] } else if x == 1 && y == 0 { [bee_sketch.Rule { law, a, value: k.at(a)[0], more: k.at(a)[1] } for a in p] } else if x == 2 { [bee_sketch.Rule { law, a: t[0], b: t[i] } for i in 1..std.num.max(t.len(), 1)] } else if y == 2 { if t.is_empty() { [] } else { [bee_sketch.Rule { law, a, b: t[0] } for a in p] } } else { [bee_sketch.Rule { law, a: p[0], b: p[i] } for i in 1..std.num.max(p.len(), 1)] }
+    if all.is_empty() { fail no(match (x, y) { (2, 0) => "choose a line or a circle first", (1, 0) => "choose a point first", (2, 2) => "choose two lines or circles first, the second with Shift", (1, 2) => "choose a point and a line first, the second with Shift", _ => "choose two points first, the second with Shift" }) }
+    if law.is_size() {
+        e.draft_ask(k, all[0])?
+        return
+    }
+    for r in all { k.keep_to(r)? }
+    e.draft_keep(law.name(), k)?
+}
+/// The corners that are chosen, and those at the ends of chosen lines; without any, all of them.
+priv fn corners_of(k: bee_sketch.Sketch, p: [u32], t: [u32]) -> Vec<u32> {
+    let of: Vec<bool> = Vec.filled(k.points.len(), false)
+    let every = p.is_empty() && t.is_empty()
+    for i in 0..k.traits.len() {
+        if k.traits[i].guide { continue }
+        match k.traits[i].draft {
+            .Line { from, to } | .Arc { from, to, .. } => for q in [from, to] { if every || t.any({ x => x == i.to_u32() }) || p.any({ x => x == q }) { of[q.to_u64()] = true } }
+            _ => {}
+        }
+    }
+    // Where it goes on smoothly there is no corner.
+    [i.to_u32() for i in 0..of.len() if of[i] && k.is_corner(i.to_u32())]
+}
+/// The size that what is chosen has, whichever that is.
+pub fn Editor.draft_size(mut e: Editor) -> Result<str, str> { to_result(try e.size_for()) }
+fn Editor.size_for(mut e: Editor) fails { bee_sketch.SketchWhy } {
+    let k = need_sketch(e)?
+    let p = e.drafting.points.clone()
+    let t = e.drafting.traits.clone()
+    let lines: Vec<u32> = [i for i in t if k.traits[i.to_u64()].draft.is_line()]
+    let round: Vec<u32> = [i for i in t if !k.traits[i.to_u64()].draft.is_line()]
+    let r: bee_sketch.Rule = match (p.len(), lines.len(), round.len()) {
+        (0, 1, 0) => .{ law: .Long, a: lines[0] }
+        (0, 0, 1) => .{ law: .Radius, a: round[0] }
+        (2, 0, 0) => .{ law: .Far, a: p[0], b: p[1] }
+        (1, 1, 0) => .{ law: .Off, a: p[0], b: lines[0] }
+        (0, 2, 0) => {
+            let q = k.angle(lines[0], lines[1])
+            let v = size_now(k, q)
+            if v < 0.5 || v > 179.5 { .{ law: .Off, a: k.ends(lines[0])[0], b: lines[1] } } else { q }
+        }
+        (0, 0, 2) => .{ law: .Far, a: k.ends(round[0])[0], b: k.ends(round[1])[0] }
+        (0, 1, 1) => .{ law: .Off, a: k.ends(round[0])[0], b: lines[0] }
+        _ => fail no("choose a line, a circle, two points, two lines, or a point and a line first")
+    }
+    e.draft_ask(k, r)?
+}
+fn Editor.draft_ask(mut e: Editor, k: bee_sketch.Sketch, r: bee_sketch.Rule) fails { bee_sketch.SketchWhy } {
+    let value = size_now(k, r)
+    if !(value > 0.0) { fail no("there is nothing between them") }
+    e.drafting.asks = .Some(bee_sketch.Rule { value, ..r })
+    e.drafting.typed = ""
+}
+/// A size that is there is asked again.
+pub fn Editor.draft_again(mut e: Editor, rule: u32) {
+    let .Some(k) = e.drafted() else { return }
+    if rule.to_u64() >= k.rules.len() || !k.rules[rule.to_u64()].law.is_size() { return }
+    let r = k.rules[rule.to_u64()]
+    if r.law.is_edge() && !e.drafting.points.contains(r.a) {
+        let _ = e.unchoose()
+        e.drafting.points.push(r.a)
+    }
+    let _ = try e.draft_ask(k, r)
+}
+/// With a point goes what ends there.
+pub fn Editor.draft_delete(mut e: Editor) -> Result<str, str> {
+    let .Some(k) = e.drafted() else { return .Err(FIRST) }
+    let p = e.drafting.points.clone()
+    let t = e.drafting.traits.clone()
+    for i in 0u32..k.traits.len().to_u32() { if !t.contains(i) { for q in k.ends(i) { if p.contains(q) {
+        t.push(i)
+        break
+    } } } }
+    if t.is_empty() { return .Err("choose something first") }
+    k.drop(t, [])
+    if (try e.draft_keep("Delete", k)) is .Err(w) { return .Err(w.text.clone()) }
+    let _ = e.unchoose()
+    .Ok("")
+}
+/// It is there to hold on to, or part of the outline again.
+pub fn Editor.draft_guide(mut e: Editor) -> Result<str, str> {
+    let .Some(k) = e.drafted() else { return .Err(FIRST) }
+    let t = e.drafting.traits.clone()
+    if t.is_empty() { return .Err("choose a line or a circle first") }
+    let all = true
+    for i in t { if !k.traits[i.to_u64()].guide { all = false } }
+    for i in t { k.traits[i.to_u64()].guide = !all }
+    to_result(try e.draft_keep("Guide", k))
+}
+
+// ---- what is shown
+/// These places in the view, as one line; where some are behind it, as several.
+priv fn add_path(mut o: Overlay, s: bee_scene.Sight, to: bee_scene.Mat4, all: [[f64; 2]], how: u8) {
+    let row: Vec<(f32, f32)> = []
+    for p in all {
+        if seen_at(s, to, p) is .Some(q) {
+            row.push(q)
+            continue
+        }
+        if row.len() > 1 { o.lines.push((row.clone(), how)) }
+        row.clear()
+    }
+    if row.len() > 1 { o.lines.push((move row, how)) }
+}
+/// All of it as the view shows it. `still`: which points can't move, as far as that is known.
+pub fn Editor.draft_look(e: Editor, still: [bool]) -> Option<Overlay> {
+    let .Some(k) = e.drafted() else { return .None }
+    let to = e.scene.objects[e.drafting.id].place
+    let s = e.sight()
+    let d: view Drafting = e.drafting
+    let o = Overlay { lines: [], dots: [], notes: [] }
+    let fixed: Vec<bool> = [i < still.len() && still[i] for i in 0..k.points.len()]
+    for i in 0..k.traits.len() {
+        let t = i.to_u32()
+        let ends = k.ends(t)
+        let set = true
+        for p in ends { if !fixed[p.to_u64()] { set = false } }
+        if ends.len() == 1 && !k.rules.any({ r => r.law == .Radius && r.a == t }) { set = false }
+        add_path(mut o, s, to, trait_row(k, t), if d.traits.contains(t) { 3 } else if k.traits[i].guide { 2 } else if set { 1 } else { 0 })
+    }
+    // What its corners become, over the lines that they are made of.
+    for l in k.edges() {
+        let all = bee_sketch.ring([l], 96)
+        all.push(l.to())
+        add_path(mut o, s, to, all, 1)
+    }
+    for i in 0..k.points.len() { if seen_at(s, to, k.points[i]) is .Some(q) { o.dots.push((q, if d.points.contains(i.to_u32()) { 3 } else if fixed[i] { 1 } else { 0 })) } }
+    if d.hold is .Some(h) {
+        if !d.clicks.is_empty() { being_drawn(mut o, s, to, d, h) }
+        if (h.point.is_some() || h.on.is_some() || d.pen != .Choose) && seen_at(s, to, h.at) is .Some(q) { o.dots.push((q, 4)) }
+    }
+    rule_notes(mut o, s, to, d, k)
+    if d.hold is .Some(h) && d.asks.is_none() && seen_at(s, to, h.at) is .Some(q) { if measured(d, h) is .Some(m) { o.notes.push(Note { x: q.0 + 12.0, y: q.1 + 8.0, text: m.0.clone(), rule: m.1 }) } }
+    .Some(o)
+}
+/// What is being drawn, up to the pointer.
+priv fn being_drawn(mut o: Overlay, s: bee_scene.Sight, to: bee_scene.Mat4, d: Drafting, h: Grasp) {
+    let a = d.clicks[0]
+    let b = if d.clicks.len() > 1 { d.clicks[1] } else { h.at }
+    if d.pen == .Box && d.wide is .Some(v) { b[0] = as_far(a[0], b[0], v) }
+    let all: Vec<[f64; 2]> = match d.pen {
+        .Line => [a, h.at]
+        .Box => [a, [b[0], a[1]], b, [a[0], b[1]], a]
+        .Circle => {
+            let k = bee_sketch.Sketch.new()
+            let t = k.circle(a, bee_sketch.long(bee_sketch.less(a, b)))
+            trait_row(k, t)
+        }
+        .Arc => {
+            let k = bee_sketch.Sketch.new()
+            if d.clicks.len() > 1 && k.arc(a, b, h.at, false) is .Some(t) { trait_row(k, t) } else { [a, b] }
+        }
+        .Choose => []
+    }
+    add_path(mut o, s, to, all, 4)
+}
+/// What is typed, or how long it is now.
+priv fn measured(d: Drafting, h: Grasp) -> Option<(str, u32)> {
+    if !d.typed.is_empty() { return .Some((if d.pen != .Box { "${d.typed}_" } else if d.wide.is_some() { "height ${d.typed}_" } else { "width ${d.typed}_" }, ASKED)) }
+    if d.clicks.is_empty() { return .None }
+    let l = bee_sketch.less(h.at, d.clicks[d.clicks.len() - 1])
+    match d.pen {
+        .Box => .Some(("${in_mm(d.wide ?? l[0].abs())} × ${in_mm(l[1].abs())}", MEASURED))
+        .Line | .Circle => .Some(("${in_mm(bee_sketch.long(l))}${if h.level { " —" } else if h.upright { " |" } else { "" }}", MEASURED))
+        _ => .None
+    }
+}
+priv fn in_mm(v: f64) -> str { std.text.fmt_f64_fixed_ties_even(v, 3) }
+/// To so many of it.
+priv fn to_part(v: f64, of: f64) -> str { brief((v * of).round() / of) }
+priv fn note_of(r: bee_sketch.Rule) -> str {
+    match r.law {
+        .Level => "—"
+        .Upright => "|"
+        .Parallel => "//"
+        .Square => "L"
+        .Equal => "="
+        .Touch => "T"
+        .Fixed => "x"
+        .On => "o"
+        .Middle => "m"
+        .Angle => "${to_part(r.value, 100.0)}°"
+        .Radius => "R ${to_part(r.value, 1.0e4)}"
+        .Round | .Chamfer => "${r.law.name()} ${to_part(r.value, 1.0e4)}"
+        _ => to_part(r.value, 1.0e4)
+    }
+}
+/// The rules and sizes, and the one that is asked in place of what it was.
+priv fn rule_notes(mut o: Overlay, s: bee_scene.Sight, to: bee_scene.Mat4, d: Drafting, k: bee_sketch.Sketch) {
+    let all: Vec<(u32, bee_sketch.Rule)> = []
+    let asks: Option<bee_sketch.Rule> = if d.asks is .Some(r) && k.fits(r) { .Some(r) } else { .None }
+    for i in 0..k.rules.len() {
+        let r = k.rules[i]
+        if asks is .Some(q) && q.law == r.law && q.a == r.a && q.b == r.b { continue }
+        all.push((i.to_u32(), r))
+    }
+    if asks is .Some(r) { all.push((ASKED, r)) }
+    // How many are at one place already, so that they are beside each other.
+    let had: Vec<(i32, i32)> = []
+    for (i, r) in all {
+        let .Some(q) = seen_at(s, to, rule_place(k, r)) else { continue }
+        let cell = ((q.0 / 12.0).to_i32(), (q.1 / 12.0).to_i32())
+        let n: f32 = 0.0
+        for c in had { if c == cell { n += 1.0 } }
+        had.push(cell)
+        let text = if i != ASKED { note_of(r) } else if d.typed.is_empty() { "${brief(r.value)}?" } else { "${d.typed}_" }
+        o.notes.push(Note { x: q.0 + 8.0 + n * 16.0, y: q.1 - 10.0, text, rule: i, size: i != ASKED && r.law.is_size() })
+    }
+}
+/// Those sketches that make nothing yet, while one doesn't draw on them: they wouldn't be seen otherwise. Their lines in the
+/// view that is worked in, and whether each is selected.
+pub fn Editor.bare_sketches(e: Editor) -> Vec<(Vec<(f32, f32)>, bool)> {
+    let o = Overlay { lines: [], dots: [], notes: [] }
+    let s = e.sight()
+    let left: u64 = 100
+    for i in 0..e.scene.objects.len() {
+        if left == 0 || !e.scene.is_there(i) || !e.scene.objects[i].visible || (e.drafts() && i == e.drafting.id) { continue }
+        let .Some(k) = e.scene.objects[i].sketch else { continue }
+        if k.traits.is_empty() || e.scene.meshes[e.scene.objects[i].shown].count() > 0 { continue }
+        left -= 1
+        for t in 0..k.traits.len() { add_path(mut o, s, e.scene.objects[i].place, trait_row(k, t.to_u32()), if e.scene.objects[i].selected { 3 } else { 0 }) }
+    }
+    [(l.0.clone(), l.1 == 3) for l in o.lines]
+}
+/// A trait in straight parts, with its end.
+priv fn trait_row(k: bee_sketch.Sketch, t: u32) -> Vec<[f64; 2]> {
+    let side: bee_sketch.Side = match k.traits[t.to_u64()].draft {
+        .Line { from, to } => return [k.at(from), k.at(to)]
+        .Circle { middle, radius } => {
+            let c = k.at(middle)
+            .Arc { middle: c, radius, from: [c[0] + radius, c[1]], to: [c[0] + radius, c[1]], left: true }
+        }
+        .Arc { middle, from, to } => .Arc { middle: k.at(middle), radius: k.size(t), from: k.at(from), to: k.at(to), left: true }
+    }
+    let out = bee_sketch.ring([side], 96)
+    out.push(side.to())
+    out
+}
+/// The place on a trait that is nearest to another.
+priv fn nearest_on(k: bee_sketch.Sketch, t: u32, p: [f64; 2]) -> [f64; 2] {
+    match k.traits[t.to_u64()].draft {
+        .Line { from, to } => {
+            let a = k.at(from)
+            let d = bee_sketch.less(k.at(to), a)
+            let f = (bee_sketch.dot(bee_sketch.less(p, a), d) / bee_sketch.dot(d, d).max(1.0e-300)).max(0.0).min(1.0)
+            [a[0] + d[0] * f, a[1] + d[1] * f]
+        }
+        .Circle { middle, radius } => on_round(k.at(middle), radius, p)
+        .Arc { middle, from, to } => {
+            let c = k.at(middle)
+            let q = on_round(c, k.size(t), p)
+            let a = k.at(from)
+            let b = k.at(to)
+            if around(c, a, q) <= around(c, a, b) { q } else if bee_sketch.long(bee_sketch.less(a, p)) < bee_sketch.long(bee_sketch.less(b, p)) { a } else { b }
+        }
+    }
+}
+priv fn on_round(c: [f64; 2], r: f64, p: [f64; 2]) -> [f64; 2] {
+    let d = bee_sketch.less(p, c)
+    let l = bee_sketch.long(d)
+    if l > 0.0 { [c[0] + d[0] / l * r, c[1] + d[1] / l * r] } else { [c[0] + r, c[1]] }
+}
+/// How far around `c` it is from `a` to `b`, counterclockwise.
+priv fn around(c: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let v = (b[1] - c[1]).atan2(b[0] - c[0]) - (a[1] - c[1]).atan2(a[0] - c[0])
+    if v < 0.0 { v + 2.0 * std.f64.PI } else { v }
+}
+/// Where a rule is shown.
+priv fn rule_place(k: bee_sketch.Sketch, r: bee_sketch.Rule) -> [f64; 2] {
+    let (x, y) = r.law.takes()
+    if x == 1 && y == 1 { halved(k.at(r.a), k.at(r.b)) } else if r.law == .Off { halved(k.at(r.a), nearest_on(k, r.b, k.at(r.a))) } else if x == 1 { k.at(r.a) } else if r.law == .Angle { halved(on_trait(k, r.a), on_trait(k, r.b)) } else { on_trait(k, r.a) }
+}
+priv fn on_trait(k: bee_sketch.Sketch, t: u32) -> [f64; 2] {
+    let l = trait_row(k, t)
+    if l.len() == 2 { halved(l[0], l[1]) } else { l[l.len() / 8] }
+}
+priv fn halved(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5] }
