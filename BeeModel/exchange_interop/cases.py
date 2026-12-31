@@ -245,7 +245,11 @@ else:
     seam = [i for i in bad if re.match(rb"[^\n]* hurt \d+\.step\n", a[i])]
     few = sum(bool(re.match(rb"[^\n]* hurt \d+\.step\n", x)) for x in a) // 100
     if len(seam) <= few: bad = [i for i in bad if i not in seam]
+    # Of a damaged EXR the packed bytes can end in the middle of the last number: beemodelrt gives those up, and here it is read.
+    short = [i for i in bad if re.match(rb"[^\n]* exr hurt\.pic\n", a[i]) and b"\nno: " in a[i] and b"\nno: " not in b[i]]
+    some = sum(bool(re.match(rb"[^\n]* exr hurt\.pic\n", x)) for x in a) // 200
+    if len(short) <= some: bad = [i for i in bad if i not in short]
     read = sum(b"\nno: " not in x for x in a)
-    print(f"{len(a)} files, {read} of them read, {len(bad)} differ, {len(near)} only in the last bits of a place, and {len(seam)} damaged STEP files (of which {few} may)")
+    print(f"{len(a)} files, {read} of them read, {len(bad)} differ, {len(near)} only in the last bits of a place, and {len(seam)} damaged STEP files (of which {few} may) and {len(short)} damaged EXR files (of which {some} may)")
     for i in bad[:5]: print(a[i][:600], b[i][:600], sep="\n  -- and --\n")
     sys.exit(len(a) != len(b) or bool(bad) or not a)

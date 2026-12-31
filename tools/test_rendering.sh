@@ -69,6 +69,56 @@ assert total / many < 4, f'{total / many} of 255 off on average'
 print(f'ok: a rendered view shows what F12 makes: {total / many:.2f} of 255 off on average')
 P
 fi
+# A film: a picture of each frame, as F12 makes that frame. Those that are there stay.
+film="run render.set width=160 height=91 samples=8 bounces=2"
+said="$(do_it moving --do "$film; run render.film path=~/m.png start=20 end=22; run render.told; run render.film path=~/m.png start=19 end=23; run render.told; run time.go to=22; key F12; run render.save path=~/at22.png; try render.film path=~/m.txt; try render.film path=~/m.png start=9 end=3; run render.film path=~/no/m.mp4; run render.told")"
+has "The film is ready: 3 pictures in $tmp/m"; has "The film is ready: 2 pictures in $tmp/m; 3 were there already"; has "has to end with .mp4"; has "the last frame comes before the first"; has "The film wasn't finished: there is no folder $tmp/no"
+[[ "$(ls "$tmp/m" | tr '\n' ' ')" == "m_0019.png m_0020.png m_0021.png m_0022.png m_0023.png " ]] || fail "the pictures of the film: $(ls "$tmp/m")"
+cmp "$tmp/m/m_0022.png" "$tmp/at22.png" || fail "a frame of the film isn't what F12 makes of it"
+! cmp -s "$tmp/m/m_0020.png" "$tmp/m/m_0022.png" || fail "nothing moves in the film"
+echo "ok: a film as pictures, which goes on where it was stopped"
+if command -v ffmpeg >/dev/null; then
+    said="$(do_it falling --do "$film; run render.film path=~/f.mp4 start=1 end=5; run render.told; run render.film path=~/f.mp4 start=1 end=5; run render.told; run render.film path=~/f.webm start=1 end=3; run render.film path=~/f.gif start=1 end=3; run render.film path=~/f.mkv start=1 end=3")"
+    has "f.mp4 with 5 frames"; has "f.mp4 is there already: replace=true"
+    for f in mp4:5:160x90 webm:3:160x90 gif:3:160x91 mkv:3:160x90; do IFS=: read -r end many size <<<"$f"
+        got="$(ffmpeg -v error -i "$tmp/f.$end" -fps_mode passthrough -f framemd5 - </dev/null)"
+        [[ "$(grep -vc '^#' <<<"$got")" == "$many" ]] && grep -qF "dimensions 0: $size" <<<"$got" || fail "f.$end: $got"
+    done
+    ! compgen -G "$tmp/.*.part" >/dev/null || fail "a part of a film is left"
+    said="$(BEE_FFMPEG=/bin/false do_it falling --do "$film; run render.film path=~/g.mp4 start=1 end=3; run render.told")"
+    has "The film wasn't finished: ffmpeg couldn't make it"; [[ ! -e "$tmp/g.mp4" ]] || fail "half a film is left"
+    echo "ok: films as MP4, WebM, GIF and MKV"
+else echo "left out: there is no ffmpeg here"; fi
+
+# The graphics card makes the same pictures as the processor, also one after another in a film, with what bends and what lies on things.
+off="$(cat <<'P'
+import sys, zlib, struct
+def read(p):
+    d = open(p, 'rb').read(); at = 8; z = b''
+    while at < len(d):
+        n, k = struct.unpack('>I4s', d[at:at + 8]); b = d[at + 8:at + 8 + n]; at += 12 + n
+        if k == b'IHDR': w, h = struct.unpack('>II', b[:8])
+        if k == b'IDAT': z += b
+    z = zlib.decompress(z); out = []
+    for y in range(h):
+        r = z[y * (w * 3 + 1) + 1:(y + 1) * (w * 3 + 1)]; last = [0, 0, 0]
+        for x in range(w * 3): last[x % 3] = (last[x % 3] + r[x]) & 255; out.append(last[x % 3])
+    return out
+worst = 0
+for a, b in zip(sys.argv[2::2], sys.argv[3::2]):
+    a, b = read(a), read(b); assert len(a) == len(b); worst = max(worst, sum(abs(x - y) for x, y in zip(a, b)) / len(a))
+assert worst < 1, f'{worst} of 255 off on average'
+print(f'ok: {sys.argv[1]}: at most {worst:.4f} of 255 off on average')
+P
+)"
+said="$(do_it --still --do "run render.set width=160 height=90 samples=16 turn=70; run file.sky path=\"$PWD/BeeModel/exchange/samples/sky_piz.exr\"; run render.start device=GPU; run render.told; run render.save path=~/gpu.png; run render.start device=CPU; run render.save path=~/cpu.png")"
+if ! grep -q "on the graphics card" <<<"$said"; then echo "left out: this graphics card can't make pictures"; else
+    for f in paint:1:2 bones:10:12 breaking:40:42; do IFS=: read -r scene a b <<<"$f"
+        said="$(do_it "$scene" --do "$film; run render.film path=~/${scene}_gpu.png start=$a end=$b device=GPU; run render.told; run render.film path=~/${scene}_cpu.png start=$a end=$b device=CPU")"; has "The film is ready"
+    done
+    pairs=("$tmp/gpu.png" "$tmp/cpu.png"); for f in "$tmp"/*_gpu/*.png; do pairs+=("$f" "${f//_gpu/_cpu}"); done
+    python3 -I -c "$off" "${#pairs[@]} pictures by the graphics card and the processor" "${pairs[@]}"
+fi
 [[ "${1:-}" != quick ]] || exit 0
 
 rt="$(realpath "${1:-../beemodelrt}")"
