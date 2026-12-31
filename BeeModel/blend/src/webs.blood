@@ -1,0 +1,943 @@
+/// Blender's nets of nodes once more, now as nets of BeeModel's own nodes: patterns, and what is done to pictures, stay what
+/// they are and can be changed. Groups are taken out, and shaders that are mixed become one surface whose colour, metallic
+/// and roughness are.
+namespace bee_blend
+
+/// So many nodes there can be one after another.
+priv const LONG_NET: u64 = 120
+/// How far is looked for what only has to be known about.
+priv const SHORT_LOOK: u64 = 24
+priv const NOT_HERE: str = "nodes that BeeModel doesn't have"
+priv const BUMPS: str = "bumps and normal maps"
+priv const MAIN_ONLY: str = "mixed materials (only their main part)"
+priv const TOO_LARGE: str = "nets of nodes that are too large"
+/// What is told when nets aren't taken over, and isn't true when they are.
+priv const NETTED: [str; 7] = ["some of what nodes do to pictures", "patterns that nodes make", "pictures and nodes for roughness and the like", "bumps and normal maps", "mixed materials (only their main part)", "some of how pictures lie", "pictures around a ball or a tube"]
+fn is_netted(what: str) -> bool {
+    for n in NETTED { if n == what { return true } }
+    false
+}
+priv const MATHS: [str; 41] = ["Add", "Subtract", "Multiply", "Divide", "Sine", "Cosine", "Tangent", "Arcsine", "Arccosine", "Arctangent", "Power", "Logarithm", "Minimum", "Maximum", "Round", "Less Than", "Greater Than", "Modulo", "Absolute", "Arctan2", "Floor", "Ceil", "Fraction", "Square Root", "Inverse Square Root", "Sign", "Exponent", "To Radians", "To Degrees", "Hyperbolic Sine", "Hyperbolic Cosine", "Hyperbolic Tangent", "Truncate", "Snap", "Wrap", "Compare", "Multiply Add", "Ping-Pong", "Smooth Minimum", "Smooth Maximum", "Floored Modulo"]
+priv const VECTORS: [str; 30] = ["Add", "Subtract", "Multiply", "Divide", "Cross", "Project", "Reflect", "Dot", "Distance", "Length", "Scale", "Normalize", "Snap", "Floor", "Ceil", "Modulo", "Fraction", "Absolute", "Minimum", "Maximum", "Wrap", "Sine", "Cosine", "Tangent", "", "", "Multiply Add", "Power", "Sign", "Round"]
+priv const MIXES: [str; 19] = ["Mix", "Add", "Multiply", "Subtract", "Screen", "Divide", "Difference", "Darken", "Lighten", "Overlay", "Dodge", "Burn", "Hue", "Saturation", "Value", "Color", "Soft Light", "Linear Light", "Exclusion"]
+priv const GRADIENTS: [str; 7] = ["Linear", "Quadratic", "Easing", "Diagonal", "Radial", "Quadratic Sphere", "Sphere"]
+priv const WAVES: [str; 8] = ["Bands X", "Bands Y", "Bands Z", "Bands Diagonal", "Rings X", "Rings Y", "Rings Z", "Rings Sphere"]
+priv fn named_way(list: [str], i: i64) -> str { if i < 0 || i.to_u64() >= list.len() { "" } else { list[i.to_u64()].clone() } }
+
+/// All that a surface is, or one shader of it. `mirror`, `matte`: a mirror, or nothing of one. `more`: how clear, how strong it glows,
+/// its varnish and what goes in; none if that isn't the same everywhere.
+@derive(Copy)
+struct Skin { color: Wire, metal: Wire, rough: Wire, bend: Option<(u64, u8)>, mirror: bool = false, matte: bool = false, glass: bool = false, more: Option<[f32; 4]> = .Some([1.0, 0.0, 0.0, 0.0]) }
+/// Something that mirrors on something else: varnish, plastic. It is as rough as what mirrors.
+priv fn varnish(under: Skin, over: Skin) -> Skin {
+    if !over.mirror || under.mirror { return under }
+    Skin { rough: if under.matte { over.rough } else { under.rough }, matte: false, bend: if under.bend.is_some() { under.bend } else { over.bend }, ..under }
+}
+
+/// A node that is taken over. `set`: its settings; `name`: of the output that is asked for.
+priv struct Here { level: u64, node: At, out: At, kind: str, name: str, set: Option<At>, deep: u64 }
+priv fn Here.int(h: Here, f: str) -> i64 { if h.set is .Some(s) { s.int(f) } else { 0 } }
+priv fn Here.float(h: Here, f: str) -> f32 { if h.set is .Some(s) { s.float(f) } else { 0.0 } }
+/// 1 for the output of that name.
+priv fn Here.second(h: Here, b: str) -> u8 { if h.name == b { 1 } else { 0 } }
+priv fn Here.knot(h: Here, mut w: Weave, which: u64, kind: str, way: str) -> (u64, bool) { w.of(h.level, h.node, which, kind, way) }
+priv fn out_of(k: u64, o: u8) -> Wire { .By(k, o, false) }
+
+priv fn Nodes.give(mut n: Nodes, mut w: Weave, h: Here, k: u64, name: str, names: [str], one: bool) {
+    if input(h.node, names) is .Some(s) {
+        let v = n.source(mut w, h.level, s, h.deep)
+        w.put(k, name, v, one)
+    }
+}
+/// Several that are called the same there.
+priv fn Nodes.give_all(mut n: Nodes, mut w: Weave, h: Here, k: u64, names: [str], one: bool) { for x in names { n.give(mut w, h, k, x, [x.clone()], one) } }
+/// Where a pattern is asked for, if that is said.
+priv fn Nodes.give_place(mut n: Nodes, mut w: Weave, h: Here, k: u64) -> bool {
+    let .Some(s) = input(h.node, ["Vector"]) else { return false }
+    if !n.is_linked(h.level, s.old) || n.from(h.level, s.old, s).is_none() { return false }
+    let v = n.source(mut w, h.level, s, h.deep)
+    w.put_place(k, v)
+    true
+}
+priv fn Nodes.pass(mut n: Nodes, mut w: Weave, h: Here, names: [str]) -> Wire { if input(h.node, names) is .Some(s) { n.source(mut w, h.level, s, h.deep) } else { PLAIN_GREY } }
+/// What it has there, or about that.
+priv fn Nodes.roughly(mut n: Nodes, h: Here, name: str) -> Got {
+    let left = n.aside()
+    let g = n.some(h.level, h.node, [name.clone()], SHORT_LOOK)
+    n.back(left)
+    g
+}
+/// What an input gets.
+fn Nodes.source(mut n: Nodes, mut w: Weave, level: u64, s: At, deep: u64) -> Wire {
+    let sort = s.int("type")
+    let .Some(f) = n.from(level, s.old, s) else { return .Fixed(value_of(s), sort) }
+    if f.node.is_kind("bNodeSocket") { return .Fixed([0.0; 3], sort) }
+    if deep == 0 || n.left == 0 {
+        w.fails = true
+        return PLAIN_GREY
+    }
+    n.left -= 1
+    let name = f.out.text("identifier")
+    let kind = f.node.text("idname")
+    let got = PLAIN_GREY
+    if kind == "NodeGroupInput" { if n.above(level, s) is .Some((up, group)) && input(group, [name]) is .Some(i) { got = n.source(mut w, up, i, deep - 1) } } else if kind == "ShaderNodeGroup" {
+        if n.inside(level, f.node) is .Some(l) {
+            got = .Fixed([0.0; 3], 2)
+            if n.end(l, "NodeGroupOutput", s) is .Some(e) && input(e, [name]) is .Some(i) { got = n.source(mut w, l, i, deep - 1) }
+        } else { w.fails = true }
+    } else {
+        let out = f.out.clone()
+        return n.knot(mut w, Here { level, node: f.node.clone(), out, kind, name, set: f.node.go("storage"), deep: deep - 1 })
+    }
+    // What goes in or out of a group as a number is one.
+    if f.out.int("type") != 0 { got } else { got.as_number() }
+}
+priv fn Nodes.knot(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    match h.kind {
+        "ShaderNodeRGB" => {
+            let (k, new) = h.knot(mut w, 0, "Color", "")
+            if new { w.put(k, "Color", .Fixed(value_of(h.out), 2), false) }
+            out_of(k, 0)
+        }
+        "ShaderNodeValue" => {
+            let (k, new) = h.knot(mut w, 0, "Value", "")
+            if new { w.put(k, "Value", .Fixed(value_of(h.out), 0), true) }
+            out_of(k, 0)
+        }
+        "ShaderNodeTexImage" => {
+            let k = n.woven_picture(mut w, h)
+            out_of(k, h.second("Alpha"))
+        }
+        "ShaderNodeTexCoord" | "ShaderNodeAttribute" | "ShaderNodeVertexColor" | "ShaderNodeUVMap" | "ShaderNodeNewGeometry" => woven_place(mut w, h)
+        "ShaderNodeMapping" => n.mapping(mut w, h)
+        "ShaderNodeTexNoise" | "ShaderNodeTexMusgrave" => n.woven_noise(mut w, h)
+        "ShaderNodeTexVoronoi" | "ShaderNodeTexWave" | "ShaderNodeTexChecker" | "ShaderNodeTexGradient" | "ShaderNodeTexMagic" | "ShaderNodeTexBrick" => n.woven_pattern(mut w, h)
+        "ShaderNodeValToRGB" => n.woven_ramp(mut w, h)
+        "ShaderNodeRGBCurve" => n.woven_curves(mut w, h)
+        "ShaderNodeFloatCurve" => n.woven_curve(mut w, h)
+        "ShaderNodeMixRGB" | "ShaderNodeMix" => n.woven_mix(mut w, h)
+        "ShaderNodeHueSaturation" | "ShaderNodeBrightContrast" | "ShaderNodeGamma" | "ShaderNodeInvert" => n.woven_color(mut w, h)
+        "ShaderNodeRGBToBW" => n.pass(mut w, h, ["Color"]).as_number()
+        "ShaderNodeClamp" => {
+            let (k, new) = h.knot(mut w, 0, "Math", "Minimum")
+            if new {
+                let v = n.pass(mut w, h, ["Value"])
+                let low = n.pass(mut w, h, ["Min"])
+                let m = w.beside(k, "Math", "Maximum")
+                w.put(m, "A", v, true)
+                w.put(m, "B", low, true)
+                w.put(k, "A", out_of(m, 0), true)
+                n.give(mut w, h, k, "B", ["Max"], true)
+            }
+            out_of(k, 0)
+        }
+        "ShaderNodeSeparateColor" | "ShaderNodeSeparateRGB" | "ShaderNodeSeparateXYZ" | "ShaderNodeCombineColor" | "ShaderNodeCombineRGB" | "ShaderNodeCombineXYZ" => n.woven_parts(mut w, h)
+        "ShaderNodeMapRange" => {
+            let sort = h.int("data_type")
+            let how = h.int("interpolation_type")
+            if (sort != 0 && sort != 10) || how == 1 { w.lost.miss(NOT_HERE) }
+            let (k, new) = h.knot(mut w, 0, "Range", if how == 2 { "Smooth" } else if how == 3 { "Smoother" } else if h.set.is_none() || h.int("clamp") != 0 { "Clamped" } else { "Free" })
+            if new { n.give_all(mut w, h, k, ["Value", "From Min", "From Max", "To Min", "To Max"], true) }
+            out_of(k, 0)
+        }
+        "ShaderNodeMath" => n.woven_math(mut w, h)
+        "ShaderNodeVectorMath" => {
+            let way = named_way(VECTORS, h.node.int("custom1"))
+            if way.is_empty() {
+                w.lost.miss(NOT_HERE)
+                return .Fixed([0.0; 3], 1)
+            }
+            let (k, new) = h.knot(mut w, 0, "Vector Math", way)
+            if new { n.give_rest(mut w, h, k, ["A", "B", "C", "Scale"], false) }
+            out_of(k, h.second("Value"))
+        }
+        // It would be dark in corners; the colour itself goes through.
+        "ShaderNodeAmbientOcclusion" => {
+            w.lost.miss("what nodes make dark in corners (Ambient Occlusion)")
+            if h.name == "AO" { wire_of(1.0) } else { n.pass(mut w, h, ["Color"]) }
+        }
+        // The values that a bump or a normal map has as a vector.
+        "ShaderNodeBump" | "ShaderNodeNormalMap" => {
+            w.lost.miss(NOT_HERE)
+            .Fixed([0.0, 0.0, 1.0], 1)
+        }
+        _ => n.woven_other(mut w, h)
+    }
+}
+/// Its inputs in their order.
+priv fn Nodes.give_rest(mut n: Nodes, mut w: Weave, h: Here, k: u64, names: [str], one: bool) {
+    let all = h.node.chain("inputs")
+    for i in 0..std.num.min(names.len(), all.len()) {
+        let v = n.source(mut w, h.level, all[i], h.deep)
+        w.put(k, names[i], v, one || names[i] == "Scale")
+    }
+}
+/// Something else: what it is if that is one value, or about that.
+priv fn Nodes.woven_other(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let left = n.aside()
+    let known = n.known(h.level, Source { node: h.node.clone(), out: h.out.clone() }, DEEP_NODES)
+    n.back(left)
+    left = n.aside()
+    let varies = known.vague() || known.rim
+    for s in h.node.chain("inputs") { if !varies {
+        let g = n.value(h.level, s, SHORT_LOOK)
+        varies = g.vague() || g.rim
+    } }
+    n.back(left)
+    if varies { w.lost.miss(if known.rim { "colours that are others at the rim" } else if h.kind == "ShaderNodeLightPath" { "materials that are others for light than for the camera (Light Path)" } else if h.kind == "ShaderNodeObjectInfo" { "what is another for each object (Object Info)" } else { NOT_HERE }) }
+    .Fixed(known.v, h.out.int("type"))
+}
+
+priv fn woven_place(mut w: Weave, h: Here) -> Wire {
+    let sort = h.out.int("type")
+    match h.kind {
+        "ShaderNodeTexCoord" => {
+            let (k, _) = h.knot(mut w, 0, "Place", "")
+            w.alive = true
+            let o: u8 = match h.name {
+                "Generated" => 0
+                "Object" => 1
+                "UV" => 2
+                "Normal" => 3
+                _ => 4
+            }
+            if o == 2 { w.map("") }
+            if o == 4 {
+                w.lost.miss("patterns that go by the camera")
+                o = 1
+            }
+            if o == 1 && h.node.pointer("id") != 0 { w.lost.miss("pictures that lie by another object") }
+            out_of(k, o)
+        }
+        "ShaderNodeUVMap" => {
+            let (k, _) = h.knot(mut w, 0, "Place", "")
+            w.alive = true
+            let name = if h.set is .Some(s) { s.text("uv_map") } else { "" }
+            if !name.is_empty() && !(w.stands_for(name, h.node) is .Map) { w.lost.miss("maps that meshes don't have (the usual one is taken)") }
+            w.map(name)
+            out_of(k, 2)
+        }
+        "ShaderNodeNewGeometry" => {
+            if h.name == "Backfacing" { return wire_of(0.0) }
+            let normal = h.name == "Normal" || h.name == "True Normal"
+            if !normal && h.name != "Position" {
+                w.lost.miss(NOT_HERE)
+                return .Fixed(GREY, 0)
+            }
+            w.lost.miss("patterns that go by the place in the world (they go by the object here)")
+            w.alive = true
+            let (k, _) = h.knot(mut w, 0, "Place", "")
+            out_of(k, if normal { 3 } else { 1 })
+        }
+        _ => {
+            let plain = h.kind == "ShaderNodeAttribute"
+            let name = if h.set is .Some(s) { s.text(if plain { "name" } else { "layer_name" }) } else { "" }
+            // One of the object, of what made it, or of the view.
+            if plain && h.int("type") != 0 {
+                w.lost.miss(NOT_HERE)
+                return .Fixed(GREY, sort)
+            }
+            match w.stands_for(name, h.node) {
+                .Map => {
+                    if h.name == "Alpha" { return wire_of(1.0) }
+                    let (k, _) = h.knot(mut w, 0, "Place", "")
+                    w.alive = true
+                    w.map(name)
+                    .By(k, 2, h.name == "Fac")
+                }
+                .Paint(v) => {
+                    w.lost.miss("what is painted on meshes, or has a name there (its mean is taken)")
+                    if h.name == "Alpha" { wire_of(1.0) } else if h.name == "Fac" { wire_of((v[0] + v[1] + v[2]) / 3.0) } else { .Fixed(v, 2) }
+                }
+                .Other => {
+                    w.lost.miss("weights and other values that meshes have by a name (Attribute)")
+                    .Fixed([0.0; 3], sort)
+                }
+                // As Blender has it.
+                .Nothing => .Fixed([0.0; 3], sort)
+            }
+        }
+    }
+}
+priv fn Nodes.woven_noise(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let old = h.kind == "ShaderNodeTexMusgrave"
+    let (k, new) = h.knot(mut w, 0, "Noise", "")
+    if new {
+        w.alive = true
+        if old || h.int("dimensions") != 3 || (h.set is .Some(s) && s.has("type") && s.int("type") != 1) { w.lost.miss("noise of another kind (it looks alike here)") }
+        let _ = n.give_place(mut w, h, k)
+        n.give_all(mut w, h, k, ["Scale", "Detail", "Roughness", "Lacunarity", "Distortion"], true)
+    }
+    let plain = out_of(k, h.second("Color"))
+    let raw = if h.set is .Some(s) { !old && s.has("normalize") && s.int("normalize") == 0 } else { false }
+    if !raw { return plain }
+    // As it comes, around 0: as far as all of its steps reach together.
+    let detail = grey(n.roughly(h, "Detail").v).max(0.0).min(15.0)
+    let rough = grey(n.roughly(h, "Roughness").v).max(0.0)
+    let most: f32 = 0.0
+    let much: f32 = 1.0
+    for i in 0..17u64 {
+        most += much * within(detail + 1.0 - i.to_f32())
+        much = much * rough
+    }
+    let (m, fresh) = h.knot(mut w, if h.name == "Color" { 2 } else { 1 }, "Vector Math", "Multiply Add")
+    if fresh {
+        w.put(m, "A", plain, false)
+        w.put(m, "B", .Fixed([2.0 * most; 3], 1), false)
+        w.put(m, "C", .Fixed([0.0 - most; 3], 1), false)
+    }
+    out_of(m, 0)
+}
+priv const OTHER_CELLS: str = "cells of another kind (Voronoi; they look alike here)"
+priv fn Nodes.woven_pattern(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    match h.kind {
+        "ShaderNodeTexVoronoi" => {
+            let feature = h.int("feature")
+            let (k, new) = h.knot(mut w, 0, "Voronoi", if feature == 1 { "Second" } else if feature == 3 { "Edge" } else { "Nearest" })
+            if new {
+                w.alive = true
+                let detail = if input(h.node, ["Detail"]) is .Some(s) { !s.flag("flag", 8) && (n.from(h.level, s.old, s).is_some() || grey(value_of(s)) > 0.0) } else { false }
+                if (h.set.is_some() && h.int("dimensions") != 3) || (h.int("distance") != 0 && feature != 3) || feature == 2 || feature == 4 || h.int("normalize") != 0 || detail { w.lost.miss(OTHER_CELLS) }
+                let _ = n.give_place(mut w, h, k)
+                n.give_all(mut w, h, k, ["Scale", "Randomness"], true)
+            }
+            if h.name == "Position" || h.name == "W" { w.lost.miss(OTHER_CELLS) }
+            out_of(k, h.second("Color"))
+        }
+        "ShaderNodeTexWave" => {
+            let turn = if h.int("wave_type") == 1 { std.num.clamp(h.int("rings_direction"), 0, 3) + 4 } else { std.num.clamp(h.int("bands_direction"), 0, 3) }
+            let base = named_way(WAVES, turn)
+            let way = match h.int("wave_profile") {
+                1 => "Saw $base"
+                2 => "Triangle $base"
+                _ => base
+            }
+            let (k, new) = h.knot(mut w, 0, "Wave", way)
+            if new {
+                w.alive = true
+                let _ = n.give_place(mut w, h, k)
+                n.give_all(mut w, h, k, ["Scale", "Distortion", "Detail", "Detail Scale", "Detail Roughness"], true)
+                n.give(mut w, h, k, "Phase", ["Phase Offset"], true)
+            }
+            out_of(k, 0)
+        }
+        "ShaderNodeTexChecker" => {
+            let (k, new) = h.knot(mut w, 0, "Checker", "")
+            if new {
+                w.alive = true
+                let _ = n.give_place(mut w, h, k)
+                n.give(mut w, h, k, "Color 1", ["Color1"], false)
+                n.give(mut w, h, k, "Color 2", ["Color2"], false)
+                n.give(mut w, h, k, "Scale", ["Scale"], true)
+            }
+            out_of(k, h.second("Fac"))
+        }
+        "ShaderNodeTexGradient" => {
+            let (k, new) = h.knot(mut w, 0, "Gradient", named_way(GRADIENTS, h.int("gradient_type")))
+            if new {
+                w.alive = true
+                let _ = n.give_place(mut w, h, k)
+            }
+            out_of(k, 0)
+        }
+        "ShaderNodeTexMagic" => {
+            let (k, new) = h.knot(mut w, 0, "Magic", "")
+            if new {
+                w.alive = true
+                let _ = n.give_place(mut w, h, k)
+                n.give_all(mut w, h, k, ["Scale", "Distortion"], true)
+                w.put(k, "Depth", wire_of(h.int("depth").to_f32()), true)
+            }
+            out_of(k, h.second("Fac"))
+        }
+        _ => {
+            let (k, new) = h.knot(mut w, 0, "Brick", "")
+            if new {
+                w.alive = true
+                let _ = n.give_place(mut w, h, k)
+                n.give(mut w, h, k, "Color 1", ["Color1"], false)
+                n.give(mut w, h, k, "Color 2", ["Color2"], false)
+                n.give(mut w, h, k, "Mortar", ["Mortar"], false)
+                n.give_all(mut w, h, k, ["Scale", "Mortar Size", "Mortar Smooth", "Bias"], true)
+                n.give(mut w, h, k, "Width", ["Brick Width"], true)
+                n.give(mut w, h, k, "Height", ["Row Height"], true)
+                w.put(k, "Offset", wire_of(h.float("offset")), true)
+                w.put(k, "Offset Every", wire_of(h.int("offset_freq").to_f32()), true)
+                w.put(k, "Squash", wire_of(h.float("squash")), true)
+                w.put(k, "Squash Every", wire_of(h.int("squash_freq").to_f32()), true)
+            }
+            out_of(k, h.second("Fac"))
+        }
+    }
+}
+priv fn Nodes.woven_ramp(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let .Some(r) = h.set else { return PLAIN_GREY }
+    let clear = h.name == "Alpha"
+    let own: Vec<(f32, [f32; 3])> = []
+    for i in 0..std.num.min(r.count("tot"), 32) { if r.part("data", i) is .Some(d) { own.push((d.float("pos"), if clear { [d.float("a"); 3] } else { [d.float("r"), d.float("g"), d.float("b")] })) } }
+    let sort = r.int("ipotype")
+    let plain = clear || (r.int("color_mode") == 0 && sort != 2 && sort != 3)
+    let (k, new) = h.knot(mut w, if clear { 1 } else { 0 }, "Ramp", if plain && sort == 1 { "Ease" } else if plain && sort == 4 { "Constant" } else { "Linear" })
+    if new {
+        n.give(mut w, h, k, "Factor", ["Fac", "Factor"], true)
+        // Another way from one to the next is followed by many steps.
+        if !plain {
+            own = []
+            for i in 0..32u64 { own.push((i.to_f32() / 31.0, ramp(r, i.to_f32() / 31.0).0)) }
+            own = thin(own)
+        }
+        w.stops(k, own)
+    }
+    .By(k, 0, clear)
+}
+priv fn is_unchanged(m: At) -> bool {
+    for v in steps() {
+        let .Some(c) = curved_color(m, [v; 3]) else { return false }
+        for x in c { if !((x - v).abs() < 0.002) { return false } }
+    }
+    true
+}
+priv fn Nodes.woven_curves(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let .Some(m) = h.set else { return n.pass(mut w, h, ["Color"]) }
+    // One that was never changed.
+    if is_unchanged(m) { return n.pass(mut w, h, ["Color"]) }
+    let (k, new) = h.knot(mut w, 0, "Mix", "Mix")
+    if !new { return out_of(k, 0) }
+    let c = n.pass(mut w, h, ["Color"])
+    n.give(mut w, h, k, "Factor", ["Fac", "Factor"], true)
+    w.put(k, "A", c, false)
+    let s = w.beside(k, "Split", "Plain")
+    let j = w.beside(k, "Join", "Plain")
+    w.put(s, "Vector", c, false)
+    let names: [str; 3] = ["X", "Y", "Z"]
+    for i in 0..3u64 {
+        let all: Vec<(f32, [f32; 3])> = []
+        for v in steps() { all.push((v, [if curved_color(m, [v; 3]) is .Some(d) { d[i] } else { v }; 3])) }
+        let l = w.line(k, out_of(s, i.to_u8()), all)
+        w.put(j, names[i], l, true)
+    }
+    w.put(k, "B", out_of(j, 0), false)
+    out_of(k, 0)
+}
+/// It doesn't go below 0 or above 1.
+priv fn stays_within(w: Weave, c: Wire) -> bool {
+    match c {
+        .Fixed(v, s) => number_of(v, s) >= 0.0 && number_of(v, s) <= 1.0
+        .By(j, _, _) => {
+            for n in ["Noise", "Wave", "Gradient", "Checker", "Ramp", "Picture", "Brick", "Magic"] { if w.knots[j].kind == n { return true } }
+            w.knots[j].way == "Clamped"
+        }
+    }
+}
+priv fn Nodes.woven_curve(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let .Some(set) = h.set else { return n.pass(mut w, h, ["Value"]) }
+    let .Some(m) = set.part("cm", 0) else { return n.pass(mut w, h, ["Value"]) }
+    // It goes on beyond its ends, or stays as it is there.
+    let on = set.flag("flag", 16)
+    let same = on
+    for v in steps() { if same && !((line_at(m, v, true) - v).abs() < 0.002) { same = false } }
+    if same { return n.pass(mut w, h, ["Value"]).as_number() }
+    let (k, new) = h.knot(mut w, 0, "Mix", "Mix")
+    if !new { return out_of(k, 0) }
+    let c = n.pass(mut w, h, ["Value"])
+    n.give(mut w, h, k, "Factor", ["Factor", "Fac"], true)
+    w.put(k, "A", c, true)
+    let all: Vec<(f32, [f32; 3])> = [(v, [line_at(m, v, false); 3]) for v in steps()]
+    let l = w.line(k, c, all)
+    if on && !stays_within(w, c) { for high in [false, true] {
+        let slope = if high { line_at(m, 2.0, true) - line_at(m, 1.0, true) } else { line_at(m, 0.0, true) - line_at(m, -1.0, true) }
+        if slope.abs() < 0.001 { continue }
+        let from = if high { w.sum(k, "Subtract", c, 1.0) } else { c }
+        let past = w.sum(k, if high { "Maximum" } else { "Minimum" }, from, 0.0)
+        let j = w.beside(k, "Math", "Multiply Add")
+        w.put(j, "A", past, true)
+        w.put(j, "B", wire_of(slope), true)
+        w.put(j, "C", l, true)
+        l = out_of(j, 0)
+    } }
+    w.put(k, "B", l, true)
+    out_of(k, 0)
+}
+priv fn Nodes.woven_mix(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let old = h.kind == "ShaderNodeMixRGB"
+    let sort = if old { 2 } else { h.int("data_type") }
+    let how = if old { h.node.int("custom1") } else if sort == 2 { h.int("blend_type") } else { 0 }
+    let one = sort == 0
+    let name = if sort == 2 { "Color" } else if sort == 1 { "Vector" } else { "Float" }
+    let a = if old { "Color1" } else { "A_$name" }
+    let b = if old { "Color2" } else { "B_$name" }
+    // Beyond the two that it mixes, if its factor isn't cut off.
+    if !old && h.int("clamp_factor") == 0 && !(sort == 1 && h.int("factor_mode") == 1) && input(h.node, ["Factor_Float"]) is .Some(f) {
+        let v = grey(value_of(f))
+        if n.from(h.level, f.old, f).is_some() || v < 0.0 || v > 1.0 {
+            if how == 0 { return n.mixed_beyond(mut w, h, a, b, sort) }
+            w.lost.miss("mixes of less than nothing or more than all (Clamp Factor)")
+        }
+    }
+    let (k, new) = h.knot(mut w, 0, "Mix", named_way(MIXES, how))
+    if new {
+        if (!old && sort > 2) || (sort == 1 && h.int("factor_mode") == 1) { w.lost.miss(NOT_HERE) }
+        if old { n.give(mut w, h, k, "Factor", ["Fac", "Factor"], true) } else { n.give(mut w, h, k, "Factor", ["Factor_Float"], true) }
+        n.give(mut w, h, k, "A", [a.clone()], one)
+        n.give(mut w, h, k, "B", [b.clone()], one)
+    }
+    let cut = if old { h.node.flag("custom2", 2) } else { sort == 2 && h.int("clamp_result") != 0 }
+    if !cut { return out_of(k, 0) }
+    if w.known(h.level, h.node, 1) is .Some(j) { return out_of(j, 0) }
+    let c = w.cut(k, out_of(k, 0))
+    w.keep(h.level, h.node, 1, c.knot_of())
+    c
+}
+fn Wire.knot_of(w: Wire) -> u64 { if w is .By(k, _, _) { k } else { 0 } }
+priv fn Nodes.mixed_beyond(mut n: Nodes, mut w: Weave, h: Here, a: str, b: str, sort: i64) -> Wire {
+    let one = sort == 0
+    let (k, new) = h.knot(mut w, 0, "Vector Math", "Multiply Add")
+    if new {
+        let x = n.pass(mut w, h, [a.clone()])
+        let y = n.pass(mut w, h, [b.clone()])
+        let f = n.pass(mut w, h, ["Factor_Float"])
+        let d = w.beside(k, "Vector Math", "Subtract")
+        w.put(d, "A", y, one)
+        w.put(d, "B", x, one)
+        w.put(k, "A", out_of(d, 0), false)
+        w.put(k, "B", f.as_number(), false)
+        w.put(k, "C", x, one)
+    }
+    if sort != 2 { return out_of(k, 0) }
+    // As a colour again.
+    if w.known(h.level, h.node, 1) is .Some(j) { return out_of(j, 0) }
+    let m: u64 = 0
+    if h.int("clamp_result") != 0 { m = w.cut(k, out_of(k, 0)).knot_of() } else {
+        m = w.beside(k, "Mix", "Mix")
+        w.put(m, "Factor", wire_of(0.0), true)
+        w.put(m, "A", out_of(k, 0), false)
+    }
+    w.keep(h.level, h.node, 1, m)
+    out_of(m, 0)
+}
+priv fn Nodes.woven_color(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let (k, new) = h.knot(mut w, 0, match h.kind {
+        "ShaderNodeHueSaturation" => "Hue"
+        "ShaderNodeBrightContrast" => "Bright"
+        "ShaderNodeGamma" => "Gamma"
+        _ => "Invert"
+    }, "")
+    if !new { return out_of(k, 0) }
+    n.give(mut w, h, k, "Color", ["Color"], false)
+    match h.kind {
+        "ShaderNodeHueSaturation" => {
+            n.give_all(mut w, h, k, ["Hue", "Saturation", "Value"], true)
+            n.give(mut w, h, k, "Factor", ["Fac", "Factor"], true)
+        }
+        "ShaderNodeBrightContrast" => {
+            n.give(mut w, h, k, "Bright", ["Bright", "Brightness"], true)
+            n.give(mut w, h, k, "Contrast", ["Contrast"], true)
+        }
+        "ShaderNodeGamma" => n.give(mut w, h, k, "Gamma", ["Gamma"], true)
+        _ => n.give(mut w, h, k, "Factor", ["Fac", "Factor"], true)
+    }
+    out_of(k, 0)
+}
+priv fn Nodes.woven_parts(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let mode = if h.kind == "ShaderNodeSeparateColor" || h.kind == "ShaderNodeCombineColor" { h.int("mode") } else { 0 }
+    if mode > 1 { w.lost.miss(NOT_HERE) }
+    let way = if mode == 1 { "HSV" } else { "Plain" }
+    if h.kind.starts_with("ShaderNodeSeparate") {
+        let (k, new) = h.knot(mut w, 0, "Split", way)
+        if new { n.give(mut w, h, k, "Vector", ["Color", "Image", "Vector"], false) }
+        return out_of(k, match h.name {
+            "Red" | "R" | "X" => 0
+            "Green" | "G" | "Y" => 1
+            _ => 2
+        })
+    }
+    let (k, new) = h.knot(mut w, 0, "Join", way)
+    if new {
+        n.give(mut w, h, k, "X", ["Red", "R", "X"], true)
+        n.give(mut w, h, k, "Y", ["Green", "G", "Y"], true)
+        n.give(mut w, h, k, "Z", ["Blue", "B", "Z"], true)
+    }
+    // A colour that is used as a number is how bright it is, and not the mean.
+    if h.kind == "ShaderNodeCombineXYZ" { return out_of(k, 0) }
+    let (m, fresh) = h.knot(mut w, 1, "Mix", "Mix")
+    if fresh {
+        w.put(m, "Factor", wire_of(0.0), true)
+        w.put(m, "A", out_of(k, 0), false)
+    }
+    out_of(m, 0)
+}
+priv fn Nodes.woven_math(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let way = named_way(MATHS, h.node.int("custom1"))
+    if way.is_empty() {
+        w.lost.miss(NOT_HERE)
+        return wire_of(0.0)
+    }
+    let (k, new) = h.knot(mut w, 0, "Math", way)
+    if new { n.give_rest(mut w, h, k, ["A", "B", "C"], true) }
+    if !h.node.flag("custom2", 1) { return out_of(k, 0) }
+    let (c, fresh) = h.knot(mut w, 1, "Range", "Clamped")
+    if fresh { w.put(c, "Value", out_of(k, 0), true) }
+    out_of(c, 0)
+}
+/// What goes into a mix that does nothing but cut its colour off at 1: a surface does that itself.
+priv fn Nodes.uncut(n: Nodes, level: u64, s: At) -> At {
+    let .Some(f) = n.from(level, s.old, s) else { return s.clone() }
+    if !f.node.is_named("ShaderNodeMix") { return s.clone() }
+    let .Some(set) = f.node.go("storage") else { return s.clone() }
+    if set.int("data_type") != 2 || set.int("blend_type") != 0 || set.int("clamp_result") == 0 { return s.clone() }
+    if input(f.node, ["Factor_Float"]) is .Some(k) && n.from(level, k.old, s).is_none() && grey(value_of(k)) == 0.0 && input(f.node, ["A_Color"]) is .Some(a) { return a }
+    s.clone()
+}
+priv fn Nodes.woven_picture(mut n: Nodes, mut w: Weave, h: Here) -> u64 {
+    let wrap: i64 = 0
+    let edge = false
+    if h.set is .Some(s) {
+        wrap = s.int("projection")
+        edge = s.int("extension") != 0
+        if wrap == 1 && s.float("projection_blend") > 0.01 { w.lost.miss("soft edges between the sides of pictures") }
+        if s.int("interpolation") == 1 { w.lost.miss("pictures whose pixels stay sharp (Closest)") }
+        if wrap > 2 {
+            wrap = 0
+            w.lost.miss("pictures around a ball or a tube")
+        }
+    }
+    let image = h.node.go("id")
+    // Whether it holds colours, or numbers.
+    let plain = false
+    if image is .Some(i) && i.sub("colorspace_settings") is .Some(c) {
+        plain = holds_numbers(i)
+        let name = c.text("name")
+        if !plain && !name.is_empty() && name != "sRGB" { w.lost.miss("how the colours of some pictures are meant (Color Space)") }
+    }
+    let lies = n.lie_of(Tex { node: h.node.spot(), image: h.node.pointer("id"), level: h.level }, h.node)
+    // One that lies as the picture outside does has its place in the map already.
+    let same = if w.cover is .Some(l) { l == lies } else { false }
+    if same { wrap = 0 }
+    let way = if wrap == 1 { "Box" } else if wrap == 2 { "Ball" } else { "Flat" }
+    let (k, new) = h.knot(mut w, 0, "Picture", if plain { "$way Numbers" } else { way })
+    if !new { return k }
+    w.alive = true
+    if image is .Some(i) {
+        let at = w.images.len()
+        for j in 0..w.images.len() { if w.images[j] == i.spot() { at = j } }
+        if at == w.images.len() { w.images.push(i.spot()) }
+        w.knots[k].picture = .Some(at)
+    }
+    if edge { w.edges.push(lies) }
+    if same || n.give_place(mut w, h, k) { return k }
+    w.map("")
+    if wrap != 0 {
+        let p = w.beside(k, "Place", "")
+        w.put(k, "Vector", out_of(p, 2), false)
+    }
+    k
+}
+priv fn Nodes.mapping(mut n: Nodes, mut w: Weave, h: Here) -> Wire {
+    let sort = h.node.int("custom1")
+    let from: Wire = if input(h.node, ["Vector"]) is .Some(s) { n.source(mut w, h.level, s, h.deep) } else { .Fixed([0.0; 3], 1) }
+    if sort != 1 && sort != 3 {
+        let (k, new) = h.knot(mut w, 0, "Mapping", "")
+        if new {
+            w.put_place(k, from)
+            if sort != 2 { n.give(mut w, h, k, "Location", ["Location"], false) }
+            n.give_all(mut w, h, k, ["Rotation", "Scale"], false)
+        }
+        return out_of(k, 0)
+    }
+    if w.known(h.level, h.node, 9) is .Some(k) { return out_of(k, 0) }
+    let at = n.roughly(h, "Location")
+    let turn = n.roughly(h, "Rotation")
+    let size = n.roughly(h, "Scale")
+    if at.rough || turn.rough || size.rough || sort == 3 { w.lost.miss("some of how pictures lie") }
+    // The other way round: first back from its place, then each turn back, and then as much smaller.
+    let now = from
+    for i in 0..5u64 {
+        let move_: [f32; 3] = [0.0; 3]
+        let spin: [f32; 3] = [0.0; 3]
+        let much: [f32; 3] = [1.0; 3]
+        for j in 0..3u64 {
+            if i == 0 { move_[j] = 0.0 - at.v[j] }
+            if i > 0 && i < 4 && j == 3 - i { spin[j] = 0.0 - turn.v[j] }
+            if i == 4 { much[j] = if size.v[j] != 0.0 { 1.0 / size.v[j] } else { 0.0 } }
+        }
+        let still = true
+        for j in 0..3 { if move_[j] != 0.0 || spin[j] != 0.0 || much[j] != 1.0 { still = false } }
+        if still { continue }
+        let k = w.add("Mapping", "", drawn(h.node))
+        w.put_place(k, now)
+        w.put(k, "Location", .Fixed(move_, 1), false)
+        w.put(k, "Rotation", .Fixed(spin, 1), false)
+        w.put(k, "Scale", .Fixed(much, 1), false)
+        now = out_of(k, 0)
+    }
+    if now is .By(k, 0, false) && now != from { w.keep(h.level, h.node, 9, k) }
+    now
+}
+
+/// What bends the light there, if anything does.
+priv fn Nodes.bend(mut n: Nodes, mut w: Weave, level: u64, s: At, deep: u64) -> Option<(u64, u8)> {
+    let f = n.from(level, s.old, s)?
+    if f.node.is_kind("bNodeSocket") { return .None }
+    if deep == 0 || n.left == 0 {
+        w.fails = true
+        return .None
+    }
+    n.left -= 1
+    let name = f.out.text("identifier")
+    let kind = f.node.text("idname")
+    let h = Here { level, node: f.node.clone(), out: f.out.clone(), kind, name, set: f.node.go("storage"), deep: deep - 1 }
+    match h.kind {
+        "NodeGroupInput" => {
+            let (up, group) = n.above(level, s)?
+            n.bend(mut w, up, input(group, [h.name.clone()])?, deep - 1)
+        }
+        "ShaderNodeGroup" => {
+            let l = n.inside(level, h.node)?
+            let e = n.end(l, "NodeGroupOutput", s)?
+            n.bend(mut w, l, input(e, [h.name.clone()])?, deep - 1)
+        }
+        "ShaderNodeBump" => {
+            let height = input(h.node, ["Height"])?
+            let under: Option<(u64, u8)> = if input(h.node, ["Normal"]) is .Some(i) { n.bend(mut w, level, i, deep - 1) } else { .None }
+            if n.from(level, height.old, s).is_none() { return under }
+            let (k, new) = h.knot(mut w, 0, "Bump", if h.node.int("custom1") == 1 { "In" } else { "Out" })
+            if new {
+                n.give_all(mut w, h, k, ["Strength", "Distance", "Height"], true)
+                if under is .Some((j, o)) { w.put(k, "Normal", out_of(j, o), false) }
+            }
+            .Some((k, 0))
+        }
+        "ShaderNodeNormalMap" => {
+            if h.int("space") != 0 {
+                w.lost.miss("normal maps that don't go by the surface (Object or World Space)")
+                return .None
+            }
+            let (k, new) = h.knot(mut w, 0, "Normal Map", "")
+            if new {
+                w.map(if h.set is .Some(t) { t.text("uv_map") } else { "" })
+                n.give(mut w, h, k, "Strength", ["Strength"], true)
+                let v = n.pass(mut w, h, ["Color"])
+                // DirectX has green the other way round.
+                if h.int("convention") == 1 {
+                    let m = w.beside(k, "Vector Math", "Multiply Add")
+                    w.put(m, "A", v, false)
+                    w.put(m, "B", .Fixed([1.0, -1.0, 1.0], 1), false)
+                    w.put(m, "C", .Fixed([0.0, 1.0, 0.0], 1), false)
+                    v = out_of(m, 0)
+                }
+                w.put(k, "Color", v, false)
+            }
+            .Some((k, 0))
+        }
+        "ShaderNodeTexCoord" | "ShaderNodeNewGeometry" => .None
+        "ShaderNodeBevel" => {
+            w.lost.miss("edges that nodes make round (Bevel)")
+            n.bend(mut w, level, input(h.node, ["Normal"])?, deep - 1)
+        }
+        _ => {
+            w.lost.miss(BUMPS)
+            .None
+        }
+    }
+}
+priv fn Nodes.bent_by(mut n: Nodes, mut w: Weave, h: Here) -> Option<(u64, u8)> { n.bend(mut w, h.level, input(h.node, ["Normal"])?, LONG_NET) }
+/// One shader, or several as one. `None`: what has no surface of its own, as light and what is clear.
+priv fn Nodes.skin(mut n: Nodes, mut w: Weave, level: u64, socket: u64, a: At, deep: u64) -> Option<Skin> {
+    let f = n.from(level, socket, a)?
+    if f.node.is_kind("bNodeSocket") { return .None }
+    if deep == 0 || n.left == 0 {
+        w.fails = true
+        return .None
+    }
+    n.left -= 1
+    let name = f.out.text("identifier")
+    let kind = f.node.text("idname")
+    // The values in it may be as far down as if it were the first.
+    let h = Here { level, node: f.node.clone(), out: f.out.clone(), kind, name, set: .None, deep: LONG_NET }
+    let none = wire_of(0.0)
+    let one = wire_of(1.0)
+    match h.kind {
+        "NodeGroupInput" => {
+            let (up, group) = n.above(level, a)?
+            n.skin(mut w, up, input(group, [h.name.clone()])?.old, a, deep - 1)
+        }
+        "ShaderNodeGroup" => {
+            let l = n.inside(level, h.node)?
+            let e = n.end(l, "NodeGroupOutput", a)?
+            n.skin(mut w, l, input(e, [h.name.clone()])?.old, a, deep - 1)
+        }
+        "ShaderNodeBsdfPrincipled" => .Some(n.main_skin(mut w, h))
+        "ShaderNodeBsdfDiffuse" | "ShaderNodeBsdfSheen" | "ShaderNodeBsdfVelvet" | "ShaderNodeBsdfTranslucent" | "ShaderNodeSubsurfaceScattering" | "ShaderNodeBsdfToon" => {
+            let color = n.pass(mut w, h, ["Color"])
+            .Some(Skin { color, metal: none, rough: one, bend: n.bent_by(mut w, h), matte: true })
+        }
+        "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfMetallic" => {
+            let color = n.pass(mut w, h, ["Base Color", "Color"])
+            let rough = n.pass(mut w, h, ["Roughness"])
+            .Some(Skin { color, metal: one, rough, bend: n.bent_by(mut w, h), mirror: true })
+        }
+        "ShaderNodeBsdfGlass" | "ShaderNodeBsdfRefraction" => {
+            let color = n.pass(mut w, h, ["Color"])
+            let rough = n.pass(mut w, h, ["Roughness"])
+            .Some(Skin { color, metal: none, rough, bend: n.bent_by(mut w, h), glass: true })
+        }
+        "ShaderNodeAddShader" => {
+            let both: Option<Skin> = .None
+            for s in h.node.chain("inputs") {
+                let .Some(q) = n.skin(mut w, level, s.old, a, deep - 1) else { continue }
+                both = if both is .Some(p) { .Some(if (p.matte && q.matte) || (p.mirror && q.mirror) { Skin { color: w.both(p.color, q.color), bend: if p.bend.is_some() { p.bend } else { q.bend }, ..p } } else { varnish(p, q) }) } else { .Some(q) }
+            }
+            both
+        }
+        "ShaderNodeMixShader" => n.mixed_skin(mut w, h, deep - 1)
+        _ => .None
+    }
+}
+priv fn Nodes.main_skin(mut n: Nodes, mut w: Weave, h: Here) -> Skin {
+    let color = PLAIN_GREY
+    if input(h.node, ["Base Color", "Color"]) is .Some(s) { color = n.source(mut w, h.level, n.uncut(h.level, s), LONG_NET) }
+    let metal = n.pass(mut w, h, ["Metallic"])
+    let rough = n.pass(mut w, h, ["Roughness"])
+    let left = n.aside()
+    let glass = n.some(h.level, h.node, ["Transmission Weight", "Transmission"], SHORT_LOOK)
+    let alpha = n.some(h.level, h.node, ["Alpha"], SHORT_LOOK)
+    let light = n.some(h.level, h.node, ["Emission Strength"], SHORT_LOOK)
+    let glow = n.some(h.level, h.node, ["Emission Color", "Emission"], SHORT_LOOK)
+    let coat = n.some(h.level, h.node, ["Coat Weight", "Clearcoat"], SHORT_LOOK)
+    let under = n.some(h.level, h.node, ["Subsurface Weight", "Subsurface"], SHORT_LOOK)
+    n.back(left)
+    let much = if grey(light.v) > 0.0 { grey(light.v) * grey(glow.v) } else { 0.0 }
+    let more: Option<[f32; 4]> = if alpha.vague() || light.vague() || coat.vague() || under.vague() || (much > 0.0 && glow.vague()) { .None } else { .Some([grey(alpha.v), much, grey(coat.v), grey(under.v)]) }
+    Skin { color, metal, rough, bend: n.bent_by(mut w, h), glass: grey(glass.v) > 0.5, more }
+}
+priv fn Nodes.mixed_skin(mut n: Nodes, mut w: Weave, h: Here, deep: u64) -> Option<Skin> {
+    let all = h.node.chain("inputs")
+    if all.len() < 3 { return .None }
+    let left = n.aside()
+    let how = n.value(h.level, all[0], SHORT_LOOK)
+    n.back(left)
+    let known = !how.vague() && !how.rim
+    let k = within(number_of(how.v, if all[0].int("type") == 2 { 2 } else { 0 }))
+    if known && (k <= 0.001 || k >= 0.999) { return n.skin(mut w, h.level, all[if k > 0.5 { 2 } else { 1 }].old, h.node, deep) }
+    let first = n.skin(mut w, h.level, all[1].old, h.node, deep)
+    let second = n.skin(mut w, h.level, all[2].old, h.node, deep)
+    if first.is_none() || second.is_none() {
+        // What glows and is mixed in leaves less of the surface.
+        let glows = if n.from(h.level, all[if first.is_some() { 2 } else { 1 }].old, h.node) is .Some(f) { f.node.is_named("ShaderNodeEmission") } else { false }
+        let s = if first.is_some() { first? } else { second? }
+        if !glows || !known { return .Some(s) }
+        return .Some(Skin { color: w.mix(wire_of(if first.is_some() { 1.0 - k } else { k }), .Fixed([0.0; 3], 2), s.color, false), ..s })
+    }
+    let p = first?
+    let q = second?
+    // How much of it mirrors on what doesn't.
+    let shine = if p.matte && q.mirror { k } else if p.mirror && q.matte { 1.0 - k } else { 1.0 }
+    if how.rim || (shine < 0.26 && !how.vague()) { return .Some(if p.mirror && q.matte { varnish(q, p) } else { varnish(p, q) }) }
+    if p.glass != q.glass {
+        w.lost.miss(MAIN_ONLY)
+        return .Some(if k > 0.5 { q } else { p })
+    }
+    if p.more.is_none() || p.more != q.more { w.lost.miss(MAIN_ONLY) }
+    if (p.matte && q.mirror) || (p.mirror && q.matte) { w.dull = true }
+    let f = n.source(mut w, h.level, all[0], LONG_NET)
+    if p.bend.is_some() && q.bend.is_some() && p.bend != q.bend { w.lost.miss(BUMPS) }
+    let color = w.mix(f, p.color, q.color, false)
+    let metal = w.mix(f, p.metal, q.metal, true)
+    let rough = if p.matte && q.mirror { q.rough } else if p.mirror && q.matte { p.rough } else { w.mix(f, p.rough, q.rough, true) }
+    .Some(Skin { color, metal, rough, bend: if p.bend.is_some() { p.bend } else { q.bend }, mirror: p.mirror && q.mirror, matte: p.matte && q.matte, glass: p.glass, more: p.more })
+}
+/// The pictures of a net, and whether the picture stays outside: that makes the holes.
+struct Woven { images: Vec<(u64, u64)>, holes: bool }
+/// The material as a net, if there is more to it than a colour or a picture. `s` is what was made of it without one, and `photo` its
+/// picture; `first` what couldn't be.
+fn Nodes.weave(mut n: Nodes, m: At, mut s: Stuff, photo: Option<Tex>, first: Losses, mut lost: Losses) -> Option<Woven> {
+    let own = Losses {}
+    let lies = Lie {}
+    let holes = false
+    let plain = false
+    if photo is .Some(p) {
+        lies = n.lie(p, m, mut own)
+        holes = !s.solid && n.is_clear_used(p, m)
+        if look(m, p.node).go("id") is .Some(i) { plain = holds_numbers(i) }
+    }
+    let any = s.tone.is_some() || plain
+    for l in first.list { if is_netted(l.what) { any = true } }
+    for l in own.list { if is_netted(l.what) { any = true } }
+    if !any { return .None }
+    let w = weave_of(m, if holes { .Some(lies) } else { .None }, lost.now)
+    n.left = 4000
+    let e = n.end(0, "ShaderNodeOutputMaterial", m)?
+    let found = n.skin(mut w, 0, input(e, ["Surface"])?.old, m, LONG_NET)
+    if w.fails {
+        lost.miss(TOO_LARGE)
+        return .None
+    }
+    let skin = found?
+    let bend = skin.bend
+    // What moves the surface bends its light at least.
+    if input(e, ["Displacement"]) is .Some(d) && n.from(0, d.old, m).is_some() {
+        bend = n.moved_by(mut w, 0, d, bend, LONG_NET)
+        if m.int("displacement_method") > 0 { w.lost.miss("relief that is really there (Displacement; it only looks so here)") }
+    }
+    if w.fails {
+        lost.miss(TOO_LARGE)
+        return .None
+    }
+    if !w.alive && w.knots.len() < 2 { return .None }
+    if !holes {
+        w.put(0, "Color", skin.color, false)
+        if skin.color is .Fixed(v, t) { s.color = if t == 0 { [number_of(v, t); 3] } else { v } }
+    }
+    w.put(0, "Metallic", skin.metal, true)
+    if skin.metal is .Fixed(v, t) { s.metallic = number_of(v, t) }
+    w.put(0, "Roughness", skin.rough, true)
+    if skin.rough is .Fixed(v, t) { s.roughness = number_of(v, t) }
+    if bend is .Some((k, o)) { w.put(0, "Normal", out_of(k, o), false) }
+    // Those of the colour are still true if that isn't in it.
+    for l in first.list { if !is_netted(l.what) || (holes && (l.what == "some of what nodes do to pictures" || l.what == "patterns that nodes make")) { lost.miss(l.what) } }
+    for l in w.lost.list { lost.miss(l.what) }
+    if w.dull { s.ior = 1.0 }
+    let Weave { knots, edges, maps, images, .. } = move w
+    s.web = [Web { knots, edges, maps }]
+    .Some(Woven { images, holes })
+}
+/// The end for what moves a surface, as a bump on top of another.
+priv fn Nodes.moved_by(mut n: Nodes, mut w: Weave, level: u64, s: At, under: Option<(u64, u8)>, deep: u64) -> Option<(u64, u8)> {
+    let .Some(f) = n.from(level, s.old, s) else { return under }
+    if deep == 0 { return under }
+    let name = f.out.text("identifier")
+    let kind = f.node.text("idname")
+    let h = Here { level, node: f.node.clone(), out: f.out.clone(), kind, name, set: .None, deep: LONG_NET }
+    match h.kind {
+        "NodeGroupInput" => if n.above(level, s) is .Some((up, group)) && input(group, [h.name.clone()]) is .Some(i) { n.moved_by(mut w, up, i, under, deep - 1) } else { under }
+        "ShaderNodeGroup" => if n.inside(level, h.node) is .Some(l) && n.end(l, "NodeGroupOutput", s) is .Some(e) && input(e, [h.name.clone()]) is .Some(i) { n.moved_by(mut w, l, i, under, deep - 1) } else { under }
+        "ShaderNodeDisplacement" => {
+            let .Some(height) = input(h.node, ["Height"]) else { return under }
+            if n.from(level, height.old, s).is_none() { return under }
+            let (k, new) = h.knot(mut w, 0, "Bump", "Out")
+            if new {
+                w.put(k, "Strength", wire_of(1.0), true)
+                n.give(mut w, h, k, "Distance", ["Scale"], true)
+                n.give(mut w, h, k, "Height", ["Height"], true)
+                if under is .Some((j, o)) { w.put(k, "Normal", out_of(j, o), false) }
+            }
+            .Some((k, 0))
+        }
+        "ShaderNodeVectorDisplacement" => {
+            w.lost.miss(BUMPS)
+            under
+        }
+        // A number that goes there itself is how high it is.
+        _ => {
+            if h.node.is_kind("bNodeSocket") { return under }
+            let v = n.source(mut w, level, s, LONG_NET)
+            if v is .Fixed(_, _) { return under }
+            let k = w.add("Bump", "Out", drawn(h.node))
+            w.put(k, "Strength", wire_of(1.0), true)
+            w.put(k, "Distance", wire_of(1.0), true)
+            w.put(k, "Height", v, true)
+            if under is .Some((j, o)) { w.put(k, "Normal", out_of(j, o), false) }
+            .Some((k, 0))
+        }
+    }
+}

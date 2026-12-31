@@ -1,0 +1,136 @@
+/// Where the corners of faces look, if that was set by hand in Blender. It keeps two small numbers for each corner: how far that
+/// leans from what the shape says, and to which side, as parts of the angles between the edges around it.
+namespace bee_blend
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+/// `b` so many times more.
+fn plus(a: [f64; 3], b: [f64; 3], k: f64) -> [f64; 3] { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k] }
+fn minus(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = dot(a, a).sqrt()
+    if l > 1.0e-35 { [a[0] * (1.0 / l), a[1] * (1.0 / l), a[2] * (1.0 / l)] } else { [0.0; 3] }
+}
+fn angle(k: f64) -> f64 { k.max(-1.0).min(1.0).acos() }
+priv const NONE: u32 = 0xffff_ffff
+/// An edge that is nearer to a normal than this says nothing about its sides.
+priv const ALONG: f64 = 0.9999
+priv const ROUND: f64 = 6.283185307179586
+
+priv fn point(s: Shape, i: u32) -> [f64; 3] {
+    let p = s.points[s.corners[i.to_u64()].to_u64()]
+    [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()]
+}
+fn pair(p: u32, q: u32) -> u64 { std.num.min(p, q).to_u64() << 32 | std.num.max(p, q).to_u64() }
+/// How the faces go on around their points. `over`: over the edge that begins at a corner, the corner where that edge begins in the
+/// other face; `NONE` where shading stops.
+priv struct Around { next: Vec<u32> = [], last: Vec<u32> = [], face: Vec<u32> = [], over: Vec<u32> = [], ups: Vec<[f64; 3]> = [] }
+priv fn around(s: Shape) -> Around {
+    let a = Around { over: Vec.filled(s.corners.len(), NONE) }
+    for f in 1..s.starts.len() {
+        let from = s.starts[f - 1]
+        let to = s.starts[f]
+        for i in from..to {
+            a.next.push(if i + 1 == to { from } else { i + 1 })
+            a.last.push(if i == from { to - 1 } else { i - 1 })
+            a.face.push((f - 1).to_u32())
+        }
+        let o = point(s, from)
+        let up: [f64; 3] = [0.0; 3]
+        for i in from + 2..to { up = plus(up, cross(minus(point(s, i - 1), o), minus(point(s, i), o)), 1.0) }
+        a.ups.push(unit(up))
+    }
+    let sharp: Set<u64> = Set.new()
+    for m in s.marks { if m.sharp { let _ = sharp.insert(pair(m.ends[0], m.ends[1])) } }
+    // Of each edge how many faces it has, and the first two corners that it begins at.
+    let edges: Map<u64, (u32, u32, u32)> = Map.with_capacity(s.corners.len())
+    for i in 0..s.corners.len() {
+        let k = pair(s.corners[i], s.corners[a.next[i].to_u64()])
+        edges.insert(k, if edges.lookup(k) is .Some(e) { (e.0 + 1, e.1, if e.0 == 1 { i.to_u32() } else { e.2 }) } else { (1, i.to_u32(), NONE) })
+    }
+    for i in 0..s.corners.len() {
+        let k = pair(s.corners[i], s.corners[a.next[i].to_u64()])
+        let .Some(e) = edges.lookup(k) else { continue }
+        if e.0 != 2 { continue }
+        let other = if e.1 == i.to_u32() { e.2 } else { e.1 }.to_u64()
+        // Two faces, both smooth, and neither is inside out beside the other.
+        if !is_flat(s, a.face[i]) && !is_flat(s, a.face[other]) && s.corners[i] != s.corners[other] && !sharp.contains(k) { a.over[i] = other.to_u32() }
+    }
+    a
+}
+priv fn is_flat(s: Shape, f: u32) -> bool { !s.smooth || (!s.flat.is_empty() && s.flat[f.to_u64()]) }
+
+/// The corners at one point that are shaded as one, in their order, and whether they go all the way around it.
+priv fn fan_of(a: Around, c: u32) -> (Vec<u32>, bool) {
+    // Back to where shading stops, or all the way around. The first corner has the lowest number of those then.
+    let first = c
+    for _ in 0..a.next.len() {
+        let o = a.over[first.to_u64()]
+        if o == NONE { break }
+        first = a.next[o.to_u64()]
+        if first == c { break }
+    }
+    let fan: Vec<u32> = [first]
+    let now = first
+    for _ in 0..a.next.len() {
+        let o = a.over[a.last[now.to_u64()].to_u64()]
+        if o == NONE || o == first { break }
+        fan.push(o)
+        now = o
+    }
+    (fan, a.over[first.to_u64()] != NONE)
+}
+priv fn way(s: Shape, i: u32, to: u32) -> [f64; 3] { unit(minus(point(s, to), point(s, i))) }
+/// Where the corners of a fan look. `tilt` and `side`: the two numbers, from -1 to 1.
+priv fn look_of(s: Shape, a: Around, fan: [u32], ring: bool, tilt: f64, side: f64) -> [f64; 3] {
+    let sum: [f64; 3] = [0.0; 3]
+    for i in fan { sum = plus(sum, a.ups[a.face[i.to_u64()].to_u64()], angle(dot(way(s, i, a.next[i.to_u64()]), way(s, i, a.last[i.to_u64()])))) }
+    let up = unit(sum)
+    let end = fan[fan.len() - 1]
+    let one = way(s, fan[0], a.next[fan[0].to_u64()])
+    let other = way(s, end, a.last[end.to_u64()])
+    if tilt == 0.0 || !(dot(one, up).abs() < ALONG && dot(other, up).abs() < ALONG) { return up }
+    // How far the edges are from it, on the average: each once.
+    let far = if ring { 0.0 } else { angle(dot(one, up)) }
+    for i in fan { far += angle(dot(way(s, i, a.last[i.to_u64()]), up)) }
+    far = far / (fan.len().to_f64() + (if ring { 0.0 } else { 1.0 }))
+    let x = unit(plus(one, up, 0.0 - dot(one, up)))
+    let y = unit(cross(up, x))
+    let z = unit(plus(other, up, 0.0 - dot(other, up)))
+    let wide = ROUND
+    if dot(x, z) < ALONG {
+        let b = angle(dot(x, z))
+        wide = if dot(y, z) < 0.0 { ROUND - b } else { b }
+    }
+    if far == 0.0 || wide == 0.0 { return up }
+    let l = tilt * (if tilt > 0.0 { far } else { ROUND - far })
+    let b = side * (if side > 0.0 { wide } else { ROUND - wide })
+    let flat = plus([x[0] * b.cos(), x[1] * b.cos(), x[2] * b.cos()], y, b.sin())
+    plus([up[0] * l.cos(), up[1] * l.cos(), up[2] * l.cos()], flat, l.sin())
+}
+/// Where each corner looks. `told`: the two numbers of each. Empty if they say nothing.
+fn looks(s: Shape, told: [[i32; 2]]) -> Vec<[f32; 3]> {
+    let n = s.corners.len()
+    let any = false
+    for t in told { if t[0] != 0 { any = true } }
+    if told.len() != n || !any { return [] }
+    let a = around(s)
+    let out: Vec<[f32; 3]> = Vec.filled(n, [0.0; 3])
+    let done: Vec<bool> = Vec.filled(n, false)
+    for c in 0..n {
+        if done[c] { continue }
+        let (fan, ring) = fan_of(a, c.to_u32())
+        let tilt: i64 = 0
+        let side: i64 = 0
+        for i in fan {
+            done[i.to_u64()] = true
+            tilt += told[i.to_u64()][0].to_i64()
+            side += told[i.to_u64()][1].to_i64()
+        }
+        let many = fan.len().to_i64()
+        let look = look_of(s, a, fan, ring, (tilt / many).to_f64() / 32767.0, (side / many).to_f64() / 32767.0)
+        if !(look[0].is_finite() && look[1].is_finite() && look[2].is_finite()) { continue }
+        for i in fan { out[i.to_u64()] = [look[0].to_f32(), look[1].to_f32(), look[2].to_f32()] }
+    }
+    out
+}

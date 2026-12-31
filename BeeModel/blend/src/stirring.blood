@@ -1,0 +1,302 @@
+/// What moves in a scene, and what falls or holds together in it.
+namespace bee_blend
+
+/// The numbers of what can move, as BeeModel's own files count them: 0 place, 3 turn, 6 size, 9 colour, and these.
+priv const METALLIC: u32 = 12
+priv const ROUGHNESS: u32 = 13
+priv const GLOWS: u32 = 14
+priv const OPAQUE: u32 = 15
+priv const STRENGTH: u32 = 16
+priv const SIZE: u32 = 17
+priv const LENGTH: u32 = 18
+priv const STOP: u32 = 19
+priv const FOCUS: u32 = 20
+priv const SEEN: u32 = 21
+/// Not below the least and not above the most; what isn't a number is 0.
+priv fn at_most(v: f32, least: f32, most: f32) -> f32 { if v.is_finite() { v.max(least).min(most) } else { 0.0 } }
+
+/// Its rigid body: ours go by nearly the same numbers.
+fn Reader.falls(mut r: Reader, o: At) -> Option<Falls> {
+    let b = o.go("rigidbody_object")?
+    // What is led by keys, or isn't let go yet, stays or goes where it is led.
+    // The keys that let it go: up to the frame before the last one that says so.
+    let quiet = Losses {}
+    let last: Option<f32> = .None
+    let was: Option<bool> = .None
+    let turns: u64 = 0
+    let held = false
+    for c in curves(o, mut quiet) {
+        if c.path != "rigid_body.kinematic" { continue }
+        for k in c.it.keys {
+            let on = k.value > 0.5
+            if was is .Some(w) { if w != on { turns += 1 } } else { held = on }
+            if on { last = .None } else if last.is_none() { last = .Some(k.at) }
+            was = .Some(on)
+        }
+    }
+    if turns > 1 || (turns == 1 && !held) { r.miss("things that are carried after they fell (they are let go once)") }
+    let falls = b.int("type") == 0 && !b.flag("flag", 0x20) && (if was.is_some() { !held || last.is_some() } else { !b.flag("flag", 1) })
+    let shape = match b.int("shape") {
+        0 => "Box"
+        1 => "Ball"
+        6 => "Mesh"
+        7 => "Children"
+        _ => "Hull"
+    }
+    let until: f32 = if falls && held && last is .Some(f) { (f - 1.0).max(0.0) } else { 0.0 }
+    .Some(Falls { falls, shape, mass: at_most(b.float("mass"), 0.0, 1.0e6).max(0.001), friction: at_most(b.float("friction"), 0.0, 100.0), bounce: at_most(b.float("restitution"), 0.0, 1.0), drag: at_most(b.float("lin_damping"), 0.0, 1.0), spin_drag: at_most(b.float("ang_damping"), 0.0, 1.0), until, stands: o.int("index") == 2947 })
+}
+
+priv const LAMP_MOVES: str = "movement of some settings of lights and cameras"
+/// What moves of a thing's other numbers: of itself and of its data.
+fn Reader.turns(mut r: Reader, o: At, kind: Kind, stops: bool) -> Vec<Moves> {
+    let out: Vec<Moves> = []
+    for c in curves(o, mut r.world.lost) {
+        if is_turn(c.path) || c.path == "rigid_body.kinematic" { continue }
+        if c.path == "hide_render" { out.push(c.it.with(SEEN, -1.0, 1.0)) } else if kind is .Bone(_, _) && boned(c.path).is_some() { continue } else if c.path.starts_with("pose.") { r.miss("movement of bones") } else if c.path != "hide_viewport" { r.miss("movement of modifiers and other settings") }
+    }
+    let .Some(d) = o.go("data") else { return out }
+    if d.is_elsewhere() || kind is .Shape(_) { return out }
+    for c in curves(d, mut r.world.lost) {
+        if kind is .Light(l) { if lamp_move(c, d, l) is .Some(m) { out.push(m) } else { r.miss(LAMP_MOVES) } }
+        if kind is .Camera(l) {
+            let raw = d.float("lens")
+            match c.path {
+                "lens" => out.push(c.it.with(LENGTH, if raw != 0.0 { l.length / raw } else { 1.0 }, 0.0))
+                "dof.focus_distance" => out.push(c.it.with(FOCUS, 1.0, 0.0))
+                "ortho_scale" | "shift_x" | "shift_y" | "clip_start" => r.miss("movement of a camera's Orthographic Scale, Shift or Clip Start")
+                _ => if c.path == "dof.aperture_fstop" && stops { out.push(c.it.with(STOP, 1.0, 0.0)) } else { r.miss(LAMP_MOVES) }
+            }
+        }
+    }
+    out
+}
+priv fn lamp_move(c: Curve, d: At, l: Light) -> Option<Moves> {
+    let names: [str; 3] = ["r", "g", "b"]
+    let raw = d.float(if d.has("energy_new") { "energy_new" } else { "energy" })
+    .Some(match c.path {
+        "energy" => c.it.with(STRENGTH, if raw != 0.0 { l.power / raw } else { 1.0 }, 0.0)
+        "color" => {
+            if c.index > 2 { return .None }
+            let v = d.float(names[c.index])
+            c.it.with(9 + c.index.to_u32(), if v != 0.0 { l.color[c.index] / v } else { 1.0 }, 0.0)
+        }
+        "shadow_soft_size" => if l.kind == 0 || l.kind == 2 { c.it.with(SIZE, 1.0, 0.0) } else { return .None }
+        "size" => if l.kind == 3 { c.it.with(SIZE, 1.0, 0.0) } else { return .None }
+        "angle" => if l.kind == 1 { c.it.with(SIZE, DEGREES, 0.0) } else { return .None }
+        _ => return .None
+    })
+}
+/// The same for a material: what comes from its surface.
+fn Reader.hues(mut r: Reader, m: At, mut s: Stuff) {
+    let .Some(t) = m.go("nodetree") else { return }
+    for c in curves(t, mut r.world.lost) {
+        let node = ""
+        let name = ""
+        if socket(c.path) is .Some((of, i)) { for n in t.chain("nodes") { if node.is_empty() && n.text("name") == of {
+            let ins = n.chain("inputs")
+            if i < ins.len() {
+                node = n.text("idname")
+                name = ins[i].text("name")
+            }
+        } } }
+        let glows = node == "ShaderNodeEmission"
+        let known = glows || node == "ShaderNodeBsdfPrincipled" || node == "ShaderNodeBsdfDiffuse"
+        let prop: Option<u32> = if !known { .None } else { match name {
+            "Base Color" | "Color" => if glows { .None } else { .Some(9 + c.index.to_u32()) }
+            "Metallic" => .Some(METALLIC)
+            "Roughness" => .Some(ROUGHNESS)
+            "Emission Strength" | "Strength" => .Some(GLOWS)
+            "Alpha" => .Some(OPAQUE)
+            _ => .None
+        } }
+        if prop is .Some(p) {
+            // Its clearness is a number of its own here.
+            if !(name.ends_with("Color") && c.index > 2) { s.moves.push(c.it.with(p, 1.0, 0.0)) }
+        } else { r.miss("movement in the nodes of materials") }
+    }
+}
+
+// ---- joints
+/// What holds its rigid bodies together: once all of them are here. `pace`: in how many parts it cuts a second.
+fn Reader.tie(mut r: Reader, all: [Blend], pace: f32) {
+    let ties = std.mem.replace(mut r.ties, [])
+    for t in ties {
+        let (me, spot, copy) = t
+        let .Some(c) = at_spot(all, spot) else { continue }
+        r.about(r.world.things[me].name.clone())
+        let .Some(h) = r.held(c, copy, pace) else { continue }
+        // It has a place of its own here, also if it was on one of the two there.
+        if r.world.things[me].kind is .Empty(_) { r.world.things[me].joint = .Some(h) } else if r.world.things.len() < MOST_THINGS {
+            let o: view Thing = r.world.things[me]
+            let new = Thing { name: "${o.name} joint", group: o.group.clone(), folder: o.folder, locked: o.locked, kind: .Empty(0.3), matrix: o.matrix, shown: o.shown, joint: .Some(h) }
+            r.world.things.push(new)
+        }
+    }
+    r.about("")
+}
+priv fn Reader.held(mut r: Reader, c: At, copy: u64, pace: f32) -> Option<Held> {
+    if !c.flag("flag", 1) {
+        r.miss("joints that are switched off")
+        return .None
+    }
+    let one = c.go("ob1")
+    let two = c.go("ob2")
+    if one.is_none() || two.is_none() {
+        r.miss("joints that hold only one thing (Blender leaves those out too)")
+        return .None
+    }
+    let a = r.thing(copy, one?)
+    let b = r.thing(copy, two?)
+    if a.is_none() || b.is_none() || a == b {
+        r.miss("joints whose two things aren't both here")
+        return .None
+    }
+    // It breaks by the push in each part of a second.
+    let breaks = if c.flag("flag", 8) { at_most(c.float("breaking_threshold").max(0.0) * pace, 0.0, 1.0e9) } else { 0.0 }
+    let h = Held { kind: "Fixed", who: a?, on: b?, ends: false, low: 0.0, high: 0.0, speed: 0.0, force: 0.0, breaks, meet: !c.flag("flag", 4) }
+    let type_ = c.int("type")
+    match type_ {
+        8 => {}
+        0 => h.kind = "Point"
+        1 => {
+            h.kind = "Hinge"
+            h.ends = c.flag("flag", 0x400)
+            h.low = at_most(to_degrees(c.float("limit_ang_z_lower")), -180.0, 180.0)
+            h.high = at_most(to_degrees(c.float("limit_ang_z_upper")), -180.0, 180.0)
+        }
+        // How far this one goes is counted for the second of the two.
+        3 | 9 => {
+            if type_ == 9 { r.miss("that a piston turns too (it only slides)") }
+            h.kind = "Slider"
+            h.who = b?
+            h.on = a?
+            h.ends = c.flag("flag", 0x20)
+            h.low = at_most(c.float("limit_lin_x_lower"), -1.0e4, 1.0e4)
+            h.high = at_most(c.float("limit_lin_x_upper"), -1.0e4, 1.0e4)
+        }
+        11 => if c.flag("flag", 0x8000) {
+            h.kind = "Turns"
+            h.speed = at_most(to_degrees(c.float("motor_ang_target_velocity")), -1.0e5, 1.0e5)
+            h.force = at_most(c.float("motor_ang_max_impulse"), 0.0, 1.0e9)
+        } else if c.flag("flag", 0x4000) {
+            h.kind = "Pushes"
+            h.speed = at_most(c.float("motor_lin_target_velocity"), -1.0e5, 1.0e5)
+            h.force = at_most(c.float("motor_lin_max_impulse"), 0.0, 1.0e9)
+        } else { return .None }
+        _ => {
+            r.miss("joints of Blender's general kind, and its springs")
+            return .None
+        }
+    }
+    // From more to less there are no ends, as there.
+    if h.low > h.high {
+        let low = h.low
+        h.ends = false
+        h.low = h.high
+        h.high = low
+    }
+    .Some(h)
+}
+
+// ---- movement of places
+priv fn has_actions(all: [Blend], olds: [(u64, (u64, u64))]) -> bool { if olds.is_empty() { false } else { !all_of(all, olds[0].1.0, "AC\0\0").is_empty() } }
+/// Its own three numbers for each say all of where it is.
+priv fn is_simple(o: At, all: [Curve]) -> bool {
+    if o.int("rotmode") != 1 || o.three("drot") != [0.0; 3] || (o.has("dscale") && o.three("dscale") != [1.0; 3]) { return false }
+    for c in all { if is_turn(c.path) && c.path != "location" && c.path != "rotation_euler" && c.path != "scale" { return false } }
+    true
+}
+/// What moves of each thing, and where that isn't its own doing.
+fn Reader.stir(mut r: Reader, all: [Blend]) {
+    let .Some(film) = r.world.film else { return }
+    if !has_actions(all, r.olds) { return }
+    let held: Vec<u64> = []
+    for i in 0..r.olds.len() {
+        let (copy, spot) = r.olds[i]
+        let .Some(o) = at_spot(all, spot) else { continue }
+        let quiet = Losses {}
+        let l = curves(o, mut quiet)
+        let moved = false
+        for c in l { if is_turn(c.path) { moved = true } }
+        let tied = false
+        for c in o.chain("constraints") { if !c.flag("flag", 0x204) && c.float("enforce") > 0.0 { tied = true } }
+        let own = if r.world.things[i].own.is_some() { true } else { r.world.things[i].parent.is_none() && o.pointer("parent") == 0 && is_same(local(o, mut r.places), r.world.things[i].matrix) }
+        if !own || tied {
+            if copy == 0 { held.push(i) } else if moved || tied {
+                r.about(r.world.things[i].name.clone())
+                r.miss("movement in copies of collections")
+                r.about("")
+            }
+            continue
+        }
+        if moved { r.stir_one(i, o, l, film) }
+    }
+    r.follow(all, held, film)
+}
+priv fn is_same(a: [f64; 16], b: [f64; 16]) -> bool {
+    for i in 0..16 { if !((a[i] - b[i]).abs() <= 1.0e-6 * b[i].abs().max(1.0)) { return false } }
+    true
+}
+priv fn Reader.stir_one(mut r: Reader, i: u64, o: At, l: [Curve], film: Film) {
+    if is_simple(o, l) {
+        let d = o.three("dloc")
+        for c in l {
+            if c.index > 2 { continue }
+            let n = c.index.to_u32()
+            match c.path {
+                "location" => r.world.things[i].moves.push(c.it.with(n, 1.0, d[c.index].to_f32()))
+                "rotation_euler" => r.world.things[i].moves.push(c.it.with(n + 3, DEGREES, 0.0))
+                "scale" => r.world.things[i].moves.push(c.it.with(n + 6, 1.0, 0.0))
+                _ => {}
+            }
+        }
+        return
+    }
+    // Where it is at each frame, as its own numbers here are of another kind.
+    let to: (f32, f32) = (1.0e30, -1.0e30)
+    let own: Vec<Curve> = [c.clone() for c in l if is_turn(c.path)]
+    reach(mut to, own, (film.first.to_f32(), film.last.to_f32()))
+    let f = to.0
+    while f <= to.1 && r.world.things[i].places.len() < 100_000 {
+        r.places.go(.Some(f))
+        let m = local(o, mut r.places)
+        r.world.things[i].places.push((f, m))
+        f += 1.0
+    }
+    r.places.go(.None)
+}
+/// What others have a hand in: worked out for each frame of the film.
+priv fn Reader.follow(mut r: Reader, all: [Blend], held: [u64], film: Film) {
+    if held.is_empty() { return }
+    let long = (film.last.to_f32() - film.first.to_f32()).max(0.0) + 1.0
+    if long * held.len().to_f32() > 2.0e6 {
+        r.miss("movement by constraints: there is too much of it")
+        return
+    }
+    let found: Vec<Vec<(f32, [f64; 16])>> = [[] for _ in held]
+    let quiet = Losses {}
+    let f = film.first.to_f32()
+    while f <= film.last.to_f32() {
+        r.places.go(.Some(f))
+        for k in 0..held.len() { if at_spot(all, r.olds[held[k]].1) is .Some(o) {
+            let m = place(o, mut r.places, mut quiet)
+            found[k].push((f, m))
+        } }
+        f += 1.0
+    }
+    r.places.go(.None)
+    for k in 0..held.len() {
+        let stirs = false
+        for p in found[k] { if !is_still(p.1, found[k][0].1) { stirs = true } }
+        if !stirs { continue }
+        // It is given as it is in the scene: what it hangs on has done its work already.
+        r.world.things[held[k]].places = std.mem.replace(mut found[k], [])
+        r.world.things[held[k]].parent = .None
+        r.world.things[held[k]].own = .None
+    }
+}
+priv fn is_still(a: [f64; 16], b: [f64; 16]) -> bool {
+    for i in 0..16 { if (a[i] - b[i]).abs() > 1.0e-5 * b[i].abs().max(1.0) { return false } }
+    true
+}

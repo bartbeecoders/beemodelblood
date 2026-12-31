@@ -1,0 +1,508 @@
+/// Where things of Blender's files are: by their own numbers, by what they hang on, and by what constraints and bones do.
+namespace bee_blend
+
+const DEEP: u64 = 64
+const DEGREES: f32 = 57.29578
+/// The names of what says where a thing is, among all that can move of it.
+const TURNS: [str; 9] = ["location", "rotation_euler", "scale", "rotation_quaternion", "rotation_axis_angle", "delta_location", "delta_rotation_euler", "delta_scale", "delta_rotation_quaternion"]
+fn is_turn(path: str) -> bool {
+    for t in TURNS { if t == path { return true } }
+    false
+}
+fn to_degrees(a: f32) -> f32 { a * DEGREES }
+
+fn by(a: [f64; 3], k: f64) -> [f64; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+fn length(a: [f64; 3]) -> f64 { dot(a, a).sqrt() }
+/// One long, or nothing.
+fn way_of(a: [f64; 3]) -> [f64; 3] {
+    let l = length(a)
+    if l > 1.0e-12 { by(a, 1.0 / l) } else { [0.0; 3] }
+}
+fn column(m: [f64; 16], c: u64) -> [f64; 3] { [m[c * 4], m[c * 4 + 1], m[c * 4 + 2]] }
+fn matrix_of(x: [f64; 3], y: [f64; 3], z: [f64; 3], at: [f64; 3]) -> [f64; 16] { [x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, at[0], at[1], at[2], 1.0] }
+fn is_near(a: [f64; 16], b: [f64; 16], most: f64) -> bool {
+    for i in 0..16 { if !((a[i] - b[i]).abs() <= most) { return false } }
+    true
+}
+
+/// The numbers of an object or a bone that say where it is, without what it hangs on. `extra`: those that are added to them.
+@derive(Copy)
+struct Stand { mode: i64, loc: [f64; 3], size: [f64; 3], quat: [f64; 4], euler: [f64; 3], axis: [f64; 3], angle: f64, extra_loc: [f64; 3], extra_size: [f64; 3], extra_quat: [f64; 4], extra_euler: [f64; 3], extra_axis: [f64; 3], extra_angle: f64 }
+fn stand_of(o: At) -> Stand {
+    Stand {
+        mode: o.int("rotmode"), loc: o.three("loc"), size: o.three("size"), quat: o.four("quat"), euler: o.three(if o.has("eul") { "eul" } else { "rot" }), axis: o.three("rotAxis"), angle: o.number("rotAngle", 0).to_f32().to_f64(),
+        extra_loc: o.three("dloc"), extra_size: if o.has("dscale") { o.three("dscale") } else { [1.0; 3] }, extra_quat: o.four("dquat"), extra_euler: o.three("drot"), extra_axis: o.three("drotAxis"), extra_angle: o.number("drotAngle", 0).to_f32().to_f64(),
+    }
+}
+/// What a number is at frame `f`: as its curve has it, or `v` if it has none.
+priv fn curved(all: [Curve], f: f32, path: str, i: u64, v: f64) -> f64 {
+    for c in all { if c.index == i && c.path == path { return c.it.at(f).to_f64() } }
+    v
+}
+priv fn three_at(all: [Curve], f: f32, path: str, v: [f64; 3]) -> [f64; 3] { if all.is_empty() { v } else { [curved(all, f, path, 0, v[0]), curved(all, f, path, 1, v[1]), curved(all, f, path, 2, v[2])] } }
+priv fn four_at(all: [Curve], f: f32, path: str, v: [f64; 4]) -> [f64; 4] { [curved(all, f, path, 0, v[0]), curved(all, f, path, 1, v[1]), curved(all, f, path, 2, v[2]), curved(all, f, path, 3, v[3])] }
+/// Around an axis.
+priv fn about(v: [f64; 3], a: f64) -> [f64; 16] {
+    let n = length(v)
+    if !(n > 0.0) { return ONE }
+    let s = (a * 0.5).sin() / n
+    spun([(a * 0.5).cos(), v[0] * s, v[1] * s, v[2] * s])
+}
+priv fn euler(mode: i64, v: [f64; 3]) -> [f64; 16] {
+    // The one that is first turned about, to the last.
+    let order: [u64; 3] = match mode {
+        2 => [0, 2, 1]
+        3 => [1, 0, 2]
+        4 => [1, 2, 0]
+        5 => [2, 0, 1]
+        6 => [2, 1, 0]
+        _ => [0, 1, 2]
+    }
+    let m: [f64; 16] = ONE
+    for a in order { m = times(turned(a, v[a]), m) }
+    m
+}
+priv fn at_least(v: f64, least: f64) -> f64 { if v.abs() >= least { v } else if v < 0.0 { 0.0 - least } else { least } }
+/// At a frame, by the curves that move it. `least`: no size is less.
+fn Stand.at(s: Stand, all: [Curve], f: f32, least: f64) -> [f64; 16] {
+    let turn: [f64; 16] = ONE
+    if s.mode == 0 { turn = times(spun(four_at(all, f, "delta_rotation_quaternion", s.extra_quat)), spun(four_at(all, f, "rotation_quaternion", s.quat))) } else if s.mode < 0 {
+        let v = four_at(all, f, "rotation_axis_angle", [s.angle, s.axis[0], s.axis[1], s.axis[2]])
+        turn = times(about(s.extra_axis, s.extra_angle), about([v[1], v[2], v[3]], v[0]))
+    } else { turn = times(euler(s.mode, three_at(all, f, "delta_rotation_euler", s.extra_euler)), euler(s.mode, three_at(all, f, "rotation_euler", s.euler))) }
+    let size = three_at(all, f, "scale", s.size)
+    let more = three_at(all, f, "delta_scale", s.extra_size)
+    for k in 0..3 { size[k] = at_least(size[k] * more[k], least) }
+    times(moved(plus(three_at(all, f, "location", s.loc), three_at(all, f, "delta_location", s.extra_loc), 1.0)), times(turn, scaled(size)))
+}
+fn Stand.now(s: Stand) -> [f64; 16] { s.at([], 0.0, 0.0) }
+/// Its turn is none, so it is the same in every way to write one.
+fn Stand.is_straight(s: Stand) -> bool { alike(s.now(), times(moved(s.loc), scaled(s.size)), 1.0) }
+
+/// From which whole frame to which one these have something to say.
+fn reach(mut to: (f32, f32), all: [Curve], film: (f32, f32)) {
+    for m in all {
+        let (a, b) = m.it.span()
+        to.0 = to.0.min(a.floor())
+        to.1 = to.1.max(b.ceil())
+        if m.it.before > 0 { to.0 = to.0.min(film.0) }
+        if m.it.after > 0 { to.1 = to.1.max(film.1) }
+    }
+}
+
+/// How one bone comes to its pose. `tied`: constraints have, or may have, a hand in it; `led`: and they may move it while nothing
+/// else in the skeleton moves. `stuck`: what it was on top of its rest, where its own numbers don't say it.
+struct How { chan: Option<Stand> = .None, moves: Vec<Curve> = [], tied: bool = false, led: bool = false, stuck: Option<[f64; 16]> = .None }
+/// A skeleton that can be posed at any frame. `saved`: as the file has it.
+struct Posing { all: Vec<Bony>, hows: Vec<How> = [], names: Map<str, u64> = Map.new(), saved: Vec<[f64; 16]> = [], rests: bool }
+/// How the bone before one rests, and where it is.
+@derive(Copy)
+struct Above { rest: [f64; 16], now: [f64; 16] }
+
+/// What a bone's own numbers make. One that is joined isn't moved, whatever they say; and a size of 0 would leave nothing to turn.
+fn stance(b: Bony, c: Stand, all: [Curve], f: f32) -> [f64; 16] {
+    let m = c.at(all, f, 1.0e-5)
+    if b.joined { for k in 12..15 { m[k] = 0.0 } }
+    m
+}
+priv fn is_on(c: At, swayed: bool) -> bool { !c.flag("flag", 0x204) && (swayed || c.float("enforce") > 0.0) }
+fn posing(o: At) -> Option<Posing> {
+    let data = o.go("data")?
+    let p = Posing { all: skeleton(data), rests: data.flag("flag", 1) }
+    let chans: Map<str, u64> = Map.new()
+    let chain: Vec<At> = if o.go("pose") is .Some(q) { q.chain("chanbase") } else { [] }
+    for i in 0..chain.len() { if !chans.contains(chain[i].text("name")) { chans.insert(chain[i].text("name"), i) } }
+    let quiet = Losses {}
+    let moves: Map<str, Vec<Curve>> = Map.new()
+    for c in curves(o, mut quiet) { if boned(c.path) is .Some((name, path)) {
+        let l = moves.lookup(name) ?? []
+        l.push(Curve { path, index: c.index, it: c.it.clone() })
+        moves.insert(name, l)
+    } }
+    for i in 0..p.all.len() {
+        let name = p.all[i].name.clone()
+        if !p.names.contains(name) { p.names.insert(name.clone(), i) }
+        let how = how_of(o, if chans.lookup(name) is .Some(k) { .Some(chain[k].clone()) } else { .None }, moves.lookup(name) ?? [])
+        let up = above(p.all, p.saved, i)
+        let now = if p.rests { p.all[i].rest } else { borne(p.all[i], up, if how.chan is .Some(c) { stance(p.all[i], c, [], 0.0) } else { ONE }) }
+        // What constraints did: as it was in the file.
+        if !p.rests && chans.lookup(name) is .Some(k) {
+            let saved = chain[k].matrix("pose_mat")
+            if !alike(now, saved, p.all[i].long.to_f64()) && undone(saved).is_some() && undone(hung(p.all[i], up)) is .Some(u) {
+                how.stuck = .Some(times(u, saved))
+                now = saved
+            }
+        }
+        p.hows.push(how)
+        p.saved.push(now)
+    }
+    .Some(p)
+}
+priv fn how_of(o: At, chan: Option<At>, mine: [Curve]) -> How {
+    let h = How {}
+    let swayed = false
+    for m in mine {
+        if m.path.starts_with("constraints[") { swayed = true }
+        if is_turn(m.path) { h.moves.push(m.clone()) }
+    }
+    let .Some(c) = chan else { return h }
+    h.chan = .Some(stand_of(c))
+    let other = false
+    for k in c.chain("constraints") {
+        if is_on(k, swayed) { h.tied = true }
+        if k.go("data") is .Some(d) && d.go("tar") is .Some(t) && t.me() != o.me() { other = true }
+    }
+    h.led = h.tied && (swayed || other)
+    h
+}
+priv fn above(all: [Bony], now: [[f64; 16]], i: u64) -> Option<Above> { if all[i].up is .Some(u) && u < now.len() { .Some(Above { rest: all[u].rest, now: now[u] }) } else { .None } }
+/// Where each bone is in the skeleton then.
+fn Posing.at(p: Posing, frame: Option<f32>) -> Vec<[f64; 16]> {
+    let .Some(f) = frame else { return p.saved.clone() }
+    if p.rests { return p.saved.clone() }
+    let out: Vec<[f64; 16]> = Vec.with_capacity(p.all.len())
+    for i in 0..p.all.len() {
+        let up = above(p.all, out, i)
+        let full = hung(p.all[i], up)
+        out.push(if p.hows[i].stuck is .Some(m) { times(full, m) } else if p.hows[i].chan is .Some(c) { borne(p.all[i], up, stance(p.all[i], c, p.hows[i].moves, f)) } else { full })
+    }
+    out
+}
+/// Where a bone is that has no pose of its own.
+fn hung(b: Bony, up: Option<Above>) -> [f64; 16] {
+    let .Some(u) = up else { return b.rest }
+    if undone(u.rest) is .Some(back) { times(u.now, times(back, b.rest)) } else { u.now }
+}
+/// The same with its pose, by what it takes from the one before it: as Blender works it out.
+fn borne(b: Bony, up: Option<Above>, own: [f64; 16]) -> [f64; 16] {
+    let full = hung(b, up)
+    if b.plain() { return times(full, own) }
+    let turning = full
+    let standing = full
+    let after: [f64; 3] = [1.0; 3]
+    if up is .Some(u) {
+        let t = taken(b, u)
+        turning = t.0
+        after = t.1
+        if b.across {
+            standing = u.now
+            for k in 12..15 { standing[k] = full[k] }
+        }
+    } else if b.across { standing = moved(column(full, 3)) }
+    let t = times(turning, matrix_of(column(own, 0), column(own, 1), column(own, 2), [0.0; 3]))
+    let s = times(standing, moved(column(own, 3)))
+    matrix_of(by(column(t, 0), after[0]), by(column(t, 1), after[1]), by(column(t, 2), after[2]), column(s, 3))
+}
+/// What a bone turns with, of the one before it; and how much larger it is after that.
+priv fn taken(b: Bony, u: Above) -> ([f64; 16], [f64; 3]) {
+    let after: [f64; 3] = [1.0; 3]
+    let fix: [f64; 16] = if undone(u.rest) is .Some(back) { times(back, b.rest) } else { ONE }
+    let (x, y, z) = (column(u.now, 0), column(u.now, 1), column(u.now, 2))
+    let room = dot(x, cross(y, z)).abs()
+    let size: [f64; 3] = [length(x), length(y), length(z)]
+    let at = column(u.now, 3)
+    if b.free {
+        // Without what a slant adds to it.
+        let v = size[0] * size[1] * size[2]
+        let k = if v > 0.0 { (room / v).cbrt() } else { 1.0 }
+        let straight = by(size, k)
+        let own: [f64; 3] = if b.sizes == 0 { size } else if b.sizes == 1 { straight } else { [1.0; 3] }
+        if b.sizes == 5 { after = straight }
+        x = by(column(u.rest, 0), own[0])
+        y = by(column(u.rest, 1), own[1])
+        z = by(column(u.rest, 2), own[2])
+        at = column(u.rest, 3)
+    } else if b.sizes == 2 || b.sizes == 3 || b.sizes == 5 {
+        let s = squared(x, y, z, b.sizes != 5)
+        if b.sizes == 5 { after = [length(s.0), length(s.1), length(s.2)] }
+        x = if b.sizes == 5 { way_of(s.0) } else { s.0 }
+        y = if b.sizes == 5 { way_of(s.1) } else { s.1 }
+        z = if b.sizes == 5 { way_of(s.2) } else { s.2 }
+    } else if b.sizes != 0 && b.sizes != 1 {
+        x = way_of(x)
+        y = way_of(y)
+        z = way_of(z)
+    }
+    let k = if b.sizes == 2 { room.cbrt() } else { 1.0 }
+    let out = times(matrix_of(by(x, k), by(y, k), by(z, k), at), fix)
+    if b.sizes == 1 {
+        let s = squared(column(out, 0), column(out, 1), column(out, 2), false)
+        out = matrix_of(s.0, s.1, s.2, column(out, 3))
+    }
+    (out, after)
+}
+/// Its axes aren't at right angles, by more than a tenth of a degree.
+fn is_slanted(m: [f64; 16]) -> bool {
+    let (x, y, z) = (way_of(column(m, 0)), way_of(column(m, 1)), way_of(column(m, 2)))
+    dot(x, y).abs() > 2.0e-3 || dot(y, z).abs() > 2.0e-3 || dot(x, z).abs() > 2.0e-3
+}
+/// Three axes at right angles, without another room between them: Y stays, and the others give way as much as each other.
+priv fn squared(a: [f64; 3], y: [f64; 3], b: [f64; 3], one: bool) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let yy = dot(y, y)
+    let x = a
+    let z = b
+    if yy > 0.0 {
+        x = plus(x, y, 0.0 - dot(x, y) / yy)
+        z = plus(z, y, 0.0 - dot(z, y) / yy)
+    }
+    let nx = way_of(x)
+    let nz = way_of(z)
+    let c = dot(nx, nz)
+    let k: f64 = 1.0
+    if c.abs() > 1.0e-4 && c.abs() < 1.0 - 1.0e-7 {
+        let angle = c.acos()
+        let to = (angle + 1.5707963267948966) * 0.5
+        nx = plus(by(way_of(plus(nx, nz, 0.0 - c)), to.sin()), nz, to.cos())
+        nz = way_of(cross(cross(nx, nz), nx))
+        k = angle.sin().sqrt()
+    }
+    if one { (nx, way_of(y), nz) } else { (by(nx, length(x) * k), y, by(nz, length(z) * k)) }
+}
+
+priv const BENT: str = "what bones and some constraints do to places"
+/// Those that were worked out before. `at`: at this frame, rather than as it is in the file. `moves`: the curves of those that were
+/// asked for. `rigs`: skeletons that were asked for, `which` they are, and how they are posed at that frame.
+struct Places { known: Map<(u64, u64), [f64; 16]> = Map.new(), moves: Map<(u64, u64), Vec<Curve>> = Map.new(), at: Option<f32> = .None, rigs: Vec<Posing> = [], which: Map<(u64, u64), u64> = Map.new(), poses: Map<u64, Vec<[f64; 16]>> = Map.new() }
+/// The place of a skeleton among `rigs`.
+fn Places.rig(mut p: Places, o: At) -> Option<u64> {
+    if p.which.lookup(o.me()) is .Some(i) { return .Some(i) }
+    let r = posing(o)?
+    p.which.insert(o.me(), p.rigs.len())
+    p.rigs.push(r)
+    .Some(p.rigs.len() - 1)
+}
+/// From here on it is about this frame.
+fn Places.go(mut p: Places, f: Option<f32>) {
+    p.at = f
+    p.known = Map.new()
+    p.poses = Map.new()
+}
+/// Where an object is, without its parent; at another frame, by the curves that move it, if one is asked for.
+fn local(o: At, mut known: Places) -> [f64; 16] {
+    let s = stand_of(o)
+    let .Some(f) = known.at else { return s.now() }
+    let me = o.me()
+    if !known.moves.contains(me) {
+        let quiet = Losses {}
+        known.moves.insert(me, curves(o, mut quiet))
+    }
+    let .Some(all) = known.moves.get_view(me) else { return ONE }
+    s.at(all.view_of(), f, 0.0)
+}
+/// Where an object is, with its parents and what its constraints do.
+fn place(o: At, mut known: Places, mut lost: Losses) -> [f64; 16] {
+    let w = Walk { left: 20_000 }
+    world_of(o, DEEP, mut w, mut known, mut lost)
+}
+/// `left`: how many more may be looked at. `short`: what was cut short may be another place when it is asked for by itself.
+priv struct Walk { left: u64, short: bool = false }
+priv fn world_of(o: At, deep: u64, mut w: Walk, mut known: Places, mut lost: Losses) -> [f64; 16] {
+    // Itself, then its parents, up to one that is known.
+    let line: Vec<At> = []
+    let now: Option<At> = .Some(o.clone())
+    // Whether something was cut short is about this one alone.
+    let before = std.mem.replace(mut w.short, false)
+    let to: Option<[f64; 16]> = .None
+    while now is .Some(p) {
+        to = known.known.lookup(p.me())
+        if to.is_some() { break }
+        if w.left == 0 {
+            w.short = true
+            lost.miss("places of what has very many parents")
+            break
+        }
+        w.left -= 1
+        let up = p.go("parent")
+        line.push(p)
+        now = if up is .Some(q) && !q.is_elsewhere() { .Some(q) } else { .None }
+    }
+    let m: [f64; 16] = to ?? ONE
+    for i in 0..line.len() {
+        let p: view At = line[line.len() - 1 - i]
+        let own = local(p, mut known)
+        if to is .Some(t) && p.go("parent") is .Some(up) { own = on_parent(p, up, t, own, mut known, mut lost) }
+        m = held_by(p, own, deep, mut w, mut known, mut lost)
+        to = .Some(m)
+        if !w.short && !known.known.contains(p.me()) { known.known.insert(p.me(), m) }
+    }
+    w.short = before
+    m
+}
+priv fn on_parent(o: At, up: At, at: [f64; 16], own: [f64; 16], mut known: Places, mut lost: Losses) -> [f64; 16] {
+    let how = o.int("partype") & 15
+    let to = at
+    // Of a bone it is the far end.
+    if how == 7 { if bone(up, o.text("parsubstr"), 1.0, true, mut known) is .Some(b) { to = times(to, b) } else { lost.miss(BENT) } } else if how != 0 && how != 4 { lost.miss(BENT) }
+    times(times(to, o.matrix("parentinv")), own)
+}
+/// What its constraints make of that place.
+priv fn held_by(o: At, at: [f64; 16], deep: u64, mut w: Walk, mut known: Places, mut lost: Losses) -> [f64; 16] {
+    let m = at
+    let parent = o.pointer("parent") != 0
+    for c in o.chain("constraints") {
+        // Off, or not possible.
+        if c.flag("flag", 0x204) || c.float("enforce") <= 0.0 { continue }
+        let .Some(d) = c.go("data") else { continue }
+        // In its own space is in the world's if it has no parent.
+        let space = c.int("ownspace")
+        if (space != 0 && (parent || space != 1)) || c.int("tarspace") != 0 {
+            lost.miss(BENT)
+            continue
+        }
+        if deep == 0 || w.left == 0 {
+            w.short = true
+            lost.miss(BENT)
+            break
+        }
+        let to = target(c, d, deep, mut w, mut known, mut lost)
+        if bend(c, d, m, to) is .Some(n) { m = n } else { lost.miss(BENT) }
+    }
+    m
+}
+priv fn target(c: At, d: At, deep: u64, mut w: Walk, mut known: Places, mut lost: Losses) -> Option<[f64; 16]> {
+    let t = d.go("tar")?
+    if t.is_elsewhere() { return .None }
+    let m = world_of(t, deep - 1, mut w, mut known, mut lost)
+    let part = d.text("subtarget")
+    if part.is_empty() { return .Some(m) }
+    let b = bone(t, part, c.float("headtail").to_f64(), false, mut known)?
+    .Some(times(m, b))
+}
+/// Where a bone is in its armature, at the frame that is asked for or as the file was saved. `along`: how far from its head to its
+/// tail; `held`: for what has it as its parent.
+priv fn bone(o: At, name: str, along: f64, held: bool, mut known: Places) -> Option<[f64; 16]> {
+    if known.at.is_some() {
+        let r = known.rig(o)?
+        let i = known.rigs[r].names.lookup(name)?
+        if !known.poses.contains(r) { known.poses.insert(r, known.rigs[r].at(known.at)) }
+        let .Some(all) = known.poses.get_view(r) else { return .None }
+        let now = all[i]
+        let b: view Bony = known.rigs[r].all[i]
+        if held && b.loose { return if undone(b.rest) is .Some(u) { .Some(times(now, u)) } else { .None } }
+        return .Some(times(now, moved([0.0, b.long.to_f64() * along, 0.0])))
+    }
+    let pose = o.go("pose")?
+    for b in pose.chain("chanbase") {
+        if b.text("name") != name { continue }
+        // As far as it was moved from where it rests.
+        if held && o.go("data") is .Some(d) && is_loose(d, name) { return .Some(b.matrix("chan_mat")) }
+        let m = b.matrix("pose_mat")
+        let at = plus(column(m, 3), minus(b.three("pose_tail"), column(m, 3)), along)
+        for k in 0..3 { m[12 + k] = at[k] }
+        for c in 0..3 { m[c * 4 + 3] = 0.0 }
+        m[15] = 1.0
+        return .Some(m)
+    }
+    .None
+}
+priv fn is_loose(data: At, name: str) -> bool {
+    for b in skeleton(data) { if b.name == name { return b.loose } }
+    false
+}
+/// Where a bone was in its skeleton when the file was saved, and what is between that and what hangs on it.
+fn limb(o: At, name: str) -> Option<([f64; 16], [f64; 16])> {
+    let pose = o.go("pose")?
+    let data = o.go("data")?
+    let at: Option<[f64; 16]> = .None
+    for c in pose.chain("chanbase") { if at.is_none() && c.text("name") == name { at = .Some(c.matrix("pose_mat")) } }
+    let m = at?
+    for b in skeleton(data) {
+        if b.name != name { continue }
+        if data.flag("flag", 1) { m = b.rest }
+        if !b.loose { return .Some((m, moved([0.0, b.long.to_f64(), 0.0]))) }
+        return if undone(b.rest) is .Some(u) { .Some((m, u)) } else { .None }
+    }
+    .None
+}
+
+priv fn limited(d: At, v: f64, k: f64, low: str, high: str, bit: i64) -> f64 {
+    let n = v
+    if d.flag("flag", bit) { n = n.max(d.float(low).to_f64()) }
+    if d.flag("flag", bit * 2) { n = n.min(d.float(high).to_f64()) }
+    v + (n - v) * k
+}
+priv fn square(x: [f64; 3], y: [f64; 3]) -> bool { dot(way_of(x), way_of(y)).abs() < 1.0e-4 }
+/// What one constraint makes of a place. `None`: it isn't one of those that are known, or nothing is there to follow.
+priv fn bend(c: At, d: At, m: [f64; 16], target: Option<[f64; 16]>) -> Option<[f64; 16]> {
+    let (x, y, z, at) = (column(m, 0), column(m, 1), column(m, 2), column(m, 3))
+    let k = c.float("enforce").to_f64().min(1.0)
+    let f = d.int("flag")
+    let kind = d.kind()
+    if kind == "bLocLimitConstraint" { return .Some(matrix_of(x, y, z, [limited(d, at[0], k, "xmin", "xmax", 1), limited(d, at[1], k, "ymin", "ymax", 4), limited(d, at[2], k, "zmin", "zmax", 16)])) }
+    let to = target?
+    let (tx, ty, tz, tat) = (column(to, 0), column(to, 1), column(to, 2), column(to, 3))
+    match kind {
+        // Not below another, or above it, or beside it.
+        "bMinMaxConstraint" => {
+            let way = d.int("minmaxflag")
+            let off = d.float("offset").to_f64()
+            if f & 4 != 0 { return .None }
+            for i in 0..3u64 {
+                let n = tat[i] + off
+                if way < 0 || way > 5 || way % 3 != i.to_i64() { continue }
+                if (way < 3 && at[i] < n) || (way > 2 && at[i] - off > tat[i]) { at[i] = at[i] + (n - at[i]) * k }
+            }
+            .Some(matrix_of(x, y, z, at))
+        }
+        "bLocateLikeConstraint" => {
+            for i in 0..3u64 {
+                let bit = 1i64 << i.to_i64()
+                if f & bit == 0 { continue }
+                let t = if f & bit * 16 != 0 { 0.0 - tat[i] } else { tat[i] }
+                if f & 128 != 0 { t += at[i] }
+                at[i] = at[i] + (t - at[i]) * k
+            }
+            .Some(matrix_of(x, y, z, at))
+        }
+        // Only a whole turn, that takes the place of its own.
+        "bRotateLikeConstraint" => {
+            if !(dot(cross(tx, ty), tz) > 0.0 && square(tx, ty) && square(ty, tz) && square(tx, tz) && f & 0x77 == 7 && d.int("mix_mode") == 0 && k > 0.999) { return .None }
+            // One that is mirrored is so in all three ways after it.
+            let s = if dot(cross(x, y), z) < 0.0 { -1.0 } else { 1.0 }
+            .Some(matrix_of(by(way_of(tx), length(x) * s), by(way_of(ty), length(y) * s), by(way_of(tz), length(z) * s), at))
+        }
+        "bSizeLikeConstraint" => if f & 7 == 7 && f & 24 == 0 && k > 0.999 { .Some(matrix_of(by(way_of(x), length(tx)), by(way_of(y), length(ty)), by(way_of(z), length(tz)), at)) } else { .None }
+        "bTransLikeConstraint" => if d.int("mix_mode") == 0 && k > 0.999 { .Some(to) } else { .None }
+        "bChildOfConstraint" => if f & 511 == 511 && k > 0.999 { .Some(times(times(to, d.matrix("invmat")), m)) } else { .None }
+        "bTrackToConstraint" => tracked(d, m, tat, tz, k)
+        "bDampTrackConstraint" => damped(d, m, tat, k)
+        _ => .None
+    }
+}
+priv fn tracked(d: At, m: [f64; 16], tat: [f64; 3], tz: [f64; 3], k: f64) -> Option<[f64; 16]> {
+    let track = d.int("reserved1")
+    let up = d.int("reserved2")
+    let way = way_of(minus(tat, column(m, 3)))
+    if k < 0.999 || dot(way, way) < 0.5 || track < 0 || track > 5 || track % 3 == up || up < 0 || up > 2 { return .None }
+    // Its axis goes there, another as far up as that lets it, and the third is across both.
+    let a = if track > 2 { by(way, -1.0) } else { way }
+    let high: [f64; 3] = if d.flag("flags", 1) { way_of(tz) } else { [0.0, 0.0, 1.0] }
+    let b = plus(high, way, 0.0 - dot(way, high))
+    if dot(b, b) < 1.0e-12 { b = [0.0, 1.0, 0.0] }
+    b = way_of(b)
+    let first = track % 3
+    let axes: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    axes[first.to_u64()] = a
+    axes[up.to_u64()] = b
+    let third = 3 - first - up
+    axes[third.to_u64()] = if (first + 1) % 3 == up { cross(a, b) } else { cross(b, a) }
+    .Some(matrix_of(by(axes[0], length(column(m, 0))), by(axes[1], length(column(m, 1))), by(axes[2], length(column(m, 2))), column(m, 3)))
+}
+/// The shortest turn from where its axis looks to where it should.
+priv fn damped(d: At, m: [f64; 16], tat: [f64; 3], k: f64) -> Option<[f64; 16]> {
+    let t = d.int("trackflag")
+    let way = way_of(minus(tat, column(m, 3)))
+    if t < 0 || t > 5 { return .None }
+    let now = by(way_of(column(m, (t % 3).to_u64())), if t > 2 { -1.0 } else { 1.0 })
+    if k < 0.999 || dot(way, way) < 0.5 || dot(now, now) < 0.5 { return .None }
+    let n = cross(now, way)
+    let c = dot(now, way)
+    let w = 1.0 + c
+    if c < -0.999999 {
+        n = way_of(cross(now, if now[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }))
+        w = 0.0
+    }
+    let r = times(spun([w, n[0], n[1], n[2]]), matrix_of(column(m, 0), column(m, 1), column(m, 2), [0.0; 3]))
+    for i in 12..15 { r[i] = m[i] }
+    .Some(r)
+}

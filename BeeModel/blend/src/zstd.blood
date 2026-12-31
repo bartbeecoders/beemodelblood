@@ -1,0 +1,429 @@
+/// Zstandard, as Blender packs its files (RFC 8878). Without dictionaries, which files on their own never have.
+namespace bee_blend
+
+const MARK: u32 = 0xfd2f_b528
+priv const CUT: str = "it was cut off, or changed"
+/// What a block has at most.
+priv const BLOCK: u64 = 0x2_0000
+@derive(Copy, Eq, Show)
+enum Torn { Torn }
+
+/// The number of the highest bit, from 1; 0 for 0.
+priv fn width(v: u32) -> u32 { 32 - std.u32.leading_zeros(v) }
+
+/// Bits from the end of some bytes to their begin. The highest one of the last byte only says where they start.
+/// `left`: how many are left; below 0, zeros were taken that aren't there.
+priv struct Back { d: view [u8], left: i64 }
+priv fn back_of(d: [u8]) -> Back fails { Torn } {
+    if d.is_empty() || d[d.len() - 1] == 0 { fail .Torn }
+    Back { d, left: (d.len() * 8).to_i64() - 9 + width(d[d.len() - 1].to_u32()).to_i64() }
+}
+/// The next `n` of them, up to 32, which stay.
+@overflow(wrap)
+priv fn Back.see(b: Back, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let at = b.left - n.to_i64()
+    (bits_from(b.d, at) & ((1u64 << n.to_u64()) - 1)).to_u32()
+}
+@overflow(wrap)
+priv fn bits_from(d: [u8], at: i64) -> u64 {
+    if at <= -32 { return 0 }
+    if at < 0 { return few(d, 0) << (0 - at).to_u64() }
+    let from = (at >> 3).to_u64()
+    let v = if from + 8 <= d.len() { std.bytes.load_u64_le(d, from) } else { few(d, from) }
+    v >> (at & 7).to_u64()
+}
+priv fn few(d: [u8], from: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..std.num.min(from + 8, d.len()) { v = v | d[i].to_u64() << ((i - from) * 8) }
+    v
+}
+priv fn Back.take(mut b: Back, n: u32) -> u32 {
+    let v = b.see(n)
+    b.left -= n.to_i64()
+    v
+}
+
+/// What a state stands for, how many bits the next one takes, and what they are added to.
+@derive(Copy, Eq)
+priv struct Step { symbol: u8 = 0, bits: u8 = 0, base: u16 = 0 }
+priv struct Table { log: u32, steps: Vec<Step> }
+/// `share`: how many states each symbol has; -1 for one that is rare.
+priv fn table_of(share: [i32], log: u32) -> Table fails { Torn } {
+    let size = 1u64 << log.to_u64()
+    let steps: Vec<Step> = Vec.filled(size, Step {})
+    let next: Vec<u32> = Vec.with_capacity(share.len())
+    let high = size
+    let sum: u64 = 0
+    for s in 0..share.len() {
+        let n = share[s]
+        if n == -1 {
+            if high == 0 { fail .Torn }
+            high -= 1
+            steps[high].symbol = s.to_u8()
+        }
+        next.push(if n == -1 { 1 } else { n.to_u32() })
+        sum += next[s].to_u64()
+    }
+    if sum != size { fail .Torn }
+    let step = size / 2 + size / 8 + 3
+    let at: u64 = 0
+    for s in 0..share.len() { if share[s] > 0 { for _ in 0..share[s] {
+        steps[at].symbol = s.to_u8()
+        for _ in 0..size {
+            at = (at + step) & (size - 1)
+            if at < high { break }
+        }
+    } } }
+    if at != 0 { fail .Torn }
+    for i in 0..size {
+        let k = steps[i].symbol.to_u64()
+        let n = next[k]
+        if n == 0 || width(n) > log + 1 { fail .Torn }
+        let bits = log + 1 - width(n)
+        steps[i].bits = bits.to_u8()
+        steps[i].base = ((n.to_u64() << bits.to_u64()) - size).to_u16()
+        next[k] = n + 1
+    }
+    Table { log, steps }
+}
+priv fn bits_at(d: [u8], at: u64, n: u32) -> u32 { (few(d, at >> 3) >> (at & 7) & ((1u64 << n.to_u64()) - 1)).to_u32() }
+/// As it is described in the bytes; and how many of those it took.
+priv fn read_table(d: [u8], most: u32, symbols: u64) -> (Table, u64) fails { Torn } {
+    let log = bits_at(d, 0, 4) + 5
+    let at: u64 = 4
+    if log > most { fail .Torn }
+    let left = 1i32 << log.to_i32()
+    let share: Vec<i32> = []
+    while left > 0 {
+        if share.len() >= symbols || at >> 3 >= d.len() { fail .Torn }
+        // A number up to `left` + 1; the lowest of those take a bit less.
+        let top = (left + 1).to_u32()
+        let bits = width(top)
+        let v = bits_at(d, at, bits)
+        let half = (1u32 << (bits - 1)) - 1
+        let short = (1u32 << bits) - 1 - top
+        if v & half < short {
+            v = v & half
+            at += bits.to_u64() - 1
+        } else {
+            if v > half { v -= short }
+            at += bits.to_u64()
+        }
+        let n = v.to_i32() - 1
+        left -= n.abs()
+        share.push(n)
+        while n == 0 {
+            let r = bits_at(d, at, 2)
+            at += 2
+            for _ in 0..r { share.push(0) }
+            if r != 3 { break }
+            if share.len() > symbols { fail .Torn }
+        }
+    }
+    let used = (at + 7) >> 3
+    if left != 0 || share.len() > symbols || used > d.len() { fail .Torn }
+    (table_of(share, log)?, used)
+}
+
+/// Codes for bytes: by the next `log` bits, the byte and how long its code is.
+priv struct Codes { log: u32, list: Vec<(u8, u8)> }
+priv fn read_codes(d: [u8]) -> (Codes, u64) fails { Torn } {
+    if d.is_empty() { fail .Torn }
+    let first = d[0].to_u64()
+    let weights: Vec<u8> = []
+    let used = first
+    if first >= 128 {
+        let n = first - 127
+        used = (n + 1) / 2
+        if 1 + used > d.len() { fail .Torn }
+        for b in d[1..1 + used] {
+            weights.push(b >> 4)
+            weights.push(b & 15)
+        }
+        weights.truncate(n)
+    } else {
+        if 1 + used > d.len() { fail .Torn }
+        weights = read_weights(d[1..1 + used])?
+    }
+    // The last one's weight is what is missing to a power of two.
+    let sum: u32 = 0
+    for w in weights {
+        if w > 12 { fail .Torn }
+        if w > 0 { sum += 1u32 << (w.to_u32() - 1) }
+    }
+    let log = width(sum)
+    if sum == 0 || log > 11 { fail .Torn }
+    let left = (1u32 << log) - sum
+    if left & (left - 1) != 0 { fail .Torn }
+    weights.push(width(left).to_u8())
+    let list: Vec<(u8, u8)> = []
+    for w in 1..log + 1 { for s in 0..weights.len() { if weights[s].to_u32() == w {
+        if list.len() + (1u64 << (w - 1).to_u64()) > 2048 { fail .Torn }
+        for _ in 0..1u64 << (w - 1).to_u64() { list.push((s.to_u8(), (log + 1 - w).to_u8())) }
+    } } }
+    if list.len() != 1u64 << log.to_u64() { fail .Torn }
+    (Codes { log, list }, used + 1)
+}
+/// Two states take turns, until the bits are gone.
+priv fn read_weights(d: [u8]) -> Vec<u8> fails { Torn } {
+    let weights: Vec<u8> = []
+    let (t, n) = read_table(d, 6, 256)?
+    let b = back_of(d[n..])?
+    let one = b.take(t.log)
+    let two = b.take(t.log)
+    if b.left < 0 { fail .Torn }
+    while true {
+        if weights.len() > 254 { fail .Torn }
+        let s = t.steps[one.to_u64()]
+        weights.push(s.symbol)
+        let next = s.base.to_u32() + b.take(s.bits.to_u32())
+        if b.left < 0 {
+            weights.push(t.steps[two.to_u64()].symbol)
+            break
+        }
+        one = two
+        two = next
+    }
+    weights
+}
+priv fn Codes.run(c: Codes, d: [u8], n: u64, mut out: Vec<u8>) fails { Torn } {
+    let b = back_of(d)?
+    let log = c.log
+    for _ in 0..n {
+        let (s, long) = c.list[b.see(log).to_u64()]
+        b.left -= long.to_i64()
+        out.push(s)
+    }
+    if b.left != 0 { fail .Torn }
+}
+
+priv const LIT: [i32; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+priv const LONG: [i32; 53] = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+priv const FAR: [i32; 29] = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+/// From where a code counts, and how many bits are added: from the 16th for literals, from the 32nd for matches.
+priv const LITS: [(u32, u32); 20] = [(16, 1), (18, 1), (20, 1), (22, 1), (24, 2), (28, 2), (32, 3), (40, 3), (48, 4), (64, 6), (128, 7), (256, 8), (512, 9), (1024, 10), (2048, 11), (4096, 12), (8192, 13), (16384, 14), (32768, 15), (65536, 16)]
+priv const LONGS: [(u32, u32); 21] = [(35, 1), (37, 1), (39, 1), (41, 1), (43, 2), (47, 2), (51, 3), (59, 3), (67, 4), (83, 4), (99, 5), (131, 7), (259, 8), (515, 9), (1027, 10), (2051, 11), (4099, 12), (8195, 13), (16387, 14), (32771, 15), (65539, 16)]
+
+/// What a block takes over from the one before it.
+priv struct Kept { codes: Option<Codes> = .None, lit: Option<Table> = .None, far: Option<Table> = .None, long: Option<Table> = .None, back: Vec<u64> = [] }
+
+/// Gives how many bytes it took.
+priv fn next_table(how: u8, d: [u8], usual: [i32], log: u32, most: u32, mut old: Option<Table>) -> u64 fails { Torn } {
+    match how & 3 {
+        0 => {
+            old = .Some(table_of(usual, log)?)
+            0
+        }
+        1 => {
+            if d.is_empty() { fail .Torn }
+            old = .Some(Table { log: 0, steps: [Step { symbol: d[0] }] })
+            1
+        }
+        2 => {
+            let (t, n) = read_table(d, most, std.num.max(usual.len(), 32))?
+            old = .Some(t)
+            n
+        }
+        _ => {
+            if old.is_none() { fail .Torn }
+            0
+        }
+    }
+}
+
+priv fn byte(d: [u8], i: u64) -> u64 { if i < d.len() { d[i].to_u64() } else { 0 } }
+/// The bytes that a block has as they are, or by codes; and where what follows them begins.
+priv fn literals(d: [u8], mut k: Kept) -> (Vec<u8>, u64) fails { Torn } {
+    let kind = byte(d, 0) & 3
+    let form = byte(d, 0) >> 2 & 3
+    if kind < 2 {
+        let (n, at) = match form {
+            1 => (byte(d, 0) >> 4 | byte(d, 1) << 4, 2u64)
+            3 => (byte(d, 0) >> 4 | byte(d, 1) << 4 | byte(d, 2) << 12, 3u64)
+            _ => (byte(d, 0) >> 3, 1u64)
+        }
+        let to = at + (if kind == 0 { n } else { 1u64 })
+        if n > BLOCK || to > d.len() { fail .Torn }
+        let out: Vec<u8> = if kind == 0 { d[at..to].to_vec() } else { Vec.filled(n, d[at]) }
+        return (out, to)
+    }
+    let v = few(d, 0)
+    let (bits, at) = match form {
+        2 => (14u64, 4u64)
+        3 => (18u64, 5u64)
+        _ => (10u64, 3u64)
+    }
+    let mask = (1u64 << bits) - 1
+    let n = v >> 4 & mask
+    let to = at + (v >> (4 + bits) & mask)
+    if n > BLOCK || to > d.len() { fail .Torn }
+    if kind == 2 {
+        let (c, used) = read_codes(d[at..to])?
+        k.codes = .Some(c)
+        at += used
+    }
+    if at > to { fail .Torn }
+    let from = d[at..to]
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let .Some(codes) = k.codes else { fail .Torn }
+    if form == 0 { codes.run(from, n, mut out)? } else {
+        if from.len() < 6 { fail .Torn }
+        let a = 6 + (byte(from, 0) | byte(from, 1) << 8)
+        let b = a + (byte(from, 2) | byte(from, 3) << 8)
+        let c = b + (byte(from, 4) | byte(from, 5) << 8)
+        let each = (n + 3) / 4
+        if c > from.len() || each * 3 > n { fail .Torn }
+        codes.run(from[6..a], each, mut out)?
+        codes.run(from[a..b], each, mut out)?
+        codes.run(from[b..c], each, mut out)?
+        codes.run(from[c..], n - each * 3, mut out)?
+    }
+    (out, to)
+}
+priv fn block(d: [u8], mut k: Kept, begin: u64, most: u64, mut out: Vec<u8>) fails { Torn } {
+    let (lits, at) = literals(d, mut k)?
+    if at >= d.len() { fail .Torn }
+    let count = d[at].to_u64()
+    if count == 255 {
+        if at + 3 > d.len() { fail .Torn }
+        count = byte(d, at + 1) + (byte(d, at + 2) << 8) + 0x7f00
+        at += 3
+    } else if count >= 128 {
+        if at + 2 > d.len() { fail .Torn }
+        count = (count - 128) << 8 | byte(d, at + 1)
+        at += 2
+    } else { at += 1 }
+    let used: u64 = 0
+    if count == 0 { if at != d.len() { fail .Torn } } else {
+        if at >= d.len() { fail .Torn }
+        let how = d[at]
+        at += 1
+        at += next_table(how >> 6, d[at..], LIT, 6, 9, mut k.lit)?
+        at += next_table(how >> 4, d[at..], FAR, 5, 8, mut k.far)?
+        at += next_table(how >> 2, d[at..], LONG, 6, 9, mut k.long)?
+        used = matches(d[at..], mut k, count, lits, begin, most, mut out)?
+    }
+    if out.len() + lits.len() - used > most { fail .Torn }
+    out.push_bytes(lits[used..])
+}
+/// Bytes that are new, and then some that were there before, again and again. Gives how many of the new ones it took.
+priv fn matches(d: [u8], mut k: Kept, count: u64, lits: [u8], begin: u64, most: u64, mut out: Vec<u8>) -> u64 fails { Torn } {
+    let .Some(lit) = k.lit else { fail .Torn }
+    let .Some(far) = k.far else { fail .Torn }
+    let .Some(long) = k.long else { fail .Torn }
+    let used: u64 = 0
+    let r1 = k.back[0]
+    let r2 = k.back[1]
+    let r3 = k.back[2]
+    let b = back_of(d)?
+    let s1 = b.take(lit.log)
+    let s2 = b.take(far.log)
+    let s3 = b.take(long.log)
+    for i in 0..count {
+        let a = lit.steps[s1.to_u64()]
+        let o = far.steps[s2.to_u64()]
+        let m = long.steps[s3.to_u64()]
+        if o.symbol > 31 || a.symbol > 35 || m.symbol > 52 { fail .Torn }
+        let v = (1u64 << o.symbol.to_u64()) + b.take(o.symbol.to_u32()).to_u64()
+        let n = m.symbol.to_u64() + 3
+        if m.symbol >= 32 {
+            let (from, bits) = LONGS[m.symbol.to_u64() - 32]
+            n = from.to_u64() + b.take(bits).to_u64()
+        }
+        let l = a.symbol.to_u64()
+        if l >= 16 {
+            let (from, bits) = LITS[l - 16]
+            l = from.to_u64() + b.take(bits).to_u64()
+        }
+        if i + 1 < count {
+            s1 = a.base.to_u32() + b.take(a.bits.to_u32())
+            s3 = m.base.to_u32() + b.take(m.bits.to_u32())
+            s2 = o.base.to_u32() + b.take(o.bits.to_u32())
+        }
+        if b.left < 0 { fail .Torn }
+        // The last three distances have numbers of their own.
+        let back = r1
+        let which = if v > 3 { 0u64 } else { v + (if l == 0 { 1u64 } else { 0u64 }) }
+        if which == 0 {
+            back = v - 3
+            r3 = r2
+            r2 = r1
+        } else if which == 2 {
+            back = r2
+            r2 = r1
+        } else if which >= 3 {
+            back = if which == 3 { r3 } else { r1.saturating_sub(1) }
+            r3 = r2
+            r2 = r1
+        }
+        r1 = back
+        if used + l > lits.len() { fail .Torn }
+        out.push_bytes(lits[used..used + l])
+        used += l
+        if back == 0 || back > out.len() - begin || out.len() + n > most { fail .Torn }
+        let from = out.len() - back
+        for j in 0..n { out.push(out[from + j]) }
+    }
+    if b.left != 0 { fail .Torn }
+    k.back = [r1, r2, r3]
+    used
+}
+
+/// All that is packed in `d`: one piece after another. Not more than `most` bytes.
+pub fn unzstd(d: [u8], most: u64) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() {
+        match (try frame(d[at..], most, mut out)) {
+            .Ok(n) => at += n
+            .Err(_) => return .Err(if out.len() + BLOCK >= most { "it is too large" } else { CUT })
+        }
+    }
+    .Ok(out)
+}
+/// How it begins, without the rest: at least a block of it, if it is whole so far.
+fn unzstd_first(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = try frame(d, BLOCK, mut out)
+    out
+}
+/// Gives how many bytes it took.
+priv fn frame(d: [u8], most: u64, mut out: Vec<u8>) -> u64 fails { Torn } {
+    if d.len() < 5 { fail .Torn }
+    let mark = std.bytes.load_u32_le(d, 0)
+    // Something of the program that packed it.
+    if mark & 0xffff_fff0 == 0x184d_2a50 {
+        if d.len() < 8 { fail .Torn }
+        let to = 8 + std.bytes.load_u32_le(d, 4).to_u64()
+        if to > d.len() { fail .Torn }
+        return to
+    }
+    let how = d[4]
+    if mark != MARK || how & 11 != 0 { fail .Torn }
+    let single = how & 32 != 0
+    let sizes: [u64; 4] = [if single { 1 } else { 0 }, 2, 4, 8]
+    let at = 5 + sizes[(how >> 6).to_u64()] + (if single { 0u64 } else { 1 })
+    let begin = out.len()
+    let k = Kept { back: [1, 4, 8] }
+    while true {
+        if at + 3 > d.len() { fail .Torn }
+        let h = byte(d, at) | byte(d, at + 1) << 8 | byte(d, at + 2) << 16
+        at += 3
+        let n = h >> 3
+        let kind = h >> 1 & 3
+        let take = if kind == 1 { 1u64 } else { n }
+        if n > BLOCK || out.len() + n > most || at + take > d.len() { fail .Torn }
+        match kind {
+            0 => out.push_bytes(d[at..at + n])
+            1 => { for _ in 0..n { out.push(d[at]) } }
+            2 => block(d[at..at + n], mut k, begin, most, mut out)?
+            _ => fail .Torn
+        }
+        at += take
+        if h & 1 == 1 { break }
+    }
+    at += if how & 4 != 0 { 4u64 } else { 0u64 }
+    if at > d.len() { fail .Torn }
+    at
+}

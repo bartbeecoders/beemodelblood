@@ -1,0 +1,176 @@
+namespace bee_blend
+
+priv fn sample(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    (try std.sys.Fs.read("BeeModel/blend/samples/$name")).ok() ?? []
+}
+priv fn world(name: str, move files: Vec<Beside>) -> World needs { std.sys.Fs } {
+    match read_blend(sample(name), files) {
+        .Ok(w) => w
+        .Err(why) => {
+            dbg("$name: $why")
+            World {}
+        }
+    }
+}
+priv fn nr(w: World, name: str) -> u64 { w.things.find_index({ t => t.name == name }) ?? 9999 }
+priv fn thing(w: World, name: str) -> Thing { if nr(w, name) < w.things.len() { w.things[nr(w, name)].clone() } else { Thing { name: "none", kind: .Empty(-1.0), matrix: [0.0; 16] } } }
+priv fn shape(w: World, name: str) -> Shape { if thing(w, name).kind is .Shape(k) { w.shapes[k].clone() } else { Shape {} } }
+priv fn stuff(w: World, name: str) -> Stuff { if w.stuffs.find_index({ s => s.name == name }) is .Some(k) { w.stuffs[k].clone() } else { Stuff { name: "none" } } }
+priv fn close(a: f32, b: f32) -> bool { (a - b).abs() < 1.0e-3 }
+priv fn losses(w: World) -> Vec<str> { [l.text() for l in w.lost.list] }
+
+test "a scene is where Blender has it" {
+    provide { std.sys.Host } {
+        let rows = std.text.from_utf8_lossy(sample("scene.truth")).trim().split("\n")
+        assert rows.len() == 8
+        for file in ["scene_42.blend", "scene_53.blend"] {
+            let w = world(file, [])
+            // And the empty that Child hangs on.
+            assert w.things.len() == rows.len()
+            for row in rows.slice(1, rows.len()) {
+                let p = row.split("|")
+                let t = thing(w, p[0])
+                let truth = [std.num.parse_f64(n) ?? 9999.0 for n in p[2].split(" ")]
+                for i in 0..16 { assert (t.matrix[i] - truth[i]).abs() < 1.0e-4 }
+                assert shape(w, p[0]).points.len() == (std.num.parse_u64(p[1]) ?? 9999)
+            }
+            let child = thing(w, "Child")
+            assert child.own.is_some() && child.parent is .Some(p) && w.things[p].kind is .Empty(_) && w.things.filter({ t => t.parent.is_some() }).len() == 1
+            // The same mesh once; what is only hidden in pictures is hidden; a copy is in a group, and a collection is a folder.
+            assert w.shapes.len() == 2 && child.kind == thing(w, "Hidden").kind && !thing(w, "Hidden").shown && thing(w, "In").group == "Copy" && child.group == ""
+            assert child.folder is .Some(f) && w.folders[f].name == "Things"
+            assert thing(w, "Follower").unseen && thing(w, "Follower").shadowless && !thing(w, "Sheet").unseen
+            let c = child.changes
+            assert [x.name.clone() for x in c] == ["Mirror", "Bevel"] && c[0].on && !c[1].on && c[1].drawn
+            assert c[0].values.contains(("y", [1.0f32, 0.0, 0.0])) && c[1].values.contains(("segments", [3.0f32, 0.0, 0.0]))
+            let red = stuff(w, "Red")
+            assert red.color == [0.8, 0.1, 0.05] && red.metallic == 0.25 && red.roughness == 0.4 && stuff(w, "Blue").coat == 0.5 && stuff(w, "Blue").ior == 1.6
+            // Two shaders and a node between the picture and them.
+            let varnish = stuff(w, "Varnish")
+            assert varnish.color == [1.0, 0.5, 0.25] && varnish.roughness == 0.2 && varnish.picture is .Some(p) && w.photos[p].data.len() > 60
+            assert shape(w, "Sheet").uv == [[0.0, 0.0], [1.0, 0.0], [1.0, 0.5], [0.0, 0.5]] && shape(w, "Sheet").smooth
+            assert thing(w, "Lamp").kind is .Light(l) && l.kind == 2 && l.color == [1.0, 0.5, 0.25] && l.power == 120.0 && l.size == 0.2 && l.soft == 0.3
+            assert thing(w, "Cam").kind is .Camera(l) && l.length == 85.0
+            assert w.camera == .Some(nr(w, "Cam")) && w.sky == .Some([0.1, 0.2, 0.3]) && w.strength == 2.0 && w.size == .Some((640, 480))
+        }
+    }
+}
+priv fn knot(w: Web, kind: str) -> u64 { w.knots.find_index({ k => k.kind == kind }) ?? 0 }
+priv fn into(w: Web, k: u64, name: str) -> Into { if w.knots[k].ins.find_index({ i => i.name == name }) is .Some(i) { w.knots[k].ins[i].clone() } else { Into { name: "none", value: [0.0; 3], from: .None } } }
+test "nodes come as nodes" {
+    provide { std.sys.Host } {
+        for file in ["nets_42.blend", "nets_53.blend"] {
+            let w = world(file, [])
+            // A mix with nothing where its picture is clear makes holes.
+            let leaf = stuff(w, "Leaf")
+            assert leaf.picture.is_some() && !leaf.solid && leaf.alpha == 1.0 && leaf.web.is_empty()
+            assert stuff(w, "Spots").web.len() == 1
+            let s = stuff(w, "Spots").web[0].clone()
+            let (noise, ramp, bump) = (knot(s, "Noise"), knot(s, "Ramp"), knot(s, "Bump"))
+            assert s.knots.len() == 4 && into(s, noise, "Scale").value[0] == 7.0 && into(s, ramp, "Factor").from == .Some((noise, 0)) && into(s, bump, "Height").from == .Some((noise, 0))
+            assert into(s, 0, "Color").from == .Some((ramp, 0)) && into(s, 0, "Normal").from == .Some((bump, 0)) && into(s, 0, "Roughness").value[0] == 0.3
+            assert s.instead.len() == 1 && s.lost.any({ l => l.contains("bumps") })
+            let b = stuff(w, "Beyond").web[0].clone()
+            assert knot(b, "Vector Math") > 0 && knot(b, "Mix") == 0 && into(b, 0, "Metallic").value[0] == 0.25
+            assert stuff(w, "Layers").web[0].knots.len() == 32
+            assert losses(w).len() == 1 && losses(w)[0].contains("mean") && losses(w)[0].contains("(Beyond)")
+        }
+    }
+}
+test "what is in another file comes from there" {
+    provide { std.sys.Host } {
+        let d = sample("links_53.blend")
+        assert blend_needs(d, "") == ["b.blend"] && blend_needs(d, "assets/more/x.blend") == ["assets/more/b.blend"]
+        let w = world("links_53.blend", [Beside { path: "b.blend", data: sample("scene_53.blend") }])
+        assert w.things.len() == 1 && w.things[0].name == "Sheet" && w.stuffs[0].name == "Varnish" && w.photos.len() == 1
+        // Without it, or with one that isn't one, there is nothing; and no harm.
+        assert read_blend(sample("links_53.blend"), []).is_err()
+        assert read_blend(sample("links_53.blend"), [Beside { path: "b.blend", data: std.bytes.of_str("BLENDER") }]).is_err()
+    }
+}
+test "things that fall" {
+    provide { std.sys.Host } {
+        let w = world("falling_53.blend", [])
+        assert w.gravity == .Some([0.0, 0.0, -1.62])
+        assert thing(w, "Floor").falls is .Some(f) && !f.falls && f.shape == "Mesh" && f.friction == 0.9 && f.bounce == 0.25
+        assert thing(w, "Box").falls is .Some(b) && b.falls && b.shape == "Box" && b.mass == 5.0 && b.friction == 0.5 && b.drag == 0.2 && b.spin_drag == 0.3
+        assert thing(w, "Ball").falls is .Some(a) && a.shape == "Ball" && a.bounce == 1.0
+        assert thing(w, "Plain").falls.is_none() && thing(w, "Whole").falls is .Some(c) && c.shape == "Children" && thing(w, "Part").falls.is_some()
+        // Let go: at the last frame at which it is still carried.
+        assert thing(w, "Late").falls is .Some(l) && l.falls && l.until == 20.0 && thing(w, "Again").falls is .Some(g) && g.until == 29.0
+    }
+}
+test "joints" {
+    provide { std.sys.Host } {
+        let w = world("holding_53.blend", [])
+        assert thing(w, "Hinge").joint is .Some(h) && h.kind == "Hinge" && h.who == nr(w, "Door") && h.on == nr(w, "Post") && h.ends && close(h.low, -20.0) && close(h.high, 60.0) && h.breaks == 0.0
+        // What slides is the second one there.
+        assert thing(w, "Rail").joint is .Some(r) && r.kind == "Slider" && r.who == nr(w, "Car") && r.on == nr(w, "Post") && close(r.low, -0.25) && close(r.high, 0.75)
+        assert thing(w, "Turner").joint is .Some(t) && t.kind == "Turns" && close(t.speed, 180.0) && t.force == 7.0
+        assert thing(w, "Pusher").joint is .Some(p) && p.kind == "Pushes" && p.speed == 2.0 && p.force == 9.0
+        // One that was on a thing has a place of its own; and it breaks by a push in a 250th of a second.
+        assert thing(w, "Box").joint.is_none() && thing(w, "Box joint").joint is .Some(f) && f.kind == "Fixed" && f.who == nr(w, "Box") && close(f.breaks, 125.0)
+        assert thing(w, "Off").name == "none" && thing(w, "Alone").name == "none" && thing(w, "General").name == "none" && w.lost.list.len() == 3
+    }
+}
+test "how pictures are developed, and what is finer in them" {
+    provide { std.sys.Host } {
+        let w = world("looking_53.blend", [])
+        assert w.look is .Some(l) && l.exposure == 0.5 && l.film == "Filmic" && l.look == "High Contrast" && l.gamma == 1.25
+        assert w.look is .Some(m) && m.bends is .Some(b) && b.lines[0] == [(0.0, 0.0, false), (0.5, 0.65, false), (1.0, 1.0, false)] && b.lines[1][1] == (0.25, 0.125, true) && !b.on && b.black == [0.125, 0.0, 0.0]
+        assert [(c.on, c.drawn) for c in thing(w, "Tri").changes] == [(true, true), (true, true), (true, false), (false, true)]
+        // What light, mirrors and glass miss; and what an empty hides of the collection that it shows.
+        assert [thing(w, n).kept_from.to_u32() for n in ["Tri", "Light", "Mirrors", "Glass", "In"]] == [0u32, 1, 2, 4, 3] && thing(w, "In").shadowless
+    }
+}
+test "old ones are known" {
+    provide { std.sys.Host } {
+        for old in ["BLENDER-v279REND", "BLENDER_V263....", "BLENDER-v400REND"] { assert is_old_blend(std.bytes.of_str(old)) && read_blend(std.bytes.of_str(old), []).is_err() }
+        assert is_old_blend([0x1f, 0x8b, 8, 0])
+        for new in ["BLENDER-v401REND", "BLENDER-v405REND", "BLENDER17-01v0500", "BLENDER-v2", "BLENDER", "", "something else"] { assert !is_old_blend(std.bytes.of_str(new)) && read_blend(std.bytes.of_str(new), []).is_err() }
+    }
+}
+test "damaged ones are refused or read" {
+    provide { std.sys.Host } {
+        let seed: u32 = 5
+        let any = 0u64
+        let read: u32 = 0
+        for name in ["scene_53.blend", "nets_53.blend", "moving_53.blend", "falling_53.blend", "holding_53.blend", "leaning_53.blend", "bones.blend"] {
+            let d = match unzstd(sample(name), 100_000_000) {
+                .Ok(d) => d
+                .Err(_) => []
+            }
+            assert d.len() > 1000
+            for i in 0..24u64 {
+                let e = d.clone()
+                for k in 0..(1 + i % 8) * 2 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+                    let to = (seed >> 3).to_u64() % (d.len() - 8) & ~7u64
+                    if i % 6 == 0 { if k == 0 { e.truncate(to) } } else if i % 2 == 0 {
+                        let from = any % (d.len() - 8) & ~7u64
+                        for j in 0..8u64 { e[to + j] = d[from + j] }
+                    } else { e[to] = (any % 256).to_u8() }
+                    any = (seed >> 5).to_u64()
+                }
+                if read_blend(e, []).is_ok() { read += 1 }
+            }
+        }
+        // Of 168.
+        assert read > 20 && read < 168
+    }
+}
+priv fn ramp_of(back: bool) -> Vec<[f32; 3]> { [[(if back { 1.0 - i.to_f32() / 64.0 } else { i.to_f32() / 64.0 }); 3] for i in 0..65u32] }
+test "a tone makes each colour another" {
+    let same = Tone { each: true, steps: ramp_of(false) }
+    let turned = Tone { each: true, steps: ramp_of(true) }
+    // Red, green and blue change places.
+    let steps: Vec<[f32; 3]> = []
+    for b in 0..17u32 { for g in 0..17u32 { for r in 0..17u32 { steps.push([b.to_f32() / 16.0, r.to_f32() / 16.0, g.to_f32() / 16.0]) } } }
+    let round = Tone { each: false, steps }
+    let all: [[u8; 3]; 4] = [[0, 0, 0], [255, 255, 255], [1, 128, 254], [77, 3, 200]]
+    for c in all {
+        assert same.of(c) == c && turned.of(c) == [255 - c[0], 255 - c[1], 255 - c[2]] && round.of(c) == [c[2], c[0], c[1]]
+    }
+    // One that is damaged ends nothing.
+    let _ = Tone { each: false, steps: [[1.0; 3]] }.of([9, 200, 40])
+}

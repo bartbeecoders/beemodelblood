@@ -1,0 +1,674 @@
+/// Blender's materials are nets of nodes. Here one is worked out to what BeeModel has: one colour or picture, and one kind of surface.
+namespace bee_blend
+
+const DEEP_NODES: u64 = 24
+/// The node of a picture, which picture that is, and the level that it is in.
+@derive(Copy, Eq)
+struct Tex { node: (u64, u64), image: u64, level: u64 }
+/// For now all of a picture has this colour, and is this opaque, wherever it lies in this way.
+struct Sample { image: u64, lie: Lie, color: [f32; 3], clear: f32 }
+/// An input's value. `photo`: the picture that it is mostly from. `rough`: more was done than could be worked out. `plain`: nothing
+/// goes into it. `rim`: it is more at the rim.
+@derive(Copy)
+struct Got { v: [f32; 3] = [0.5, 0.5, 0.5], photo: Option<Tex> = .None, rough: bool = false, plain: bool = false, rim: bool = false }
+/// It isn't the same everywhere.
+fn Got.vague(g: Got) -> bool { g.rough || g.photo.is_some() }
+priv const UNKNOWN: Got = Got { rough: true }
+/// A shader, and how much of all it is. `most`: the same if what isn't known were 1.
+struct Layer { node: At, name: str, level: u64, much: f32, most: f32, rim: bool }
+/// A line between two nodes: into which input, from which output of which node.
+@derive(Copy)
+struct Link { to: u64, sock: u64, node: u64 }
+/// A net, or a group of nodes in one. `outer`: the level that it is in, and the node there. `name`: of the picture nodes.
+struct Level { tree: (u64, u64), all: Vec<(u64, u64)>, links: Vec<Link>, outer: Option<(u64, (u64, u64))> }
+/// `left`: how much more may be looked at: nets can be made to have no end. `tone`: what is done to the picture that was last found.
+/// `lies`: how pictures lie, by their nodes. `path`: something is one thing for the camera and another for light. `varies`: how much
+/// there is of a shader is another in each place. `adds`: shaders are added up. `cut`: the picture whose clear parts are holes in it,
+/// by a mix with what is clear.
+struct Nodes { levels: Vec<Level>, left: u64 = 4000, sample: Option<Sample> = .None, tone: Option<Tone> = .None, lies: Map<(u64, (u64, u64)), Lie> = Map.new(), path: bool = false, varies: bool = false, adds: bool = false, cut: Option<Tex> = .None }
+struct Source { node: At, out: At }
+
+priv fn level_of(t: At, outer: Option<(u64, (u64, u64))>) -> Level {
+    let l = Level { tree: t.spot(), all: [n.spot() for n in t.chain("nodes")], links: [], outer }
+    // Those that are switched off do nothing.
+    for k in t.chain("links") { if !k.flag("flag", 16) { l.links.push(Link { to: k.pointer("tosock"), sock: k.pointer("fromsock"), node: k.pointer("fromnode") }) } }
+    l
+}
+fn nodes_of(m: At) -> Option<Nodes> {
+    let t = m.go("nodetree")?
+    .Some(Nodes { levels: [level_of(t, .None)] })
+}
+/// The thing at a place that is known to be one. `a`: anything of the same files.
+fn look(a: At, spot: (u64, u64)) -> At { at_spot(a.all, spot) ?? At { all: a.all, n: a.n, l: a.l, from: a.from, owner: a.owner, old: a.old, block: a.block } }
+fn At.is_named(a: At, name: str) -> bool { a.text("idname") == name }
+
+/// The input of one of these names.
+fn input(n: At, names: [str]) -> Option<At> {
+    let all = n.chain("inputs")
+    for w in names { for i in 0..all.len() { if all[i].text("name") == w || all[i].text("identifier") == w { return .Some(all[i].clone()) } } }
+    .None
+}
+fn value_of(s: At) -> [f32; 3] {
+    let .Some(v) = s.go("default_value") else { return [0.0; 3] }
+    if v.is_kind("bNodeSocketValueFloat") { [v.float("value"); 3] } else { narrow(v.three("value")) }
+}
+
+priv fn Nodes.link(n: Nodes, level: u64, socket: u64) -> Option<Link> {
+    for l in n.levels[level].links { if l.to == socket { return .Some(l) } }
+    .None
+}
+fn Nodes.is_linked(n: Nodes, level: u64, socket: u64) -> bool { n.link(level, socket).is_some() }
+/// The node that gives this input its value, and the output that does. `a`: anything of the same files.
+fn Nodes.from(n: Nodes, level: u64, socket: u64, a: At) -> Option<Source> {
+    let tree = look(a, n.levels[level].tree)
+    let to = socket
+    for _ in 0..64 {
+        let l = n.link(level, to)?
+        let node = tree.follow(l.node)?
+        let pipe = node.is_named("NodeReroute")
+        // Switched off: then that lets something through.
+        if node.flag("flag", 512) && !pipe {
+            let kind = tree.follow(l.sock)?.int("type")
+            let b = through(n, level, node, kind)?
+            if !n.is_linked(level, b.old) {
+                // What it has itself there isn't let through: who asks takes its own. Before 5.0 nothing came out then, which is black.
+                return if node.version() < 500 && (b.int("type") == kind || b.int("type") != 1) { .Some(Source { node: b.clone(), out: b }) } else { .None }
+            }
+            to = b.old
+            continue
+        }
+        if !pipe {
+            let out = tree.follow(l.sock)?
+            return .Some(Source { node, out })
+        }
+        let first = node.chain("inputs")
+        if first.is_empty() { return .None }
+        to = first[0].old
+    }
+    .None
+}
+/// The input that a node that is switched off lets through to an output of this kind.
+priv fn through(n: Nodes, level: u64, node: At, kind: i64) -> Option<At> {
+    let best: Option<At> = .None
+    let most: i64 = -1
+    for s in node.chain("inputs") {
+        // How strong a Mix node is isn't let through.
+        if s.flag("flag", 8) || s.text("identifier").starts_with("Fac") { continue }
+        let t = s.int("type")
+        if t != kind && (t > 2 || kind > 2) { continue }
+        let much = (if t == kind { 2i64 } else { 0 }) + (if n.is_linked(level, s.old) { 1i64 } else { 0 })
+        if much > most {
+            most = much
+            best = .Some(s.clone())
+        }
+    }
+    best
+}
+/// The node at the end of a level that counts.
+fn Nodes.end(n: Nodes, level: u64, kind: str, a: At) -> Option<At> {
+    let best: Option<At> = .None
+    let most: i64 = -1
+    for s in n.levels[level].all {
+        let k = look(a, s)
+        if !k.is_named(kind) || k.flag("flag", 512) { continue }
+        // One that is only for EEVEE isn't what its pictures show; of the others the active one.
+        let who = k.int("custom1")
+        let much = (if who == 1 && kind != "NodeGroupOutput" { 0i64 } else if who == 2 { 4 } else { 2 }) + (if k.flag("flag", 64) { 1i64 } else { 0 })
+        if much > most {
+            most = much
+            best = .Some(k)
+        }
+    }
+    best
+}
+fn Nodes.is_fed(n: Nodes, kind: str, name: str, a: At) -> bool {
+    let .Some(e) = n.end(0, kind, a) else { return false }
+    if input(e, [name.clone()]) is .Some(s) { n.from(0, s.old, a).is_some() } else { false }
+}
+/// Whether something is said about what is inside.
+fn Nodes.has_volume(n: Nodes, kind: str, a: At) -> bool { n.is_fed(kind, "Volume", a) }
+/// The level that a node of a group stands for.
+fn Nodes.inside(mut n: Nodes, level: u64, node: At) -> Option<u64> {
+    for i in 0..n.levels.len() { if n.levels[i].outer is .Some(o) && o.0 == level && o.1 == node.spot() { return .Some(i) } }
+    if n.levels.len() > 250 { return .None }
+    let t = node.go("id")?
+    n.levels.push(level_of(t, .Some((level, node.spot()))))
+    .Some(n.levels.len() - 1)
+}
+/// The level that a group is in, and the node there.
+fn Nodes.above(n: Nodes, level: u64, a: At) -> Option<(u64, At)> {
+    let (up, node) = n.levels[level].outer?
+    .Some((up, look(a, node)))
+}
+
+/// How far a picture all around is turned, in degrees.
+fn Nodes.about(mut n: Nodes, image: At, mut lost: Losses) -> f32 {
+    let found: Option<(u64, (u64, u64))> = .None
+    for i in 0..n.levels.len() { for s in n.levels[i].all {
+        let k = look(image, s)
+        if found.is_none() && k.is_named("ShaderNodeTexEnvironment") && k.pointer("id") == image.old { found = .Some((i, s)) }
+    } }
+    let .Some((level, spot)) = found else { return 0.0 }
+    let node = look(image, spot)
+    if node.go("storage") is .Some(s) && s.int("projection") != 0 { lost.miss("skies that are photographs of a ball") }
+    let .Some(s) = input(node, ["Vector"]) else { return 0.0 }
+    let .Some(f) = n.from(level, s.old, image) else { return 0.0 }
+    if !f.node.is_named("ShaderNodeMapping") {
+        if !f.node.is_named("ShaderNodeTexCoord") { lost.miss("how the sky lies") }
+        return 0.0
+    }
+    let turn = n.some(level, f.node, ["Rotation"], DEEP_NODES)
+    if turn.rough || turn.v[0].abs() > 0.001 || turn.v[1].abs() > 0.001 { lost.miss("how the sky lies") }
+    if f.node.int("custom1") == 1 { to_degrees(turn.v[2]) } else { 0.0 - to_degrees(turn.v[2]) }
+}
+/// The shader at the end of all, for lights and the sky: the one that there is most of, and whether there are more.
+fn Nodes.last(mut n: Nodes, kind: str, a: At) -> Option<(At, u64, bool)> {
+    let all = n.layers(kind, a)
+    if all.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..all.len() { if all[i].most > all[best].most { best = i } }
+    .Some((all[best].node.clone(), all[best].level, all.len() > 1))
+}
+/// The picture that a value comes from, whatever was done to it.
+fn Nodes.picture(n: Nodes, level: u64, socket: u64, kind: str, a: At) -> Option<At> {
+    let todo: Vec<u64> = [socket]
+    for _ in 0..200 {
+        let s = todo.try_pop()?
+        let .Some(f) = n.from(level, s, a) else { continue }
+        if f.node.is_named(kind) && f.node.go("id") is .Some(i) { return .Some(i) }
+        for i in f.node.chain("inputs") { todo.push(i.old) }
+    }
+    .None
+}
+/// Whether a node of this kind has a part in a value.
+priv fn Nodes.uses(n: Nodes, level: u64, socket: u64, kind: str, a: At) -> bool {
+    let todo: Vec<u64> = [socket]
+    for _ in 0..100 {
+        let .Some(s) = todo.try_pop() else { return false }
+        let .Some(f) = n.from(level, s, a) else { continue }
+        if f.node.is_named(kind) { return true }
+        for i in f.node.chain("inputs") { todo.push(i.old) }
+    }
+    false
+}
+
+/// How a picture lies, worked out once, and not complained of.
+fn Nodes.lie_of(mut n: Nodes, t: Tex, a: At) -> Lie {
+    let me = (t.level, t.node)
+    if n.lies.lookup(me) is .Some(l) { return l }
+    let quiet = Losses {}
+    let l = n.lie(t, a, mut quiet)
+    n.lies.insert(me, l.clone())
+    l
+}
+priv const LIES: str = "some of how pictures lie"
+/// How a picture lies on what has it.
+fn Nodes.lie(mut n: Nodes, t: Tex, a: At, mut lost: Losses) -> Lie {
+    let lie = Lie {}
+    let node = look(a, t.node)
+    if node.go("storage") is .Some(s) {
+        lie.edge = s.int("extension") != 0
+        match s.int("projection") {
+            0 => {}
+            1 => {
+                lie.boxed = true
+                if s.float("projection_blend") > 0.01 { lost.miss("soft edges between the sides of pictures") }
+            }
+            _ => lost.miss("pictures around a ball or a tube")
+        }
+    }
+    for _ in 0..12 {
+        let .Some(s) = input(node, ["Vector"]) else { return lie }
+        let .Some(f) = n.from(t.level, s.old, a) else { return lie }
+        if !f.node.is_named("ShaderNodeMapping") {
+            n.lie_end(t.level, f, mut lie, mut lost)
+            return lie
+        }
+        if !n.mapped(t.level, f.node, mut lie, mut lost) { return lie }
+        node = f.node.clone()
+    }
+    lie
+}
+/// The node that a picture goes by: a map, a place, or what goes into a group.
+priv fn Nodes.lie_end(n: Nodes, level: u64, f: Source, mut lie: Lie, mut lost: Losses) {
+    match f.node.text("idname") {
+        "ShaderNodeUVMap" => if f.node.go("storage") is .Some(s) { lie.named = s.text("uv_map") }
+        "ShaderNodeAttribute" => if f.node.go("storage") is .Some(s) { lie.named = s.text("name") }
+        "ShaderNodeTexCoord" => match f.out.text("identifier") {
+            "UV" => {}
+            "Generated" => lie.from = .Whole
+            "Object" => {
+                lie.from = .Space
+                if f.node.pointer("id") != 0 { lost.miss("pictures that lie by another object") }
+            }
+            _ => lost.miss(LIES)
+        }
+        // Out of a group: what goes into that.
+        "NodeGroupInput" => {
+            let .Some((up, group)) = n.above(level, f.node) else { return }
+            let .Some(s) = input(group, [f.out.text("identifier")]) else { return }
+            let .Some(g) = n.from(up, s.old, f.node) else { return }
+            let what = g.out.text("identifier")
+            if g.node.is_named("ShaderNodeUVMap") { if g.node.go("storage") is .Some(s) { lie.named = s.text("uv_map") } } else if !g.node.is_named("ShaderNodeTexCoord") { lost.miss(LIES) } else if what == "UV" {} else if what == "Generated" { lie.from = .Whole } else if what == "Object" && g.node.pointer("id") == 0 { lie.from = .Space } else { lost.miss(LIES) }
+        }
+        _ => lost.miss(LIES)
+    }
+}
+/// `false`: nothing before it counts.
+priv fn Nodes.mapped(mut n: Nodes, level: u64, node: At, mut lie: Lie, mut lost: Losses) -> bool {
+    let at = n.some(level, node, ["Location"], DEEP_NODES)
+    let turn = n.some(level, node, ["Rotation"], DEEP_NODES)
+    let size = n.some(level, node, ["Scale"], DEEP_NODES)
+    if at.rough || turn.rough || size.rough { lost.miss(LIES) }
+    let (sa, ca) = (turn.v[0].sin(), turn.v[0].cos())
+    let (sb, cb) = (turn.v[1].sin(), turn.v[1].cos())
+    let (sc, cc) = (turn.v[2].sin(), turn.v[2].cos())
+    // By rows, about X, then Y, then Z.
+    let r: [f32; 9] = [cc * cb, cc * sb * sa - sc * ca, cc * sb * ca + sc * sa, sc * cb, sc * sb * sa + cc * ca, sc * sb * ca - cc * sa, 0.0 - sb, cb * sa, cb * ca]
+    let k = size.v
+    let x = at.v
+    let how = node.int("custom1")
+    if how == 3 {
+        lost.miss(LIES)
+        return false
+    }
+    let m: [f32; 12] = [0.0; 12]
+    for i in 0..3 {
+        if how == 1 {
+            // The other way round.
+            for j in 0..3 { m[i * 4 + j] = if k[i] != 0.0 { r[j * 3 + i] / k[i] } else { 0.0 } }
+            let far = r[i] * x[0] + r[3 + i] * x[1] + r[6 + i] * x[2]
+            m[i * 4 + 3] = 0.0 - (if k[i] != 0.0 { far / k[i] } else { 0.0 })
+        } else {
+            for j in 0..3 { m[i * 4 + j] = r[i * 3 + j] * k[j] }
+            m[i * 4 + 3] = if how == 2 { 0.0 } else { x[i] }
+        }
+    }
+    lie.first(m)
+    true
+}
+
+/// What an input of a node gets.
+fn Nodes.get(mut n: Nodes, level: u64, node: At, names: [str]) -> Option<Got> {
+    let s = input(node, names)?
+    .Some(n.value(level, s, DEEP_NODES))
+}
+fn Nodes.some(mut n: Nodes, level: u64, node: At, names: [str], deep: u64) -> Got { if input(node, names) is .Some(s) { n.value(level, s, deep) } else { Got { v: [0.0; 3], plain: true } } }
+fn Nodes.value(mut n: Nodes, level: u64, s: At, deep: u64) -> Got {
+    let .Some(f) = n.from(level, s.old, s) else { return Got { v: value_of(s), plain: true } }
+    if f.node.is_kind("bNodeSocket") { return Got { v: [0.0; 3], plain: true } }
+    if deep == 0 || n.left == 0 { return UNKNOWN }
+    n.left -= 1
+    n.known(level, f, deep - 1)
+}
+/// What an output of a node gives, as far as that is known without a place.
+fn Nodes.known(mut n: Nodes, level: u64, f: Source, deep: u64) -> Got {
+    let g = n.worked_out(level, f, deep)
+    g.plain = false
+    if !(g.v[0].is_finite() && g.v[1].is_finite() && g.v[2].is_finite()) { g.v = GREY }
+    g
+}
+/// `c`, after something was done to it by `by`.
+priv fn done(c: Got, v: [f32; 3], by: [Got]) -> Got {
+    let rough = c.rough || c.photo.is_some()
+    for b in by { if b.vague() { rough = true } }
+    Got { v, photo: c.photo, rough, rim: c.rim }
+}
+/// The values of several inputs, of which the first picture and all that is said is kept in `g`.
+priv fn Nodes.several(mut n: Nodes, level: u64, all: [At], deep: u64, mut g: Got) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for s in all {
+        let k = n.value(level, s, deep)
+        out.push(grey(k.v))
+        if g.photo.is_none() { g.photo = k.photo }
+        g.rough = g.rough || k.vague()
+        g.rim = g.rim || k.rim
+    }
+    out
+}
+priv fn Nodes.worked_out(mut n: Nodes, level: u64, f: Source, deep: u64) -> Got {
+    let node: view At = f.node
+    let kind = node.text("idname")
+    match kind {
+        "ShaderNodeRGB" | "ShaderNodeValue" => Got { v: value_of(f.out) }
+        "ShaderNodeTexImage" | "ShaderNodeTexEnvironment" => n.of_picture(level, f)
+        "ShaderNodeMixRGB" | "ShaderNodeMix" => n.of_mix(level, node, kind == "ShaderNodeMix", deep)
+        "ShaderNodeHueSaturation" => {
+            let c = n.some(level, node, ["Color"], deep)
+            let h = n.some(level, node, ["Hue"], deep)
+            let s = n.some(level, node, ["Saturation"], deep)
+            let v = n.some(level, node, ["Value"], deep)
+            let k = n.some(level, node, ["Fac", "Factor"], deep)
+            done(c, mixed(c.v, hue_moved(c.v, grey(h.v), grey(s.v), grey(v.v)), within(grey(k.v))), [h, s, v, k])
+        }
+        "ShaderNodeBrightContrast" => {
+            let c = n.some(level, node, ["Color"], deep)
+            let b = n.some(level, node, ["Bright", "Brightness"], deep)
+            let k = n.some(level, node, ["Contrast"], deep)
+            let (p, q) = (grey(b.v), grey(k.v))
+            done(c, [((1.0 + q) * c.v[0] + p - q * 0.5).max(0.0), ((1.0 + q) * c.v[1] + p - q * 0.5).max(0.0), ((1.0 + q) * c.v[2] + p - q * 0.5).max(0.0)], [b, k])
+        }
+        "ShaderNodeGamma" => {
+            let c = n.some(level, node, ["Color"], deep)
+            let k = n.some(level, node, ["Gamma"], deep)
+            let v = c.v
+            for i in 0..3 { if v[i] > 0.0 { v[i] = v[i].pow(grey(k.v)) } }
+            done(c, v, [k])
+        }
+        "ShaderNodeInvert" => {
+            let c = n.some(level, node, ["Color"], deep)
+            let k = n.some(level, node, ["Fac", "Factor"], deep)
+            let v = c.v
+            for i in 0..3 { v[i] = v[i] + (1.0 - 2.0 * v[i]) * grey(k.v) }
+            done(c, v, [k])
+        }
+        "ShaderNodeRGBCurve" => {
+            let c = n.some(level, node, ["Color"], deep)
+            let k = n.some(level, node, ["Fac", "Factor"], deep)
+            if node.go("storage") is .Some(m) && curved_color(m, c.v) is .Some(v) { done(c, mixed(c.v, v, grey(k.v)), [k]) } else {
+                c.rough = true
+                c
+            }
+        }
+        "ShaderNodeRGBToBW" => {
+            let c = n.some(level, node, ["Color"], deep)
+            done(c, [grey(c.v); 3], [])
+        }
+        "ShaderNodeClamp" => {
+            let c = n.some(level, node, ["Value"], deep)
+            let a = n.some(level, node, ["Min"], deep)
+            let b = n.some(level, node, ["Max"], deep)
+            done(c, [grey(c.v).max(grey(a.v)).min(grey(b.v)); 3], [a, b])
+        }
+        "ShaderNodeSeparateColor" | "ShaderNodeSeparateRGB" => {
+            let c = n.some(level, node, ["Color", "Image"], deep)
+            let how = if kind == "ShaderNodeSeparateColor" { mode_of(node) } else { 0 }
+            let v = if how == 1 { hsv(c.v) } else { c.v }
+            let one = match f.out.text("identifier") {
+                "Red" | "R" => v[0]
+                "Green" | "G" => v[1]
+                _ => v[2]
+            }
+            let g = done(c, [one; 3], [])
+            g.rough = g.rough || how > 1
+            g
+        }
+        "ShaderNodeCombineColor" | "ShaderNodeCombineRGB" => {
+            let r = n.some(level, node, ["Red", "R"], deep)
+            let g = n.some(level, node, ["Green", "G"], deep)
+            let b = n.some(level, node, ["Blue", "B"], deep)
+            let how = if kind == "ShaderNodeCombineColor" { mode_of(node) } else { 0 }
+            let v: [f32; 3] = [grey(r.v), grey(g.v), grey(b.v)]
+            let photo = if r.photo.is_some() { r.photo } else if g.photo.is_some() { g.photo } else { b.photo }
+            Got { v: if how == 1 { rgb(v) } else { v }, photo, rough: r.rough || g.rough || b.rough || photo.is_some() || how > 1 }
+        }
+        "ShaderNodeMapRange" => n.of_range(level, node, deep)
+        "ShaderNodeBlackbody" => Got { v: hot(grey(n.some(level, node, ["Temperature"], deep).v)) }
+        "ShaderNodeValToRGB" => {
+            let g = n.some(level, node, ["Fac", "Factor"], deep)
+            let (v, fine) = if node.go("storage") is .Some(r) { ramp(r, grey(g.v)) } else { (GREY, false) }
+            Got { v, photo: g.photo, rough: !fine || g.vague(), rim: g.rim }
+        }
+        "ShaderNodeMath" => n.of_math(level, node, deep)
+        "ShaderNodeLayerWeight" | "ShaderNodeFresnel" => Got { v: [0.12; 3], rim: true }
+        "ShaderNodeTexSky" => Got { v: [0.55, 0.7, 1.0], rough: true }
+        // From outside of a group, or out of one.
+        "NodeGroupInput" => {
+            let .Some((up, group)) = n.above(level, node) else { return UNKNOWN }
+            let .Some(s) = input(group, [f.out.text("identifier")]) else { return UNKNOWN }
+            n.value(up, s, deep)
+        }
+        "ShaderNodeGroup" => {
+            let .Some(l) = n.inside(level, node) else { return UNKNOWN }
+            let .Some(e) = n.end(l, "NodeGroupOutput", node) else { return UNKNOWN }
+            n.some(l, e, [f.out.text("identifier")], deep)
+        }
+        _ => UNKNOWN
+    }
+}
+priv fn mode_of(node: At) -> i64 { if node.go("storage") is .Some(s) { s.int("mode") } else { 0 } }
+priv fn Nodes.of_picture(mut n: Nodes, level: u64, f: Source) -> Got {
+    let me = Tex { node: f.node.spot(), image: f.node.pointer("id"), level }
+    let alpha = f.out.text("identifier") == "Alpha"
+    if n.sample.is_some() {
+        let lie = n.lie_of(me, f.node)
+        if n.sample is .Some(s) && s.image == me.image && s.lie == lie { return Got { v: if alpha { [s.clear; 3] } else { s.color } } }
+    }
+    Got { v: if alpha { [1.0; 3] } else { GREY }, photo: if alpha || me.image == 0 { .None } else { .Some(me) }, rough: alpha }
+}
+priv fn Nodes.of_mix(mut n: Nodes, level: u64, node: At, new: bool, deep: u64) -> Got {
+    let sort: i64 = 2
+    let how = node.int("custom1")
+    let cut = node.flag("custom2", 2)
+    let held = true
+    let every = false
+    if new {
+        how = 0
+        cut = false
+        if node.go("storage") is .Some(s) {
+            sort = s.int("data_type")
+            if sort == 2 { how = s.int("blend_type") }
+            cut = s.int("clamp_result") != 0 && sort == 2
+            held = s.int("clamp_factor") != 0
+            every = sort == 1 && s.int("factor_mode") == 1
+        } else { cut = node.flag("custom2", 2) }
+    }
+    let name = if sort == 2 { "Color" } else if sort == 1 { "Vector" } else { "Float" }
+    let k = if new { n.some(level, node, ["Factor_Float"], deep) } else { n.some(level, node, ["Fac", "Factor"], deep) }
+    let a = n.some(level, node, [if new { "A_$name" } else { "Color1" }], deep)
+    let b = n.some(level, node, [if new { "B_$name" } else { "Color2" }], deep)
+    let f = if held { within(grey(k.v)) } else { grey(k.v) }
+    let v = blended(how, a.v, b.v, f)
+    if every {
+        let part = n.some(level, node, ["Factor_Vector"], deep).v
+        if held { part = each_within(part) }
+        for i in 0..3 { v[i] = a.v[i] + (b.v[i] - a.v[i]) * part[i] }
+    }
+    if cut { v = each_within(v) }
+    let none: Option<Tex> = .None
+    let photo = if how == 0 && f > 0.5 && b.photo.is_some() { b.photo } else if a.photo.is_some() { a.photo } else if how == 0 && f < 0.3 { none } else { b.photo }
+    let rough = k.vague() || a.rough || b.rough || (b.photo.is_some() && (a.photo.is_some() || (f > 0.0 && f < 1.0) || how != 0)) || (a.photo.is_some() && how != 2 && f > 0.0)
+    Got { v, photo, rough, rim: k.rim }
+}
+priv fn Nodes.of_range(mut n: Nodes, level: u64, node: At, deep: u64) -> Got {
+    let g = Got {}
+    let v: [f32; 5] = [0.0; 5]
+    let names: [str; 5] = ["Value", "From Min", "From Max", "To Min", "To Max"]
+    for i in 0..5 { if input(node, [names[i].clone()]) is .Some(s) { v[i] = n.several(level, [s], deep, mut g)[0] } }
+    let sort: i64 = 0
+    let how: i64 = 0
+    let cut = true
+    if node.go("storage") is .Some(s) {
+        sort = s.int("data_type")
+        how = s.int("interpolation_type")
+        cut = s.int("clamp") != 0
+    }
+    let t = if v[2] != v[1] { (v[0] - v[1]) / (v[2] - v[1]) } else { 0.0 }
+    if cut || how > 1 { t = within(t) }
+    if how == 2 { t = t * t * (3.0 - 2.0 * t) } else if how == 3 { t = t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+    g.v = [v[3] + (v[4] - v[3]) * t; 3]
+    g.rough = g.rough || how == 1 || (sort != 0 && sort != 10)
+    g
+}
+priv fn Nodes.of_math(mut n: Nodes, level: u64, node: At, deep: u64) -> Got {
+    let g = Got {}
+    let all = node.chain("inputs")
+    all.truncate(2)
+    let l = n.several(level, all, deep, mut g)
+    let a = if l.len() > 0 { l[0] } else { 0.0 }
+    let b = if l.len() > 1 { l[1] } else { 0.0 }
+    let r: f32 = match node.int("custom1") {
+        0 => a + b
+        1 => a - b
+        2 => a * b
+        3 => if b != 0.0 { a / b } else { 0.0 }
+        10 => if a > 0.0 { a.pow(b) } else { 0.0 }
+        12 => a.min(b)
+        13 => a.max(b)
+        15 => if a < b { 1.0 } else { 0.0 }
+        16 => if a > b { 1.0 } else { 0.0 }
+        _ => {
+            g.rough = true
+            a
+        }
+    }
+    g.v = [if node.flag("custom2", 1) { within(r) } else { r }; 3]
+    g
+}
+
+/// What an input is if all of a picture has one colour, and is as opaque as said; and whether that is all that counts.
+fn Nodes.with_sample(mut n: Nodes, level: u64, s: At, image: u64, lie: Lie, color: [f32; 3], clear: f32) -> (f32, bool) {
+    n.sample = .Some(Sample { image, lie: lie.clone(), color, clear })
+    let g = n.value(level, s, DEEP_NODES)
+    n.sample = .None
+    (g.v[0], !g.vague())
+}
+/// A question aside may take so much, and only a little of that counts for what is looked at itself. Gives what `back` needs.
+fn Nodes.aside(mut n: Nodes) -> u64 {
+    let left = n.left
+    n.left = std.num.min(left, 400)
+    left
+}
+fn Nodes.back(mut n: Nodes, left: u64) { n.left = left.saturating_sub(10) }
+/// The picture whose clearness this value is, and nothing else: with whether it is 1 where that is full, or 0.
+priv fn Nodes.cut_by(mut n: Nodes, level: u64, s: At) -> Option<(Tex, bool)> {
+    let left = n.aside()
+    let found = n.clear_of(level, s)
+    let out: Option<(Tex, bool)> = .None
+    if found is .Some(t) {
+        let lie = n.lie_of(t, s)
+        let (full, known) = n.with_sample(level, s, t.image, lie, [0.8; 3], 1.0)
+        let (none, _) = n.with_sample(level, s, t.image, lie, [0.8; 3], 0.0)
+        let (dark, _) = n.with_sample(level, s, t.image, lie, [0.1; 3], 1.0)
+        if known && !((full - dark).abs() > 0.01) && !((full - none).abs() < 0.98) { out = .Some((t, full > none)) }
+    }
+    n.back(left)
+    out
+}
+/// A picture whose clearness has a part in this.
+priv fn Nodes.clear_of(mut n: Nodes, level: u64, s: At) -> Option<Tex> {
+    let todo: Vec<(u64, u64)> = [(level, s.old)]
+    for _ in 0..100 {
+        let (l, socket) = todo.try_pop()?
+        let .Some(f) = n.from(l, socket, s) else { continue }
+        let name = f.out.text("identifier")
+        match f.node.text("idname") {
+            "ShaderNodeTexImage" => if name == "Alpha" { return .Some(Tex { node: f.node.spot(), image: f.node.pointer("id"), level: l }) }
+            "NodeGroupInput" => if n.above(l, s) is .Some((up, group)) && input(group, [name]) is .Some(i) { todo.push((up, i.old)) }
+            "ShaderNodeGroup" => if n.inside(l, f.node) is .Some(k) && n.end(k, "NodeGroupOutput", s) is .Some(e) && input(e, [name]) is .Some(i) { todo.push((k, i.old)) }
+            _ => for i in f.node.chain("inputs") { todo.push((l, i.old)) }
+        }
+    }
+    .None
+}
+/// A shader that is still to be looked at: its socket.
+@derive(Copy)
+priv struct Ahead { level: u64, socket: u64, much: f32, most: f32, rim: bool }
+/// All shaders that make up a surface.
+fn Nodes.layers(mut n: Nodes, kind: str, a: At) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    let .Some(e) = n.end(0, kind, a) else { return out }
+    let .Some(s) = input(e, ["Surface"]) else { return out }
+    let todo: Vec<Ahead> = [Ahead { level: 0, socket: s.old, much: 1.0, most: 1.0, rim: false }]
+    for _ in 0..200 {
+        let .Some(t) = todo.try_pop() else { break }
+        let .Some(f) = n.from(t.level, t.socket, a) else { continue }
+        let name = f.node.text("idname")
+        match name {
+            "ShaderNodeMixShader" => n.shaders_mixed(t, f.node, kind == "ShaderNodeOutputMaterial", mut todo)
+            "ShaderNodeAddShader" => {
+                n.adds = true
+                for i in f.node.chain("inputs") { todo.push(Ahead { socket: i.old, ..t }) }
+            }
+            "ShaderNodeGroup" => if n.inside(t.level, f.node) is .Some(l) && n.end(l, "NodeGroupOutput", a) is .Some(g) && input(g, [f.out.text("identifier")]) is .Some(i) { todo.push(Ahead { level: l, socket: i.old, ..t }) }
+            "NodeGroupInput" => if n.above(t.level, a) is .Some((up, group)) && input(group, [f.out.text("identifier")]) is .Some(i) { todo.push(Ahead { level: up, socket: i.old, ..t }) }
+            // One that is off lets nothing through that is known here.
+            _ => if !f.node.is_kind("bNodeSocket") { out.push(Layer { node: f.node.clone(), name: name.clone(), level: t.level, much: t.much, most: t.most, rim: t.rim }) }
+        }
+    }
+    out
+}
+priv fn Nodes.is_nothing(n: Nodes, level: u64, s: At) -> bool { if n.from(level, s.old, s) is .Some(f) { f.node.is_named("ShaderNodeBsdfTransparent") } else { false } }
+priv fn Nodes.shaders_mixed(mut n: Nodes, t: Ahead, node: At, material: bool, mut todo: Vec<Ahead>) {
+    let all = node.chain("inputs")
+    if all.len() < 3 { return }
+    let g = n.value(t.level, all[0], DEEP_NODES)
+    let k = within(g.v[0])
+    if g.rough && n.uses(t.level, all[0].old, "ShaderNodeLightPath", node) { n.path = true }
+    let known = g.plain || (!g.rough && !g.rim)
+    let none = n.is_nothing(t.level, all[1])
+    if material && g.rough && n.cut.is_none() && none != n.is_nothing(t.level, all[2]) && n.cut_by(t.level, all[0]) is .Some((cut, full)) && full == none {
+        // A picture says where it isn't there.
+        n.cut = .Some(cut)
+        todo.push(Ahead { socket: all[if full { 2 } else { 1 }].old, ..t })
+        return
+    }
+    if !g.rim && g.vague() { n.varies = true }
+    todo.push(Ahead { level: t.level, socket: all[2].old, much: t.much * k, most: if known { t.most * k } else { t.most }, rim: t.rim || g.rim })
+    todo.push(Ahead { level: t.level, socket: all[1].old, much: t.much * (1.0 - k), most: if known { t.most * (1.0 - k) } else { t.most }, rim: t.rim })
+}
+
+priv const DONE: str = "some of what nodes do to pictures"
+/// The colour of a shader: what it is, and the picture that it is multiplied with.
+fn Nodes.color(mut n: Nodes, l: Layer, mut lost: Losses) -> ([f32; 3], Option<Tex>) {
+    let .Some(g) = n.get(l.level, l.node, ["Base Color", "Color"]) else { return ([0.8; 3], .None) }
+    // More than all of a colour can't be said in another way either.
+    let much = g.v[0] / 0.5 > 1.001 || g.v[1] / 0.5 > 1.001 || g.v[2] / 0.5 > 1.001
+    if g.rim && !g.rough { lost.miss("colours that are others at the rim") }
+    if (g.rough || much) && g.photo is .Some(p) && n.toned(l, p) is .Some((t, whole)) {
+        // What is done to each of its colours is worked into the picture.
+        n.tone = .Some(t)
+        if !whole { lost.miss(DONE) }
+        return ([1.0; 3], g.photo)
+    }
+    n.tone = .None
+    if g.rough { lost.miss(if g.photo.is_some() { DONE } else { "patterns that nodes make" }) }
+    // As far as it isn't the picture itself.
+    (if g.photo.is_some() { each_within([g.v[0] / 0.5, g.v[1] / 0.5, g.v[2] / 0.5]) } else { g.v }, g.photo)
+}
+/// What a shader's colour is for each colour of a picture, and whether nothing else has a part in it.
+priv fn Nodes.toned(mut n: Nodes, l: Layer, photo: Tex) -> Option<(Tone, bool)> {
+    let left = n.left
+    let lie = n.lie_of(photo, l.node)
+    let made = n.tone_at(l, photo.image, lie, 1.0)
+    if made is .Some((t, whole)) && n.tone_at(l, photo.image, lie, 0.0) is .Some((u, _)) && u != t {
+        // On what is clear there may be something else.
+        made = .Some((Tone { each: t.each, steps: t.steps.clone(), clear: [u.clone()] }, whole))
+    }
+    n.left = left
+    made
+}
+priv fn Nodes.step_of(mut n: Nodes, l: Layer, image: u64, lie: Lie, clear: f32, c: [f32; 3], mut whole: bool) -> Option<[f32; 3]> {
+    n.left = 400
+    n.sample = .Some(Sample { image, lie: lie.clone(), color: [unbent(c[0]), unbent(c[1]), unbent(c[2])], clear })
+    let got = n.get(l.level, l.node, ["Base Color", "Color"])
+    n.sample = .None
+    let g = got?
+    if g.vague() { whole = false }
+    .Some([bent(g.v[0]), bent(g.v[1]), bent(g.v[2])])
+}
+priv const TRIES: [[f32; 3]; 6] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.8, 0.4, 0.2], [0.2, 0.6, 0.4], [0.6, 0.2, 0.8]]
+priv fn Nodes.tone_at(mut n: Nodes, l: Layer, image: u64, lie: Lie, clear: f32) -> Option<(Tone, bool)> {
+    let whole = true
+    let t = Tone { each: true, steps: [] }
+    for i in 0..65u64 { t.steps.push(n.step_of(l, image, lie, clear, [i.to_f32() / 64.0; 3], mut whole)?) }
+    // Whether red, green and blue go their own ways.
+    for c in TRIES {
+        let own = n.step_of(l, image, lie, clear, c, mut whole)?
+        let made = t.of([(c[0] * 255.0).to_u8(), (c[1] * 255.0).to_u8(), (c[2] * 255.0).to_u8()])
+        for i in 0..3 { if (own[i] - made[i].to_f32() / 255.0).abs() > 0.02 { t.each = false } }
+        if !t.each { break }
+    }
+    if !t.each {
+        t.steps = Vec.with_capacity(4913)
+        for i in 0..4913u64 { t.steps.push(n.step_of(l, image, lie, clear, [(i % 17).to_f32() / 16.0, (i / 17 % 17).to_f32() / 16.0, (i / 289).to_f32() / 16.0], mut whole)?) }
+    }
+    .Some((t, whole))
+}
+/// Whether something goes by how clear a picture is.
+fn Nodes.is_clear_used(n: Nodes, t: Tex, a: At) -> bool {
+    if n.cut is .Some(c) && c.image == t.image { return true }
+    let node = look(a, t.node)
+    for l in n.levels[t.level].links { if l.node == node.old && node.follow(l.sock) is .Some(s) && s.text("identifier") == "Alpha" { return true } }
+    false
+}
