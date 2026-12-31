@@ -114,9 +114,9 @@ priv fn is_sharp(l: [V3]) -> bool {
 
 /// A part of a body, and a box around it with the way that it may go.
 @derive(Copy) struct Boxed { body: u32, part: u32 }
-priv struct Around { boxes: Vec<Bounds> = [], of: Vec<Boxed> = [], reach: Vec<f32> = [], led: f32 = 0.0, fall: f32 = 0.0 }
+struct Around { boxes: Vec<Bounds> = [], of: Vec<Boxed> = [], reach: Vec<f32> = [], led: f32 = 0.0, fall: f32 = 0.0 }
 /// Before each step: which points may touch something before the next one.
-fn World.feel(mut w: World, dt: f32) {
+fn World.feel(mut w: World, dt: f32, crew: (mut [Hand], Stint) -> ()) {
     if w.sheets.is_empty() { return }
     let pull = w.gravity.length()
     let r = Around { fall: pull * dt * dt }
@@ -138,18 +138,28 @@ fn World.feel(mut w: World, dt: f32) {
     let tree = Tree.new(r.boxes)
     // One that lies still is woken by what comes near and moves, or by what holds it.
     for i in 0..w.sheets.len() { if !w.sheets[i].awake && w.is_stirred(i, r, tree) { w.sheets[i].wake() } }
+    let hands = std.mem.take(mut w.hands)
     for i in 0..w.sheets.len() {
         if !w.sheets[i].awake { continue }
         w.sheets[i].begin(dt)
+        let n = deal(mut hands, w.sheets[i].feels.len(), 8, w.crew)
+        crew(mut hands[0..n], .Feel(Feeling { s: w.sheets[i], bodies: w.bodies, r, tree, held: w.sheets[i].holders(), dt }))
         let new: Vec<Feeler> = []
-        w.sheets[i].feelers(w.bodies, r, tree, w.sheets[i].holders(), dt, mut new)
+        for k in 0..n { new.append_copy(hands[k].feelers) }
         w.sheets[i].near = move new
     }
     for i in 0..w.sheets.len() {
         let new = w.sheets[i].tipped(w.bodies, r, dt)
         w.sheets[i].tips = move new
     }
-    w.cross(dt, r.fall)
+    w.cross(dt, r.fall, mut hands, crew)
+    w.hands = hands
+}
+/// What a hand needs to find which points of a sheet may touch something.
+struct Feeling { s: view Sheet, bodies: view Vec<Body>, r: view Around, tree: view Tree, held: view Vec<u32>, dt: f32 }
+fn Hand.feel(mut h: Hand, o: Feeling) {
+    h.feelers.clear()
+    o.s.feelers(h.from, h.to, o.bodies, o.r, o.tree, o.held, o.dt, mut h.feelers)
 }
 priv fn stirs(b: Body) -> bool { (b.awake && b.v.length() > 0.06) || b.is_led() }
 priv fn World.is_stirred(w: World, i: u64, r: Around, tree: Tree) -> bool {
@@ -178,10 +188,10 @@ priv fn side_of(l: [Feeler], k: Feeler) -> f32 {
     }
     if a < l.len() && !feeler_before(k, l[a]) { l[a].side } else { 0.0 }
 }
-priv fn Sheet.feelers(s: Sheet, bodies: [Body], r: Around, tree: Tree, held: [u32], dt: f32, mut out: Vec<Feeler>) {
+priv fn Sheet.feelers(s: Sheet, from: u64, to: u64, bodies: Vec<Body>, r: Around, tree: Tree, held: Vec<u32>, dt: f32, mut out: Vec<Feeler>) {
     let l: Vec<u32> = []
     let tiles: Vec<u32> = []
-    for f in 0..s.feels.len() {
+    for f in from..to {
         if s.give_at(f) == 0.0 { continue }
         let p = s.at(f).plus(s.home)
         let far = s.thick + s.speed(f).length() * dt * 1.5 + r.fall * 2.0 + s.thick * 0.5
@@ -254,14 +264,27 @@ priv fn Sheet.tipped(s: Sheet, bodies: [Body], r: Around, dt: f32) -> Vec<Tip> {
         }
     }
     if l.is_empty() { return out }
-    let tree = Tree.new([NOTHING.with(s.at(t[0].to_u64())).with(s.at(t[1].to_u64())).with(s.at(t[2].to_u64())).grown(s.tile_speed(t, ZERO) * dt * 1.5) for t in s.tiles])
+    // Most of it is far from all of them.
+    let all = NOTHING
+    for p in l { all = all.and(Bounds { low: p.at, high: p.at }.grown(p.far)) }
+    let boxes: Vec<Bounds> = []
+    let which: Vec<u32> = []
+    for i in 0..s.tiles.len() {
+        let t = s.tiles[i]
+        let b = NOTHING.with(s.at(t[0].to_u64())).with(s.at(t[1].to_u64())).with(s.at(t[2].to_u64())).grown(s.tile_speed(t, ZERO) * dt * 1.5)
+        if !b.meets(all) { continue }
+        boxes.push(b)
+        which.push(i.to_u32())
+    }
+    let tree = Tree.new(boxes)
     let held = s.holders()
     let found: Vec<u32> = []
     for p in l {
         found.clear()
         tree.near(Bounds { low: p.at, high: p.at }.grown(p.far), mut found)
         found.sort_unstable()
-        for tile in found {
+        for nth in found {
+            let tile = which[nth.to_u64()]
             let c = s.tiles[tile.to_u64()]
             if !held.is_empty() && (s.is_held(c[0].to_u64(), p.body, held) || s.is_held(c[1].to_u64(), p.body, held) || s.is_held(c[2].to_u64(), p.body, held)) { continue }
             let u = s.at(c[0].to_u64())
@@ -346,7 +369,7 @@ priv fn poke(mut bodies: [Body], mut s: Sheet, nth: u32, c: Tip, mut at: [Pose],
     }
 }
 /// Where sheets may touch each other, or themselves.
-priv fn World.cross(mut w: World, dt: f32, fall: f32) {
+priv fn World.cross(mut w: World, dt: f32, fall: f32, mut hands: Vec<Hand>, crew: (mut [Hand], Stint) -> ()) {
     w.meets.clear()
     let n = w.sheets.len()
     let round: Vec<Bounds> = [s.around().grown(s.thick + (if s.awake { s.fastest() } else { 0.0 }) * dt + fall) for s in w.sheets]
@@ -363,19 +386,40 @@ priv fn World.cross(mut w: World, dt: f32, fall: f32) {
         let wide: f32 = if a == b { gap * 2.0 } else { 0.0 }
         // What was found a while ago holds until something has moved so far that it may be elsewhere.
         if a == b && w.sheets[a].holds_still(wide, dt, fall) {
-            w.sheets[a].pick(gap, dt, fall, mut w.meets)
+            w.pick_from(a, gap, dt, fall, mut hands, crew)
             continue
         }
         if trees[b].is_none() { trees[b] = .Some(w.sheets[b].tile_tree(a == b && n == 1, gap, dt)) }
         let .Some(tree) = trees[b] else { continue }
         let new: Vec<Meet> = []
-        w.sheets[a].crossings(w.sheets[b], tree, Pair { a: a.to_u32(), b: b.to_u32(), done: false }, gap, wide, dt, fall, mut new)
+        let k = deal(mut hands, if a == b { w.sheets[a].skin } else { w.sheets[a].feels.len() }, 30, w.crew)
+        crew(mut hands[0..k], .Cross(Nearing { s: w.sheets[a], t: w.sheets[b], tree, who: Pair { a: a.to_u32(), b: b.to_u32(), done: false }, gap, wide, dt, fall }))
+        for i in 0..k { new.append_copy(hands[i].meets) }
         if a == b {
             w.sheets[a].folds = move new
-            w.sheets[a].pick(gap, dt, fall, mut w.meets)
+            w.pick_from(a, gap, dt, fall, mut hands, crew)
         } else { w.meets.append_copy(new) }
     } }
 }
+/// What a hand needs to find which points of a sheet may meet which triangles of another, or of itself.
+struct Nearing { s: view Sheet, t: view Sheet, tree: view Tree, who: Pair, gap: f32, wide: f32, dt: f32, fall: f32 }
+fn Hand.cross(mut h: Hand, o: Nearing) {
+    h.meets.clear()
+    o.s.crossings(o.t, h.from, h.to, o.tree, o.who, o.gap, o.wide, o.dt, o.fall, mut h.meets)
+}
+/// Of all places where a sheet may meet itself, those where it can within this step.
+priv fn World.pick_from(mut w: World, a: u64, gap: f32, dt: f32, fall: f32, mut hands: Vec<Hand>, crew: (mut [Hand], Stint) -> ()) {
+    let x: Vec<V3> = Vec.with_capacity(w.sheets[a].skin)
+    let fast: Vec<V3> = Vec.with_capacity(w.sheets[a].skin)
+    for f in 0..w.sheets[a].skin {
+        x.push(w.sheets[a].at(f))
+        fast.push(w.sheets[a].speed(f).times(dt * 1.2))
+    }
+    let n = deal(mut hands, w.sheets[a].folds.len(), 1, w.crew)
+    crew(mut hands[0..n], .Pick(Picking { s: w.sheets[a], x, fast, gap, fall }))
+    for i in 0..n { w.meets.append_copy(hands[i].meets) }
+}
+struct Picking { s: view Sheet, x: view Vec<V3>, fast: view Vec<V3>, gap: f32, fall: f32 }
 /// Whether what was found a while ago still holds. If not, where it is now is remembered: it is looked for again.
 priv fn Sheet.holds_still(mut s: Sheet, wide: f32, dt: f32, fall: f32) -> bool {
     let (mid, go) = s.middle()
@@ -406,14 +450,14 @@ priv fn Sheet.tile_tree(s: Sheet, alone: bool, gap: f32, dt: f32) -> Tree {
 }
 @derive(Copy) priv struct Found { off: f32, m: Meet }
 /// Which points of the first may meet which triangles of the second, which may be the same one.
-priv fn Sheet.crossings(s: Sheet, t: Sheet, tree: Tree, who: Pair, gap: f32, wide: f32, dt: f32, fall: f32, mut out: Vec<Meet>) {
+priv fn Sheet.crossings(s: Sheet, t: Sheet, from: u64, to: u64, tree: Tree, who: Pair, gap: f32, wide: f32, dt: f32, fall: f32, mut out: Vec<Meet>) {
     let own = who.a == who.b
     let off = s.home.minus(t.home)
     let go = if own { s.middle().1 } else { ZERO }
     let l: Vec<u32> = []
     let few: Vec<Found> = []
     let open = t.is_open()
-    for f in 0..(if own { s.skin } else { s.feels.len() }) {
+    for f in from..to {
         few.clear()
         let p = s.at(f).plus(off)
         let mine = s.speed(f)
@@ -457,34 +501,30 @@ priv fn Sheet.crossings(s: Sheet, t: Sheet, tree: Tree, who: Pair, gap: f32, wid
         for m in few { out.push(m.m) }
     }
 }
-/// Of all places where a sheet may meet itself, those where it can within this step.
-priv fn Sheet.pick(s: Sheet, gap: f32, dt: f32, fall: f32, mut out: Vec<Meet>) {
-    let x: Vec<V3> = Vec.with_capacity(s.skin)
-    let fast: Vec<V3> = Vec.with_capacity(s.skin)
-    for f in 0..s.skin {
-        x.push(s.at(f))
-        fast.push(s.speed(f).times(dt * 1.2))
-    }
-    for m in s.folds {
+fn Hand.pick(mut h: Hand, o: Picking) {
+    h.meets.clear()
+    let (gap, fall) = (o.gap, o.fall)
+    for i in h.from..h.to {
+        let m = o.s.folds[i]
         let f = m.feel.to_u64()
-        let c = s.tiles[m.tile.to_u64()]
+        let c = o.s.tiles[m.tile.to_u64()]
         let c0 = c[0].to_u64()
         let c1 = c[1].to_u64()
         let c2 = c[2].to_u64()
         // Neighbours that go along together don't come nearer.
-        let a = fast[f].minus(fast[c0])
-        let b = fast[f].minus(fast[c1])
-        let e = fast[f].minus(fast[c2])
+        let a = o.fast[f].minus(o.fast[c0])
+        let b = o.fast[f].minus(o.fast[c1])
+        let e = o.fast[f].minus(o.fast[c2])
         let far = gap * 1.2 + fall + least(std.f32.sqrt(most(most(a.dot(a), b.dot(b)), e.dot(e))), gap * QUICK)
-        let p = x[f]
-        let u = x[c0]
-        let v = x[c1]
-        let w = x[c2]
+        let p = o.x[f]
+        let u = o.x[c0]
+        let v = o.x[c1]
+        let w = o.x[c2]
         let across = v.minus(u).cross(w.minus(u))
         let d = across.dot(p.minus(u))
         if d * d > far * far * across.dot(across) { continue }
         let off = spread(nearest_in(p, u, v, w), u, v, w).minus(p)
-        if off.dot(off) <= far * far { out.push(Meet { a: m.a, feel: m.feel, b: m.b, tile: m.tile, side: if d < 0.0 { -1.0 } else { 1.0 } }) }
+        if off.dot(off) <= far * far { h.meets.push(Meet { a: m.a, feel: m.feel, b: m.b, tile: m.tile, side: if d < 0.0 { -1.0 } else { 1.0 } }) }
     }
 }
 fn World.poses(w: World, mut out: Vec<Pose>) {
@@ -496,7 +536,7 @@ fn World.poses(w: World, mut out: Vec<Pose>) {
     }
 }
 /// What holds it takes it along: what isn't pushed itself.
-priv fn Sheet.led_by(mut s: Sheet, bodies: [Body], at: [Pose]) {
+priv fn Sheet.led_by(mut s: Sheet, bodies: Vec<Body>, at: Vec<Pose>) {
     for i in 0..s.pins.len() {
         let p = s.pins[i]
         let b = p.body.to_u64()
@@ -507,17 +547,26 @@ priv fn Sheet.led_by(mut s: Sheet, bodies: [Body], at: [Pose]) {
         } else { s.light[n] = p.light }
     }
 }
+struct Bending { bodies: view Vec<Body>, at: view Vec<Pose>, pull: V3, h: f32 }
+fn Hand.bend(mut l: Hand, o: Bending) {
+    l.sheet.fall(o.h, o.pull)
+    l.sheet.led_by(o.bodies, o.at)
+    l.sheet.solve(o.h)
+}
 /// One small step of all that bends, after the bodies went theirs.
-fn World.bend(mut w: World, h: f32, mut at: Vec<Pose>) {
+fn World.bend(mut w: World, h: f32, mut at: Vec<Pose>, crew: (mut [Hand], Stint) -> ()) {
     for i in 0..at.len() {
         at[i].x = w.bodies[i].x.plus(w.bodies[i].gone)
         at[i].m = w.bodies[i].q.matrix()
     }
-    for i in 0..w.sheets.len() { if w.sheets[i].awake {
-        w.sheets[i].fall(h, w.gravity)
-        w.sheets[i].led_by(w.bodies, at)
-        w.sheets[i].solve(h)
-    } }
+    // Each hand takes one of them along, and gives it back.
+    let up: Vec<u64> = [i for i in 0..w.sheets.len() if w.sheets[i].awake]
+    let hands = std.mem.take(mut w.hands)
+    while hands.len() < up.len() { hands.push(Hand {}) }
+    for k in 0..up.len() { hands[k].sheet = std.mem.replace(mut w.sheets[up[k]], Sheet {}) }
+    crew(mut hands[0..up.len()], .Bend(Bending { bodies: w.bodies, at, pull: w.gravity, h }))
+    for k in 0..up.len() { w.sheets[up[k]] = std.mem.replace(mut hands[k].sheet, Sheet {}) }
+    w.hands = hands
     // Of a closed one only the nearest triangle pushes: near an edge the others would push aside what lies on top.
     let knocks: Vec<Knock> = []
     let i: u64 = 0
