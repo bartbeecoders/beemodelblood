@@ -1,7 +1,7 @@
-"""`make N OUT` writes what to do for both versions; `compare CASES RATTLE BLOOD` compares what came of it."""
+"""`make N OUT` writes what to do for both versions, `rounds N OUT` does so with round edges where parts are cut; `compare CASES RATTLE BLOOD` compares what came of it."""
 import random, re, sys
 
-def make(n, path):
+def make(n, path, rounds=False):
     rnd = random.Random(7)
     num = lambda v: "%.4f" % v
     at = lambda x, y: "%s,%s" % (num(x), num(y))
@@ -58,8 +58,35 @@ def make(n, path):
         if not first and rnd.random() < 0.4: out.append("object.rotate axis=%s degrees=%s" % (rnd.choice(("1,0,0", "0,1,0", "0,0,1", "1,1,0")), rnd.choice(("90", "45", "20", some(0, 180)))))
         if rnd.random() < 0.15: out.append("object.set name=%s scale=%s" % (name, rnd.choice(("2,2,2", "-1,1,1", "0.5,0.5,0.5", "1.3,1,1"))))
         return out + ["sketch.list name=" + name]
+    def tidy(name, at, over):
+        """As parts are: straight and simple."""
+        r = rnd.random()
+        plane, tall = ("XY", at[2]) if r < 0.75 else (rnd.choice(("XZ", "YZ")), 0)
+        size = (0.9, 1.5) if over is None else (0.2, 0.7)
+        out = ["sketch.new name=%s plane=%s at=%s,%s,%s" % (name, plane, num(at[0]), num(at[1]), num(tall))]
+        kind, x, y = rnd.randrange(4), rnd.uniform(*size), rnd.uniform(*size)
+        if kind < 2: out.append("sketch.circle at=0,0 radius=" + num(x))
+        else:
+            out.append("sketch.rectangle from=%s to=%s" % (at_(-x, -y), at_(x, y)))
+            if kind == 3: out += ["sketch.rule kind=Round a=%d value=%s" % (k, num(min(x, y) * 0.4)) for k in range(1, 5)]
+        out.append("sketch.body depth=%s%s" % (some(0.4, 1.2) if over is None else some(0.5, 3), rnd.choice(("", " both=true")) if over is None else " both=true"))
+        if over is not None and rnd.random() < 0.2: out.append("object.rotate axis=%s degrees=%s" % (rnd.choice(("1,0,0", "0,1,0", "1,1,0")), some(0, 40)))
+        return out
+    at_ = at
+    def rim(): return " %s%s" % (num(rnd.choice((0.02, 0.04, 0.08, 0.15))), rnd.choice((" 0", " 0", " 1")))
     with open(path, "w") as out:
         for i in range(n):
+            if rounds:
+                steps = []
+                neat = i % 4 != 3
+                for k, name in enumerate("ABCD"[:rnd.randrange(2, 5) if neat else rnd.randrange(2, 4)]):
+                    where = [0, 0, 0] if k == 0 else [rnd.choice((0, 0, rnd.uniform(-1.2, 1.2))), rnd.choice((0, 0, rnd.uniform(-1.2, 1.2))), rnd.choice((0, rnd.uniform(-1, 1)))]
+                    if rnd.random() < 0.08: steps.append("object.add kind=%s name=%s" % (rnd.choice(("Cube", "Cylinder", "Sphere")), name)); steps.append("object.set name=%s scale=%s" % (name, rnd.choice(("0.4,0.4,0.4", "0.6,0.6,0.6"))))
+                    else: steps += tidy(name, where, None if k == 0 else 1) if neat else sketch(name, k == 0)
+                    # Now and then what cuts is cut itself.
+                    if k: steps.append("@cut %s %s %d%s" % ("A" if k < 3 or rnd.random() < 0.7 else "C", name, rnd.choice((0, 0, 1, 1, 2)), rim() if rnd.random() < 0.85 else ""))
+                out.write("|".join(steps) + "\n")
+                continue
             steps = sketch("A", True)
             if i % 3: steps += sketch("B", False) + ["@cut A B %d" % rnd.randrange(3)]
             if i % 6 == 5: steps += sketch("C", False) + ["@cut A C %d" % rnd.randrange(3)]
@@ -79,13 +106,19 @@ def differ(a, b, near):
 def compare(names, rattle, blood):
     names, rattle, blood = open(names).read().split("\n"), cases(rattle), cases(blood)
     assert len(rattle) == len(blood), "%d and %d" % (len(rattle), len(blood))
-    same = close = exact = flat = cut = 0
+    kept = sum(l.count("stay sharp") for c in rattle for l in c if l.startswith("cut "))
+    same = close = exact = flat = cut = slivers = 0
     other = []
     for i, (a, b) in enumerate(zip(rattle, blood)):
         steps = [l for l in a if l.startswith("step ")]
         if steps and re.match(r"step 0 \d", steps[0]): exact += 1; cut += "@cut" in names[i]
         else: flat += 1
         if a == b: same += 1; continue
+        # The meshes have to be alike. Flat faces in a STEP file aren't always: which ones are one with their neighbours, and which way slivers
+        # look, are near things.
+        n = min(next((i for i, l in enumerate(c) if l.startswith("step ")), len(c) - 1) for c in (a, b)) + 1
+        loose = steps and not steps[0].startswith("step 0 ") and a[n:] != b[n:]
+        if loose: a, b = a[:n], b[:n]
         why = None
         if len(a) != len(b): why = "%d and %d lines" % (len(a), len(b))
         for x, y in zip(a, b):
@@ -96,10 +129,12 @@ def compare(names, rattle, blood):
             # Of a STEP file in millimetres, and else in metres.
             if d is None or d > (2e-4 if x.startswith("#") else 2e-6): why = (why or "") + " by %s: %s || %s" % (d, x[:150], y[:150]); break
         if why: other.append((i, why))
-        else: close += 1
-    print("ok: %d of %d as beemodelrt has them, %d more but for last bits; %d with true sides in STEP, %d of those cut" % (same, len(rattle), close, exact, cut))
+        else:
+            close += 1
+            slivers += bool(loose)
+    print("ok: %d of %d as beemodelrt has them, %d more but for last bits; %d with true sides in STEP, %d of those cut; %d cuts stay sharp; %d of those with flat faces have others in STEP, if only by a last bit" % (same, len(rattle), close, exact, cut, kept, slivers))
     for i, why in other: print("  %d differs%s\n    %s" % (i, why, names[i][:700]))
     return len(other) * 50 > len(rattle)
 
-if sys.argv[1] == "make": make(int(sys.argv[2]), sys.argv[3])
+if sys.argv[1] in ("make", "rounds"): make(int(sys.argv[2]), sys.argv[3], sys.argv[1] == "rounds")
 else: sys.exit(compare(*sys.argv[2:]))

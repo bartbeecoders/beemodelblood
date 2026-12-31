@@ -52,7 +52,7 @@ pub struct Modifier {
 /// Another object, for a modifier that needs one. `to`: from its space to that of the object that has the modifier. `off`:
 /// how far off that may be along each axis, by rounding. `slots`: which slot of that object each of its own becomes; empty: the same.
 pub struct Other { pub mesh: Mesh, pub to: Mat4, pub off: Vec3, pub slots: Vec<u16> = [] }
-fn Other.slot(o: Other, k: u16) -> u16 { if o.slots.is_empty() { k } else { o.slots[std.num.min(k.to_u64(), o.slots.len() - 1)] } }
+priv fn slot_there(slots: [u16], k: u16) -> u16 { if slots.is_empty() { k } else { slots[std.num.min(k.to_u64(), slots.len() - 1)] } }
 /// How a message begins that says why a cut has no round edges, though it was made.
 pub const SHARP: str = "its edges stay sharp: "
 
@@ -111,8 +111,11 @@ pub fn params(kind: u64) -> Vec<Param> {
             whole("Segments", 1, 1.0, 64.0, 1.0, "faces across; more is rounder"),
             number("Angle", 2, 0.0, 180.0, 30.0, 0.5, "only edges sharper than this, in degrees"),
         ]
-        // Its round edges are values 1 and 2: those stay as they are in the file until this version can make them.
-        BOOLEAN => [Param { label: "Operation", sort: .OneOf, at: 0, low: 0.0, high: 2.0, usual: [0.0; 3], step: 1.0, about: "Difference takes the other away", names: ["Difference", "Union", "Intersect"] }]
+        BOOLEAN => [
+            Param { label: "Operation", sort: .OneOf, at: 0, low: 0.0, high: 2.0, usual: [0.0; 3], step: 1.0, about: "Difference takes the other away", names: ["Difference", "Union", "Intersect"] },
+            number("Round edges", 1, 0.0, 1000.0, 0.0, 0.005, "rounds the edges where the two meet, with this radius in metres, before the object's own scale; 0: they stay sharp"),
+            flag("Cut off straight", 2, false, "cuts those edges off in a slant, by as much on each side, instead of rounding them"),
+        ]
         DECIMATE => [number("Ratio", 0, 0.0, 1.0, 0.5, 0.005, "how much of the triangles is left")]
         REMESH => [
             number("Size", 0, 0.0001, 1000.0, 0.1, 0.002, "of the squares, in metres, before the object's own scale"),
@@ -279,9 +282,15 @@ priv fn Modifier.grows(m: Modifier, n: u64) -> u64 {
     n.saturating_mul(times)
 }
 /// `other`: what the object that it needs shows, if that can be used.
-pub fn Modifier.run(m: Modifier, on: Mesh, other: Option<Other>) -> Result<Mesh, str> { run_before(m, on, other, false) }
-/// `bent`: a Skeleton comes after it.
-priv fn run_before(m: Modifier, on: Mesh, other: Option<Other>, bent: bool) -> Result<Mesh, str> {
+pub fn Modifier.run(m: Modifier, on: Mesh, other: Option<Other>) -> Result<Mesh, str> {
+    let t = told_nothing([m])
+    match run_before(m, on, other, false, 0, mut t) {
+        .Err(why) => .Err(why)
+        .Ok(r) => if t.why is .Some(why) { .Err(why) } else { .Ok(r) }
+    }
+}
+/// `bent`: a Skeleton comes after it. `at`: which one of the stack it is.
+priv fn run_before(m: Modifier, on: Mesh, other: Option<Other>, bent: bool, at: u64, mut told: Told) -> Result<Mesh, str> {
     if on.count() == 0 { return .Ok(on.clone()) }
     if m.grows(on.corners.len()) > MOST { return .Err("the result would be too large") }
     let v = m.values
@@ -296,7 +305,7 @@ priv fn run_before(m: Modifier, on: Mesh, other: Option<Other>, bent: bool) -> R
         SUBDIVISION => .Ok(subdivide(on, v[0].to_u64(), holds_at(m, 1), holds_at(m, 2)))
         BEVEL => .Ok(bevel(on, v[0], v[1].to_u64(), v[2]))
         BOOLEAN => match other {
-            .Some(o) => cut_with(on, o, if v[0] < 0.5 { .Difference } else if v[0] < 1.5 { .Union } else { .Intersection })
+            .Some(o) => cut_with(on, o, m, at, mut told)
             .None => .Err(if m.object.is_some() { "the other object is gone, needs this one, or one of the two is flat: a scale is 0" } else { "choose the other object" })
         }
         DECIMATE => .Ok(decimate(on, v[0]))
@@ -325,10 +334,12 @@ struct Worked { fold: Option<(Mesh, Vec<Vec3>)> = .None, cloud: Option<Cloud> = 
 /// One after another. Beside the result, why each one did nothing, if so. `others`: one for each modifier.
 pub fn run_stack(l: [Modifier], others: [Option<Other>], on: Mesh) -> (Mesh, Vec<Option<str>>) {
     let none: Vec<Option<Flesh>> = []
-    run_with(l, others, on, Worked {}, [], mut none)
+    let told = told_nothing(l)
+    run_with(l, others, on, Worked {}, [], mut none, mut told)
 }
 /// `rigs`: of each Skeleton its bones, or why there are none. `fleshes`: what was worked out of each of those before, and is now.
-priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked, rigs: [Option<Result<Rig, str>>], mut fleshes: Vec<Option<Flesh>>) -> (Mesh, Vec<Option<str>>) {
+/// `told`: what is known of the surfaces of it all, if a Boolean rounds its edges.
+priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked, rigs: [Option<Result<Rig, str>>], mut fleshes: Vec<Option<Flesh>>, mut told: Told) -> (Mesh, Vec<Option<str>>) {
     let now = on.clone()
     let said: Vec<Option<str>> = []
     let bent = false
@@ -347,6 +358,7 @@ priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked, ri
                 if w.fold is .Some(f) {
                     now = f.0.moved_to(f.1)
                     now.leans = []
+                    lose(mut told)
                 }
                 said.push(.None)
             }
@@ -357,6 +369,7 @@ priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked, ri
             if bends { said.push(.Some("cloth and soft things spray and pour nothing")) } else if sprayed { said.push(.Some("only the first of these does anything")) } else {
                 let (r, why) = if m.is_liquid() { with_sea(now, m, w.cloud) } else { with_grains(now, m, w.cloud, others[i]) }
                 now = r
+                lose(mut told)
                 // Without the other object they are balls, as they are when that was taken away.
                 if why.is_none() && m.kind == PARTICLES && m.object.is_some() && others[i].is_none() { why = .Some("the other object is gone, or needs this one, or one of the two is flat: a scale is 0") }
                 said.push(why)
@@ -369,6 +382,7 @@ priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked, ri
             if i < rigs.len() && rigs[i] is .Some(r) { match r {
                 .Ok(r) => {
                     now = bent_by_rig(now, r, holds_at(m, 0), mut fleshes[i])
+                    lose(mut told)
                     said.push(.None)
                 }
                 .Err(why) => said.push(.Some(why.clone()))
@@ -377,10 +391,11 @@ priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked, ri
         }
         let boned = false
         for k in i + 1..l.len() { if l[k].kind == SKELETON { boned = true } }
-        match run_before(m, now, others[i], boned) {
+        match run_before(m, now, others[i], boned, i, mut told) {
             .Ok(r) => {
                 now = move r
-                said.push(if m.kind == BOOLEAN && m.values[1] > 0.0 { .Some("${SHARP}this version can't round them yet") } else { .None })
+                if m.kind != BOOLEAN && m.kind != BY_ANGLE { lose(mut told) }
+                said.push(std.mem.take(mut told.why))
             }
             .Err(w) => said.push(.Some(w))
         }
@@ -389,14 +404,17 @@ priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked, ri
 }
 
 /// Cuts it with another object, or joins them, with all that faces and edges had.
-priv fn cut_with(on: Mesh, other: Other, way: Way) -> Result<Mesh, str> {
-    match cut_from(on, other, way) {
+priv fn cut_with(on: Mesh, other: Other, m: Modifier, at: u64, mut told: Told) -> Result<Mesh, str> {
+    let o = put_beside(other)
+    match cut_both(on, o.0, other.slots, way_of(m), o.1, [other.off.x.to_f64(), other.off.y.to_f64(), other.off.z.to_f64()]) {
         .Err(w) => .Err(w)
-        .Ok(r) => .Ok(r.0.clone())
+        .Ok(r) => .Ok(if told.any { round_after(mut told, at, m, on, o.0, other.to, r.0.clone(), r.1) } else { r.0.clone() })
     }
 }
-/// And which face of the two each of the new ones is a part of: those of the other object come after its own.
-priv fn cut_from(on: Mesh, other: Other, way: Way) -> Result<(Mesh, Vec<u32>), str> {
+priv fn way_of(m: Modifier) -> Way { if m.values[0] < 0.5 { .Difference } else if m.values[0] < 1.5 { .Union } else { .Intersection } }
+/// The other one where it is seen from this one; and what rounding may have done to it, along each axis: that grows with how far it reaches
+/// there.
+priv fn put_beside(other: Other) -> (Mesh, [f64; 3]) {
     let o = other.mesh.clone()
     o.map = []
     o.leans = []
@@ -417,11 +435,15 @@ priv fn cut_from(on: Mesh, other: Other, way: Way) -> Result<(Mesh, Vec<u32>), s
             a += 1
         }
     } }
-    // What rounding may have done to the other one, along each axis: that grows with how far it reaches there.
     let loose: [f64; 3] = [0.0; 3]
     let origin = t.point(Vec3.zero())
     for k in 0..3 { loose[k] = (Vec3.new(x[0].get(k), x[1].get(k), x[2].get(k)).length() * reach + origin.get(k).abs()).to_f64() }
-    match boolean(on, o, way, loose, [other.off.x.to_f64(), other.off.y.to_f64(), other.off.z.to_f64()]) {
+    (o, loose)
+}
+/// Cuts it with what is beside it, or joins them. And which face of the two each of the new ones is a part of: those of the other come after its
+/// own. `slots`: see `Other`.
+priv fn cut_both(on: Mesh, o: Mesh, slots: [u16], way: Way, loose: [f64; 3], off: [f64; 3]) -> Result<(Mesh, Vec<u32>), str> {
+    match boolean(on, o, way, loose, off) {
         .Err(w) => .Err(w)
         .Ok(got) => {
             let r = got.0.clone()
@@ -430,7 +452,7 @@ priv fn cut_from(on: Mesh, other: Other, way: Way) -> Result<(Mesh, Vec<u32>), s
             let flat: Vec<bool> = Vec.with_capacity(from.len())
             for f in from { flat.push(if f < n { on.is_flat(f.to_u64()) } else { o.is_flat((f - n).to_u64()) }) }
             set_flat(mut r, move flat)
-            if !on.slots.is_empty() || !o.slots.is_empty() || other.slot(0) > 0 { r.slots = [if f < n { slot_of(on, f.to_u64()) } else { other.slot(slot_of(o, (f - n).to_u64())) } for f in from] }
+            if !on.slots.is_empty() || !o.slots.is_empty() || slot_there(slots, 0) > 0 { r.slots = [if f < n { slot_of(on, f.to_u64()) } else { slot_there(slots, slot_of(o, (f - n).to_u64())) } for f in from] }
             if !on.marks.is_empty() || !o.marks.is_empty() || !on.seams.is_empty() || !o.seams.is_empty() {
                 let far: f32 = 0.0
                 for p in on.points { far = far.max(p.length()) }

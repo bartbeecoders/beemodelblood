@@ -8,7 +8,7 @@ fn main() {
         let mut m = Model::new();
         for o in ["select.all", "object.delete"] { let _ = m.run_text(o); }
         for o in l.split('|') {
-            let o = if o.starts_with("@cut ") { let w: Vec<&str> = o.split(' ').collect(); format!("modifier.add name={} kind=Boolean object={} how={}", w[1], w[2], ["Difference", "Union", "Intersect"][w[3].parse::<usize>().unwrap()]) } else { o.to_string() };
+            let o = if o.starts_with("@cut ") { let w: Vec<&str> = o.split(' ').collect(); format!("modifier.add name={} kind=Boolean object={} how={}", w[1], w[2], ["Difference", "Union", "Intersect"][w[3].parse::<usize>().unwrap()]) + &(if w.len() > 5 { format!(" round={} slant={}", w[4], w[5] == "1") } else { String::new() }) } else { o.to_string() };
             match m.run_text(&o) { Ok(said) => if o.starts_with("sketch.list") { all.push(format!("said {}", said.replace('\n', "; "))); }, Err(why) => all.push(format!("no {}", why)) }
         }
         m.work_out();
@@ -17,6 +17,7 @@ fn main() {
             let o = s.get(*id).unwrap();
             all.push(format!("object {}", o.name));
             if let Some(k) = o.sketch() { for p in k.points.iter() { all.push(format!("point {} {}", p[0], p[1])); } }
+            all.push(format!("cut {}", s.said(*id).iter().map(|w| w.clone().unwrap_or("done".to_string())).collect::<Vec<String>>().join("; ")));
             let mesh = s.shown(*id);
             let mut starts = vec![0];
             for f in 0..mesh.count() { starts.push(starts[f] + mesh.face(f).len()); }

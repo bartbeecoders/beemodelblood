@@ -62,6 +62,17 @@ has 'Extrude, 0.5 m'; has 'Sketch'
 said="$(do_it --do "$empty; run view.top; $look a.ppm; run sketch.new; run sketch.line from=-1,0 to=1,0.5; $look b.ppm")"
 n="$(differ a b)"; ((n > 200)) || fail "a sketch without a solid isn't seen: $n"
 echo "ok: on a face, and without a solid"
+# Round edges of cuts: set in the panel, undone, saved; and why there are none if they are too large.
+set_to() { echo "click Round edges; key ctrl+a; type $1; key Enter; $look $2.ppm"; }
+said="$(do_it rounds --do "run select.object name=Block; run app.tab name=Modifiers; $look a.ppm; $(set_to 0.3 b); wait 1; key ctrl+z; $look c.ppm; click Cut off straight; $look d.ppm; key ctrl+s; type ~/rounds; key Enter; wait 1; $(set_to 5 e); dump; $(set_to 0 f)")"
+n="$(differ a b)"; ((n > 300)) || fail "another radius shows on $n pixels: $said"
+n="$(differ a c)"; ((n == 0)) || fail "undone it isn't gone: $n: $said"
+n="$(differ a d)"; ((n > 300)) || fail "cut off straight shows on $n pixels: $said"
+n="$(differ e f)"; ((n == 0)) || fail "with no room the edges aren't sharp: $n: $said"
+has "Done, but its edges stay sharp: there is no room"
+said="$(do_it rounds.bee --do "run view.shading kind=Material; $look g.ppm; dump")"
+n="$(differ d g)"; ((n == 0)) || fail "opened again it looks different: $n pixels: $said"
+echo "ok: round edges in the panel, with undo and the file"
 [[ "${1:-}" != quick ]] || exit 0
 
 rt="${1:-../beemodelrt}"
@@ -77,8 +88,14 @@ for c in BeeUi/calc BeeUi/wire BeeUi/commands BeeUi/mcp BeeModel/files BeeModel/
 done
 rustc --edition 2024 -O BeeModel/sketch_interop/rattle/run.rs "${libs[@]}" -o "$tmp/rattle"
 cases="BeeModel/sketch_interop/cases.py"
+# Those with round edges take longer: fewer of them, beside the others.
 python3 -I $cases make 600 "$tmp/cases"
-"$tmp/rattle" "$tmp/cases" "$tmp/by_rattle" & one=$!
-"$tmp/blood" "$tmp/cases" "$tmp/by_blood"
-wait $one
-python3 -I $cases compare "$tmp/cases" "$tmp/by_rattle" "$tmp/by_blood"
+python3 -I $cases rounds 200 "$tmp/rounds"
+all=()
+for of in cases rounds; do
+    "$tmp/rattle" "$tmp/$of" "$tmp/$of.rattle" & all+=($!)
+    "$tmp/blood" "$tmp/$of" "$tmp/$of.blood" & all+=($!)
+done
+for one in "${all[@]}"; do wait "$one"; done
+python3 -I $cases compare "$tmp/cases" "$tmp/cases.rattle" "$tmp/cases.blood"
+python3 -I $cases compare "$tmp/rounds" "$tmp/rounds.rattle" "$tmp/rounds.blood"
