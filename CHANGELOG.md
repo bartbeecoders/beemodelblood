@@ -2,6 +2,20 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.10.0] - 2026-12-31
+
+The first step to making cartoons: a `.bee` file can hold a whole film. `./run.sh film` opens a small one to try.
+
+### Films
+
+- A film has a title, a script, characters, sets and shots, all in one file. Characters and sets are folders: change a character once, and it is changed in every shot.
+- A shot shows some frames of the scene by one camera, with its own set and only those who are in it.
+- The Film, a new editor below the view: the shots in their order. Drag them to another place, drag their end to make them longer, cut them in two, and click who is in which.
+- Shift+Space plays all shots one after the other, each through its camera.
+- Make a film… renders the shots in their order into one video.
+- Properties has a tab Film, with room for a script of many lines.
+- The assistant can read the film, write its script, give roles and make shots.
+
 ## [0.9.0] - 2026-12-31
 
 The first version of BeeModel in Blood with a number. The main parts of the Rattle edition are rebuilt, and it opens Rhino files, which no earlier edition did. From here on it is improved in small versions.

@@ -64,7 +64,7 @@ Two clicks rename, and Shift takes a row of them. Drag objects onto a folder to 
 Below the list are a filter; Tidy, which sorts what is in no folder; and +, a new folder for what is selected. M in a view moves what is selected to a folder. All of
 that can be undone and is in the file, as beemodelrt has it.
 
-Properties has a tab each for the object, its modifiers, physics and materials, and for pictures and the view.
+Properties has a tab each for the object, its modifiers, physics and materials, and for pictures, the film and the view.
 
 In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run app.layout kind=Four`, `run app.tab name=Physics`. `./run.sh areas` tests all this.
 
@@ -200,7 +200,7 @@ same picture. Sky, under Light all around, puts a photograph around the scene fo
 The menu Add has lights and cameras, and Properties has their values. 0 looks through the camera and back, and Ctrl+Alt+0 puts it where you look from, or
 makes one there.
 
-Make a film…, in the menu Render or beside the picture, makes a picture of each frame of the timeline, with all that falls and moves. By how its name ends it becomes
+Make a film…, in the menu Render or beside the picture, makes a picture of each frame of the timeline, or of the shots of a film, with all that falls and moves. By how its name ends it becomes
 an MP4, WebM, GIF or MKV, for which `ffmpeg` has to be installed, or with `.png` a folder of numbered pictures. Stop keeps what there is, and such a folder goes on
 where it was stopped. In a script that is `run render.film path=~/x.mp4 start=1 end=50`, and `render.start device=GPU` or `CPU` says who makes a picture.
 
@@ -221,6 +221,23 @@ and after the last, such as the same again. The right button has a menu of all t
 view follows. What has keys pushes what falls. `./run.sh timeline` tests it.
 
 Render, Make a film… makes a film of it: see Pictures.
+
+## Films of shots
+
+`./run.sh film` opens a small film to try it with: a bee, its friend, two sets and four shots. For any scene, View, With the Film shows the shots below the view.
+
+A film is one `.bee` file. Its characters and sets are folders of the Outliner: the right button on one there, or the tab Film of Properties, makes one of a folder or of
+what is selected. So a character is there once, and a change to it shows in every shot. The tab has the title and the script, too, and the values of the shot that
+is looked at.
+
+A shot is some frames of the scene, seen by a camera, with one of the sets, and without those who aren't in it. Two shots can show the same frames from two sides, and their
+order in the film doesn't have to be that of the scene. From this view adds one with a camera where you look from, and Add shot one that goes on where the last ended. In
+the Film a click looks at a shot, a drag moves it, a drag of its end makes it longer or shorter, and the lines below it say who is in it. C cuts it in two before the frame
+that is shown, and X takes it out; its camera and all that is in it stay. While a shot is looked at, the view, F12 and Space show only that shot. Shift+Space plays all of
+the film, and Shot, All of the scene goes back to everything.
+
+Render, Make a film… renders the shots in their order; its choice "Of" takes all frames of the scene instead. In a script that is `run render.film path=~/x.mp4`, with
+`of=Scene` for the frames. `./run.sh filming` tests all this.
 
 ## Bones
 
