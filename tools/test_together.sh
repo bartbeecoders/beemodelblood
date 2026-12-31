@@ -38,9 +38,9 @@ said="$(do_it --do "run app.tab name=Physics; $clear; run file.import path=block
 [[ "$(faces Block 1)" == 30 && "$(faces Block 2)" == 6 && -z "$(line Block 4)" && "$(faces Block 3)" == 30 ]] || fail "undo of all of it: $said"
 echo "ok: undo and redo go through all of it"
 
-# Edit mode begins at the first frame, and keys that play do nothing to it.
+# Edit mode shows nothing falling, and keys that play do nothing to it. The frame stays.
 said="$(do_it falling --size 1280x1200 --do "run app.tab name=Physics; run time.go to=40; dump; run select.object name=Domino.003; key Tab; key Space; key Right; dump; title; key Tab; dump; key Right; dump")"
-has 'number "Frame" 40 '; has 'number "Frame" 1 '; has 'number "Frame" 2 '; has 'tab "Vertices"'
+has 'number "Frame" 40 '; has 'number "Frame" 41 '; hasnt 'number "Frame" 1 '; has 'tab "Vertices"'
 [[ "$(grep -c 'number "Frame"' <<<"$said")" == 3 ]] || fail "in edit mode nothing plays: $said"
 echo "ok: nothing falls in edit mode"
 

@@ -5,6 +5,7 @@
 #   ./run.sh FILE.bee           the same with a file; an .obj, .stl or .step file is imported
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
+#   ./run.sh moving             a scene of things that move by keys, with the Timeline below it: Space plays it
 #   ./run.sh crates             a sample with pictures on materials: try Shading, Rendered
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
 #   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
@@ -16,6 +17,7 @@
 #   ./run.sh saving             test opening and saving in BeeModel, without a window (tools/test_saving.sh)
 #   ./run.sh editing            test selecting, moving, edit mode and undo in BeeModel, without a window (tools/test_editing.sh)
 #   ./run.sh areas              test dividing the window, several views, and the Outliner, without a window (tools/test_areas.sh)
+#   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
 #   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh importing          test importing OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
@@ -72,6 +74,7 @@ case "$what" in
     saving) build_model; tools/test_saving.sh ;;
     editing) build_model; tools/test_editing.sh ;;
     areas) build_model; tools/test_areas.sh ;;
+    timeline) build_model; tools/test_timeline.sh ;;
     materials) build_model; tools/test_materials.sh ;;
     importing) build_model; tools/test_importing.sh ;;
     together) build_model; tools/test_together.sh ;;
