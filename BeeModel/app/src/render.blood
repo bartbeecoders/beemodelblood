@@ -1,13 +1,14 @@
 /// The picture that is made of the scene: starting it, looking at it while it grows, how it is to be, and saving it.
 namespace beemodel
 
-const RENDER_COMMANDS: [bee_commands.Command; 7] = [
-    bee_commands.Command { id: "render.start", label: "Render picture", args: "", about: "makes a picture of the scene as it is now, through its camera, or else as the view shows it" },
+const RENDER_COMMANDS: [bee_commands.Command; 8] = [
+    bee_commands.Command { id: "render.start", label: "Render picture", args: "device:GPU|CPU", about: "makes a picture of the scene as it is now, through its camera, or else as the view shows it" },
     bee_commands.Command { id: "render.stop", label: "Stop rendering", args: "", about: "what there is of the picture stays" },
     bee_commands.Command { id: "render.show", label: "Show picture", args: "", about: "the last picture, or the scene again" },
     bee_commands.Command { id: "render.fit", label: "Whole picture", args: "", about: "all of it in sight" },
     bee_commands.Command { id: "render.save", label: "Save picture", args: "path:text! replace:flag", about: "writes it to a PNG file" },
-    bee_commands.Command { id: "render.film", label: "Make a film…", args: "path:text! start:number end:number replace:flag background:flag", about: "a picture of each frame, and a film of those: .mp4, .mkv, .webm or .gif by how its name ends; .png: a folder of numbered pictures. replace: pictures that are there are made again, and a film is written over; background: a script doesn't wait for it" },
+    bee_commands.Command { id: "render.film", label: "Make a film…", args: "path:text! start:number end:number device:GPU|CPU replace:flag background:flag", about: "a picture of each frame, and a film of those: .mp4, .mkv, .webm or .gif by how its name ends; .png: a folder of numbered pictures. replace: pictures that are there are made again, and a film is written over; background: a script doesn't wait for it" },
+    bee_commands.Command { id: "render.device", label: "Render with", args: "use:Automatic|GPU|CPU!", about: "who makes pictures from now on: the GPU, if it follows rays, or the processor; Automatic: whichever is faster" },
     bee_commands.Command { id: "render.told", label: "About the picture", args: "", about: "for scripts" },
 ]
 const RENDER_KEYS: [(str, str); 2] = [("F12", "render.start"), ("F11", "render.show")]
@@ -57,6 +58,35 @@ struct Render {
     has_ffmpeg: bool = false
     folder: Option<str> = .None
     form: u64 = 0
+    /// Who makes pictures; `None`: whichever is faster.
+    device: Option<bool> = .None
+    /// Why the GPU didn't make one, until that is said.
+    note: str = ""
+    /// The next one that the GPU is to make, the one that it makes, and up to which one they are over.
+    sitting: Option<Sitting> = .None
+    feed: Option<Feed> = .None
+    risen: u64 = 0
+    taken: u64 = 0
+}
+/// A picture that the GPU makes, and what of it is on its way to the thread that develops it.
+struct Feed {
+    nth: u64
+    eye: bee_scene.Camera
+    /// It is one of a film.
+    keeps: bool
+    lit: bool
+    /// Pixels, and rays for each.
+    size: u64
+    of: u32
+    rays: u32 = 0
+    /// When it was asked for, and how long it waits until the next time, in seconds; it asks seldom later on, when little changes.
+    asked: u64
+    wait: f64
+    grains: Vec<f32> = []
+    there: u64 = 0
+    /// How often something was taken before what was sent last; all of it was sent.
+    sent: Option<u64> = .None
+    fed: bool = false
 }
 /// It is asked for, and isn't whole yet.
 fn Render.works(r: Render) -> bool { r.id > r.ended && !(r.now.id == r.id && r.now.is_over()) }
@@ -77,6 +107,11 @@ fn Render.carry(mut r: Render, t: Tray, nth: u64, setup: bee_scene.Setup) -> Opt
     }
     for o in move std.mem.replace(mut r.orders, []) { let _ = t.orders.send(move o) }
     let (now, turned, picture, saved) = t.board.with { mut b => (b.now, b.turn, std.mem.take(mut b.picture), std.mem.take(mut b.saved)) }
+    let (sitting, risen, taken, note) = t.board.with { mut b => (std.mem.take(mut b.sitting), b.risen, b.taken, std.mem.replace(mut b.note, "")) }
+    if sitting.is_some() { r.sitting = sitting }
+    r.risen = risen
+    r.taken = taken
+    if !note.is_empty() { r.note = note }
     r.now = now
     r.turned = turned
     // One from before belongs to a scene that may be another.
@@ -95,7 +130,74 @@ fn Render.told(r: Render) -> str {
     if p.id != r.id || p.stage == .Begins { return "Getting ready" }
     let time = if p.seconds < 60.0 { "${std.text.fmt_f32_fixed_ties_even(p.seconds, 1)} s" } else { "${p.seconds.to_u32() / 60} min ${p.seconds.to_u32() % 60} s" }
     let how = match p.stage { .Cleans => ", taking out the grain", .Stopped => ", stopped", _ => "" }
-    "${r.whole[0]} × ${r.whole[1]}    ${p.rays} of ${p.of} samples, $time$how${if p.lit { "    No lights in the scene: lit as in a studio" } else { "" }}"
+    "${r.whole[0]} × ${r.whole[1]}    ${p.rays} of ${p.of} samples, $time${if p.gpu { " on the graphics card" } else { "" }}$how${if p.lit { "    No lights in the scene: lit as in a studio" } else { "" }}"
+}
+/// The GPU works at one, or is to.
+fn Render.hurries(r: Render) -> bool { r.sitting.is_some() || r.feed.is_some() }
+/// In each frame: gives the GPU the next one, and takes what it has.
+fn Render.trace(mut r: Render, mut v: bee_view.View) needs { bee_view.Shim } {
+    let films = r.films && r.works()
+    if std.mem.take(mut r.sitting) is .Some(s) {
+        r.feed = .None
+        let Sitting { nth, id, scene, eye, gpu, keeps } = move s
+        if id <= r.ended { return }
+        if !v.traced.can || (gpu.is_none() && !v.traced.fast) {
+            r.orders.push(Order.Refused { nth, scene, eye, why: if gpu.is_none() { "" } else { "This GPU can't follow rays: the processor makes the picture" } })
+            return
+        }
+        let size = scene.setup.width.to_u64() * scene.setup.height.to_u64()
+        let of = scene.setup.samples
+        let begun = v.shot_start(move scene, eye, keeps)
+        let .Some(lit) = begun else {
+            refuse(mut r, mut v, nth, eye)
+            return
+        }
+        r.feed = .Some(Feed { nth, eye, keeps, lit, size, of, asked: std.perf.now_ns(), wait: if keeps { 0.4 } else { 0.05 } })
+        r.orders.push(Order.Went { nth, rays: 0, lit })
+        return
+    }
+    let .Some(f) = std.mem.take(mut r.feed) else {
+        // The frames of a film follow each other.
+        if v.has_shot() && !films { let _ = v.shot_end() }
+        return
+    }
+    if f.nth <= r.risen || r.id <= r.ended {
+        if !films { let _ = v.shot_end() }
+        return
+    }
+    let .Some(goes) = v.shot_goes() else {
+        refuse(mut r, mut v, f.nth, f.eye)
+        return
+    }
+    if goes.0 != f.rays {
+        f.rays = goes.0
+        r.orders.push(Order.Went { nth: f.nth, rays: std.num.min(f.rays, f.of), lit: f.lit })
+    }
+    let since = (std.perf.now_ns() - f.asked).to_f64() / 1.0e9
+    // The next only when the last one was looked at.
+    if f.sent is .Some(n) && r.taken > n { f.sent = .None }
+    if goes.1 && f.sent.is_none() {
+        if f.grains.is_empty() { f.grains = Vec.filled(f.size * v.shot_numbers(), 0.0f32) }
+        if v.shot_take(mut f.grains, f.there) is .Some(got) {
+            f.there = got.0
+            if f.there == f.grains.len() {
+                let rays = got.1
+                f.fed = rays.0 + rays.1 >= f.of
+                f.sent = .Some(r.taken)
+                f.there = 0
+                f.asked = std.perf.now_ns()
+                f.wait = (f.wait * 1.4).min(1.5)
+                r.orders.push(Order.Fed { nth: f.nth, grains: std.mem.replace(mut f.grains, []), rays, last: f.fed })
+            }
+        }
+    } else if !goes.1 && !f.fed && (f.rays >= f.of || since >= f.wait) { v.shot_ask() }
+    r.feed = .Some(move f)
+}
+/// This GPU shows no scene at all.
+fn Render.trace_not(mut r: Render) { if std.mem.take(mut r.sitting) is .Some(s) { r.orders.push(Order.Refused { nth: s.nth, scene: s.scene.clone(), eye: s.eye, why: "" }) } }
+/// The processor makes it, with the scene that the GPU had.
+priv fn refuse(mut r: Render, mut v: bee_view.View, nth: u64, eye: bee_scene.Camera) needs { bee_view.Shim } {
+    if v.shot_end() is .Some(scene) { r.orders.push(Order.Refused { nth, scene, eye, why: "The graphics card has no room for this picture: the processor makes it" }) }
 }
 /// Where the picture is on the page, in points.
 priv fn place_of(r: Render) -> Option<bee_ui.Rect> {
@@ -138,8 +240,8 @@ fn render_order(mut m: Model, order: str) -> Option<Result<str, str>> {
     let .Some(k) = RENDER_COMMANDS.find_index({ c => c.id == id }) else { return .None }
     let g = match RENDER_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
     let r: Result<str, str> = match id {
-        "render.start" => if m.render.films && m.render.works() { .Err("a film is being made: stop it first") } else { start_picture(mut m) }
-        "render.film" => start_film(mut m, g.text("path") ?? "", whole_frame(g.number("start")), whole_frame(g.number("end")), g.flag("replace") == .Some(true), g.flag("background") == .Some(true))
+        "render.start" => if m.render.films && m.render.works() { .Err("a film is being made: stop it first") } else { start_picture(mut m, device_of(g.text("device"))) }
+        "render.film" => start_film(mut m, g.text("path") ?? "", whole_frame(g.number("start")), whole_frame(g.number("end")), g.flag("replace") == .Some(true), g.flag("background") == .Some(true), device_of(g.text("device")))
         "render.stop" => if m.render.works() {
             m.render.ended = m.render.id
             .Ok(if m.render.films { "The film stops: what there is of it stays" } else { "Stopped: what there is of it can be saved" })
@@ -152,17 +254,22 @@ fn render_order(mut m: Model, order: str) -> Option<Result<str, str>> {
             fit_picture(mut m.render)
             .Ok("")
         }
+        "render.device" => {
+            m.render.device = device_of(g.text("use"))
+            .Ok(match m.render.device { .None => "Whichever is faster makes pictures now", .Some(true) => "The graphics card makes pictures now, if it can", .Some(false) => "The processor makes pictures now" })
+        }
         "render.told" => .Ok("${m.render.told()}    ${m.render.said}")
         _ => save_picture(mut m, g.text("path") ?? "", g.flag("replace") == .Some(true))
     }
     .Some(r)
 }
-priv fn start_picture(mut m: Model) -> Result<str, str> {
+priv fn device_of(name: Option<str>) -> Option<bool> { if name is .Some(n) { match n { "GPU" => .Some(true), "CPU" => .Some(false), _ => .None } } else { .None } }
+priv fn start_picture(mut m: Model, device: Option<bool>) -> Result<str, str> {
     m.end_all()
     // What falls is on its way to this frame after a change: the picture is of where it gets to.
     let _ = m.doc.ed.scene.catch_up(std.u64.MAX)
     begin_picture_page(mut m)
-    m.render.orders.push(Order.Make { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera })
+    m.render.orders.push(Order.Make { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera, gpu: if device.is_some() { device } else { m.render.device } })
     let s = m.doc.ed.scene.setup.clone()
     .Ok("Rendering ${s.width} × ${s.height} with up to ${s.samples} samples, as ${s.tone.film.name()}")
 }
@@ -173,7 +280,7 @@ priv fn from_home(m: Model, path: str) -> str {
     if p == "~" || p.starts_with("~/") { "${m.home}${p[1..]}" } else { p.clone() }
 }
 /// `path`: how its name ends says what is made. The thread that makes it looks for what is in the way.
-fn start_film(mut m: Model, path: str, first: Option<i32>, last: Option<i32>, again: bool, behind: bool) -> Result<str, str> {
+fn start_film(mut m: Model, path: str, first: Option<i32>, last: Option<i32>, again: bool, behind: bool, device: Option<bool>) -> Result<str, str> {
     if m.render.films && m.render.works() { return .Err("a film is being made already: stop it first") }
     let p = from_home(m, path)
     if p.is_empty() { return .Err("say to which file") }
@@ -189,7 +296,7 @@ fn start_film(mut m: Model, path: str, first: Option<i32>, last: Option<i32>, ag
     m.render.films = true
     m.render.behind = behind
     m.render.leaves = 0
-    m.render.orders.push(Order.Film { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera, wish: Wish { path: p, kind, first: from, last: to, again, programs: m.render.programs.clone() } })
+    m.render.orders.push(Order.Film { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera, wish: Wish { path: p, kind, first: from, last: to, again, programs: m.render.programs.clone() }, gpu: if device.is_some() { device } else { m.render.device } })
     .Ok("Making a film of ${to - from + 1} frames")
 }
 /// The page for choosing where a film goes.
@@ -213,7 +320,7 @@ fn chosen_film(mut m: Model, path: str) {
     m.render.form = m.files.browser.form()
     m.render.folder = .Some((try std.path.parent(path)).ok() ?? "/")
     // Pictures aren't asked about there: those that are there stay, unless they are to be made again.
-    if start_film(mut m, path, .None, .None, Kind.of(path) != .Some(.Pictures) || (at.len() == 1 && at[0] == 1), false) is .Err(why) { m.doc.ed.say(why, true) }
+    if start_film(mut m, path, .None, .None, Kind.of(path) != .Some(.Pictures) || (at.len() == 1 && at[0] == 1), false, .None) is .Err(why) { m.doc.ed.say(why, true) }
 }
 /// Someone wants to close the app while a film is made: asked twice, it does. What there is of the film is made whole then.
 fn film_holds(mut m: Model) -> bool {
@@ -332,6 +439,13 @@ priv fn picture_settings(mut m: Model, mut u: bee_ui.Ui) {
         }
     }
     if u.section("Quality") {
+        let names = ["Whichever is faster", "Graphics card", "Processor"]
+        let now: u64 = if m.render.device is .Some(g) { if g { 1 } else { 2 } } else { 0 }
+        if u.named_chooser("Made by", names[now]) {
+            for i in 0..3u64 { if u.item_if(names[i], "", true, i == now) { m.render.device = match i { 1 => .Some(true), 2 => .Some(false), _ => .None } } }
+            u.end_menu()
+        }
+        u.tip("The graphics card has to be one that can follow rays: if not, the processor makes the picture")
         let rays = s.samples.to_i32()
         let bounces = s.bounces.to_i32()
         if u.whole("Samples", mut rays, 1.0, 1, 65536) { s.samples = rays.to_u32() }

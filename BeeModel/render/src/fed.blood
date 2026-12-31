@@ -1,0 +1,98 @@
+/// A picture that the GPU makes: what it sends of that becomes the same tiles as those that the processor fills.
+namespace bee_render
+
+/// Nothing yet.
+pub fn Exposed.empty(w: u32, h: u32) -> Exposed {
+    let n = tiles_across(w.to_u64()) * tiles_across(h.to_u64())
+    let tiles: Vec<Tile> = Vec.with_capacity(n)
+    for _ in 0..n { tiles.push(Tile {}) }
+    Exposed { w: w.to_u64(), h: h.to_u64(), tiles, clean: .None }
+}
+/// How many rays the tile had that had most.
+pub fn Exposed.most(e: Exposed) -> u32 {
+    let n: u32 = 0
+    for t in e.tiles { n = std.num.max(n, t.rays) }
+    n
+}
+/// Takes what a GPU has done so far, in place of what there was. `rays`: how many each half of them has. So many numbers a
+/// pixel: 4, the sum of the light and how many rays that was; 8, of a complete picture: the same, then four for each pixel of the
+/// light without its grain; 16, of one whose grain is still to go out: eight for each half, with colours and directions
+/// too. `true`: it has less grain than `noise`, as far as that is to be seen here: in the short forms the GPU has seen to it.
+pub fn Exposed.take(mut e: Exposed, grains: [f32], rays: (u32, u32), noise: f32) -> bool needs { std.tasks.Tasks } {
+    let n = e.w * e.h
+    if n == 0 || (grains.len() != n * 4 && grains.len() != n * 8 && grains.len() != n * 16) { return false }
+    let long = grains.len() == n * 16
+    let across = tiles_across(e.w)
+    let rows = std.tasks.par_map_dynamic(counted(tiles_across(e.h)), 1, { j => fed_row(e, grains, rays, long, j) })
+    let tiles: Vec<Tile> = Vec.with_capacity(across * rows.len())
+    for r in move rows { for t in move r { tiles.push(t) } }
+    e.tiles = tiles
+    e.clean = if grains.len() == n * 8 {
+        let clean: Vec<bee_scene.Vec3> = Vec.with_capacity(n)
+        for i in n..n * 2 { clean.push(bee_scene.Vec3.new(grains[i * 4], grains[i * 4 + 1], grains[i * 4 + 2])) }
+        .Some(clean)
+    } else { .None }
+    if !long || noise <= 0.0 { return false }
+    for i in 0..e.tiles.len() {
+        let f = e.frame(i)
+        if e.tiles[i].grain(f.w, f.h) >= noise { return false }
+    }
+    true
+}
+/// How many rays that says. A half that no ray was sent for yet holds nothing of this picture: what is there isn't looked at.
+priv fn had(v: f32, any: u32) -> u32 { if any == 0 { 0 } else { v.max(0.0).min(16777216.0).to_u32() } }
+priv fn fed_row(e: Exposed, g: [f32], rays: (u32, u32), long: bool, j: u64) -> Vec<Tile> {
+    let across = tiles_across(e.w)
+    let n = e.w * e.h
+    let out: Vec<Tile> = Vec.with_capacity(across)
+    for i in j * across..(j + 1) * across {
+        let f = e.frame(i)
+        // It is the same for every pixel of a tile, but not for every tile: the GPU leaves calm ones be.
+        let first = f.y * e.w + f.x
+        let sum: Vec<bee_scene.Vec3> = Vec.with_capacity(f.w * f.h)
+        if !long {
+            for r in 0..f.h { for c in 0..f.w {
+                let k = ((f.y + r) * e.w + f.x + c) * 4
+                sum.push(bee_scene.Vec3.new(g[k], g[k + 1], g[k + 2]))
+            } }
+            out.push(Tile { sum, rays: had(g[first * 4 + 3], 1) })
+            continue
+        }
+        let a = had(g[first * 8 + 3], rays.0)
+        let b = had(g[(n + first) * 8 + 3], rays.1)
+        let half: Vec<bee_scene.Vec3> = Vec.with_capacity(if b > 0 { f.w * f.h } else { 0 })
+        let base: Vec<bee_scene.Vec3> = Vec.with_capacity(f.w * f.h)
+        let looks: Vec<bee_scene.Vec3> = Vec.with_capacity(f.w * f.h)
+        for r in 0..f.h { for c in 0..f.w {
+            let at = (f.y + r) * e.w + f.x + c
+            let one = if a > 0 { grain_at(g, at * 8, a) } else { Grain {} }
+            let two = if b > 0 { grain_at(g, (n + at) * 8, b) } else { Grain {} }
+            if b > 0 { half.push(two.light) }
+            sum.push(one.light.plus(two.light))
+            base.push(one.base.plus(two.base))
+            looks.push(one.looks.plus(two.looks))
+        } }
+        out.push(Tile { sum, rays: a + b, half, half_rays: b, base, looks })
+    }
+    out
+}
+/// Sums over so many rays.
+@derive(Copy)
+priv struct Grain { light: bee_scene.Vec3 = bee_scene.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, base: bee_scene.Vec3 = bee_scene.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, looks: bee_scene.Vec3 = bee_scene.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+/// The colours and directions come as means, two halves of a number in each.
+priv fn grain_at(g: [f32], k: u64, rays: u32) -> Grain {
+    let (a, b) = two_halves(g[k + 4])
+    let (c, z) = two_halves(g[k + 5])
+    let (p, q) = two_halves(g[k + 6])
+    let n = rays.to_f32()
+    Grain { light: bee_scene.Vec3.new(g[k], g[k + 1], g[k + 2]), base: bee_scene.Vec3.new(a, b, c).times(n), looks: bee_scene.Vec3.new(p, q, z).times(n) }
+}
+priv fn two_halves(v: f32) -> (f32, f32) {
+    let b = v.to_bits()
+    (half_number(b & 0xffff), half_number(b >> 16))
+}
+/// What is no number, or has no end, is nothing here.
+priv fn half_number(b: u32) -> f32 {
+    let v = bee_exchange.whole_of(b.to_u16())
+    if v.is_finite() { v } else { 0.0 }
+}
