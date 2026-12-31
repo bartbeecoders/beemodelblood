@@ -59,6 +59,7 @@ pub fn Rigid.of(v: [f32]) -> Option<Rigid> {
 /// The first and the last frame of the film, how many there are in a second, and which way things fall.
 @derive(Copy, Eq)
 pub struct Span { pub first: i32 = 1, pub last: i32 = 250, pub rate: f32 = 24.0, pub gravity: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -9.81 } }
+pub fn Span.is_sound(s: Span) -> bool { s.first >= 0 && s.last >= s.first && s.last <= 1_000_000 && is_from(s.rate, 1.0, 1000.0) && s.gravity.length() <= 2000.0 }
 priv fn film_of(f: bee_files.File) -> Span {
     let .Some(s) = f.setup else { return Span {} }
     let v = s.values
@@ -71,7 +72,7 @@ priv fn film_of(f: bee_files.File) -> Span {
 /// One that takes part: its place among the objects, its number in the world, and where it lay at the start.
 @derive(Copy) priv struct Faller { i: u64, n: u64, from: Mat4 }
 /// A joint: which number it has in the world, and which of those that fall it goes along with.
-@derive(Copy) priv struct Tied { i: u64, tie: u64, on: Option<u64>, from: Mat4 }
+@derive(Copy) priv struct Tied { i: u64, tie: u64, on: Option<u64>, from: Mat4, led: Option<(u64, Mat4)> }
 @derive(Copy) priv struct Lying { at: bee_physics.V3, q: bee_physics.Quat }
 /// What comes apart: which object, its number in the world, at which frame it does by itself, which of those that fall are its
 /// parts, and since which frame, counted from the first one, a part of it is loose.
@@ -79,7 +80,7 @@ priv struct Brittle { i: u64, n: u64, burst: f32, shards: Vec<u64>, since: Optio
 struct Run {
     world: bee_physics.World
     falling: Vec<Faller> = []
-    /// Those that go along with something that falls until they are let go.
+    /// Those that go where their keys take them, or along with something that falls until they are let go.
     led: Vec<Faller> = []
     /// Those that are let go later, and after which frame.
     late: Vec<(u64, i32)> = []
@@ -94,7 +95,7 @@ struct Run {
 }
 struct Falls {
     run: Option<Run> = .None
-    /// The frame that is shown, from the first one on.
+    /// How far things have fallen that are shown, in frames from the first one on.
     now: u64 = 0
     /// Those that are shown elsewhere than where they begin.
     shown: Vec<u64> = []
@@ -299,8 +300,8 @@ priv fn is_apart_by_now(s: Scene, i: u64) -> bool {
 }
 /// That part isn't any more where the whole would have it.
 fn Scene.is_off(s: Scene, whole: u64, i: u64) -> bool {
-    let .Some(back) = place_now(s, whole).inverse() else { return false }
-    let goes = s.objects[whole].place.times(back).times(place_now(s, i))
+    let .Some(back) = place_at(s, whole, s.film.first).inverse() else { return false }
+    let goes = s.objects[whole].place.times(back).times(place_at(s, i, s.film.first))
     let now = s.objects[i].place
     let far = goes.lengths()
     let size = far.x.max(far.y).max(far.z).max(1.0e-6)
@@ -351,7 +352,7 @@ priv fn whole_form(mut s: Scene, i: u64, r: Rigid, m: Mat4) -> Option<bee_physic
     if r.shape != CHILDREN { return form_of(mut s.falls.cuts, s.meshes[s.objects[i].shown], m, r.shape, r.falls) }
     let l: Vec<bee_physics.Form> = []
     for k in parts_of(s, i) {
-        let p = place_now(s, k)
+        let p = place_at(s, k, s.film.first)
         let by = to_v3(origin_of(p).minus(origin_of(m)))
         let shape = own_shape(s, k)
         let .Some(f) = form_of(mut s.falls.cuts, s.meshes[s.objects[k].shown], p, shape, true) else { continue }
@@ -373,15 +374,16 @@ priv fn thing_as(r: Rigid, m: Mat4, form: bee_physics.Form) -> bee_physics.Thing
 priv fn put_body(mut s: Scene, mut run: Run, i: u64, mut bodies: Map<u64, u64>) {
     let .Some(r) = rigid_of(s, i) else { return }
     if s.left_out(i).is_some() { return }
-    let m = place_now(s, i)
+    let m = place_at(s, i, s.film.first)
     if r.is_brittle() { return put_brittle(mut s, mut run, i, r, m, mut bodies) }
     if !r.falls && r.shape == CHILDREN {
         // What stays keeps the mesh of each of its parts: they needn't be one for that.
         for k in parts_of(s, i) {
-            let p = place_now(s, k)
+            let p = place_at(s, k, s.film.first)
             let shape = own_shape(s, k)
             let .Some(f) = form_of(mut s.falls.cuts, s.meshes[s.objects[k].shown], p, shape, false) else { continue }
             let n = run.world.add(thing_as(r, p, f))
+            if s.is_led(k) { run.led.push(Faller { i: k, n, from: p }) }
             if !bodies.contains(i) { bodies.insert(i, n) }
         }
         return
@@ -389,7 +391,10 @@ priv fn put_body(mut s: Scene, mut run: Run, i: u64, mut bodies: Map<u64, u64>) 
     let .Some(f) = whole_form(mut s, i, r, m) else { return }
     let n = run.world.add(thing_as(r, m, f))
     bodies.insert(i, n)
-    if !r.falls { return }
+    if !r.falls {
+        if s.is_led(i) { run.led.push(Faller { i, n, from: m }) }
+        return
+    }
     run.falling.push(Faller { i, n, from: m })
     if !is_late(s, i) { return }
     run.world.carry(n)
@@ -400,7 +405,7 @@ priv fn put_brittle(mut s: Scene, mut run: Run, i: u64, r: Rigid, m: Mat4, mut b
     let from: Vec<(u64, Mat4)> = []
     let pieces: Vec<(bee_physics.V3, Vec<bee_physics.Form>)> = []
     for k in s.shards(i) {
-        let p = place_now(s, k)
+        let p = place_at(s, k, s.film.first)
         let shape = own_shape(s, k)
         let .Some(f) = form_in(mut s.falls.cuts, s.meshes[s.objects[k].shown], p, shape, if shape == MESH { FINE } else { SHARD }) else { continue }
         from.push((k, p))
@@ -409,7 +414,7 @@ priv fn put_brittle(mut s: Scene, mut run: Run, i: u64, r: Rigid, m: Mat4, mut b
     let .Some(all) = run.world.glue(thing_as(r, m, .Many([])), pieces, if r.breaks > 0.0 { r.breaks } else { 1.0e30 }) else { return }
     let n = all.0
     bodies.insert(i, n)
-    if r.falls { run.falling.push(Faller { i, n, from: m }) }
+    if r.falls { run.falling.push(Faller { i, n, from: m }) } else if s.is_led(i) { run.led.push(Faller { i, n, from: m }) }
     let shards: Vec<u64> = []
     for k in 0..from.len() {
         shards.push(run.falling.len())
@@ -428,7 +433,7 @@ priv fn begin(mut s: Scene) -> Run {
     // On something that falls it goes along with that, until it is let go.
     for f in run.falling.clone() {
         if !is_late(s, f.i) || until_of(run, f.n) == 0 { continue }
-        let rides = false
+        let rides = s.is_led(f.i)
         for a in s.above(f.i) {
             let root = root_of(s, a)
             if falls_itself(s, root) && bodies.lookup(root) is .Some(b) {
@@ -451,16 +456,24 @@ priv fn put_joint(s: Scene, mut run: Run, i: u64, bodies: Map<u64, u64>) {
     let .Some(who) = bodies.lookup(root_of(s, what)) else { return }
     let on: Option<u64> = .None
     let along: Option<u64> = .None
+    let led: Option<(u64, Mat4)> = .None
     if s.objects[i].links[1] is .Some(o) {
         let root = root_of(s, o)
         on = bodies.lookup(root)
         if on.is_none() { return }
         along = run.falling.find_index({ f => f.i == root })
+        if along.is_none() { for l in run.led { if l.i == root && led.is_none() { led = .Some((l.i, l.from)) } } }
     }
-    let place = place_now(s, i)
+    let place = place_at(s, i, s.film.first)
     let way = turn_only(place)
     let at = to_v3(origin_of(place))
-    let to = to_v3(origin_of(place_now(s, what)))
+    let to = to_v3(origin_of(place_at(s, what, s.film.first)))
+    // What the world holds goes where the keys of the joint take it.
+    if on.is_none() && s.is_led(i) {
+        let n = run.world.hand(at)
+        run.led.push(Faller { i, n, from: place })
+        on = .Some(n)
+    }
     let hinge = hold is .Hinge
     let has_way = hinge || hold is .Slider
     let k: f32 = if hinge { RAD } else { 1.0 }
@@ -468,7 +481,7 @@ priv fn put_joint(s: Scene, mut run: Run, i: u64, bodies: Map<u64, u64>) {
         hold, who, on, at, axes: bee_physics.M3 { x: to_v3(column(way, 0)), y: to_v3(column(way, 1)), z: to_v3(column(way, 2)) }, to, length: if v[8] > 0.0 { v[8] } else { to.minus(at).length() },
         ends: v[1] != 0.0 && has_way && v[2] <= v[3], low: v[2] * k, high: v[3] * k, speed: v[4] * k, force: v[5].max(0.0), breaks: v[9].max(0.0), meet: v[10] != 0.0,
     }
-    if run.world.join(j) is .Some(tie) { run.ties.push(Tied { i, tie, on: along, from: place }) }
+    if run.world.join(j) is .Some(tie) { run.ties.push(Tied { i, tie, on: along, from: place, led }) }
 }
 
 // ---- and on from there
@@ -492,8 +505,8 @@ priv fn along(s: Scene, run: Run, one: Faller, f: i32) -> Option<Mat4> {
         for k in run.falling {
             if k.i != root || until_of(run, k.n) >= f { continue }
             let (p, q) = run.world.place(k.n)
-            let .Some(back) = k.from.inverse() else { return .None }
-            return .Some(gone_with(k.from, p, q).times(back).times(one.from))
+            let .Some(back) = place_at(s, k.i, f).inverse() else { return .None }
+            return .Some(gone_with(k.from, p, q).times(back).times(place_at(s, one.i, f)))
         }
     }
     .None
@@ -505,8 +518,16 @@ priv fn go_on(s: Scene, mut run: Run) {
     let led: Vec<bee_physics.Led> = []
     for l in run.led {
         let until = until_of(run, l.n)
+        if until == 0 {
+            let m = place_at(s, l.i, f)
+            led.push(bee_physics.Led { i: l.n, at: to_v3(origin_of(m)), q: twist(l.from, m) })
+            continue
+        }
         if f - 1 == until { if along(s, run, l, f - 1) is .Some(m) { run.world.put(l.n, to_v3(origin_of(m)), twist(l.from, m), step) } }
-        if f <= until && along(s, run, l, f) is .Some(m) { led.push(bee_physics.Led { i: l.n, at: to_v3(origin_of(m)), q: twist(l.from, m) }) }
+        if f <= until {
+            let m = along(s, run, l, f) ?? place_at(s, l.i, f)
+            led.push(bee_physics.Led { i: l.n, at: to_v3(origin_of(m)), q: twist(l.from, m) })
+        }
     }
     for l in run.late { if f - 1 == l.1 { run.world.free(l.0) } }
     for b in run.brittle { if b.burst > 0.0 && ((f.to_f32() > b.burst && (f - 1).to_f32() <= b.burst) || (f - 1 == s.film.first && b.burst <= s.film.first.to_f32())) { run.world.burst(b.n) } }
@@ -524,30 +545,45 @@ priv fn go_on(s: Scene, mut run: Run) {
         if !had { run.broke.push((t.i, f)) }
     } }
 }
-/// Everything is where it begins, and what is known of later frames counts no more.
-fn Scene.rewind(mut s: Scene) {
+/// Everything is where it is without falling, and what is known of how it falls counts no more.
+fn Scene.fall_anew(mut s: Scene) {
     s.plays = false
     s.falls.run = .None
+    s.hold_still()
+}
+/// Everything is where it is without falling, until `show_frame` or `catch_up` is asked.
+pub fn Scene.hold_still(mut s: Scene) {
     s.falls.now = 0
     put_back(mut s)
 }
 priv fn put_back(mut s: Scene) { for i in std.mem.take(mut s.falls.shown) { s.objects[i].place = place_now(s, i) } }
-/// Shows the first frame again, and all that falls is where it begins.
-pub fn Scene.back_to_start(mut s: Scene) { s.rewind() }
-/// The frame that is shown.
-pub fn Scene.frame(s: Scene) -> i32 { s.film.first + s.falls.now.to_i32() }
-/// Shows this frame, or as far as it gets in about so many nanoseconds: `true` if it is there. It does one frame at least.
+/// The frame at which what falls is shown: that gets behind the one that is shown when it takes long to find out.
+pub fn Scene.fallen_to(s: Scene) -> i32 { s.film.first + s.falls.now.to_i32() }
+/// What falls isn't shown yet where it is at this frame, and `catch_up` can bring it nearer.
+pub fn Scene.is_behind(s: Scene) -> bool {
+    if s.is_open() || s.editing.is_some() || s.fallen_to() >= std.num.min(s.now, s.film.last) || !s.has_falls() { return false }
+    if s.falls.run is .Some(r) { !has_no_room(r) || s.falls.now + 1 < r.frames.len() } else { true }
+}
+priv fn has_no_room(r: Run) -> bool { r.frames.len() * r.falling.len() * 7 >= MOST_PLACES }
+/// Shows this frame: what has keys at once, and what falls as far as it gets in about so many nanoseconds. `true` if that is
+/// there. It falls for one frame at least.
 pub fn Scene.show_frame(mut s: Scene, frame: i32, most: u64) -> bool {
     if s.is_open() { return true }
-    let want = (std.num.clamp(frame, s.film.first, s.film.last) - s.film.first).to_u64()
-    if want == 0 || !s.has_falls() {
-        s.falls.now = want
-        put_back(mut s)
+    s.now = std.num.clamp(frame, s.film.first, s.film.last)
+    pose(mut s)
+    s.catch_up(most)
+}
+/// What falls goes on to the frame that is shown, for about so many nanoseconds. `true` if it is there.
+pub fn Scene.catch_up(mut s: Scene, most: u64) -> bool {
+    if s.is_open() { return true }
+    let want = (std.num.clamp(s.now, s.film.first, s.film.last) - s.film.first).to_u64()
+    if want == 0 || s.editing.is_some() || !s.has_falls() {
+        s.hold_still()
         return true
     }
     let from = std.perf.now_ns()
     let run = if std.mem.take(mut s.falls.run) is .Some(r) { move r } else { begin(mut s) }
-    while run.frames.len() <= want && run.frames.len() * run.falling.len() * 7 < MOST_PLACES {
+    while run.frames.len() <= want && !has_no_room(run) {
         go_on(s, mut run)
         if std.perf.now_ns() - from > most { break }
     }
@@ -560,7 +596,7 @@ pub fn Scene.show_frame(mut s: Scene, frame: i32, most: u64) -> bool {
 priv fn show_run(mut s: Scene, run: Run) {
     put_back(mut s)
     if s.falls.now == 0 { return }
-    let frame = s.frame()
+    let frame = s.fallen_to()
     let now = run.frames[s.falls.now]
     let went: Set<u64> = Set.new()
     // As long as it holds its parts go along with it, as all that hangs on something.
@@ -586,6 +622,12 @@ priv fn show_run(mut s: Scene, run: Run) {
         } }
     }
     // A joint goes along with what holds it.
+    for t in run.ties { if t.led is .Some(l) && !s.is_led(t.i) {
+        let m = place_now(s, l.0)
+        let q = twist(l.1, m)
+        s.objects[t.i].place = gone_with(t.from, to_v3(origin_of(m)).plus(q.matrix().of(to_v3(origin_of(t.from).minus(origin_of(l.1))))), q)
+        s.falls.shown.push(t.i)
+    } }
     for t in run.ties { if t.on is .Some(k) {
         let q = now[k].q
         let off = to_v3(origin_of(t.from).minus(origin_of(run.falling[k].from)))
@@ -596,7 +638,7 @@ priv fn show_run(mut s: Scene, run: Run) {
 /// A joint of this scene has broken by the frame that is shown.
 pub fn Scene.is_broken(s: Scene, i: u64) -> bool {
     let .Some(r) = s.falls.run else { return false }
-    for b in r.broke { if b.0 == i && b.1 <= s.frame() { return true } }
+    for b in r.broke { if b.0 == i && b.1 <= s.fallen_to() && s.falls.now > 0 { return true } }
     false
 }
 /// A part of something that comes apart.
@@ -618,10 +660,11 @@ priv fn Scene.joints_begin(mut s: Scene, ids: [u64]) -> Vec<u64> {
             continue
         }
         // Where both were at the start, and where they will be.
-        let place = place_now(s, i)
-        let m = place_now(s, who)
+        let first = s.film.first
+        let place = place_at(s, i, first)
+        let m = place_at(s, who, first)
         let m2 = if goes_along(s, had, who) { s.objects[who].place } else { m }
-        let n = if on is .Some(o) { place_now(s, o) } else { Mat4.identity() }
+        let n = if on is .Some(o) { place_at(s, o, first) } else { Mat4.identity() }
         let n2 = if on is .Some(o) && along { s.objects[o].place } else { n }
         let new = j
         if j.has_length() && j.length == 0.0 { new.length = origin_of(m).minus(origin_of(place)).length() }
@@ -669,6 +712,8 @@ pub fn Scene.begin_here(mut s: Scene, ids: [u64]) -> u64 {
         s.touch_place(i)
         s.objects[i].at = stand.at
         s.objects[i].turn = tidy_turn(stand.turn)
+        // Where it is no key says any more.
+        if s.objects[i].motion.has(0, 6) { s.objects[i].motion.keep({ (p: u32, _k: Key) -> bool => p >= 6 }) }
         if s.objects[i].rigid is .Some(r) { s.objects[i].rigid = .Some(Rigid { until: 0.0, ..r }) }
         if falls_itself(s, i) || is_piece(s, i) { n += 1 }
     }
