@@ -274,6 +274,18 @@ made anew whenever an action changes; so keys that you put within an action are 
 In a script of the window, and for the assistant, that is `run action.add who=Mika act=Walk to=Bench`, with `start`, `end` or `seconds`, `at=x,y,z` in place of `to`, `facing`, `side`, `much` and `blend`; `run action.set who=Mika id=2 …`,
 `run action.remove`, `run action.home who=Mika at=0,1,0` for where the first one begins, `run action.keys` and `run action.list`. `./run.sh acting` tests all this.
 
+### Hands, feet and eyes
+
+`./run.sh hands` opens a little story: Mika goes up some steps, takes a cup and drinks, Otto gets it from Mika's hand and puts it back on the table, and Miso comes over a hill. Space plays it.
+
+Hold is an action beside the others: select a cup, then Add for Mika, Hold. The cup is taken soon after the start of the block, carried along through whatever Mika does meanwhile, and put down at its end. Put on, in Properties, says where: By itself is back to where it
+was, or down in front; or choose a thing, and it goes on top of that. Large things are taken with both hands. If somebody else has a Hold for the same thing that begins before the first one ends, it goes from hand to hand. Drink brings it to the mouth meanwhile. Reach lays
+a hand on a thing or on a shoulder. They have to stand near enough: if not, Properties says how far it is Out of reach, and a Walk before it helps.
+
+Feet need nothing: whoever walks or stands is on what is below, up to steps half a leg high. Look, Point, Reach and Hold turn the eyes to what they are about, and Glance only the eyes.
+
+In a script that is `run action.add who=Mika act=Hold to=Cup start=166 end=335 onto=Table`, `run action.add who=Mika act=Drink start=210`, or `run action.add who=Otto act=Glance to=Mika`. What is held gets ordinary keys while it is in a hand. `./run.sh reaching` tests all this.
+
 ### Faces
 
 `./run.sh faces` opens a little film in which three characters talk. In the Actions each character has two more lines, for its face: moods, blinking and winking, and what it says. The + at a name adds them. Say has

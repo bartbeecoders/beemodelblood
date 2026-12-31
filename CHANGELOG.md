@@ -2,6 +2,37 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.19.0] - 2026-12-31
+
+Hands and feet that reach. Characters take a cup from the table, drink, and hand it to somebody; their feet stand on steps and hills, and their eyes follow who comes. `./run.sh hands` opens a little story with all of it.
+
+### Hands
+
+- Hold takes a thing, carries it along while they walk, sit or drink, and puts it down at its end: back where it was if that is within reach, or down before them. Put on, in Properties, has it put on top of something else, or at a place.
+- Large things are taken with both hands, and long ones such as a broom where the hand is. They bend, turn and go down on their knees as far as it takes.
+- When somebody else takes the thing before it is put down, it goes from hand to hand.
+- Drink brings what is held to the mouth and tips it.
+- Reach lays a hand on something, or on somebody's shoulder, and keeps it there when that moves.
+- What is too far away stays where it is, and Properties says by how much it is out of reach. The commands say it too.
+- Move the thing by hand before they take it, and they take it there; move it after they put it down, and they put it there.
+
+### Feet and eyes
+
+- Whoever walks, sneaks, runs, jumps or stands does so on what is below: steps, slopes and hills. Feet go over the edges of steps, and nothing has to be set for it.
+- Look, Point, Reach and Hold turn the eyes too, and Glance only them. They follow whoever walks past.
+- The dials Aside and Up of a face move the eyes farther than before.
+
+### By commands
+
+- `action.add` has the new acts Hold, Drink, Reach and Glance, and `onto` for where Hold puts something. The assistant knows them.
+- `.bee` files keep it all. Earlier versions open them, and leave out the new actions; the thing still moves as it did, by its keys.
+
+### Good to know
+
+- A walk goes up a step as high as half a leg, and not through walls: it doesn't look for a way around things.
+- Hands have no fingers that close, so a hand lies against what it holds.
+- Two people who stand close and bend to each other can touch: a little more room between them helps.
+
 ## [0.18.0] - 2026-12-31
 
 The cartoon look. Things can be drawn instead of lit: their colours in a few flat steps, with lines of ink around them. `./run.sh cartoon` opens the film about the cookie like that.

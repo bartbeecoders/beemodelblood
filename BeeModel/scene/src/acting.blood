@@ -6,7 +6,7 @@ namespace bee_scene
 
 /// An action of the whole body, with the way that it takes. `seat`: where the hips are on it, seen from Root, and the feet; `feet` and `toes`: how
 /// far those were from where it has them when it begins.
-priv struct Move {
+struct Move {
     act: bee_files.Act
     from: Stance
     to: Stance
@@ -15,9 +15,11 @@ priv struct Move {
     seat: Option<Vec3> = .None
     feet: [Vec3; 2] = [Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 2]
     toes: [f32; 2] = [0.0, 0.0]
+    /// How high its way is at each half step: see `heights_along`.
+    high: Vec<f32> = []
 }
-/// Everything that somebody does.
-priv struct Part { b: Build, rate: f32, moves: Vec<Move>, signs: Vec<bee_files.Act> }
+/// Everything that somebody does, and on what ground.
+struct Part { b: Build, rate: f32, moves: Vec<Move>, signs: Vec<bee_files.Act>, grips: Vec<Hands> = [], touches: Vec<Feels> = [], mouth: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }, ground: Ground = Ground {} }
 
 priv fn gait_of(kind: u32) -> Gait { match kind { RUN => RUNS, SNEAK => SNEAKS, _ => WALKS } }
 /// Small ones take quick steps.
@@ -146,10 +148,13 @@ priv fn Part.spot(p: Part, k: u64, f: f32) -> Stance {
         return Stance { at: between_places(m.from.at, m.to.at, u.max(0.0).min(1.0)), yaw: mix_of(m.from.yaw, m.to.yaw, smooth(u / 0.7 + 1.0)) }
     }
     if m.way.is_empty() { return m.to }
-    spot_after(m.way, m.step_at(p.b, p.rate, f))
+    let x = m.step_at(p.b, p.rate, f)
+    let at = spot_after(m.way, x)
+    if !m.high.is_empty() { at.at.z = height_after(m.high, x) }
+    at
 }
 /// Of the first `n` moves.
-priv fn Part.spot_at(p: Part, n: u64, home: Stance, f: f32) -> Stance {
+fn Part.spot_at(p: Part, n: u64, home: Stance, f: f32) -> Stance {
     let k = n
     while k > 0 {
         k -= 1
@@ -168,6 +173,7 @@ priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
     let b: view Build = p.b
     let at = p.spot(k, f)
     let fig = b.stands(at.at, at.yaw)
+    if m.way.is_empty() && m.act.kind != JUMP { b.plants(p.ground, mut fig, 1.0) }
     let t = (f - m.act.start.to_f32()) / p.rate
     let u = ((f - m.act.start.to_f32()) / lasts(m.act)).max(0.0).min(1.0)
     let leg = b.leg()
@@ -181,7 +187,7 @@ priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
         }
         WALK | RUN | SNEAK | TURN => {
             if m.way.is_empty() { return fig }
-            fig = b.goes(m.way, m.step_at(b, p.rate, f), lively(m.gait, much))
+            fig = b.goes(m.way, p.ground, m.high, m.step_at(b, p.rate, f), lively(m.gait, much))
             if m.act.kind == SNEAK {
                 // The hands before the chest, as if to feel the way.
                 let e = smooth(u * 6.0) * smooth((1.0 - u) * 6.0)
@@ -192,7 +198,7 @@ priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
         }
         JUMP => jumps(p, k, f, mut fig)
         SIT => {
-            if !m.way.is_empty() { fig = b.goes(m.way, m.step_at(b, p.rate, f), m.gait) }
+            if !m.way.is_empty() { fig = b.goes(m.way, p.ground, m.high, m.step_at(b, p.rate, f), m.gait) }
             let gone = f - m.act.start.to_f32() - m.walks_for(b, p.rate)
             let w = smooth(gone / (p.rate * 0.7).min((lasts(m.act) - m.walks_for(b, p.rate)).max(1.0)))
             sits(b, mut fig, m.seat ?? at3(0.0, 0.0, b.tall * 0.07), w, t)
@@ -247,6 +253,13 @@ priv fn jumps(p: Part, k: u64, f: f32, mut fig: Figure) {
     fig.chest.x = 10.0 * down - 8.0 * air
     fig.head.x = -20.0 * down - 6.0 * air
     let tuck = (u.max(0.0).min(1.0) * std.f32.PI).sin()
+    // It leaves the ground that is there, and lands on what is there.
+    let ends: [(Stance, f32); 2] = [(m.from, 1.0 - smooth(u * 2.5)), (m.to, smooth(u * 2.5 - 1.5))]
+    for e in ends { if e.1 > 0.0 {
+        let on = b.stands(e.0.at, e.0.yaw)
+        b.plants(p.ground, mut on, 1.0)
+        for side in 0..2u64 { fig.feet[side].z += (on.feet[side].z - b.foot_at(e.0.at, e.0.yaw, side).z) * e.1 }
+    } }
     for side in 0..2u64 {
         fig.toes[side] = 32.0 * tuck
         fig.feet[side] = fig.feet[side].plus(at3(0.0, 0.0, (air * high + 0.16 * leg * tuck * tuck) * b.k))
@@ -265,6 +278,7 @@ priv fn jumps(p: Part, k: u64, f: f32, mut fig: Figure) {
 /// So far down on a seat.
 priv fn sits(b: Build, mut fig: Figure, seat: Vec3, w: f32, t: f32) {
     let on_ground = seat.y < b.thigh * 0.5
+    fig.seated = w
     let hip = b.joint(HIP)
     let to = seat.minus(at3(0.0, hip.y, hip.z))
     // Back first, and then down.
@@ -332,6 +346,13 @@ priv fn signs(b: Build, mut fig: Figure, a: bee_files.Act, aim: Option<Vec3>, t:
         }
         NOD => fig.head = fig.head.plus(at3(15.0 * much.min(2.0) * (0.5 - 0.5 * rounds(t * 1.9)) * w, 0.0, 0.0))
         SHAKE => fig.head = fig.head.plus(at3(3.0 * w, 0.0, 28.0 * much.min(2.0) * swings(t * 1.6) * w))
+        GLANCE => if aim is .Some(to) {
+            // The head helps only with what the eyes don't reach.
+            let way = b.way_from(fig, HEAD_BONE, to)
+            let aside = way.x.atan2(-way.y) * DEG
+            let more = if aside > 30.0 { aside - 30.0 } else if aside < -30.0 { aside + 30.0 } else { aside * 0.12 }
+            fig.head.z = mix_of(fig.head.z, more.max(-70.0).min(70.0), w)
+        }
         LOOK => if aim is .Some(to) { looks_at(b, mut fig, to, w) } else {
             // Around, if nobody says where to.
             fig.head = between_places(fig.head, at3(2.0 * swings(t / 2.3), 0.0, 48.0 * much.min(1.4) * swings(t / 2.6)), w)
@@ -388,9 +409,10 @@ priv fn signs(b: Build, mut fig: Figure, a: bee_files.Act, aim: Option<Vec3>, t:
 priv fn comes(a: bee_files.Act, f: f32) -> f32 { if a.blend == 0 { 1.0 } else { smooth((f - a.start.to_f32()) / a.blend.to_f32()) } }
 priv fn remains(a: bee_files.Act, f: f32) -> f32 { if f <= act_end(a).to_f32() { 1.0 } else if a.blend == 0 { 0.0 } else { 1.0 - smooth((f - act_end(a).to_f32()) / a.blend.to_f32()) } }
 /// The body alone, by the first `n` moves.
-priv fn Part.body(p: Part, n: u64, home: Stance, f: f32) -> Figure {
+fn Part.body(p: Part, n: u64, home: Stance, f: f32) -> Figure {
     let at = p.spot_at(n, home, f)
     let fig = p.b.stands(at.at, at.yaw)
+    p.b.plants(p.ground, mut fig, 1.0)
     for k in 0..n {
         let a = p.moves[k].act
         if a.start.to_f32() > f || act_end(a).to_f32() + a.blend.to_f32() < f { continue }
@@ -410,9 +432,16 @@ priv fn Part.body(p: Part, n: u64, home: Stance, f: f32) -> Figure {
     fig
 }
 priv fn part_of_player(s: Scene, p: bee_files.Player) -> Result<(Part, Stance), str> {
+    let (part, home) = match move moves_of_player(s, p) { .Ok(t) => move t, .Err(why) => return .Err(why.clone()) }
+    find_grips(s, mut part, home)
+    .Ok((move part, home))
+}
+/// How they go and stand; without what their hands get hold of.
+priv fn moves_of_player(s: Scene, p: bee_files.Player) -> Result<(Part, Stance), str> {
     let b = match s.build_of(p.folder) { .Ok(b) => b, .Err(why) => return .Err(why.clone()) }
     let home = Stance { at: Vec3.of(p.at), yaw: p.facing }
-    let part = Part { b: move b, rate: s.film.rate, moves: [], signs: [] }
+    let mouth = s.mouth_of(b)
+    let part = Part { b: move b, rate: s.film.rate, moves: [], signs: [], ground: ground_for(s, p), mouth }
     for a in s.acts_of(p.folder) {
         if is_face(a.kind) { continue }
         if !whole_body(a.kind) {
@@ -421,7 +450,7 @@ priv fn part_of_player(s: Scene, p: bee_files.Player) -> Result<(Part, Stance), 
         }
         let n = part.moves.len()
         let from = part.spot_at(n, home, a.start.to_f32())
-        let m = move_for(s, part.b, a, from, part.rate, act_end(a))
+        let m = move_for(s, part.b, a, from, part.rate, act_end(a), part.ground)
         part.moves.push(move m)
         // How far the feet are from where it has them.
         let was = part.body(n, home, a.start.to_f32())
@@ -433,8 +462,26 @@ priv fn part_of_player(s: Scene, p: bee_files.Player) -> Result<(Part, Stance), 
     }
     .Ok((move part, home))
 }
+/// The ground wherever somebody may come to.
+priv fn ground_for(s: Scene, p: bee_files.Player) -> Ground {
+    let .Ok(b) = s.build_of(p.folder) else { return Ground {} }
+    let low = Vec3.of(p.at)
+    let high = low
+    let all: Vec<Vec3> = []
+    let far = b.tall * b.k * 1.5
+    for a in s.acts_of(p.folder) {
+        let i = aim_of(s, a)
+        if i is .Some(k) { all.push(place_at(s, k, act_end(a)).point(Vec3.zero())) } else if a.at is .Some(v) { all.push(Vec3.of(v)) } else if a.kind == WALK || a.kind == RUN || a.kind == SNEAK { far += a.length.to_f32() / s.film.rate * b.leg() * b.k * gait_of(a.kind).long * steps_a_second(b, gait_of(a.kind)) }
+        if a.kind == HOLD && a.at is .Some(v) { all.push(Vec3.of(v)) }
+    }
+    for v in all {
+        low = Vec3.new(low.x.min(v.x), low.y.min(v.y), 0.0)
+        high = Vec3.new(high.x.max(v.x), high.y.max(v.y), 0.0)
+    }
+    s.ground_in(low.minus(at3(far, far, 0.0)), high.plus(at3(far, far, 0.0)), b.tall * b.k * 0.12)
+}
 /// `f`: the frame at which what it is about counts.
-priv fn move_for(s: Scene, b: Build, a: bee_files.Act, from: Stance, rate: f32, f: i32) -> Move {
+priv fn move_for(s: Scene, b: Build, a: bee_files.Act, from: Stance, rate: f32, f: i32, ground: Ground) -> Move {
     let g = gait_of(a.kind)
     let m = Move { act: a, from, to: from, gait: g }
     match a.kind {
@@ -462,6 +509,13 @@ priv fn move_for(s: Scene, b: Build, a: bee_files.Act, from: Stance, rate: f32, 
         }
         _ => {}
     }
+    m.high = heights_along(b, ground, m.way, a.to.is_none() && a.at.is_some())
+    if !m.high.is_empty() {
+        let last = m.way.len() - 1
+        // The seat stays where it is.
+        if m.seat is .Some(v) { m.seat = .Some(at3(v.x, v.y, v.z - (m.high[m.high.len() - 1] - m.way[last].to.at.z) / b.k)) }
+        m.way[last].to.at.z = m.high[m.high.len() - 1]
+    }
     // Whole turns are kept, so that nobody spins back between two frames.
     if !m.way.is_empty() { m.to = m.way[m.way.len() - 1].to }
     m
@@ -480,7 +534,7 @@ pub fn Scene.act_wants(s: Scene, folder: u32, a: bee_files.Act) -> i32 {
     let (part, home) = move made
     let n: u64 = 0
     while n < part.moves.len() && (part.moves[n].act.start < a.start || (part.moves[n].act.start == a.start && part.moves[n].act.id != a.id)) { n += 1 }
-    let m = move_for(s, part.b, bee_files.Act { length: usual, ..a }, part.spot_at(n, home, a.start.to_f32()), part.rate, a.start)
+    let m = move_for(s, part.b, bee_files.Act { length: usual, ..a }, part.spot_at(n, home, a.start.to_f32()), part.rate, a.start, part.ground)
     if m.way.is_empty() || (a.kind != SIT && a.kind != TURN && a.to.is_none() && a.at.is_none()) { return usual }
     let frames = (steps_in(m.way) / steps_a_second(part.b, m.gait) * part.rate).round().max(1.0).min(ACT_LASTS.to_f32()).to_i32()
     if a.kind == SIT { std.num.min(frames + usual, ACT_LASTS) } else { frames }
@@ -547,10 +601,12 @@ priv fn keys_for(s: Scene, p: bee_files.Player) -> Result<Vec<(u64, u32, Vec<Key
             let t = f.to_f32()
             let fig = part.body(n, home, t)
             for a in part.signs {
-                if a.start > f || act_end(a) + a.blend < f { continue }
+                if a.kind == HOLD { for g in part.grips { if g.act.id == a.id { g.carries(b, mut fig, t, part.rate) } } }
+                if a.start > f || act_end(a) + a.blend < f || a.kind == HOLD || a.kind == REACH || a.kind == DRINK { continue }
                 signs(b, mut fig, a, sight_of(s, a, f), (f - a.start).to_f32() / part.rate, ((f - a.start).to_f32() / a.length.to_f32()).min(1.0), comes(a, t) * remains(a, t))
             }
             b.reaches(mut fig)
+            grasps(s, part, mut fig, f)
             last = b.lay(fig, last)
             for k in 0..which.len() {
                 let o = last[which[k].0]
@@ -566,16 +622,29 @@ priv fn keys_for(s: Scene, p: bee_files.Player) -> Result<Vec<(u64, u32, Vec<Key
 /// frames; and so do those whose actions are about one of them.
 fn Scene.act_out(mut s: Scene, old: [bee_files.Player], who: [u32]) -> Vec<u32> {
     let todo: Vec<u32> = who.to_vec()
+    let things = carried_before(s, old)
     let all: Vec<u32> = who.to_vec()
     // Somebody goes to somebody who goes to somebody: after a few rounds that has to do.
     for _ in 0..4 {
         let changed: Vec<u32> = []
+        let gone: Set<u64> = Set.new()
         for folder in todo {
             let had: Vec<bee_files.Act> = if old.find_index({ p => p.folder == folder }) is .Some(k) { old[k].acts.clone() } else { [] }
+            // What they hold is first as the others have it, and then as they do.
+            let mine: Vec<u64> = []
+            let now: Vec<bee_files.Act> = s.acts_of(folder)
+            now.append_copy(had)
+            for a in now { if a.kind == HOLD && a.to is .Some(t) && t.to_u64() < s.objects.len() && !mine.contains(t.to_u64()) { mine.push(t.to_u64()) } }
+            let went = [s.objects[i].motion.clone() for i in mine]
+            for i in mine { let _ = carry(mut s, mut things, i, .Some(folder)) }
             if act_one(mut s, folder, had) { changed.push(folder) }
+            for k in 0..mine.len() {
+                let _ = carry(mut s, mut things, mine[k], .None)
+                if s.objects[mine[k]].motion != went[k] { let _ = gone.insert(mine[k]) }
+            }
         }
         let next: Vec<u32> = []
-        for p in s.movie.players { if follows_any(s, p, changed) { next.push(p.folder) } }
+        for p in s.movie.players { if follows_any(s, p, changed) || shares_any(p, s.movie.players, changed) || (gone.len() > 0 && goes_to_any(s, p, gone)) { next.push(p.folder) } }
         if next.is_empty() { break }
         for f in next { if !all.contains(f) { all.push(f) } }
         todo = next
@@ -600,9 +669,15 @@ priv fn goes_to_any(s: Scene, p: bee_files.Player, things: Set<u64>) -> bool {
 priv fn act_one(mut s: Scene, folder: u32, had: [bee_files.Act]) -> bool {
     let p = if s.player_of(folder) is .Some(k) { s.movie.players[k].clone() } else { bee_files.Player { folder } }
     let spans = spans_of(of_body(had))
+    let any = body_out(mut s, folder, p, spans)
+    // The eyes go by where the head is.
+    if face_out(mut s, folder, had) { any = true }
+    any
+}
+priv fn body_out(mut s: Scene, folder: u32, p: bee_files.Player, before: [(i32, i32)]) -> bool {
+    let spans = before.to_vec()
     let any = false
     let now = of_body(p.acts)
-    if face_out(mut s, folder, had) { any = true }
     if now.is_empty() && spans.is_empty() { return any }
     if now.is_empty() {
         let .Ok(b) = s.build_of(folder) else { return any }
@@ -654,6 +729,11 @@ pub fn Scene.act_along(mut s: Scene) -> Vec<u64> {
         if !k.object.gone && now.gone { gone.push(k.at) }
     }
     if touched.is_empty() { return [] }
+    // What hands hold went because of them, unless it was moved by hand.
+    let shapes: Set<u64> = Set.new()
+    for k in o.was { if k.object.hung != s.objects[k.at].hung || k.object.gone != s.objects[k.at].gone || k.object.mesh != s.objects[k.at].mesh { let _ = shapes.insert(k.at) } }
+    let moved = moved_held(mut s, touched)
+    for i in s.held_things() { if touched.contains(i) && !shapes.contains(i) && !moved.contains(i) { let _ = touched.remove(i) } }
     let old = s.movie.players.clone()
     let who: Vec<u32> = []
     for i in gone { for f in left_without(mut s, i) { if !who.contains(f) { who.push(f) } } }
@@ -664,6 +744,7 @@ pub fn Scene.act_along(mut s: Scene) -> Vec<u64> {
     if who.is_empty() { return [] }
     let bones: Vec<u64> = []
     for f in s.act_out(old, who) { for b in s.skeleton_in(f) { bones.push(b.1) } }
+    for i in s.held_things() { bones.push(i) }
     bones
 }
 /// What an action was about is deleted: it goes to the place where that was.
@@ -674,6 +755,11 @@ priv fn left_without(mut s: Scene, i: u64) -> Vec<u32> {
     for k in 0..new.len() { for n in 0..new[k].acts.len() {
         let a = new[k].acts[n]
         if a.to != .Some(i.to_u32()) { continue }
+        if a.kind == HOLD {
+            new[k].acts[n].to = .None
+            if !out.contains(new[k].folder) { out.push(new[k].folder) }
+            continue
+        }
         let place: Option<Vec3> = if travels(a.kind) { if s.acts_place(new[k].folder, act_end(a)) is .Some(p) { .Some(p.at) } else { .None } } else if a.kind == SIT { .None } else { sight_of(s, a, a.start) }
         new[k].acts[n].to = .None
         new[k].acts[n].at = if place is .Some(p) { .Some([p.x, p.y, p.z]) } else { .None }

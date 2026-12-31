@@ -4,6 +4,7 @@
 #   ./run.sh                    BeeModel, in a window, with a few shapes
 #   ./run.sh FILE.bee           the same with a file; a .3dm, .blend, .glb, .gltf, .obj, .stl or .step file is imported
 #   ./run.sh actions            three friends who walk, wave, sit, jump and dance, all by ready actions: Space plays it
+#   ./run.sh hands              up some steps to a cup, which goes from hand to hand, while somebody comes over a hill: Space plays it
 #   ./run.sh faces            a little film of three who talk, with moving mouths, moods and blinking: Shift+Space plays it
 #   ./run.sh voices             the same film to be heard: spoken lines, somebody who tells it, and music; Shift+Space plays it
 #   ./run.sh cartoon            the same film, drawn: flat colours and lines of ink; Properties, Material, Cartoon changes that
@@ -50,6 +51,7 @@
 #   ./run.sh filming            test shots, the Film and films made of shots, without a window (tools/test_film.sh)
 #   ./run.sh casting            test the library of characters, without a window (tools/test_characters.sh)
 #   ./run.sh acting             test ready actions and their blocks in time, without a window (tools/test_actions.sh)
+#   ./run.sh reaching           test hands that take, hold and reach, feet on steps and eyes that follow, without a window (tools/test_hands.sh)
 #   ./run.sh talking            test faces, spoken lines and voices, without a window (tools/test_faces.sh)
 #   ./run.sh sounding           test voices, sounds and films with sound, without a window (tools/test_sound.sh)
 #   ./run.sh drawing            test the cartoon look, without a window (tools/test_cartoon.sh)
@@ -117,7 +119,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | characters | actions | faces | voices | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -134,6 +136,7 @@ case "$what" in
     casting) build_model; tools/test_characters.sh ;;
     sounding) build_model; tools/test_sound.sh ;;
     publishing) build_model; tools/test_youtube.sh ;;
+    reaching) build_model; tools/test_hands.sh ;;
     drawing) build_model; tools/test_cartoon.sh ;;
     talking) build_model; tools/test_faces.sh ;;
     acting) build_model; tools/test_actions.sh ;;
