@@ -22,10 +22,11 @@ const ENOUGH: u64 = 32_768
 const TALK_HOW: str = "You are the assistant inside BeeModel, a 3D modeller. The user talks with you in a narrow panel beside the 3D view, and sees at once what you do there.\n- Do the work with the tools of the server beemodel-blood. You have no others: no files of your own, no shell, no web.\n- Write little, in the user's language: a sentence or two. Plain text only: no headings, tables or code, and no Markdown but short lists with \"- \".\n- If something isn't said, choose what makes sense and say what you chose, instead of asking. Ask only if a wrong guess would cost much work.\n- \"This\", \"it\" and \"these\" mean what the user has selected. What is selected comes with the message, in square brackets at its end.\n- If the user gives a picture to model after, look at it well first: which parts there are, how they meet, and their proportions. Build it from simple parts in metres, in one group, and compare a picture of the scene with it at the end.\n- If something becomes a proposal, wait for the answer with the tool, once.\n- Look at your result with `picture` before you say that it is done, if its shape matters."
 
 const GLANCE: bee_commands.Command = bee_commands.Command { id: "assistant.picture", label: "Add a picture", args: "path:text", about: "a picture for the next message to the assistant; without a path you choose it" }
-const TALK_COMMANDS: [bee_commands.Command; 5] = [
+const TALK_COMMANDS: [bee_commands.Command; 6] = [
     bee_commands.Command { id: "app.assistant", label: "Assistant", args: "", about: "shows the assistant, and types in it" },
     bee_commands.Command { id: "assistant.say", label: "Say to the assistant", args: "text:text! background:flag", about: "asks it for something; background: a script doesn't wait for it" },
     bee_commands.Command { id: "assistant.stop", label: "Stop the assistant", args: "", about: "it leaves what it is at. What it did stays" },
+    bee_commands.Command { id: "assistant.wait", label: "Wait for the assistant", args: "", about: "for scripts: goes on once it is done" },
     bee_commands.Command { id: "assistant.new", label: "New talk", args: "", about: "begins another talk with the assistant" },
     bee_commands.Command { id: "assistant.set", label: "Set the assistant", args: "may:Look|Edit|Files model:Usual|Opus|Sonnet|Haiku selection:flag", about: "what it may do, its model, and whether it hears what is selected" },
 ]
@@ -154,6 +155,10 @@ fn talk_order(mut m: Model, now: f64, order: str) -> Option<Result<str, str>> {
             r
         }
         "assistant.stop" => stop_it(mut m, now)
+        "assistant.wait" => {
+            m.assistant.holds = true
+            .Ok("")
+        }
         "assistant.new" => {
             end_talk(mut m.assistant)
             // The next one owns nothing, and what this one proposed is gone.
@@ -297,7 +302,7 @@ fn talk_tick(mut m: Model, now: f64, mut t: bee_shell.Tick) {
     }
 }
 priv fn hear_it(mut a: Assistant, h: bee_mcp.Heard) {
-    if !(h is .Over(_)) { a.sent = .None }
+    if !(h is .Over(_)) && !(h is .Ready(_, _)) { a.sent = .None }
     match h {
         .Ready(talk, _) => a.talk = talk.clone()
         .Thinks => {}
@@ -316,7 +321,9 @@ priv fn hear_it(mut a: Assistant, h: bee_mcp.Heard) {
         .Over(why) => {
             if a.stops.is_some() { put(mut a, .Did, "Stopped", "") } else if why is .Some(e) {
                 let said = lost(mut a, e)
-                put(mut a, .Wrong, if said.is_empty() { "It ended with an error" } else { said }, "")
+                put(mut a, .Wrong, if said.is_empty() { "It ended with an error" } else if said.contains("/login") { "Claude Code isn't signed in: run `claude` once in a terminal, sign in there, and send it again." } else { said }, "")
+                // What was typed isn't lost.
+                if said.contains("/login") { give_back(mut a) }
             }
             a.sent = .None
             a.since = .None
@@ -324,14 +331,19 @@ priv fn hear_it(mut a: Assistant, h: bee_mcp.Heard) {
         }
     }
 }
+/// What was sent and not answered to is in the field again.
+priv fn give_back(mut a: Assistant) {
+    let .Some(s) = std.mem.take(mut a.sent) else { return }
+    if a.draft.is_empty() {
+        a.draft = s.0.clone()
+        a.typing = true
+    }
+    if a.picture.is_none() { a.picture = if s.1 is .Some(g) { .Some(Glimpse { name: g.name.clone(), kind: g.kind.clone(), data: g.data.clone() }) } else { .None } }
+}
 /// The program has gone. `begun`: it was there.
 priv fn it_ended(mut a: Assistant, begun: bool, wrong: str) {
     if !begun {
-        // What was typed isn't lost.
-        if std.mem.take(mut a.sent) is .Some(s) {
-            if a.draft.is_empty() { a.draft = s.0.clone() }
-            if a.picture.is_none() { a.picture = if s.1 is .Some(g) { .Some(Glimpse { name: g.name.clone(), kind: g.kind.clone(), data: g.data.clone() }) } else { .None } }
-        }
+        give_back(mut a)
         put(mut a, .Wrong, "Claude Code can't be started: $wrong. The assistant works with it: install it from claude.com/claude-code, run `claude` once in a terminal to sign in, and try again.", "")
     } else if a.stops.is_some() { put(mut a, .Did, "Stopped", "") } else if a.works() {
         let last = ""
@@ -357,7 +369,7 @@ fn talk_head(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
         if u.item_if("New talk##menu", "", !m.assistant.items.is_empty(), false) { let _ = m.run(u, "assistant.new") }
         u.end_menu()
     }
-    if !m.assistant.items.is_empty() && a.rect.w > 280.0 {
+    if !m.assistant.items.is_empty() && a.rect.w > 400.0 {
         if u.button("New talk") { let _ = m.run(u, "assistant.new") }
         u.tip("Begins again: it forgets this talk. The scene stays.")
     }
@@ -474,7 +486,7 @@ priv fn talk_field(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, r: bee_ui.Rec
     let n = m.doc.ed.scene.selected().len()
     if !narrow { u.split(2) }
     let about = m.assistant.about
-    if u.checkbox(if n == 0 { "Tell what is selected" } else { "Tell what is selected ($n)##about" }, mut about) { let _ = m.run(u, "assistant.set selection=$about") }
+    if u.checkbox(if n == 0 { "With selection" } else { "With selection ($n)" }, mut about) { let _ = m.run(u, "assistant.set selection=$about") }
     u.tip("The names of the objects that you have selected go with your message, so that \"this\" is clear")
     let label = if m.assistant.picture is .Some(p) { "× ${p.name}##picture" } else { "Picture…##picture" }
     if u.button(label) { if m.assistant.picture.is_some() { m.assistant.picture = .None } else if order_glance(mut m, mut u, "") is .Err(why) { m.doc.ed.say(why, true) } }

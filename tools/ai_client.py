@@ -43,7 +43,7 @@ for l in sys.stdin:
         r = a.get("result") or {"isError": True, "content": [{"type": "text", "text": a["error"]["message"]}]}
         text = "".join(c.get("text", "") for c in r["content"])
         # The window may still be opening.
-        if "No BeeModel window lets" in text and time.monotonic() - began < 20 and len(sys.argv) < 4:
+        if "No BeeModel window lets" in text and time.monotonic() - began < 20 and len(sys.argv) < 3:
             time.sleep(0.1)
             continue
         break
