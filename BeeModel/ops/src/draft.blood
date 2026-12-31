@@ -1,0 +1,320 @@
+/// Sketches by commands: drawing on a plane, rules and sizes, and the solid that comes of it.
+namespace bee_ops
+
+/// Why something of a sketch can't be done.
+priv fn no(text: str) -> bee_sketch.SketchWhy { bee_sketch.SketchWhy { text: text.clone() } }
+priv fn sketched(s: bee_scene.Scene, i: u64) -> bee_sketch.Sketch fails { bee_sketch.SketchWhy } {
+    let .Some(k) = s.objects[i].sketch else { fail no("it isn't made of a sketch any more") }
+    k.clone()
+}
+/// The object of a sketch that a command is about.
+priv fn sketch_target(s: bee_scene.Scene, g: bee_commands.Given) -> u64 fails { bee_sketch.SketchWhy } {
+    let i: u64 = 0
+    if g.text("name") is .Some(n) { i = s.named(n) ?? fail no("no object \"$n\"") } else if s.active is .Some(a) && s.is_there(a) { i = a } else { fail no("select a sketch first") }
+    if s.objects[i].sketch.is_none() { fail no("${s.objects[i].name} isn't made of a sketch: sketch.new begins one") }
+    i
+}
+/// A length: sums and units too.
+priv fn length_in(t: str) -> f64 fails { bee_sketch.SketchWhy } {
+    let v = bee_calc.work_out(t) ?? std.f64.NAN
+    if v.abs() <= 1.0e5 { return v }
+    fail no(if v.is_finite() { "$t is too large for a sketch" } else { "\"$t\" isn't a length" })
+}
+priv fn place_in(g: bee_commands.Given, name: str) -> [f64; 2] fails { bee_sketch.SketchWhy } {
+    let t = g.text(name) ?? ""
+    let p = t.split(",")
+    if p.len() != 2 { fail no("$name is two numbers, as in 1.5,2") }
+    [length_in(p[0])?, length_in(p[1])?]
+}
+/// A number without what is only noise.
+pub fn brief(v: f64) -> str {
+    let t = std.text.fmt_f64_fixed_ties_even(v, 6)
+    while t.ends_with("0") { t = t[..t.len() - 1].clone() }
+    if t.ends_with(".") { t = t[..t.len() - 1].clone() }
+    if t == "-0" || t.is_empty() { "0" } else { t }
+}
+/// What a size is now.
+priv fn size_now(k: bee_sketch.Sketch, r: bee_sketch.Rule) -> f64 {
+    match r.law {
+        .Long | .Radius => k.size(r.a)
+        .Round | .Chamfer => {
+            if k.rules.find_index({ q => q.law.is_edge() && q.a == r.a }) is .Some(i) { return k.rules[i].value }
+            // A tenth of the shorter side there, until it is told.
+            let l = std.f64.INFINITY
+            for t in 0..k.traits.len() { if !k.traits[t].guide && k.ends(t.to_u32()).contains(r.a) { l = l.min(k.size(t.to_u32())) } }
+            l = if l.is_finite() { l * 0.1 } else { 0.1 }
+            let e = (10.0f64).pow(l.max(1.0e-6).log10().floor())
+            (l / e).floor() * e
+        }
+        .Far => bee_sketch.long(bee_sketch.less(k.at(r.a), k.at(r.b)))
+        .Across => (k.at(r.a)[0] - k.at(r.b)[0]).abs()
+        .Up => (k.at(r.a)[1] - k.at(r.b)[1]).abs()
+        .Off => {
+            let d = line_way(k, r.b)
+            bee_sketch.turn(d, bee_sketch.less(k.at(r.a), end_of(k, r.b, 0))).abs() / bee_sketch.long(d).max(1.0e-12)
+        }
+        .Angle => {
+            let d = line_way(k, r.a)
+            let e = line_way(k, r.b)
+            if r.more == 1.0 { d = [-d[0], -d[1]] }
+            bee_sketch.turn(d, e).atan2(bee_sketch.dot(d, e)).abs() * (180.0 / std.f64.PI)
+        }
+        _ => 0.0
+    }
+}
+priv fn end_of(k: bee_sketch.Sketch, t: u32, i: u64) -> [f64; 2] {
+    let e = k.ends(t)
+    k.at(if i < e.len() { e[i] } else { 0 })
+}
+/// From the one end of a line to the other.
+priv fn line_way(k: bee_sketch.Sketch, t: u32) -> [f64; 2] { bee_sketch.less(end_of(k, t, 1), end_of(k, t, 0)) }
+/// Another size, from what it is now. What the other rules set already can't be set again.
+priv fn give_size(mut k: bee_sketch.Sketch, r: bee_sketch.Rule, value: f64) fails { bee_sketch.SketchWhy } {
+    if r.law.is_edge() {
+        k.keep_to(bee_sketch.Rule { value, ..r })?
+        return
+    }
+    let v = size_now(k, r)
+    let old = k.clone()
+    // At 0 it has to get its size at once.
+    if (try k.keep_to(bee_sketch.Rule { value: if v > 0.0 { v } else { value }, ..r })) is .Err(w) {
+        if v > 0.0 && (v - value).abs() > value.abs().max(v) * 1.0e-6 && w.text.starts_with("that is so") { fail no("the other rules make it ${brief(v)} already, so nothing was changed") }
+        fail no(w.text)
+    }
+    if (try k.set_size(k.rules.len() - 1, value)) is .Err(w) {
+        k = move old
+        fail no(w.text)
+    }
+}
+/// The object gets this sketch, and what comes of it. Gives why there is no solid, if there is none.
+priv fn put_sketch(mut s: bee_scene.Scene, i: u64, k: bee_sketch.Sketch) -> Option<str> fails { bee_sketch.SketchWhy } {
+    if !k.is_sound() { fail no("that is too much for one sketch, or too large") }
+    match bee_scene.mesh_of_sketch(k) {
+        .Ok(m) => {
+            s.draw(i, k, m.clone())
+            .None
+        }
+        .Err(w) => {
+            // An edge that has no room doesn't take the solid away.
+            if s.objects[i].sketch is .Some(was) && s.meshes[s.objects[i].mesh].count() > 0 && k.only_edges(was) { fail no("$w, so nothing was changed") }
+            s.draw(i, k, bee_scene.Mesh.empty())
+            .Some(w.clone())
+        }
+    }
+}
+priv fn with_why(what: str, w: Option<str>) -> str { if w is .Some(t) { "$what. No solid yet: $t" } else { what.clone() } }
+
+/// Four lines that stay level and upright; the number of the first.
+priv fn four_lines(mut k: bee_sketch.Sketch, a: [f64; 2], b: [f64; 2], guide: bool) -> u32 fails { bee_sketch.SketchWhy } {
+    if !((a[0] - b[0]).abs() > 1.0e-6 && (a[1] - b[1]).abs() > 1.0e-6) { fail no("the two corners have to be apart, sideways and up") }
+    let first = k.traits.len().to_u32()
+    let p: [u32; 4] = [k.point(a), k.point([b[0], a[1]]), k.point(b), k.point([a[0], b[1]])]
+    for i in 0..4 { let _ = k.draw(.Line { from: p[i], to: p[(i + 1) % 4] }, guide) }
+    for i in 0u32..4 { let _ = try k.keep_to(bee_sketch.Rule { law: if i % 2 == 0 { .Level } else { .Upright }, a: first + i }) }
+    first
+}
+priv fn draw_line(mut k: bee_sketch.Sketch, a: [f64; 2], b: [f64; 2], guide: bool) -> u32 fails { bee_sketch.SketchWhy } {
+    let from = k.point(a)
+    let to = k.point(b)
+    if from == to { fail no("a line has to go somewhere") }
+    for t in k.traits { if t.draft == (.Line { from, to }) || t.draft == (.Line { from: to, to: from }) { fail no("there is a line already") } }
+    k.draw(.Line { from, to }, guide)
+}
+priv const IN_LINE: str = "those three are in one line"
+
+/// A command for sketches, as one step.
+priv fn sketch_order(mut e: Editor, id: str, g: bee_commands.Given) -> str fails { bee_sketch.SketchWhy } {
+    if id == "sketch.new" { return new_sketch(mut e, g)? }
+    let i = sketch_target(e.scene, g)?
+    let k = sketched(e.scene, i)?
+    let guide = g.flag("guide") ?? false
+    let what = ""
+    match id {
+        "sketch.apply" => {
+            e.scene.undraw(i)
+            return "It is an ordinary mesh now"
+        }
+        "sketch.list" => return sketch_told(k)
+        "sketch.line" => {
+            let _ = draw_line(mut k, place_in(g, "from")?, place_in(g, "to")?, guide)?
+            what = "Line ${k.traits.len()}"
+        }
+        "sketch.rectangle" => {
+            let _ = four_lines(mut k, place_in(g, "from")?, place_in(g, "to")?, guide)?
+            what = "Rectangle, with line ${k.traits.len()}"
+        }
+        "sketch.circle" => {
+            let at = place_in(g, "at")?
+            let radius = length_in(g.text("radius") ?? "")?
+            if !(radius > 1.0e-6) { fail no("the radius is more than 0") }
+            let middle = k.point(at)
+            let _ = k.draw(.Circle { middle, radius }, guide)
+            what = "Circle ${k.traits.len()}"
+        }
+        "sketch.arc" => {
+            if k.arc(place_in(g, "from")?, place_in(g, "to")?, place_in(g, "by")?, guide).is_none() { fail no(IN_LINE) }
+            what = "Arc ${k.traits.len()}"
+        }
+        "sketch.rule" => what = add_rule(mut k, g)?
+        "sketch.size" => {
+            let n = number_in(g, "index", k.rules.len(), "size")? ?? fail no("which size?")
+            k.set_size(n.to_u64(), length_in(g.text("value") ?? "")?)?
+            what = "Changed"
+        }
+        "sketch.delete" => {
+            let t = number_in(g, "trait", k.traits.len(), "trait")?
+            let r = number_in(g, "rule", k.rules.len(), "rule")?
+            if t.is_none() && r.is_none() { fail no("which trait, or which rule?") }
+            let traits: Vec<u32> = if t is .Some(n) { [n] } else { [] }
+            let rules: Vec<u32> = if r is .Some(n) { [n] } else { [] }
+            k.drop(traits, rules)
+            what = "Deleted"
+        }
+        _ => {
+            set_body(mut k, g)?
+            what = k.body.make.name()
+        }
+    }
+    with_why(what, put_sketch(mut e.scene, i, k)?)
+}
+/// The number of something, from 1 in commands and from 0 here. `None` if it isn't given.
+priv fn number_in(g: bee_commands.Given, name: str, most: u64, what: str) -> Option<u32> fails { bee_sketch.SketchWhy } {
+    let .Some(v) = g.number(name) else { return .None }
+    let n = v.round()
+    if n != v || n < 1.0 || n > most.to_f32() { fail no("there is no $what ${brief(v.to_f64())}") }
+    .Some(n.to_u32() - 1)
+}
+priv fn new_sketch(mut e: Editor, g: bee_commands.Given) -> str fails { bee_sketch.SketchWhy } {
+    let plane = g.text("plane") ?? ""
+    let at = bee_scene.Vec3.zero()
+    let way = if plane == "XZ" { bee_scene.Vec3.new(0.0, -1.0, 0.0) } else if plane == "YZ" { bee_scene.Vec3.axis(0) } else { bee_scene.Vec3.axis(2) }
+    if plane == "Face" {
+        let (p, n) = chosen_flat(mut e) ?? fail no("select a face first, in edit mode")
+        at = p
+        way = n
+    }
+    if g.vector("at") is .Some(v) { at = bee_scene.Vec3.of(v) }
+    if g.vector("way") is .Some(v) {
+        way = bee_scene.Vec3.of(v)
+        if !(way.length() > 1.0e-6) { fail no("that looks nowhere") }
+    }
+    if e.scene.editing.is_some() {
+        e.picks = e.level()
+        e.scene.set_editing(.None)
+    }
+    let i = e.scene.add_sketch(g.text("name") ?? "Sketch", at, bee_scene.turned_to(way))
+    "${e.scene.objects[i].name}: draw an outline on it"
+}
+/// Of the faces that are chosen in edit mode, all as one: where they are, and which way they look.
+priv fn chosen_flat(mut e: Editor) -> Option<(bee_scene.Vec3, bee_scene.Vec3)> {
+    let .Some(i) = e.edited() else { return .None }
+    let m = e.scene.meshes[e.scene.objects[i].mesh].clone()
+    let to = e.scene.objects[i].place
+    let on = e.chosen().faces(m, e.net)
+    let at = bee_scene.Vec3.zero()
+    let way = bee_scene.Vec3.zero()
+    let all: f32 = 0.0
+    for f in 0..m.count() {
+        if !on[f] { continue }
+        // As a fan from its first corner: what is outside of a face takes away what is too much.
+        let c: Vec<u32> = [m.corner(f, j) for j in 0u32..m.first_corner(f + 1) - m.first_corner(f)]
+        let a = to.point(m.point_at(c[0]))
+        let n = bee_scene.Vec3.zero()
+        for j in 2..c.len() { n = n.plus(to.point(m.point_at(c[j - 1])).minus(a).cross(to.point(m.point_at(c[j])).minus(a))) }
+        let u = n.unit()
+        for j in 2..c.len() {
+            let p = to.point(m.point_at(c[j - 1]))
+            let q = to.point(m.point_at(c[j]))
+            let w = p.minus(a).cross(q.minus(a)).dot(u)
+            at = at.plus(a.plus(p).plus(q).times(w / 3.0))
+            all += w
+        }
+        way = way.plus(n)
+    }
+    if all > 0.0 && way.length() > all * 0.1 { .Some((at.times(1.0 / all), way)) } else { .None }
+}
+priv fn add_rule(mut k: bee_sketch.Sketch, g: bee_commands.Given) -> str fails { bee_sketch.SketchWhy } {
+    let law = bee_sketch.Law.of(g.text("kind") ?? "") ?? fail no("which rule?")
+    let (x, y) = law.takes()
+    let r = bee_sketch.Rule { law, a: one_of(k, g, "a", x, law)? }
+    if y != 0 { r.b = one_of(k, g, "b", y, law)? }
+    if law == .Angle { r = k.angle(r.a, r.b) }
+    if law == .Fixed {
+        r.value = k.at(r.a)[0]
+        r.more = k.at(r.a)[1]
+    }
+    let told = g.text("value")
+    if law.is_size() {
+        let v = if told is .Some(t) { length_in(t)? } else { size_now(k, r) }
+        if !(v > 0.0) { fail no("a size is more than 0") }
+        give_size(mut k, r, v)?
+    } else if told.is_some() { fail no("${law.name()} has no value") } else { k.keep_to(r)? }
+    let n = if law.is_edge() { k.rules.find_index({ q => q.law == law && q.a == r.a }) ?? 0 } else { k.rules.len() - 1 }
+    "${law.name()}, rule ${n + 1}"
+}
+priv fn one_of(k: bee_sketch.Sketch, g: bee_commands.Given, name: str, of: u8, law: bee_sketch.Law) -> u32 fails { bee_sketch.SketchWhy } {
+    let n = if of == 1 { number_in(g, name, k.points.len(), "point")? } else { number_in(g, name, k.traits.len(), "line or circle")? }
+    n ?? fail no("${law.name()} takes a and b")
+}
+priv fn set_body(mut k: bee_sketch.Sketch, g: bee_commands.Given) fails { bee_sketch.SketchWhy } {
+    let b = k.body
+    if g.text("kind") is .Some(t) { b.make = bee_sketch.Make.of(t) ?? b.make }
+    if g.text("depth") is .Some(t) {
+        b.depth = length_in(t)?
+        if b.depth == 0.0 { fail no("a solid needs a depth") }
+    }
+    b.both = g.flag("both") ?? b.both
+    if g.text("angle") is .Some(t) {
+        b.angle = length_in(t)?
+        if !(b.angle > 0.0 && b.angle <= 360.0) { fail no("the angle is more than 0 and at most 360") }
+    }
+    if g.text("axis") is .Some(t) { b.around_x = t == "X" }
+    if g.number("steps") is .Some(n) {
+        if n < 3.0 || n > 1024.0 || n != n.round() { fail no("3 to 1024 steps") }
+        b.steps = n.to_u32()
+    }
+    let rims = false
+    if g.text("top") is .Some(t) {
+        b.top = length_in(t)?
+        rims = b.top > 0.0
+    }
+    if g.text("bottom") is .Some(t) {
+        b.bottom = length_in(t)?
+        rims = rims || b.bottom > 0.0
+    }
+    if b.top < 0.0 || b.bottom < 0.0 { fail no("an edge is rounded by 0 or more") }
+    b.slant = g.flag("chamfer") ?? b.slant
+    b.holes = g.flag("holes") ?? b.holes
+    if b.make != .Extrude && rims { fail no(if b.make == .Turn { "only Extrude has a top and a bottom: for Turn, round the corners of the sketch with sketch.rule kind=Round" } else { "what is flat has no edges above and below: sketch.body kind=Extrude gives it a depth" }) }
+    k.body = b
+}
+priv fn sketch_told(k: bee_sketch.Sketch) -> str {
+    let out: Vec<str> = []
+    let (free, still) = k.freedom()
+    for i in 0..k.points.len() { out.push("point ${i + 1}: ${brief(k.points[i][0])},${brief(k.points[i][1])}${if still[i] { " (can't move)" } else { "" }}") }
+    for i in 0..k.traits.len() {
+        let what = match k.traits[i].draft {
+            .Line { from, to } => "line from point ${from + 1} to ${to + 1}"
+            .Circle { middle, radius } => "circle around point ${middle + 1}, radius ${brief(radius)}"
+            .Arc { middle, from, to } => "arc around point ${middle + 1}, counterclockwise from ${from + 1} to ${to + 1}"
+        }
+        out.push("trait ${i + 1}: $what${if k.traits[i].guide { ", a guide" } else { "" }}")
+    }
+    for i in 0..k.rules.len() { out.push("rule ${i + 1}: ${rule_told(k.rules[i])}") }
+    let b = k.body
+    let rims = if b.top > 0.0 || b.bottom > 0.0 { "; edges ${if b.slant { "cut off" } else { "rounded" }} ${brief(b.top)} above and ${brief(b.bottom)} m below${if b.holes { "" } else { ", but not those of holes" }}" } else { "" }
+    out.push(match b.make {
+        .Flat => "Flat"
+        .Extrude => "Extrude, ${brief(b.depth)} m${if b.both { ", half to each side" } else { "" }}$rims"
+        .Turn => "Turn ${brief(b.angle)} degrees around ${if b.around_x { "X" } else { "Y" }}"
+    })
+    out.push(if k.points.is_empty() { "Nothing is drawn yet" } else if free == 0 { "Nothing in it can move any more" } else { "It can still be moved in $free way${if free == 1 { "" } else { "s" }}" })
+    if bee_scene.mesh_of_sketch(k) is .Err(w) { out.push("No solid: $w") }
+    std.text.join(out, "\n")
+}
+/// A rule in words, with numbers from 1.
+pub fn rule_told(r: bee_sketch.Rule) -> str {
+    let (a, b) = r.law.takes()
+    "${r.law.name()}${numbered(a, r.a)}${numbered(b, r.b)}${if r.law.is_size() { " = ${brief(r.value)}" } else { "" }}"
+}
+priv fn numbered(of: u8, i: u32) -> str { if of == 1 { " point ${i + 1}" } else if of == 2 { " trait ${i + 1}" } else { "" } }
