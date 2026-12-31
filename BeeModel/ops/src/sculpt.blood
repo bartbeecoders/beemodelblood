@@ -1,0 +1,440 @@
+/// Sculpting in the view. A stroke is one step to undo. The mask belongs to the work: it isn't in the file, and other faces end it.
+namespace bee_ops
+
+/// In points of the screen: how wide a brush can be, and how long the edges that it makes.
+pub const WIDEST: (f32, f32) = (2.0, 500.0)
+pub const FINEST: (f32, f32) = (2.0, 100.0)
+pub const MIRRORS: [str; 8] = ["None", "X", "Y", "XY", "Z", "XZ", "YZ", "XYZ"]
+/// More points than this aren't made by a command here.
+priv const MOST_POINTS: u64 = 4_000_000
+
+/// The brush as it is set.
+@derive(Copy, Eq)
+pub struct Chisel {
+    pub act: bee_scene.Act = .Draw
+    /// In points of the screen.
+    pub radius: f32 = 50.0
+    pub strength: f32 = 0.5
+    pub fall: bee_scene.Fall = .Smooth
+    /// 1 X, 2 Y, 4 Z.
+    pub mirror: u8 = 1
+    /// Faces come and go under the brush, with edges this long, in points of the screen.
+    pub adds: bool = false
+    pub detail: f32 = 8.0
+}
+pub fn mirror_name(k: u8) -> str { MIRRORS[(k & 7).to_u64()].clone() }
+
+/// A stroke that is being made.
+priv struct Sculpting {
+    id: u64
+    to: bee_scene.Mat4
+    act: bee_scene.Act
+    strength: f32
+    last: (f32, f32)
+    /// Where the pointer has been since.
+    todo: Vec<(f32, f32)>
+    /// For those that pull: where it was taken hold of, in the scene, and how wide that is.
+    from: bee_scene.Vec3
+    wide: f32
+    held: Option<bee_scene.Grip>
+    /// Dabs since detail was looked at.
+    since: u64
+}
+
+priv const NO_SIZE: str = "it is flat: give it a size first"
+/// The shape that is meant, if it can be sculpted.
+priv fn sculpt_target(s: bee_scene.Scene, name: Option<str>) -> Result<u64, str> {
+    let i: u64 = 0
+    if name is .Some(n) { match s.named(n) { .Some(k) => { i = k }, .None => return .Err("no object \"$n\"") } } else if s.active is .Some(k) && s.is_there(k) { i = k } else { return .Err("select a shape to sculpt first") }
+    if s.objects[i].what != .Mesh { return .Err("only a shape can be sculpted") }
+    if s.objects[i].locked { return .Err("it is locked: unlock it in the Outliner first") }
+    if s.meshes[s.objects[i].mesh].count() == 0 { return .Err("it has no faces to sculpt") }
+    .Ok(i)
+}
+/// A number of a command, or why it can't be that.
+priv fn within(g: bee_commands.Given, name: str, low: f32, high: f32) -> Result<Option<f32>, str> {
+    let .Some(n) = g.number(name) else { return .Ok(.None) }
+    if n >= low && n <= high { .Ok(.Some(n)) } else { .Err("the $name is from ${plain(low, 0.0, 4)} to ${plain(high, 0.0, 4)}") }
+}
+priv fn mirror_in(g: bee_commands.Given) -> Option<u8> {
+    let .Some(t) = g.text("mirror") else { return .None }
+    if MIRRORS.find_index({ m => m == t }) is .Some(k) { .Some(k.to_u8()) } else { .None }
+}
+priv fn fall_in(g: bee_commands.Given) -> Option<bee_scene.Fall> { if g.text("falloff") is .Some(t) { bee_scene.Fall.of(t) } else { .None } }
+priv fn set_chisel(mut c: Chisel, g: bee_commands.Given) -> Result<str, str> {
+    let new = c
+    if g.text("kind") is .Some(t) && bee_scene.Act.of(t) is .Some(a) { new.act = a }
+    match within(g, "radius", WIDEST.0, WIDEST.1) { .Ok(v) => { new.radius = v ?? new.radius }, .Err(why) => return .Err(why.clone()) }
+    match within(g, "strength", 0.0, 1.0) { .Ok(v) => { new.strength = v ?? new.strength }, .Err(why) => return .Err(why.clone()) }
+    match within(g, "detail", FINEST.0, FINEST.1) { .Ok(v) => { new.detail = v ?? new.detail }, .Err(why) => return .Err(why.clone()) }
+    new.fall = fall_in(g) ?? new.fall
+    new.mirror = mirror_in(g) ?? new.mirror
+    new.adds = g.flag("adds") ?? new.adds
+    c = new
+    .Ok("${c.act.name()}, radius ${plain(c.radius, 0.5, 0)}, strength ${plain(c.strength, 0.005, 2)}, falloff ${c.fall.name()}, mirror ${mirror_name(c.mirror)}")
+}
+
+/// The mirrors that are on: 0 is the thing itself.
+priv fn sides_of(mirror: u8) -> Vec<u8> { [k for k in 0u8..8 if k & (7 ^ mirror) == 0] }
+/// Seen from one of the mirrors: a way in the scene, over there.
+priv fn way_there(v: bee_scene.Vec3, to: bee_scene.Mat4, back: bee_scene.Mat4, k: u8) -> bee_scene.Vec3 { to.direction(back.direction(v).mirrored(k)) }
+/// One dab with its mirrors. `detail`: how long edges are to be there, or 0. Gives whether faces came or went.
+priv fn dab_all(mut c: bee_scene.Clay, to: bee_scene.Mat4, back: bee_scene.Mat4, d: bee_scene.Dab, mirror: u8, detail: f32, mut out: Vec<u32>) -> bool {
+    let cut = false
+    let sides = sides_of(mirror)
+    if detail > 0.0 { for k in sides { if c.refine(to, d.at.mirrored(k), d.radius, detail) { cut = true } } }
+    // On the plane of a mirror both sides do the same: each then does its part.
+    let many: f32 = 0.0
+    for k in sides { many += (1.0 - to.point(d.at.mirrored(k)).minus(to.point(d.at)).length() / (d.radius * 2.0)).max(0.0) }
+    let share = 1.0 / many.max(1.0)
+    for k in sides { out.append_copy(c.dab(to, bee_scene.Dab { at: d.at.mirrored(k), by: way_there(d.by, to, back, k).times(share), eye: way_there(d.eye, to, back, k), strength: d.strength * share, ..d })) }
+    cut
+}
+/// What the clay has become, for the scene. `moved`: which points, each once.
+priv fn put_clay(mut s: bee_scene.Scene, i: u64, mut c: bee_scene.Clay, moved: [u32]) {
+    if c.is_loose() { if c.mesh() is .Some(m) { s.remould(i, m) } } else if !moved.is_empty() { s.move_points(i, [(p, c.point_at(p)) for p in moved]) }
+}
+
+priv fn stroke_by_order(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let i = match sculpt_target(s, g.text("name")) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    let at = vector(g, "at") ?? bee_scene.Vec3.zero()
+    let end = vector(g, "to") ?? at
+    if !at.is_finite() || !end.is_finite() { return .Err("that isn't a place") }
+    let act = bee_scene.Act.of(g.text("kind") ?? "Draw") ?? .Draw
+    if act == .Mask { return .Err("a mask is only for sculpting by hand") }
+    let radius = match within(g, "radius", 1.0e-4, 1.0e4) { .Ok(v) => v ?? 1.0, .Err(why) => return .Err(why.clone()) }
+    let strength = match within(g, "strength", -1.0, 1.0) { .Ok(v) => v ?? 0.5, .Err(why) => return .Err(why.clone()) }
+    let detail = match within(g, "detail", 1.0e-5, 1.0e4) { .Ok(v) => v ?? 0.0, .Err(why) => return .Err(why.clone()) }
+    let fall = fall_in(g) ?? .Smooth
+    let mirror = mirror_in(g) ?? 0
+    let to = s.objects[i].place
+    let .Some(back) = to.inverse() else { return .Err(NO_SIZE) }
+    let own: view bee_scene.Mesh = s.meshes[s.objects[i].mesh]
+    let c = bee_scene.Clay.of(own)
+    if detail > 0.0 && act != .Grab {
+        if radius / detail > 200.0 { return .Err("that is too fine for a brush this wide: at most 200 edges in its radius") }
+        c.loosen(own)
+    }
+    let long = end.minus(at)
+    let out: Vec<u32> = []
+    let cut = false
+    if act == .Grab {
+        let held = c.hold(to, [(back.point(at).mirrored(k), k) for k in sides_of(mirror)], radius, fall)
+        out = c.pull(held, back.direction(long))
+    } else {
+        let n = std.num.clamp((long.length() / (radius * 0.1)).ceil().to_u64(), 1, 1000)
+        for k in 0..n {
+            let d = bee_scene.Dab { act, at: back.point(at.plus(long.times(k.to_f32() / n.to_f32()))), radius, strength, fall, by: long.times(1.0 / n.to_f32()), eye: bee_scene.Vec3.zero() }
+            if dab_all(mut c, to, back, d, mirror, if k % 3 == 0 { detail } else { 0.0 }, mut out) { cut = true }
+        }
+    }
+    out.sort()
+    out.dedup()
+    if out.is_empty() && !cut { return .Err("there is nothing of it within the brush: \"at\" is a place in the scene") }
+    put_clay(mut s, i, mut c, out)
+    .Ok(if c.is_loose() { "${act.name()}: it has ${s.meshes[s.objects[i].mesh].count()} faces now" } else { "${act.name()}: ${out.len()} vertices moved" })
+}
+/// Its mesh as a modifier would make it.
+priv fn made_with(s: bee_scene.Scene, i: u64, kind: u64, values: [f32]) -> Result<bee_scene.Mesh, str> {
+    let m = bee_scene.Modifier.new(kind)
+    for k in 0..values.len() { m.values[k] = values[k] }
+    m.bound()
+    match m.run(s.meshes[s.objects[i].mesh], .None) {
+        .Err(why) => .Err(why.clone())
+        .Ok(r) => if r.point_count() > MOST_POINTS { .Err("that would be too many vertices") } else { .Ok(r.clone()) }
+    }
+}
+priv fn put_smooth(mut s: bee_scene.Scene, i: u64, move m: bee_scene.Mesh) {
+    s.remould(i, move m)
+    s.touch_shape(i)
+    s.objects[i].smooth = true
+}
+priv fn remesh_all(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let i = match sculpt_target(s, g.text("name")) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    // The modifier counts in the object's own lengths.
+    let l = s.objects[i].place.lengths()
+    let k = (l.x * l.y * l.z).pow(1.0 / 3.0).max(1.0e-9)
+    let own: view bee_scene.Mesh = s.meshes[s.objects[i].mesh]
+    let open = !own.is_closed()
+    let given = match within(g, "size", 1.0e-5, 1.0e4) { .Ok(v) => v, .Err(why) => return .Err(why.clone()) }
+    let size = if given is .Some(v) { v / k } else { (own.surface() / 40000.0 * 1.25).sqrt() }
+    let new = match made_with(s, i, bee_scene.REMESH, [size, 0.0]) { .Ok(m) => m.clone(), .Err(why) => if open && given.is_none() { bee_scene.Mesh.empty() } else { return .Err(why.clone()) } }
+    let n = new.count()
+    if n == 0 { return .Err(if open { "it is only a skin, without an inside: give it a thickness first, with the modifier Solidify" } else { "nothing would be left of it with squares this large" }) }
+    put_smooth(mut s, i, move new)
+    let wide = size * k
+    .Ok("It has $n faces now, of ${if wide >= 0.001 { "${plain(wide, 0.00005, 4)} m" } else { "${plain(wide * 1000.0, 0.000005, 5)} mm" }}${if open { ". It was open: what was only a skin there, without an inside, is gone" } else { "" }}")
+}
+priv fn refine_all(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let i = match sculpt_target(s, g.text("name")) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    let new = match made_with(s, i, bee_scene.SUBDIVISION, [1.0, 0.0]) { .Ok(m) => m.clone(), .Err(why) => return .Err(why.clone()) }
+    let n = new.count()
+    put_smooth(mut s, i, move new)
+    .Ok("It has $n faces now")
+}
+priv fn mask_by_order(mut e: Editor, how: str) -> Result<str, str> {
+    let i = match sculpt_target(e.scene, .None) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    sculpt_ready(mut e, i)
+    let .Some(c) = std.mem.take(mut e.clay) else { return .Err("it is gone") }
+    c.1.mask_all(match how { "Invert" => .Invert, "Soften" => .Soften, _ => .Clear })
+    e.clay = .Some(c)
+    e.masked += 1
+    .Ok(match how { "Invert" => "The mask is the other way around", "Soften" => "The mask has a softer edge", _ => "All of it is free again" })
+}
+/// One of the commands for sculpting.
+priv fn sculpt_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "sculpt.brush" => set_chisel(mut e.chisel, g)
+        "sculpt.stroke" => stroke_by_order(mut e.scene, g)
+        "sculpt.mask" => mask_by_order(mut e, g.text("how") ?? "")
+        "sculpt.remesh" => remesh_all(mut e.scene, g)
+        _ => refine_all(mut e.scene, g)
+    }
+}
+/// The left button sculpts from now on, or gives bones their weights. That is not for edit mode.
+priv fn take_tool(mut e: Editor, t: Tool) -> Result<str, str> {
+    if e.is_editing() { let _ = e.run("mesh.edit") }
+    if e.shading == .Wireframe { e.shading = .Material }
+    e.tool = t
+    .Ok("")
+}
+
+/// That needs something to paint.
+priv fn take_weights(mut e: Editor) -> Result<str, str> {
+    if e.is_editing() { let _ = e.run("mesh.edit") }
+    if weigh_ready(mut e) is .Err(why) { return .Err(why.clone()) }
+    take_tool(mut e, .Weigh)
+}
+
+/// A stroke is being made.
+pub fn Editor.sculpts(e: Editor) -> bool { e.sculpting.is_some() }
+/// Its strokes go to the shape now: the tool is chosen, and it isn't edit mode.
+pub fn Editor.chisels(e: Editor) -> bool { e.tool == .Sculpt && !e.is_editing() }
+/// The object of which there is a mask to show, for as long as it is the active one.
+pub fn Editor.mask_on(e: Editor) -> Option<u64> {
+    let .Some(c) = e.clay else { return .None }
+    if e.scene.active != .Some(c.0) || !e.scene.is_there(c.0) || e.scene.objects[c.0].what != .Mesh || !e.scene.objects[c.0].visible { return .None }
+    if c.1.is_masked() && c.1.fits(e.scene.meshes[e.scene.objects[c.0].mesh]) { .Some(c.0) } else { .None }
+}
+/// The faces that it keeps; and see `Editor.masked`, another number whenever they may be others.
+pub fn Editor.mask(e: Editor) -> Vec<bool> { if e.clay is .Some(c) { c.1.masked() } else { [] } }
+/// The clay is as the mesh is now.
+priv fn sculpt_ready(mut e: Editor, i: u64) {
+    let had = std.mem.take(mut e.clay)
+    let m: view bee_scene.Mesh = e.scene.meshes[e.scene.objects[i].mesh]
+    let c = if move had is .Some(h) && h.0 == i {
+        let (_, k) = move h
+        (move k).again(m)
+    } else { bee_scene.Clay.of(m) }
+    if !c.is_masked() { e.masked += 1 }
+    e.clay = .Some((i, move c))
+}
+/// Where the pointer is on the clay, if that is of this object.
+priv fn on_clay(e: Editor, i: u64, ray: bee_scene.Ray) -> Option<bee_scene.Vec3> {
+    if e.clay is .Some(c) && c.0 == i { c.1.under(e.scene.objects[i].place, ray) } else { .None }
+}
+/// Before a stroke with a tool that isn't for edit mode.
+priv fn begin_stroke(mut e: Editor) -> Result<(), str> {
+    if e.transform.is_some() { return .Err("finish or cancel the move first") }
+    e.stroke_end()
+    e.end_open("Edit")
+    if e.is_editing() { return .Err("leave edit mode first, with Tab") }
+    // What falls would be gone from under the brush.
+    e.scene.plays = false
+    .Ok(())
+}
+/// Ends whatever the button is making with one of the brushes.
+pub fn Editor.stroke_end(mut e: Editor) {
+    e.paint_end()
+    e.sculpt_end()
+    e.weigh_end()
+}
+/// The pointer is there, in the view.
+pub fn Editor.stroke_to(mut e: Editor, x: f32, y: f32) {
+    e.paint_to(x, y)
+    e.sculpt_to(x, y)
+    e.weigh_to(x, y)
+}
+/// Does what the pointer has asked for since. `true` if that was anything.
+pub fn Editor.stroke_now(mut e: Editor) -> bool {
+    let a = e.paint_now()
+    let b = e.sculpt_now()
+    let c = e.weigh_now()
+    a || b || c
+}
+/// As if it hadn't begun.
+pub fn Editor.stroke_drop(mut e: Editor) {
+    e.paint_drop()
+    e.sculpt_drop()
+    e.weigh_drop()
+}
+pub fn Editor.strokes(e: Editor) -> bool { e.painting.is_some() || e.sculpting.is_some() || e.weighing.is_some() }
+/// What is worked on stays that, also where something else is before it; else it is what one presses on.
+priv fn sculpted_here(mut e: Editor) -> Result<(u64, bee_scene.Vec3), str> {
+    let ray = e.sight().ray(e.x, e.y)
+    if e.scene.active is .Some(i) && sculpt_target(e.scene, .None).is_ok() && e.scene.objects[i].visible {
+        sculpt_ready(mut e, i)
+        if on_clay(e, i, ray) is .Some(p) { return .Ok((i, p)) }
+    }
+    let .Some(h) = bee_scene.pick(e.scene, ray) else {
+        if e.scene.active is .Some(i) && e.scene.objects[i].locked && sculpt_target(e.scene, .None) is .Err(why) { return .Err(why.clone()) }
+        return .Err("press on a shape to sculpt it")
+    }
+    let i = h.0
+    if e.scene.active == .Some(i) {
+        if sculpt_target(e.scene, .None) is .Err(why) { return .Err(why.clone()) }
+        if e.scene.objects[i].place.inverse().is_none() { return .Err(NO_SIZE) }
+        return .Err("a modifier made what is there: press on the shape itself, or switch the modifier off")
+    }
+    e.choose(i, [i], false)
+    if sculpt_target(e.scene, .None) is .Err(why) { return .Err(why.clone()) }
+    sculpt_ready(mut e, i)
+    if on_clay(e, i, ray) is .Some(p) { .Ok((i, p)) } else { .Err("press on the shape itself") }
+}
+/// The button went down in the view. `less`: the other way around; `soft`: smooths, whatever the brush does.
+pub fn Editor.sculpt_start(mut e: Editor, less: bool, soft: bool) -> Result<(), str> {
+    if begin_stroke(mut e) is .Err(why) { return .Err(why.clone()) }
+    let (i, p) = match sculpted_here(mut e) { .Ok(h) => h, .Err(why) => return .Err(why.clone()) }
+    let to = e.scene.objects[i].place
+    if to.inverse().is_none() { return .Err(NO_SIZE) }
+    let c = e.chisel
+    let act: bee_scene.Act = if soft { .Smooth } else { c.act }
+    let from = to.point(p)
+    let wide = c.radius * e.sight().size_at(from)
+    let held: Option<bee_scene.Grip> = .None
+    if std.mem.take(mut e.clay) is .Some(k) {
+        if act == .Grab { held = .Some(k.1.hold(to, [(p.mirrored(s), s) for s in sides_of(c.mirror)], wide, c.fall)) }
+        if c.adds && act != .Grab && act != .Mask { k.1.loosen(e.scene.meshes[e.scene.objects[i].mesh]) }
+        e.clay = .Some(k)
+    }
+    e.sculpting = .Some(Sculpting { id: i, to, act, strength: if less { -c.strength } else { c.strength }, last: (e.x, e.y), todo: [], from, wide, held, since: 0 })
+    // The first dab, where it was pressed.
+    if act != .Grab && act != .Hook { sculpt_at(mut e, [(e.x, e.y)]) }
+    .Ok(())
+}
+/// The pointer moved. What that does is done with the next frame.
+pub fn Editor.sculpt_to(mut e: Editor, x: f32, y: f32) {
+    let .Some(s) = std.mem.take(mut e.sculpting) else { return }
+    s.todo.push((x, y))
+    e.sculpting = .Some(s)
+}
+/// How long edges are to be under the brush at its next dab, where a point of the screen is `one` long; or 0.
+priv fn detail_now(c: Chisel, loose: bool, since: u64, one: f32) -> f32 { if loose && since % 3 == 1 { c.detail.max(c.radius / 100.0) * one } else { 0.0 } }
+/// Dabs at these places of the view.
+priv fn sculpt_at(mut e: Editor, places: [(f32, f32)]) {
+    let .Some(s) = std.mem.take(mut e.sculpting) else { return }
+    let .Some(k) = std.mem.take(mut e.clay) else { return }
+    let c = e.chisel
+    let eye = e.sight()
+    let moved: Vec<u32> = []
+    let cut = false
+    if s.to.inverse() is .Some(back) { for a in places {
+        let ray = eye.ray(a.0, a.1)
+        let .Some(p) = k.1.under(s.to, ray) else { continue }
+        let one = eye.size_at(s.to.point(p))
+        s.since += 1
+        let d = bee_scene.Dab { act: s.act, at: p, radius: c.radius * one, strength: s.strength, fall: c.fall, by: bee_scene.Vec3.zero(), eye: ray.dir.times(-1.0) }
+        if dab_all(mut k.1, s.to, back, d, c.mirror, detail_now(c, k.1.is_loose(), s.since, one), mut moved) { cut = true }
+    } }
+    if s.act == .Mask { e.masked += 1 } else { sculpt_shown(mut e, s.id, mut k.1, move moved, cut) }
+    e.clay = .Some(k)
+    e.sculpting = .Some(s)
+}
+priv fn sculpt_shown(mut e: Editor, i: u64, mut k: bee_scene.Clay, move moved: Vec<u32>, cut: bool) {
+    moved.sort()
+    moved.dedup()
+    if moved.is_empty() && !cut { return }
+    put_clay(mut e.scene, i, mut k, moved)
+    if k.is_loose() && k.is_masked() { e.masked += 1 }
+    e.scene.settle(false)
+}
+/// Where the pointer is in the plane through `on` that looks at the eye.
+priv fn in_plane(eye: bee_scene.Sight, at: (f32, f32), on: bee_scene.Vec3) -> bee_scene.Vec3 {
+    let r = eye.ray(at.0, at.1)
+    let d = r.dir.dot(eye.axes.back)
+    if d.abs() < 1.0e-9 { on } else { r.at(on.minus(r.from).dot(eye.axes.back) / d) }
+}
+/// Does what the pointer has asked for since. `true` if that was anything.
+pub fn Editor.sculpt_now(mut e: Editor) -> bool {
+    let .Some(s) = std.mem.take(mut e.sculpting) else { return false }
+    let list = std.mem.take(mut s.todo)
+    if list.is_empty() {
+        e.sculpting = .Some(s)
+        return false
+    }
+    // It was deleted meanwhile, or the like.
+    if e.clay is .Some(c) && c.0 == s.id && e.scene.is_there(s.id) && c.1.fits(e.scene.meshes[e.scene.objects[s.id].mesh]) {} else { return true }
+    let step = (e.chisel.radius * 0.1).max(1.0)
+    if s.act == .Grab || s.act == .Hook {
+        sculpt_pulled(mut e, mut s, list, step)
+        e.sculpting = .Some(s)
+        return true
+    }
+    let all = line_along(s.last, list, step)
+    if !all.is_empty() { s.last = all[all.len() - 1] }
+    e.sculpting = .Some(s)
+    sculpt_at(mut e, all)
+    true
+}
+priv fn sculpt_pulled(mut e: Editor, mut s: Sculpting, list: [(f32, f32)], step: f32) {
+    let eye = e.sight()
+    let c = e.chisel
+    let .Some(back) = s.to.inverse() else { return }
+    let .Some(k) = std.mem.take(mut e.clay) else { return }
+    let moved: Vec<u32> = []
+    let cut = false
+    if s.act == .Grab {
+        s.last = list[list.len() - 1]
+        let by = in_plane(eye, s.last, s.from).minus(s.from)
+        if s.held is .Some(h) { moved = k.1.pull(h, back.direction(by)) }
+    } else { for at in line_along(s.last, list, step) {
+        let now = in_plane(eye, at, s.from)
+        s.since += 1
+        let one = eye.size_at(s.from)
+        let d = bee_scene.Dab { act: .Hook, at: back.point(s.from), radius: s.wide, strength: s.strength, fall: c.fall, by: now.minus(s.from), eye: eye.axes.back }
+        if dab_all(mut k.1, s.to, back, d, c.mirror, detail_now(c, k.1.is_loose(), s.since, one), mut moved) { cut = true }
+        s.from = now
+        s.last = at
+    } }
+    sculpt_shown(mut e, s.id, mut k.1, move moved, cut)
+    e.clay = .Some(k)
+}
+/// The button was let go.
+pub fn Editor.sculpt_end(mut e: Editor) {
+    if e.sculpting.is_none() { return }
+    let _ = e.sculpt_now()
+    if std.mem.take(mut e.sculpting) is .Some(s) && s.act != .Mask { end_paint(mut e, s.act.name()) }
+    // Faces that came and went are settled: the mask goes along with them.
+    let .Some(k) = std.mem.take(mut e.clay) else { return }
+    if k.1.is_loose() && e.scene.is_there(k.0) {
+        let m: view bee_scene.Mesh = e.scene.meshes[e.scene.objects[k.0].mesh]
+        if !k.1.fits(m) { return }
+        e.masked += 1
+        let (i, c) = move k
+        e.clay = .Some((i, (move c).firm(m)))
+        return
+    }
+    e.clay = .Some(k)
+}
+/// As if the stroke hadn't been.
+pub fn Editor.sculpt_drop(mut e: Editor) {
+    let .Some(s) = std.mem.take(mut e.sculpting) else { return }
+    if e.scene.is_open() { e.scene.roll_back() }
+    sculpt_ready(mut e, s.id)
+    e.masked += 1
+}
+/// Places this far from each other along where the pointer went. What is left over is for the next time.
+priv fn line_along(from: (f32, f32), to: [(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+    let at = from
+    let out: Vec<(f32, f32)> = []
+    for p in to { loop {
+        let x = p.0 - at.0
+        let y = p.1 - at.1
+        let d = (x * x + y * y).sqrt()
+        // A long way in one frame, as after a pause: no more than so many.
+        if !(d >= step) || out.len() >= 2000 { break }
+        at = (at.0 + x / d * step, at.1 + y / d * step)
+        out.push(at)
+    } }
+    out
+}

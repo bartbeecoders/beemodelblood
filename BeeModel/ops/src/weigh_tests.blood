@@ -1,0 +1,133 @@
+/// Painting how much bones pull.
+namespace bee_ops
+
+/// How many points a bone has, all shares together; -1 if nothing was painted.
+priv fn has_of(e: Editor, name: str, bone: str) -> f32 {
+    let .Some(i) = e.scene.named(name) else { return -2.0 }
+    let o: view bee_scene.Object = e.scene.objects[i]
+    if !e.scene.is_pulled(i) { return -1.0 }
+    let b = e.scene.named(bone)
+    let sum: f32 = 0.0
+    for l in e.scene.meshes[o.mesh].pulled() { for p in l { if p.bone.to_u64() < o.pullers.len() && o.pullers[p.bone.to_u64()] == b { sum += p.share } } }
+    sum
+}
+priv fn id_of(e: Editor, name: str) -> u64 { e.scene.named(name) ?? 9999 }
+
+test "weights are painted, kept and copied" {
+    let e = bar_with_bones()
+    assert e.run("weight.auto").is_err()
+    // All of it to the first bone: then the second one does nothing.
+    do_all(mut e, ["weight.put name=Bar bone=Low weight=1"])
+    let straight = shown_points(e, "Bar")
+    turn_one(mut e, "High")
+    assert off_by(straight, shown_points(e, "Bar")) < 1.0e-5
+    // And its end back to the second one.
+    do_all(mut e, ["weight.stroke name=Bar bone=High at=0,0,4 radius=0.8 falloff=Even"])
+    let bent = shown_points(e, "Bar")
+    assert off_by(straight, bent) > 0.5
+    for k in 0..straight.len() { assert (straight[k].z > 3.2) == (straight[k].minus(bent[k]).length() > 0.1) || (straight[k].z - 3.2).abs() < 0.2 }
+    assert e.run("weight.stroke name=Bar bone=High at=9,9,9 radius=0.5").is_err() && e.run("weight.stroke name=Bar bone=Bar at=0,0,4 radius=0.5").is_err() && e.run("weight.put name=Bar bone=High weight=2").is_err()
+    // It is kept in the file, and undone.
+    let back = bee_files.read(bee_files.write(e.scene.to_file(bee_files.File {}, e.camera)))?
+    let n = Editor.new(bee_scene.Scene.of(back))
+    assert off_by(bent, shown_points(n, "Bar")) < 1.0e-6 && n.scene.is_pulled(id_of(n, "Bar"))
+    do_all(mut e, ["edit.undo"])
+    assert off_by(straight, shown_points(e, "Bar")) < 1.0e-5
+    do_all(mut e, ["edit.redo"])
+    // A copy of all of it has its own bones.
+    do_all(mut e, ["select.all", "object.duplicate"])
+    assert off_by(bent, shown_points(e, "Bar.001")) < 1.0e-5
+    turn_one(mut e, "High.001")
+    assert off_by(bent, shown_points(e, "Bar")) < 1.0e-6 && off_by(bent, shown_points(e, "Bar.001")) > 0.5
+    // Made finer, what was painted stays.
+    do_all(mut e, ["select.object name=Bar", "sculpt.refine"])
+    assert e.scene.is_pulled(id_of(e, "Bar"))
+    do_all(mut e, ["select.object name=Bar.001", "weight.auto"])
+    assert !e.scene.is_pulled(id_of(e, "Bar.001"))
+}
+test "a stroke of weights in the view is one step, with what it began with" {
+    let e = bar_with_bones()
+    e.camera = bee_scene.Camera { yaw: -90.0, pitch: 0.0, ..e.camera }
+    e.w = 800.0
+    e.h = 600.0
+    do_all(mut e, ["select.object name=Bar", "view.selected", "weight.bone name=High"])
+    e.x = 400.0
+    e.y = 300.0
+    let bar = id_of(e, "Bar")
+    let steps = e.history.done.len()
+    assert e.weigh_start(false, false).is_ok()
+    e.weigh_to(405.0, 330.0)
+    assert e.weigh_now() && e.weighs()
+    e.weigh_end()
+    assert !e.weighs() && e.scene.is_pulled(bar) && e.history.done.len() == steps + 1 && e.history.done[steps].name == "Paint weights"
+    do_all(mut e, ["edit.undo"])
+    assert !e.scene.is_pulled(bar)
+    // Beside it nothing happens, and a stroke that is dropped wasn't there.
+    let was = e.history.done.len()
+    e.x = 2.0
+    e.y = 2.0
+    assert e.weigh_start(false, false).is_err() && !e.weighs() && !e.scene.is_pulled(bar) && !e.scene.is_open()
+    e.x = 400.0
+    e.y = 300.0
+    assert e.weigh_start(false, false).is_ok()
+    e.weigh_drop()
+    assert e.history.done.len() == was && !e.scene.is_pulled(bar)
+    // The one under the pointer: the bone's lines run in the middle there.
+    assert e.run("weight.pick").is_ok()
+    // A bone that is chosen in a list is the one that is painted, and that alone changes nothing to undo.
+    do_all(mut e, ["select.object name=Low"])
+    let low = id_of(e, "Low")
+    let now = e.history.done.len()
+    assert e.weighed() == .Ok((bar, low)) && e.history.done.len() == now
+    // From a list of its own it is that one, also while another is active.
+    e.weigh_take(id_of(e, "High"))
+    assert e.weighed() == .Ok((bar, id_of(e, "High")))
+    // One that is locked says so, and one with a single bone can't have less of it.
+    do_all(mut e, ["object.set name=Bar locked=true", "select.object name=Bar"])
+    assert e.weighed() is .Err(why) && why.contains("locked")
+    do_all(mut e, ["object.add kind=Cube name=One at=9,0,1", "bone.add name=Only from=9,0,0 to=9,0,2", "select.object name=One", "select.object name=Only extend=true", "bone.bind"])
+    assert says(mut e, "weight.put name=One bone=Only weight=0").contains("only this bone")
+}
+/// A bar along X with a bone in the middle and one for each side.
+priv fn wide_bar() -> Editor {
+    let e = empty_room()
+    do_all(mut e, ["object.add kind=Cube name=Bar at=0,0,2", "object.set size=6,0.6,0.6", "sculpt.remesh size=0.15", "bone.add name=Mid from=0,0,1 to=0,0,2", "bone.add name=Arm.L on=Mid from=0.5,0,2 to=3,0,2", "bone.add name=Arm.R on=Mid from=-0.5,0,2 to=-3,0,2",
+        "select.object name=Bar", "select.object name=Mid extend=true", "bone.bind"])
+    e
+}
+priv const ENDS: str = "weight.stroke name=Bar bone=Mid at=2.5,0,2 radius=1 falloff=Even mirror=true"
+test "painted weights survive what is done to them" {
+    // Linked copies on one skeleton have the same weights, whichever was painted first.
+    let e = wide_bar()
+    do_all(mut e, ["select.object name=Bar", "object.duplicate_linked by=0,3,0", ENDS])
+    let was = has_of(e, "Bar", "Mid")
+    assert was > 100.0 && has_of(e, "Bar.001", "Mid") == was
+    do_all(mut e, ["weight.stroke name=Bar.001 bone=Mid at=0,3,2 radius=0.5"])
+    assert has_of(e, "Bar", "Mid") >= was && has_of(e, "Bar", "Mid") == has_of(e, "Bar.001", "Mid")
+    do_all(mut e, ["weight.auto name=Bar.001"])
+    assert !e.scene.is_pulled(id_of(e, "Bar")) && !e.scene.is_pulled(id_of(e, "Bar.001"))
+    // And with a skeleton each, of which one lost a bone.
+    e = wide_bar()
+    do_all(mut e, [ENDS, "select.object name=Bar", "select.object name=Mid extend=true", "select.object name=Arm.L extend=true", "select.object name=Arm.R extend=true", "object.duplicate_linked by=0,3,0", "weight.put name=Bar.001 bone=Arm.L.001 weight=0.5"])
+    assert has_of(e, "Bar", "Arm.L") > 0.0 && has_of(e, "Bar", "Arm.L") == has_of(e, "Bar.001", "Arm.L.001")
+    do_all(mut e, ["select.object name=Arm.L.001", "object.delete", "weight.auto name=Bar.001", "weight.stroke name=Bar.001 bone=Mid.001 at=0,3,2 radius=0.5"])
+    assert !e.scene.is_pulled(id_of(e, "Bar")) && e.scene.is_pulled(id_of(e, "Bar.001"))
+    // The bone that is painted is the one that a command without a name means.
+    e = wide_bar()
+    do_all(mut e, ["weight.bone name=Arm.L", "select.object name=Bar"])
+    assert says(mut e, "weight.put weight=1").contains("Arm.L")
+    // In edit mode it is for what is selected there.
+    do_all(mut e, ["mesh.edit", "mesh.select_none"])
+    assert says(mut e, "weight.put weight=1 bone=Mid").contains("select vertices")
+    do_all(mut e, ["mesh.select_facing way=1,0,0", "weight.put weight=1 bone=Mid"])
+    let end = has_of(e, "Bar", "Mid")
+    assert e.is_editing() && end >= 16.0 && end < 100.0
+    // A mirror that comes after the bones shows the same on both sides.
+    e = wide_bar()
+    do_all(mut e, ["weight.put name=Bar bone=Arm.L weight=1", "select.object name=Bar"])
+    let _ = e.scene.modify(id_of(e, "Bar"), bee_scene.Modifier.new(bee_scene.MIRROR))
+    e.scene.settle(true)
+    let all = e.scene.pull_seen(id_of(e, "Bar"), id_of(e, "Arm.L")) ?? []
+    let none = e.scene.pull_seen(id_of(e, "Bar"), id_of(e, "Arm.R")) ?? [1.0]
+    assert !all.is_empty() && all.all({ w => w == 1.0 }) && none.all({ w => w == 0.0 })
+}

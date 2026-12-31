@@ -16,6 +16,8 @@
 #   ./run.sh nodes              a scene of materials that are made of nodes: bricks, wood, marble, rust
 #   ./run.sh paint              a ball, a mug and a block to paint on, with the brush in your hand and the UV editor beside them
 #   ./run.sh shaping            a block for the knife, a sheet to pull hills out of, and two blocks shaded otherwise: Tab, then K or O
+#   ./run.sh sculpt             two balls of clay, one already a face, with the brush for sculpting in your hand
+#   ./run.sh weights            the figure with bones, in the colours of how much the chest moves: paint that
 #   ./run.sh blender            a file that Blender made, with its materials, lights and camera: F12 makes a picture of it
 #   ./run.sh rig                skeletons that Blender made, with what they move: Space plays them
 #   ./run.sh toys               a GLB file, which Blender made too, in which a ring turns: Space plays it
@@ -46,6 +48,7 @@
 #   ./run.sh blending           compare what comes of Blender and glTF files, and what is exported, with what beemodelrt makes (tools/test_blender.sh)
 #   ./run.sh unwrapping         compare how meshes are laid flat with what beemodelrt does (tools/test_unwrapping.sh)
 #   ./run.sh painting [quick]   test painting in BeeModel, and compare strokes with beemodelrt's (tools/test_painting.sh)
+#   ./run.sh sculpting [quick]  test sculpting and painting bone weights in BeeModel, and compare strokes with beemodelrt's (tools/test_sculpting.sh)
 #   ./run.sh rendering [quick]  test making pictures in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
 #   ./run.sh physics            compare how things fall with beemodelrt, frame by frame (tools/test_physics.sh)
 set -euo pipefail
@@ -88,7 +91,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint | shaping) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint | shaping | sculpt | weights) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -115,6 +118,7 @@ case "$what" in
     blending) exec tools/test_blender.sh "$@" ;;
     rendering) build_model; tools/test_rendering.sh "$@" ;;
     painting) build_model; tools/test_painting.sh "$@" ;;
+    sculpting) build_model; tools/test_sculpting.sh "$@" ;;
     unwrapping) exec tools/test_unwrapping.sh "$@" ;;
     physics) exec tools/test_physics.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;

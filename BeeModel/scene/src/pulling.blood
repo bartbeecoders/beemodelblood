@@ -1,0 +1,291 @@
+/// Painting how much each bone pulls on each point of a mesh: see `pull.blood`. The bones that share a point always have all of it
+/// together, so there is nothing to even out afterwards.
+namespace bee_scene
+
+/// With so much of `b`: the others share the rest as they did. If there are none, that goes to `rest`.
+priv fn with_share(p: [bee_files.Pull; 4], b: u32, wanted: f32, rest: Option<u32>) -> [bee_files.Pull; 4] {
+    let others: Vec<bee_files.Pull> = [l for l in p if l.share > 0.0 && l.bone != b]
+    let w = wanted.max(0.0).min(1.0)
+    if others.is_empty() && w < 1.0 { if rest is .Some(r) && r != b { others.push(bee_files.Pull { bone: r, share: 1.0 }) } else { w = 1.0 } }
+    // Four at most: the least of them makes room.
+    if w > 0.0 && others.len() > 3 {
+        others.sort_by({ (x: bee_files.Pull, y: bee_files.Pull) -> Ordering => if x.share > y.share { .Less } else if x.share < y.share { .Greater } else { .Equal } })
+        others = others.slice(0, 3)
+    }
+    let sum: f32 = 0.0
+    for o in others { sum += o.share }
+    let out = STILL
+    if w > 0.0 { take_share(mut out, b, w) }
+    for o in others { take_share(mut out, o.bone, o.share / sum * (1.0 - w)) }
+    out
+}
+
+/// A brush for this.
+@derive(Copy, Eq)
+pub struct Weigher {
+    /// Evens out what is there, rather than giving the bone more or less.
+    pub soft: bool = false
+    pub strength: f32 = 1.0
+    /// What it goes to under the brush.
+    pub weight: f32 = 1.0
+    pub fall: Fall = .Smooth
+    /// The other side of X gets the same, with the bone that is there.
+    pub mirror: bool = false
+}
+/// A bone, and who has what it loses if nobody else does.
+@derive(Copy)
+priv struct Heir { bone: u32, rest: Option<u32> }
+/// A mesh whose pulls are being painted: it is as the bones bend it now.
+pub struct Pulling {
+    priv clay: Clay
+    priv to: Mat4
+    priv back: Mat4
+    /// As it was before the stroke, and how far the brush has gone since, on this side and from the other one.
+    priv was: Vec<[bee_files.Pull; 4]>
+    priv now: Vec<[bee_files.Pull; 4]>
+    priv gone: Vec<[f32; 2]>
+    /// On this side and on the other.
+    priv bones: [Option<Heir>; 2]
+}
+/// Where a ray meets it, in its own space.
+pub fn Pulling.under(p: Pulling, ray: Ray) -> Option<Vec3> { p.clay.under(p.to, ray) }
+pub fn Pulling.place(p: Pulling, at: Vec3) -> Vec3 { p.to.point(at) }
+pub fn Pulling.inside(p: Pulling, at: Vec3) -> Vec3 { p.back.point(at) }
+pub fn Pulling.pulls(p: Pulling) -> Vec<[bee_files.Pull; 4]> { p.now.clone() }
+/// One touch at `at`, in its own space; `radius` is one of the scene. `eye`: towards who looks, or nothing: then all around counts.
+/// Gives how many points it touched.
+pub fn Pulling.dab(mut p: Pulling, t: Weigher, at: Vec3, radius: f32, eye: Vec3) -> u64 {
+    let n: u64 = 0
+    let look = p.back.direction(eye)
+    for side in 0u64..(if t.mirror { 2u64 } else { 1u64 }) {
+        if p.bones[side].is_none() { continue }
+        let k = side.to_u8()
+        let hits = touched_by(p.clay, p.to, at.mirrored(k), radius, t.fall, look.mirrored(k))
+        n += hits.len()
+        if t.soft {
+            soften(mut p, hits, t.strength)
+            continue
+        }
+        for h in hits {
+            let i = h.0.to_u64()
+            if h.1 <= p.gone[i][side] { continue }
+            p.gone[i][side] = h.1
+            let v = p.was[i]
+            // Where the two sides meet, both have their say.
+            for s in 0u64..2 { if p.gone[i][s] > 0.0 && p.bones[s] is .Some(b) { v = gone_to(v, b, t, p.gone[i][s]) } }
+            p.now[i] = v
+        }
+    }
+    n
+}
+priv fn soften(mut p: Pulling, hits: [(u32, f32)], strength: f32) {
+    let near: Vec<u32> = []
+    let new: Vec<[bee_files.Pull; 4]> = Vec.with_capacity(hits.len())
+    for h in hits {
+        let i = h.0.to_u64()
+        let _ = clay_near(p.clay, i, mut near)
+        if near.is_empty() {
+            new.push(p.now[i])
+            continue
+        }
+        let k = h.1 * strength
+        let x = Mix {}
+        for q in near { add_to(mut x, p.now[q.to_u64()], k / near.len().to_f32()) }
+        add_to(mut x, p.now[i], 1.0 - k)
+        new.push(mixed_pull(x))
+    }
+    for k in 0..hits.len() { p.now[hits[k].0.to_u64()] = new[k] }
+}
+priv fn gone_to(p: [bee_files.Pull; 4], b: Heir, t: Weigher, f: f32) -> [bee_files.Pull; 4] {
+    let had: f32 = 0.0
+    for z in 0..4 { if p[3 - z].bone == b.bone { had = p[3 - z].share } }
+    with_share(p, b.bone, had + (t.weight - had) * (f * t.strength).max(0.0).min(1.0), b.rest)
+}
+
+/// These instead, in all that share its mesh; or none: then it is worked out again.
+pub fn Scene.put_pulls(mut s: Scene, i: u64, move p: Vec<[bee_files.Pull; 4]>) {
+    let place = s.objects[i].mesh
+    if is_own(s, i) {
+        for k in s.sharing(i) { s.touch_shape(k) }
+        set_pulls(mut s.meshes[place], move p)
+        go_stale(mut s, place)
+        return
+    }
+    let m = s.meshes[place].clone()
+    set_pulls(mut m, move p)
+    put_mesh(mut s, i, move m)
+}
+/// From now on it stays as it is worked out now, and can be painted. `false` if it was so already.
+pub fn Scene.fix_pulls(mut s: Scene, i: u64) -> Result<bool, str> {
+    let rig = match rigged(s, i) { .Ok(r) => r.clone(), .Err(why) => return .Err(why.clone()) }
+    let had = has_pulls(s.meshes[s.objects[i].mesh])
+    if had && knows(rig) { return .Ok(false) }
+    if had {
+        // Another object with the same mesh knows what the numbers are.
+        let others: Vec<u64> = [k for k in s.sharing(i) if k != i && s.is_pulled(k)]
+        for k in others { if numbers_for(s, k, i) is .Some(l) {
+            s.touch_shape(i)
+            s.objects[i].pullers = l
+            return .Ok(true)
+        } }
+        // For these bones it can't be the same: it gets a mesh of its own.
+        if !others.is_empty() {
+            s.touch_shape(i)
+            s.shares += 1
+            s.objects[i].share = s.shares
+        }
+    }
+    let new = heat_shares(s.meshes[s.objects[i].mesh], rig)
+    s.put_pulls(i, move new)
+    s.touch_shape(i)
+    s.objects[i].pullers = [.Some(w) for w in rig.who]
+    tell_pullers(mut s, i)
+    .Ok(true)
+}
+/// What the numbers of `a` are for `b`, which has the same mesh: the same bones, or those in the same places of a copy of the skeleton.
+priv fn numbers_for(s: Scene, a: u64, b: u64) -> Option<Vec<Option<u64>>> {
+    let from = match rigged(s, a) { .Ok(r) => r.clone(), .Err(_) => return .None }
+    let to = match rigged(s, b) { .Ok(r) => r.clone(), .Err(_) => return .None }
+    let alike = from.who.len() == to.who.len()
+    if alike { for k in 0..from.who.len() { if from.limbs[k].up != to.limbs[k].up { alike = false } } }
+    let out: Vec<Option<u64>> = []
+    for p in s.objects[a].pullers {
+        let .Some(w) = p else {
+            out.push(.None)
+            continue
+        }
+        if to.who.contains(w) {
+            out.push(.Some(w))
+            continue
+        }
+        if !alike { return .None }
+        out.push(if from.who.find_index({ x => x == w }) is .Some(k) { .Some(to.who[k]) } else { .None })
+    }
+    .Some(out)
+}
+/// The others with the same mesh have the same numbers. One that has other bones goes by itself again.
+priv fn tell_pullers(mut s: Scene, i: u64) {
+    for k in s.sharing(i) {
+        if k == i { continue }
+        let l = numbers_for(s, i, k) ?? []
+        if s.objects[k].pullers != l {
+            s.touch_shape(k)
+            s.objects[k].pullers = l
+        }
+    }
+}
+/// The number that this bone has in it, which it gets if it had none.
+priv fn puller(mut s: Scene, i: u64, bone: u64) -> Option<u32> {
+    if s.objects[i].pullers.find_index({ p => p == .Some(bone) }) is .Some(k) { return .Some(k.to_u32()) }
+    let n = s.objects[i].pullers.len()
+    if n >= PULLERS { return .None }
+    s.touch_shape(i)
+    s.objects[i].pullers.push(.Some(bone))
+    tell_pullers(mut s, i)
+    .Some(n.to_u32())
+}
+priv const MANY_BONES: str = "it has too many bones"
+/// For a stroke on it. What is painted is what the bones make of its own mesh now, without its other modifiers.
+pub fn Scene.pulling(mut s: Scene, i: u64, bone: u64, mirror: bool) -> Result<Pulling, str> {
+    if s.fix_pulls(i) is .Err(why) { return .Err(why.clone()) }
+    let rig = match rigged(s, i) { .Ok(r) => r.clone(), .Err(why) => return .Err(why.clone()) }
+    let .Some(j) = rig.who.find_index({ w => w == bone }) else { return .Err("that bone doesn't bend it") }
+    let both: [Option<u64>; 2] = [.Some(j), .None]
+    if mirror {
+        let names: Vec<str> = [s.objects[w].name.clone() for w in rig.who]
+        let o = over_there(names, rig, 0)[j]
+        if o != NIL { both[1] = .Some(o.to_u64()) }
+    }
+    let bones: [Option<Heir>; 2] = [.None, .None]
+    for side in 0..2 {
+        let .Some(j) = both[side] else { continue }
+        let .Some(b) = puller(mut s, i, rig.who[j]) else { return .Err(MANY_BONES) }
+        // What a bone loses goes to the one before it, or after it if it is the first.
+        let next = rig.limbs[j].up
+        if next.is_none() { next = rig.limbs.find_index({ l => l.up == .Some(j) }) }
+        bones[side] = .Some(Heir { bone: b, rest: if next is .Some(n) { puller(mut s, i, rig.who[n]) } else { .None } })
+    }
+    // With the numbers that came by that.
+    rig = match rigged(s, i) { .Ok(r) => r.clone(), .Err(why) => return .Err(why.clone()) }
+    let to = s.objects[i].place
+    let .Some(back) = to.inverse() else { return .Err("it is flat: give it a size first") }
+    let .Some(k) = s.objects[i].modifiers.find_index({ m => m.on && m.kind == SKELETON }) else { return .Err("it is gone") }
+    let own: view Mesh = s.meshes[s.objects[i].mesh]
+    let clay = match s.bend(i, own, s.objects[i].modifiers[k]) { .Ok(m) => Clay.of(m), .Err(why) => return .Err(why.clone()) }
+    // The shares of bones that are gone, or are of another skeleton, would only take room.
+    let was: Vec<[bee_files.Pull; 4]> = Vec.with_capacity(own.pulls.len())
+    for p in own.pulls {
+        let n = STILL
+        let sum: f32 = 0.0
+        for l in p { if l.share > 0.0 && limb_of(rig, l.bone).is_some() { take_share(mut n, l.bone, l.share) } }
+        for l in n { sum += l.share }
+        if sum > 0.0 { for z in 0..4 { n[z].share /= sum } }
+        was.push(n)
+    }
+    .Ok(Pulling { clay, to, back, now: was.clone(), gone: Vec.filled(was.len(), [0.0; 2]), was, bones })
+}
+priv fn pulled_by(r: Rig, p: [bee_files.Pull; 4], j: u32) -> f32 {
+    let mine: f32 = 0.0
+    let all: f32 = 0.0
+    for l in p { if l.share > 0.0 && limb_of(r, l.bone) is .Some(k) {
+        all += l.share
+        if k == j { mine += l.share }
+    } }
+    if all > 0.0 { mine / all } else { 0.0 }
+}
+/// Of each point of what it shows how much each bone has, with the numbers of `Rig.slots`; also as long as that comes by itself: then
+/// it is worked out, which may take a moment.
+priv fn seen_pulls(s: Scene, i: u64) -> Option<(Rig, Vec<[bee_files.Pull; 4]>)> {
+    let rig = match rigged(s, i) { .Ok(r) => r.clone(), .Err(_) => return .None }
+    let own: view Mesh = s.meshes[s.objects[i].mesh]
+    let shown: view Mesh = s.meshes[s.objects[i].shown]
+    if has_pulls(own) && knows(rig) { return if has_pulls(shown) { .Some((rig, shown.pulls.clone())) } else { .None } }
+    // As if it was told, through all of its modifiers.
+    let m = own.with_pulls(heat_shares(own, rig))
+    let o = s.objects[i].clone()
+    o.pullers = [.Some(w) for w in rig.who]
+    let rigs: Vec<Option<Result<Rig, str>>> = [if k.on && k.kind == SKELETON { .Some(rig_of(s, o, k, .None)) } else { .None } for k in o.modifiers]
+    let others: Vec<Option<Other>> = [other_of(s, i, k) for k in o.modifiers]
+    let none: Vec<Option<Flesh>> = []
+    let (made, _) = run_with(o.modifiers, others, m, worked_of(s, i), rigs, mut none)
+    rig.slots = slots_in(s, o, rig)
+    if has_pulls(made) { .Some((rig, made.pulls.clone())) } else { .None }
+}
+/// How much of each point of what it shows this bone has.
+pub fn Scene.pull_seen(s: Scene, i: u64, bone: u64) -> Option<Vec<f32>> {
+    let .Some(t) = seen_pulls(s, i) else { return .None }
+    let .Some(j) = t.0.who.find_index({ w => w == bone }) else { return .None }
+    .Some([pulled_by(t.0, p, j.to_u32()) for p in t.1])
+}
+/// The bone that has the most of what is at this place of what it shows, which is in its own space.
+pub fn Scene.puller_at(s: Scene, i: u64, p: Vec3) -> Option<u64> {
+    let .Some(all) = seen_pulls(s, i) else { return .None }
+    let m: view Mesh = s.meshes[s.objects[i].shown]
+    if all.1.len() != m.points.len() { return .None }
+    let .Some(t) = nearest_in(woods_of(m), m.points, p) else { return .None }
+    let x = Mix {}
+    for k in 0..3 { add_to(mut x, all.1[t.0[k].to_u64()], t.1[k]) }
+    let best: Option<u64> = .None
+    let most: f32 = 0.0
+    for l in mixed_pull(x) { if l.share > most && limb_of(all.0, l.bone) is .Some(j) {
+        most = l.share
+        best = .Some(all.0.who[j.to_u64()])
+    } }
+    best
+}
+/// These points get so much of a bone. Gives how many those are.
+pub fn Scene.give_pull(mut s: Scene, i: u64, bone: u64, on: [bool], weight: f32) -> Result<u64, str> {
+    let p = match s.pulling(i, bone, false) { .Ok(p) => move p, .Err(why) => return .Err(why) }
+    let .Some(b) = p.bones[0] else { return .Err("that bone doesn't bend it") }
+    if b.rest.is_none() && weight < 1.0 { return .Err("it has only this bone, so that has all of it") }
+    let Pulling { now, .. } = move p
+    let n: u64 = 0
+    for k in 0..std.num.min(now.len(), on.len()) { if on[k] {
+        now[k] = with_share(now[k], b.bone, weight, b.rest)
+        n += 1
+    } }
+    if n > 0 { s.put_pulls(i, move now) }
+    .Ok(n)
+}
+/// The same with a number of each point as its map: across a picture, from left to right.
+pub fn Mesh.with_shares(m: Mesh, on: [f32]) -> Mesh { m.with_map([[0.004 + on[c.to_u64()].max(0.0).min(1.0) * 0.992, 0.5] for c in m.corners]) }

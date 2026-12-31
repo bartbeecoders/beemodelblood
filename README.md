@@ -124,6 +124,20 @@ In scripts: `run paint.brush color=1,0,0 radius=20`, `run paint.fill`, and `pres
 compares strokes with beemodelrt's. The code is in `BeeModel/scene/src` (`brush`, `deep`, `stroke`, `repaint`), `BeeModel/ops/src/brush.blood` and
 `BeeModel/app/src/painter.blood`.
 
+## Sculpting
+
+`./run.sh sculpt` opens two balls of clay, one already a face, with the brush in your hand. Everywhere else Ctrl+Tab takes it and puts it away, or the clay at
+the left of the view. Drag on a shape: Ctrl goes the other way, and Shift smooths, whatever the brush is. V, C, Shift+C, I, G, K, S, Shift+T, P and M
+are Draw, Clay, Crease, Inflate, Grab, Hook, Smooth, Flatten, Pinch and Mask, which keeps a part as it is; Alt+M takes the mask away. F and Shift+F change the size and the
+strength with the pointer. X, Y and Z in the view's header mirror what you do. The right button drops a stroke, or opens a menu.
+
+A shape needs enough faces. Make even (Ctrl+R) gives it a new skin of about 40,000 even squares, and Make finer (Ctrl+D) cuts each face in four. With D faces come and go
+under the brush, as long as Edges says, so that there are always enough: they become triangles, and a map for a picture goes. A stroke is one step to undo. The mask isn't
+in the file.
+
+In scripts: `run sculpt.stroke kind=Hook at=0,0,1 to=0,0,2 radius=0.3 mirror=X detail=0.03`, `run sculpt.remesh size=0.05`. `./run.sh sculpting` tests all this and the
+weights of bones, and compares strokes with beemodelrt's. The code is in `BeeModel/scene/src/clay.blood`, `BeeModel/ops/src/sculpt.blood` and `BeeModel/app/src/chisel.blood`.
+
 ## Materials made of nodes
 
 `./run.sh nodes` opens nine things whose materials are nets of nodes: bricks, wood, marble, rust and more, with the node editor below the view. For any
@@ -202,7 +216,10 @@ Mirror gives the other half to the bones of the other side: `Arm.R` for `Arm.L`,
 In scripts: `run bone.add name=Low from=0,0,0 to=0,0,2`, `run bone.grow name=High`, `run bone.bind name=Bar to=Low`, `run bone.rest`. `./run.sh boning` tests all
 this, and `./run.sh blending` bends random shapes with random skeletons here and in beemodelrt and compares them.
 
-Not yet: painting with the brush how much each bone moves. Weights that came with a file are used as they are; "Work weights out again" forgets them.
+How much each bone moves can be painted too: `./run.sh weights`, or Shift+P with a bound shape selected. The shape shows what one bone has, from blue, nothing, to red, all of
+it. Drag gives the bone more, Ctrl takes away, and Shift softens. Alt and a click takes the bone that is there, and so does the list in Properties, Brush. "Both sides" gives the
+bone of the other side the same. Work out again forgets what was painted. In scripts: `run weight.stroke name=Bar bone=High at=0,0,4 radius=0.8`, and `run weight.put bone=High
+weight=0.5`, which in edit mode is for the selected vertices. The code is in `BeeModel/scene/src/pulling.blood`, `BeeModel/ops/src/weigh.blood` and `BeeModel/app/src/weigher.blood`.
 
 ## Physics
 

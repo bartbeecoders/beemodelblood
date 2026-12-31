@@ -7,6 +7,7 @@ extern service Shim {
     fn open() -> i32 = "bee_view_open"
     fn mesh(slot: u32, vertices: [u32], triangles: [u32], lines: [u32], map: [f32]) -> i32 = "bee_view_mesh"
     fn drop(slot: u32) -> () = "bee_view_drop"
+    fn patch(slot: u32, at: [u32], words: [u32]) -> i32 = "bee_view_patch"
     fn grid(on: u32) -> () = "bee_view_grid"
     fn scene(objects: [f32], runs: [u32], balls: [f32], nets: [u32]) -> i32 = "bee_view_scene"
     fn camera(camera: [f32], line: f32) -> i32 = "bee_view_camera"
@@ -80,7 +81,13 @@ pub struct View {
     priv worn: bee_scene.Worn = bee_scene.Worn.new()
     /// What is drawn over the mesh in edit mode: its place, whether all of it shows, and how wide lines are.
     priv edit: Option<([f32; 16], bool, f32)>
+    /// Or which faces sculpting leaves as they are: of which object, where that is, and the numbers of its mesh and of those faces.
+    priv masked: Option<(u64, [f32; 16], u64, u64)> = .None
+    /// The object that shows how much a bone pulls on it, and another number whenever that isn't the same.
+    priv tint: Option<(u64, u64)> = .None
 }
+/// In place of a mesh and of a picture of the scene: those that show how much a bone pulls.
+const TINTED: u64 = std.u64.MAX
 
 pub fn View.new() -> View { View { loaded: [], known: Set.new(), next: 0, free: [], sent: false, left_out: 0, pictures: [], bare: 0, traced: Traced { desk: bee_render.Desk.new() }, edit: .None } }
 /// `false` if the GPU can't. A window must be open.
@@ -111,6 +118,27 @@ pub fn View.renew(mut v: View, mesh: u64) needs { Shim } {
     let _ = v.known.remove((mesh, true))
     v.sent = false
 }
+/// Only points of a mesh have moved: the GPU keeps its faces.
+pub fn View.nudge(mut v: View, s: bee_scene.Scene, mesh: u64) needs { Shim } {
+    for smooth in [false, true] {
+        if !v.known.contains((mesh, smooth)) { continue }
+        let fits = false
+        if s.meshes[mesh].only_vertices(smooth) is .Some(all) {
+            fits = true
+            for l in v.loaded { if l.mesh == mesh && l.smooth == smooth {
+                if l.fits && all.find_index({ a => a.0 == l.part }) is .Some(k) && Shim.patch(l.slot, [0, all[k].1.len().to_u32()], all[k].1) != 0 {} else { fits = false }
+            } }
+        }
+        if !fits {
+            v.renew(mesh)
+            return
+        }
+    }
+    v.traced.desk.renew(mesh)
+    v.worn.forget(mesh)
+    v.traced.plan = .None
+    v.sent = false
+}
 /// It is another scene.
 pub fn View.forget(mut v: View) needs { Shim } {
     for l in v.loaded { Shim.drop(l.slot) }
@@ -120,6 +148,8 @@ pub fn View.forget(mut v: View) needs { Shim } {
     v.traced.desk.forget()
     v.worn.forget_all()
     v.traced.plan = .None
+    v.tint = .None
+    v.masked = .None
     v.loaded.clear()
     v.known.clear()
     v.next = 0
@@ -198,9 +228,14 @@ priv fn trace_plan(mut v: View, s: bee_scene.Scene, p: bee_render.Plan) -> bool 
 /// `t`: its edges. `through`: also what is hidden. Call it before `show`.
 pub fn View.edit(mut v: View, s: bee_scene.Scene, t: bee_scene.Topo, through: bool, scale: f32) needs { Shim } {
     let .Some(i) = s.editing else {
-        if v.edit.is_some() { let _ = Shim.edit([], [], [], [], []) }
+        if v.edit.is_some() || v.masked.is_some() { let _ = Shim.edit([], [], [], [], []) }
         v.edit = .None
+        v.masked = .None
         return
+    }
+    if v.masked.is_some() {
+        v.masked = .None
+        v.edit = .None
     }
     if s.objects[i].chosen is .Some(c) {
         let key = (s.objects[i].place.m, through, scale)
@@ -208,6 +243,76 @@ pub fn View.edit(mut v: View, s: bee_scene.Scene, t: bee_scene.Topo, through: bo
         v.edit = .Some(key)
         overlay(s.meshes[s.objects[i].mesh], t, c, s.objects[i].place, through, scale)
     }
+}
+/// Instead of that a tint over the faces of an object that sculpting leaves as they are. `nth`: another number for other faces.
+pub fn View.mask(mut v: View, s: bee_scene.Scene, i: u64, on: [bool], nth: u64, scale: f32) needs { Shim } {
+    let r = s.objects[i].place.m
+    let key = (i, r, s.turns(), nth)
+    v.edit = .None
+    if v.masked == .Some(key) { return }
+    v.masked = .Some(key)
+    let m: view bee_scene.Mesh = s.meshes[s.objects[i].mesh]
+    let points: Vec<u32> = Vec.with_capacity(m.point_count() * 4)
+    for p in 0..m.point_count() { push_point(m.point_at(p.to_u32()), false, mut points) }
+    let tints: Vec<u32> = []
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..std.num.min(m.count(), on.len()) { if on[f] {
+        let _ = m.cut(f, mut cut)
+        for k in cut { for corner in k { tints.push(m.corner(f, corner)) } }
+    } }
+    let how: [f32; 15] = [r[0], r[4], r[8], r[12], r[1], r[5], r[9], r[13], r[2], r[6], r[10], r[14], 2.0, scale, 0.0]
+    let _ = Shim.edit(how, points, [], tints, [])
+}
+/// Shows in colours how much a bone pulls on an object: from blue, nothing, to red, all of it. `on`: for each point of what it shows.
+/// `nth`: another number whenever that or its shape isn't the same. Call it before `show`.
+pub fn View.weigh(mut v: View, s: bee_scene.Scene, i: u64, on: [f32], nth: u64) needs { Shim } {
+    if v.tint == .Some((i, nth)) { return }
+    v.renew(TINTED)
+    v.tint = .None
+    let m: view bee_scene.Mesh = s.meshes[s.objects[i].shown]
+    if on.len() != m.point_count() { return }
+    v.tint = .Some((i, nth))
+    put_pieces(mut v, m.with_shares(on), TINTED, s.objects[i].smooth)
+}
+/// No longer.
+pub fn View.weigh_not(mut v: View) needs { Shim } {
+    if v.tint.is_none() { return }
+    v.renew(TINTED)
+    v.tint = .None
+}
+/// From nothing to all of it: blue, green, yellow and red, as in Blender.
+pub fn hue_of(w: f32) -> [f32; 3] {
+    let k = w.max(0.0).min(1.0) * 4.0
+    let i = std.num.min(k.to_u64(), 3)
+    let f = k - i.to_f32()
+    let all: [[f32; 3]; 5] = [[0.05, 0.10, 0.85], [0.0, 0.65, 0.85], [0.10, 0.75, 0.15], [0.95, 0.85, 0.05], [0.90, 0.10, 0.05]]
+    let a = all[i]
+    let b = all[i + 1]
+    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
+}
+/// Which one those colours are for the shader, from 1; or 0 if there is no room.
+priv fn hues(mut v: View) -> u32 needs { Shim } {
+    let free = v.pictures.len()
+    for i in 0..v.pictures.len() {
+        let .Some(p) = v.pictures[i] else {
+            free = std.num.min(free, i)
+            continue
+        }
+        if p.picture == TINTED {
+            v.pictures[i] = .Some(Pictured { seen: true, ..p })
+            return if p.fits { i.to_u32() + 1 } else { 0 }
+        }
+    }
+    if free >= PICTURES { return 0 }
+    let dots: Vec<u8> = []
+    for i in 0..256 {
+        for c in hue_of(i.to_f32() / 255.0) { dots.push((c * 255.0).to_u8()) }
+        dots.push(255)
+    }
+    let fits = Shim.picture(free.to_u32(), 256, 1, dots) != 0
+    if free == v.pictures.len() { v.pictures.push(.None) }
+    v.pictures[free] = .Some(Pictured { picture: TINTED, fits, seen: true, strokes: 0 })
+    if fits { free.to_u32() + 1 } else { 0 }
 }
 /// As `edit.glsl` reads it.
 priv fn overlay(m: bee_scene.Mesh, t: bee_scene.Topo, c: bee_scene.Chosen, to: bee_scene.Mat4, through: bool, scale: f32) needs { Shim } {
@@ -266,8 +371,10 @@ priv fn push_camera(s: Shown, traces: bool, scale: f32, mut out: Vec<f32>) {
 }
 /// Cuts a mesh in pieces for the GPU, once.
 priv fn load(mut v: View, s: bee_scene.Scene, mesh: u64, smooth: bool) needs { Shim } {
-    if !v.known.insert((mesh, smooth)) { return }
-    for p in s.meshes[mesh].pieces(smooth) {
+    if v.known.insert((mesh, smooth)) { put_pieces(mut v, s.meshes[mesh], mesh, smooth) }
+}
+priv fn put_pieces(mut v: View, m: bee_scene.Mesh, mesh: u64, smooth: bool) needs { Shim } {
+    for p in m.pieces(smooth) {
         let slot = v.free.pop() ?? v.next
         if slot == v.next { v.next += 1 }
         let fits = Shim.mesh(slot, p.vertices, p.triangles, p.lines, p.map) != 0
@@ -329,9 +436,10 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         // The one in edit mode has its edges and faces drawn over it: a line around it would hide them.
         let edited = s.editing == .Some(i)
         let how = (if o.selected && !edited { 1u32 } else { 0u32 }) | (if edges[i] && !edited { 2u32 } else { 0u32 })
-        load(mut v, s, o.shown, o.smooth)
+        let mesh = if v.tint is .Some(t) && t.0 == i { TINTED } else { o.shown }
+        if mesh != TINTED { load(mut v, s, mesh, o.smooth) }
         for l in v.loaded {
-            if l.mesh != o.shown || l.smooth != o.smooth || !l.fits { continue }
+            if l.mesh != mesh || l.smooth != o.smooth || !l.fits { continue }
             list.push(Drawn { slot: l.slot, how, object: i, look: std.num.min(l.part.to_u64(), o.looks.len() - 1) })
         }
     }
@@ -345,10 +453,16 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     v.worn.clear()
     for i in 0..list.len() {
         let d = list[i]
-        let cover = covered(mut v, s, s.objects[d.object], s.objects[d.object].looks[d.look])
+        let tinted = if v.tint is .Some(t) { t.0 == d.object } else { false }
+        let cover: [f32; 4] = [0.0; 4]
+        if tinted {
+            let k = hues(mut v)
+            if k > 0 { cover = [std.f32.from_bits(k | bee_scene.Wrap.number(.Map) << 16), 1.0, 1.0, 0.0] }
+        } else { cover = covered(mut v, s, s.objects[d.object], s.objects[d.object].looks[d.look]) }
         let o: view bee_scene.Object = s.objects[d.object]
-        let wear = v.worn.wear(s, o.looks[d.look], o.mesh, s.meshes[o.shown].is_mapped())
-        push_object(o, d, s.active == .Some(d.object), cover, wear, mut objects)
+        let wear = if tinted { 0u32 } else { v.worn.wear(s, o.looks[d.look], o.mesh, s.meshes[o.shown].is_mapped()) }
+        let look = if tinted { bee_scene.Look { color: [1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.8 } } else { o.looks[d.look] }
+        push_object(o, d, look, s.active == .Some(d.object), cover, wear, mut objects)
         if i > 0 && list[i - 1].slot == d.slot && list[i - 1].how == d.how {
             let n = runs.len()
             runs[n - 2] += 1
@@ -367,9 +481,8 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     Shim.scene(objects, runs, balls, nets) != 0
 }
 /// 28 floats, as `common.glsl` reads them.
-priv fn push_object(o: bee_scene.Object, d: Drawn, active: bool, cover: [f32; 4], wear: u32, mut out: Vec<f32>) {
+priv fn push_object(o: bee_scene.Object, d: Drawn, l: bee_scene.Look, active: bool, cover: [f32; 4], wear: u32, mut out: Vec<f32>) {
     let m = o.place.m
-    let l = o.looks[d.look]
     // With which object it is, for the line around all of its parts; and that line's colour.
     let line: u32 = if d.how & 1 == 0 { 0 } else if active { 2 } else { 1 }
     let state = ((d.object.to_u32() & 0x3f_ffff) << 2 | line).to_f32()
