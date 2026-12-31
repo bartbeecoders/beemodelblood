@@ -1,0 +1,420 @@
+/// The outside of a .blend file: blocks of bytes, each as it was in Blender's memory, and a list that says what lies where in
+/// them. That list is in every file, so values are found by their names, whichever version wrote them.
+namespace bee_blend
+
+@derive(Copy, Eq)
+enum Sort { I8, U8, I16, U16, I32, U32, I64, F32, F64, Other }
+/// `kind`: its place in the names of types.
+struct Field { name: str, sort: Sort, kind: u64, at: u64, size: u64, count: u64, pointer: bool }
+struct Layout { name: str, size: u64, fields: Vec<Field> }
+/// `owner`: the block of the thing that it belongs to.
+@derive(Copy, Eq)
+struct Block { old: u64, at: u64, len: u64, layout: u64, count: u64, owner: u64, code: u32 }
+priv const NO: u64 = 0xffff_ffff_ffff
+/// `path`: where it is, as the first file sees it: "" for that one. `named`: the things by their names. `version`: as 402 or
+/// 503. `of`: of each type its layout. `blocks`: by where they were, and whose they are. `heads`: those that are things of
+/// their own.
+struct Blend { d: Vec<u8>, path: str, version: u32, named: Map<str, u64>, layouts: Vec<Layout>, of: Vec<u64>, blocks: Vec<Block>, order: Map<(u64, u64), u64>, heads: Map<u64, u64> }
+
+fn u32_at(d: [u8], at: u64) -> u32 { if at + 4 <= d.len() { std.bytes.load_u32_le(d, at) } else { 0 } }
+fn u64_at(d: [u8], at: u64) -> u64 { if at + 8 <= d.len() { std.bytes.load_u64_le(d, at) } else { 0 } }
+fn u16_at(d: [u8], at: u64) -> u16 { if at + 2 <= d.len() { std.bytes.load_u16_le(d, at) } else { 0 } }
+/// Up to the first 0.
+fn word(d: [u8]) -> [u8] {
+    let n: u64 = 0
+    while n < d.len() && d[n] != 0 { n += 1 }
+    d[..n]
+}
+fn text_of(d: [u8]) -> str { std.text.from_utf8_lossy(word(d)) }
+/// Four letters as a number.
+fn code_of(c: str) -> u32 {
+    let v: u32 = 0
+    for i in 0..4u64 { if i < c.len() { v = v | c.byte(i).to_u32() << (i * 8).to_u32() } }
+    v
+}
+priv struct Names { list: Vec<str>, at: u64 }
+priv fn names_in(d: [u8], from: u64, mark: str) -> Option<Names> {
+    if from + 8 > d.len() || u32_at(d, from) != code_of(mark) { return .None }
+    let at = from + 8
+    let out: Vec<str> = []
+    for _ in 0..u32_at(d, from + 4) {
+        if at >= d.len() { return .None }
+        let w = word(d[at..])
+        at += w.len() + 1
+        if at > d.len() { return .None }
+        out.push(std.text.from_utf8_lossy(w))
+    }
+    .Some(Names { list: out, at: even(at) })
+}
+priv fn even(n: u64) -> u64 { (n + 3) / 4 * 4 }
+/// `*mat[3][2]` is a pointer called mat, six times.
+priv struct Said { name: str, count: u64, pointer: bool }
+priv fn said_of(n: str) -> Said {
+    let name = ""
+    let count: u64 = 1
+    let now: u64 = 0
+    let inside = false
+    for c in n.chars() {
+        if c == '[' {
+            inside = true
+            now = 0
+        } else if c == ']' {
+            if inside { count = std.num.min(count * now, 1_000_000) }
+            inside = false
+        } else if inside {
+            if c >= '0' && c <= '9' { now = std.num.min(now * 10 + (c.to_u64() - 48), 1_000_000) }
+        } else if c != '*' && c != '(' && c != ')' { name.push_char(c) }
+    }
+    Said { name, count, pointer: n.starts_with("*") || n.starts_with("(") }
+}
+priv fn sort_of(t: str) -> Sort {
+    match t {
+        "char" => .I8
+        "int8_t" => .I8
+        "uchar" => .U8
+        "uint8_t" => .U8
+        "bool" => .U8
+        "short" => .I16
+        "int16_t" => .I16
+        "ushort" => .U16
+        "uint16_t" => .U16
+        "int" => .I32
+        "int32_t" => .I32
+        "uint" => .U32
+        "uint32_t" => .U32
+        "int64_t" => .I64
+        "uint64_t" => .I64
+        "float" => .F32
+        "double" => .F64
+        _ => .Other
+    }
+}
+
+priv fn digits(d: [u8], from: u64, to: u64) -> Option<u32> {
+    if to > d.len() { return .None }
+    let v: u32 = 0
+    for b in d[from..to] {
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u32()
+    }
+    .Some(v)
+}
+fn read_blend_file(move d: Vec<u8>, path: str) -> Result<Blend, str> {
+    // "BLENDER-v402", and since 5.0 "BLENDER17-01v0503" with larger blocks.
+    let head: u64 = 17
+    let version: Option<u32> = .None
+    if d.len() > 8 && d[7] == '-' && d[8] == 'v' {
+        head = 12
+        version = digits(d, 9, 12)
+    } else if d.len() > 8 && (d[7] == '-' || d[7] == '_') { return .Err("it is from a computer of another kind, long ago") }
+    else if d.len() > 13 && text_of(d[7..13]) == "17-01v" { version = digits(d, 13, 17) }
+    let .Some(v) = version else { return .Err("it is from a newer Blender than BeeModel knows") }
+    match parse(move d, head, v, path) {
+        .Some(b) => .Ok(b)
+        .None => .Err(CUT)
+    }
+}
+priv struct Found { blocks: Vec<Block>, from: u64, to: u64 }
+/// The blocks; and where the list is.
+priv fn blocks_in(d: [u8], head: u64) -> Option<Found> {
+    let new = head == 17
+    let skip: u64 = if new { 32 } else { 24 }
+    let blocks: Vec<Block> = []
+    let owner: u64 = 0
+    let at = head
+    let list: (u64, u64) = (0, 0)
+    while true {
+        if at + 4 > d.len() { return .None }
+        let code = u32_at(d, at)
+        if code == code_of("ENDB") { break }
+        if at + skip > d.len() { return .None }
+        let len = if new { u64_at(d, at + 16) } else { u32_at(d, at + 4).to_u64() }
+        let from = at + skip
+        if len > d.len() || from + len > d.len() { return .None }
+        if code == code_of("DNA1") { list = (from, from + len) }
+        if code != code_of("DATA") { owner = blocks.len() }
+        blocks.push(Block { old: u64_at(d, at + 8), at: from, len, layout: u32_at(d, at + (if new { 4u64 } else { 16 })).to_u64(), count: if new { u64_at(d, at + 24) } else { u32_at(d, at + 20).to_u64() }, owner, code })
+        at = from + len
+    }
+    if list.1 == 0 { return .None }
+    .Some(Found { blocks, from: list.0, to: list.1 })
+}
+priv struct Listed { layouts: Vec<Layout> = [], of: Vec<u64> = [] }
+priv fn layouts_in(d: [u8]) -> Option<Listed> {
+    let fields = names_in(d, 4, "NAME")?
+    let types = names_in(d, fields.at, "TYPE")?
+    if u32_at(d, types.at) != code_of("TLEN") { return .None }
+    let sizes = types.at + 4
+    let at = even(sizes + types.list.len() * 2)
+    if at + 8 > d.len() || u32_at(d, at) != code_of("STRC") { return .None }
+    let n = u32_at(d, at + 4)
+    at += 8
+    let said: Vec<Said> = []
+    for f in fields.list { said.push(said_of(f)) }
+    let sorts: Vec<Sort> = []
+    for t in types.list { sorts.push(sort_of(t)) }
+    let out = Listed { of: Vec.filled(types.list.len(), NO) }
+    for _ in 0..n {
+        if at + 4 > d.len() { return .None }
+        let t = u16_at(d, at).to_u64()
+        let m = u16_at(d, at + 2).to_u64()
+        at += 4
+        if t >= types.list.len() || at + m * 4 > d.len() { return .None }
+        let l = Layout { name: types.list[t].clone(), size: u16_at(d, sizes + t * 2).to_u64(), fields: [] }
+        let place: u64 = 0
+        for _ in 0..m {
+            let kind = u16_at(d, at).to_u64()
+            let k = u16_at(d, at + 2).to_u64()
+            at += 4
+            if k >= said.len() || kind >= sorts.len() { return .None }
+            let size = if said[k].pointer { 8u64 } else { u16_at(d, sizes + kind * 2).to_u64() }
+            l.fields.push(Field { name: said[k].name.clone(), sort: sorts[kind], kind, at: place, size, count: said[k].count, pointer: said[k].pointer })
+            place += size * said[k].count
+        }
+        out.of[t] = out.layouts.len()
+        out.layouts.push(l)
+    }
+    .Some(out)
+}
+priv fn parse(move d: Vec<u8>, head: u64, version: u32, path: str) -> Option<Blend> {
+    let found = blocks_in(d, head)?
+    let listed = layouts_in(d[found.from..found.to])?
+    let Found { blocks, .. } = move found
+    let Listed { layouts, of } = move listed
+    let order: Map<(u64, u64), u64> = Map.new()
+    let heads: Map<u64, u64> = Map.new()
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        if b.old == 0 { continue }
+        if !order.contains((b.old, b.owner)) { order.insert((b.old, b.owner), i) }
+        if b.owner == i && !heads.contains(b.old) { heads.insert(b.old, i) }
+    }
+    let b = Blend { d, path: path.clone(), version, named: Map.new(), layouts, of, blocks, order, heads }
+    let named = b.names()
+    b.named = named
+    .Some(b)
+}
+/// The things in it, each with the two letters of its kind and its name. Those that are only pointed to aren't.
+priv fn Blend.names(b: Blend) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..b.blocks.len() {
+        let k = b.blocks[i]
+        if k.owner != i || k.old == 0 || k.layout >= b.layouts.len() { continue }
+        for f in b.layouts[k.layout].fields {
+            if f.name != "id" || f.pointer || b.of[f.kind] == NO { continue }
+            for n in b.layouts[b.of[f.kind]].fields {
+                let from = f.at + n.at
+                if n.name != "name" || from + n.count > k.len { continue }
+                let name = text_of(b.d[k.at + from..k.at + from + n.count])
+                if !out.contains(name) { out.insert(name, i) }
+            }
+        }
+    }
+    out
+}
+/// The block that was there. Newer versions give the same address in more than one thing, so one of the same goes first.
+priv fn Blend.find(b: Blend, old: u64, owner: u64) -> Option<u64> {
+    if old == 0 { return .None }
+    if b.order.lookup((old, owner)) is .Some(i) { return .Some(i) }
+    b.heads.lookup(old)
+}
+
+/// The folder that a file is in, with its last stroke.
+pub fn folder_of(path: str) -> str { if (try std.text.rfind(path, "/")) is .Ok(i) { path[..i + 1].clone() } else { "" } }
+/// What a file calls `name`, as the first file sees it.
+pub fn beside(path: str, name: str) -> str {
+    let clean = name.replace("\\", "/")
+    let whole = if clean.starts_with("//") { "${folder_of(path)}${clean[2..]}" } else { clean.clone() }
+    let parts: Vec<str> = []
+    for p in whole.split("/") {
+        if p == "." || (p.is_empty() && !parts.is_empty()) { continue }
+        if p == ".." && !parts.is_empty() && parts[parts.len() - 1] != ".." && !parts[parts.len() - 1].is_empty() { let _ = parts.try_pop() } else { parts.push(p.clone()) }
+    }
+    std.text.join(parts, "/")
+}
+
+/// A place in a file where something of a known layout is. What isn't there is 0. `all`: all files that are open, and `n`
+/// the one that this is in; `from`: where in its bytes; `old`: where it was; `block`: which one it is in.
+struct At { all: view [Blend], n: u64, l: u64, from: u64, owner: u64, old: u64, block: u64 }
+/// All things of a kind, as `OB` or `SC`, in one of the files.
+fn all_of(all: [Blend], n: u64, code: str) -> Vec<At> {
+    let out: Vec<At> = []
+    if n >= all.len() { return out }
+    let want = code_of(code)
+    for i in 0..all[n].blocks.len() { if all[n].blocks[i].code == want && at_block(all, n, i, 0) is .Some(a) { out.push(a) } }
+    out
+}
+priv fn at_block(all: [Blend], n: u64, block: u64, i: u64) -> Option<At> {
+    let b = all[n].blocks[block]
+    if b.layout >= all[n].layouts.len() { return .None }
+    let size = all[n].layouts[b.layout].size
+    if i > b.len || (i + 1) * size > b.len { return .None }
+    .Some(At { all, n, l: b.layout, from: b.at + i * size, owner: b.owner, old: b.old, block })
+}
+/// What can be kept of one that begins a block: its file and that block.
+fn At.spot(a: At) -> (u64, u64) { (a.n, a.block) }
+fn at_spot(all: [Blend], s: (u64, u64)) -> Option<At> { at_block(all, s.0, s.1, 0) }
+/// All things of a kind in the same file.
+fn At.each(a: At, code: str) -> Vec<At> { all_of(a.all, a.n, code) }
+/// Of the Blender that made its file: 502 is 5.2.
+fn At.version(a: At) -> u32 { a.all[a.n].version }
+/// Which one it is, of all in all files.
+fn At.me(a: At) -> (u64, u64) { (a.n, a.old) }
+/// What a file of its own calls something, as the first file sees it.
+fn At.beside(a: At, name: str) -> str { beside(a.all[a.n].path, name) }
+/// The same in the file that it is really in, if that one is open.
+priv fn home(move a: At) -> At {
+    if !a.is_kind("ID") { return a }
+    let at = named_in(a.all, library(a), a.text("name"))
+    if at is .Some(k) && at_block(a.all, k.0, k.1, 0) is .Some(b) { b } else { a }
+}
+/// The path of the file that it is in; "" if that can't be said.
+priv fn library(a: At) -> str {
+    let b: view Blend = a.all[a.n]
+    if b.find(a.pointer("lib"), a.owner) is .Some(k) && at_block(a.all, a.n, k, 0) is .Some(l) { l.beside(l.text("name")) } else { "" }
+}
+priv fn named_in(all: [Blend], path: str, name: str) -> Option<(u64, u64)> {
+    for n in 1..all.len() { if !path.is_empty() && all[n].path == path { return if all[n].named.lookup(name) is .Some(i) { .Some((n, i)) } else { .None } } }
+    .None
+}
+fn At.kind(a: At) -> str {
+    let b: view Blend = a.all[a.n]
+    b.layouts[a.l].name.clone()
+}
+fn At.is_kind(a: At, name: str) -> bool {
+    let b: view Blend = a.all[a.n]
+    b.layouts[a.l].name == name
+}
+/// The place of a field in the layout.
+priv fn At.field(a: At, name: str) -> Option<u64> {
+    let b: view Blend = a.all[a.n]
+    let l: view Layout = b.layouts[a.l]
+    for i in 0..l.fields.len() {
+        if l.fields[i].name != name { continue }
+        let f: view Field = l.fields[i]
+        return if a.from + f.at + f.size * f.count <= b.d.len() && f.at + f.size * f.count <= l.size { .Some(i) } else { .None }
+    }
+    .None
+}
+fn At.has(a: At, name: str) -> bool { a.field(name).is_some() }
+/// One of several numbers.
+fn At.number(a: At, name: str, i: u64) -> f64 {
+    let b: view Blend = a.all[a.n]
+    let .Some(k) = a.field(name) else { return 0.0 }
+    let f: view Field = b.layouts[a.l].fields[k]
+    if f.pointer || i >= f.count { return 0.0 }
+    value_at(b.d, a.from + f.at + f.size * i, f.sort)
+}
+fn value_at(d: [u8], at: u64, sort: Sort) -> f64 {
+    let v: f64 = match sort {
+        .F32 => std.f32.from_bits(u32_at(d, at)).to_f64()
+        .F64 => std.f64.from_bits(u64_at(d, at))
+        .I64 => if at + 8 <= d.len() { std.bytes.load_i64_le(d, at).to_f64() } else { 0.0 }
+        .I32 => if at + 4 <= d.len() { std.bytes.load_i32_le(d, at).to_f64() } else { 0.0 }
+        .U32 => u32_at(d, at).to_f64()
+        .I16 => if at + 2 <= d.len() { std.bytes.load_i16_le(d, at).to_f64() } else { 0.0 }
+        .U16 => u16_at(d, at).to_f64()
+        .I8 => if at < d.len() { (if d[at] > 127 { d[at].to_f64() - 256.0 } else { d[at].to_f64() }) } else { 0.0 }
+        .U8 => if at < d.len() { d[at].to_f64() } else { 0.0 }
+        .Other => 0.0
+    }
+    if v.is_finite() { v } else { 0.0 }
+}
+/// Without what is behind the point; what is too large is the largest.
+fn whole(v: f64) -> i64 { if v.is_nan() { 0 } else { v.max(-9.0e18).min(9.0e18).to_i64() } }
+/// The same as a count, which isn't below 0.
+fn count_of(v: i64) -> u64 { if v < 0 { 0 } else { v.to_u64() } }
+fn At.int(a: At, name: str) -> i64 { whole(a.number(name, 0)) }
+fn At.count(a: At, name: str) -> u64 { count_of(a.int(name)) }
+/// Whether one of the bits is there.
+fn At.flag(a: At, name: str, bit: i64) -> bool { a.int(name) & bit != 0 }
+fn At.float(a: At, name: str) -> f32 { a.number(name, 0).to_f32() }
+fn At.three(a: At, name: str) -> [f64; 3] { [a.number(name, 0), a.number(name, 1), a.number(name, 2)] }
+fn At.four(a: At, name: str) -> [f64; 4] { [a.number(name, 0), a.number(name, 1), a.number(name, 2), a.number(name, 3)] }
+fn At.matrix(a: At, name: str) -> [f64; 16] {
+    let m: [f64; 16] = [0.0; 16]
+    for i in 0..16 { m[i] = a.number(name, i) }
+    m
+}
+/// Letters that are here.
+fn At.text(a: At, name: str) -> str {
+    let b: view Blend = a.all[a.n]
+    let .Some(k) = a.field(name) else { return "" }
+    let f: view Field = b.layouts[a.l].fields[k]
+    if f.pointer { return "" }
+    let from = a.from + f.at
+    text_of(b.d[from..from + f.size * f.count])
+}
+/// The name of a thing, without the two letters of its kind.
+fn At.name(a: At) -> str {
+    let .Some(i) = a.sub("id") else { return "" }
+    let out = ""
+    let n: u64 = 0
+    for c in i.text("name").chars() {
+        n += 1
+        if n <= 2 || c < ' ' || c == 0x7f { continue }
+        if n > 202 { break }
+        out.push_char(c)
+    }
+    out
+}
+/// It is in another file, and that one isn't open.
+fn At.is_elsewhere(a: At) -> bool { a.sub("id").is_none() }
+fn At.pointer(a: At, name: str) -> u64 {
+    let b: view Blend = a.all[a.n]
+    let .Some(k) = a.field(name) else { return 0 }
+    let f: view Field = b.layouts[a.l].fields[k]
+    if f.pointer { u64_at(b.d, a.from + f.at) } else { 0 }
+}
+/// What is a part of this.
+fn At.sub(a: At, name: str) -> Option<At> { a.part(name, 0) }
+/// One of several that are a part of this.
+fn At.part(a: At, name: str, i: u64) -> Option<At> {
+    let b: view Blend = a.all[a.n]
+    let k = a.field(name)?
+    let f: view Field = b.layouts[a.l].fields[k]
+    if f.pointer || i >= f.count { return .None }
+    let l = b.of[f.kind]
+    if l == NO { return .None }
+    .Some(At { all: a.all, n: a.n, l, from: a.from + f.at + i * f.size, owner: a.owner, old: 0, block: a.block })
+}
+fn At.follow(a: At, old: u64) -> Option<At> {
+    let file: view Blend = a.all[a.n]
+    let k = file.find(old, a.owner)?
+    let b = at_block(a.all, a.n, k, 0)?
+    .Some(home(b))
+}
+fn At.go(a: At, name: str) -> Option<At> { a.follow(a.pointer(name)) }
+/// The bytes that this points to; none if they aren't there.
+fn At.bytes(a: At, name: str) -> [u8] {
+    let b: view Blend = a.all[a.n]
+    let .Some(k) = b.find(a.pointer(name), a.owner) else { return b.d[0..0] }
+    b.d[b.blocks[k].at..b.blocks[k].at + b.blocks[k].len]
+}
+fn At.letters(a: At, name: str) -> str { text_of(a.bytes(name)) }
+/// Those that this points to, one after another.
+fn At.row(a: At, name: str, n: u64) -> Vec<At> {
+    let file: view Blend = a.all[a.n]
+    let out: Vec<At> = []
+    let .Some(k) = file.find(a.pointer(name), a.owner) else { return out }
+    for i in 0..std.num.min(n, file.blocks[k].count) { if at_block(a.all, a.n, k, i) is .Some(b) { out.push(b) } else { break } }
+    out
+}
+fn At.pointers(a: At, name: str, n: u64) -> Vec<u64> {
+    let d = a.bytes(name)
+    [u64_at(d, i * 8) for i in 0..std.num.min(n, d.len() / 8)]
+}
+/// A chain, in which each has the next.
+fn At.chain(a: At, name: str) -> Vec<At> {
+    let file: view Blend = a.all[a.n]
+    let out: Vec<At> = []
+    let .Some(l) = a.sub(name) else { return out }
+    let now = l.go("first")
+    // One that bites its tail has no end.
+    while now is .Some(b) && out.len() < file.blocks.len() {
+        let next = if b.has("next") { b.pointer("next") } else if b.sub("modifier") is .Some(m) { m.pointer("next") } else { 0u64 }
+        now = b.follow(next)
+        out.push(b)
+    }
+    out
+}

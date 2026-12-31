@@ -1,0 +1,277 @@
+/// A net of BeeModel's nodes that is being made of Blender's.
+namespace bee_blend
+
+/// So many nodes there can be.
+priv const MOST_KNOTS: u64 = 250
+/// Where a value comes from: it is just this, of a sort as Blender counts them (0 a number, 1 a vector, 2 a colour); or it is
+/// an output of a knot. Then it may have gone through a number on its way.
+@derive(Copy, Eq)
+enum Wire { Fixed([f32; 3], i64), By(u64, u8, bool) }
+const PLAIN_GREY: Wire = Wire.Fixed([0.5, 0.5, 0.5], 2)
+/// A number for each part.
+fn wire_of(v: f32) -> Wire { .Fixed([v; 3], 0) }
+fn number_of(v: [f32; 3], sort: i64) -> f32 { if sort == 1 { (v[0] + v[1] + v[2]) / 3.0 } else if sort == 2 { grey(v) } else { v[0] } }
+/// The same as one number.
+fn Wire.as_number(w: Wire) -> Wire {
+    match w {
+        .Fixed(v, s) => wire_of(number_of(v, s))
+        .By(k, o, _) => .By(k, o, true)
+    }
+}
+priv fn Wire.knot(w: Wire) -> u64 { if w is .By(k, _, _) { k } else { 0 } }
+
+/// What a name stands for on the meshes that a material is on: a map; something that is painted, and this is its mean; something
+/// that isn't read, as weights, or what the changes of an object make; or nothing.
+@derive(Copy)
+enum Stands { Map, Paint([f32; 3]), Other, Nothing }
+/// How what a mesh has by a name is written.
+@derive(Copy, Eq)
+priv enum Written { Bytes, Number, Vector, Color }
+/// The mean of what a mesh has by a name, as of the colours that are painted on it.
+priv fn mean(d: [u8], how: Written) -> Option<[f32; 3]> {
+    let size: u64 = match how {
+        .Bytes | .Number => 4
+        .Vector => 12
+        .Color => 16
+    }
+    let step = std.num.max(d.len() / size / 20_000, 1)
+    let sum: [f64; 3] = [0.0; 3]
+    let n: f64 = 0.0
+    let i: u64 = 0
+    while (i + 1) * size <= d.len() {
+        let v: [f32; 3] = [0.0; 3]
+        for k in 0..3u64 { v[k] = if how == .Bytes { unbent(d[i * size + k].to_f32() / 255.0) } else { std.f32.from_bits(u32_at(d, i * size + (if how == .Number { 0 } else { k * 4 }))) } }
+        if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+            for k in 0..3 { sum[k] = sum[k] + v[k].to_f64() }
+            n += 1.0
+        }
+        i += step
+    }
+    if n == 0.0 { .None } else { .Some([(sum[0] / n).to_f32(), (sum[1] / n).to_f32(), (sum[2] / n).to_f32()]) }
+}
+/// What this mesh has by a name; "" is the colours that pictures are made with.
+priv fn on_mesh(m: At, name: str) -> Stands {
+    let wanted = if name.is_empty() { m.letters("default_color_attribute") } else { name.clone() }
+    for a in attributes(m) {
+        if a.letters("name") != wanted { continue }
+        let k = a.int("data_type")
+        if k == 6 && a.int("domain") == 3 { return .Map }
+        if k != 5 && k != 7 && k != 9 && k != 10 { return .Other }
+        if a.go("data") is .Some(d) && mean(d.bytes("data"), if k == 5 { .Number } else if k == 7 { .Vector } else if k == 9 { .Bytes } else { .Color }) is .Some(v) { return .Paint(v) }
+    }
+    for place in ["ldata", "vdata"] { for a in layers(m, place) {
+        if a.text("name") != wanted { continue }
+        let k = a.int("type")
+        if k == 49 { return .Map }
+        if k != 10 && k != 48 && k != 17 && k != 47 { return .Other }
+        if mean(a.bytes("data"), if k == 10 { .Number } else if k == 48 { .Vector } else if k == 17 { .Bytes } else { .Color }) is .Some(v) { return .Paint(v) }
+    } }
+    if !name.is_empty() { for g in m.chain("vertex_group_names") { if g.text("name") == name { return .Other } } }
+    .Nothing
+}
+priv fn wears_it(a: At, m: At) -> bool {
+    for p in a.pointers("mat", a.count("totcol")) { if p != 0 && p == m.old { return true } }
+    false
+}
+/// The same for all that a material is on: a map if one of them has that, or else the mean of what is painted on them.
+priv fn on_all(m: At, name: str) -> Stands {
+    let meshes: Vec<At> = []
+    let known: Set<(u64, u64)> = Set.new()
+    for a in m.each("ME\0\0") { if wears_it(a, m) && known.insert(a.me()) { meshes.push(a.clone()) } }
+    let other = false
+    for o in m.each("OB\0\0") {
+        if o.int("type") != 1 { continue }
+        let .Some(d) = o.go("data") else { continue }
+        let own = wears_it(o, m)
+        if !own && !known.contains(d.me()) { continue }
+        // Nodes for shapes can make anything.
+        if !name.is_empty() { for c in o.chain("modifiers") { if (if c.sub("modifier") is .Some(b) { b.int("type") } else { c.int("type") }) == 57 { other = true } } }
+        if own && known.insert(d.me()) { meshes.push(d) }
+    }
+    let sum: [f32; 3] = [0.0; 3]
+    let n: f32 = 0.0
+    for i in 0..std.num.min(meshes.len(), 200) { match on_mesh(meshes[i], name) {
+        .Map => return .Map
+        .Paint(v) => {
+            for k in 0..3 { sum[k] = sum[k] + v[k] }
+            n += 1.0
+        }
+        .Other => other = true
+        .Nothing => {}
+    } }
+    if n > 0.0 { .Paint([sum[0] / n, sum[1] / n, sum[2] / n]) } else if other { .Other } else { .Nothing }
+}
+
+priv fn is_between(all: [(f32, [f32; 3])], from: u64, to: u64) -> bool {
+    let (p, a) = all[from]
+    let (q, b) = all[to]
+    for i in from + 1..to {
+        let t = if q - p > 0.0 { (all[i].0 - p) / (q - p) } else { 0.0 }
+        for k in 0..3 { if !((a[k] + (b[k] - a[k]) * t - all[i].1[k]).abs() <= 0.002) { return false } }
+    }
+    true
+}
+/// The same line with only the points that it needs: what is left out lies within 0.002 of it.
+fn thin(all: [(f32, [f32; 3])]) -> Vec<(f32, [f32; 3])> {
+    let out: Vec<(f32, [f32; 3])> = []
+    let from: u64 = 0
+    while from < all.len() {
+        out.push(all[from])
+        let to = from + 1
+        for j in from + 2..all.len() {
+            if !is_between(all, from, j) { break }
+            to = j
+        }
+        from = to
+    }
+    out
+}
+
+/// `stuff`: what it is made of. `names`: those that were looked up. `had`: which knots a node became: its level, the node, and which
+/// of them. `cover`: how the picture lies that stays outside. `fails`: it is too much, or there is something in it that can't be
+/// here. `alive`: not all of it is one colour. `dull`: something without any shine is mixed with a mirror: only that mirrors.
+struct Weave { stuff: (u64, u64), names: Map<str, Stands> = Map.new(), knots: Vec<Knot>, images: Vec<(u64, u64)> = [], had: Map<(u64, u64, u64), u64> = Map.new(), edges: Vec<Lie> = [], maps: Vec<str> = [], cover: Option<Lie>, lost: Losses, fails: bool = false, alive: bool = false, dull: bool = false }
+fn weave_of(m: At, move cover: Option<Lie>, now: str) -> Weave {
+    let lost = Losses {}
+    lost.about(now)
+    Weave { stuff: m.spot(), knots: [Knot { kind: "Surface", way: "" }], cover, lost }
+}
+fn Weave.stands_for(mut w: Weave, name: str, a: At) -> Stands {
+    if w.names.lookup(name) is .Some(s) { return s }
+    let s = on_all(look(a, w.stuff), name)
+    w.names.insert(name.clone(), s)
+    s
+}
+fn Weave.add(mut w: Weave, kind: str, way: str, at: [f32; 2]) -> u64 {
+    if w.knots.len() >= MOST_KNOTS { w.fails = true } else { w.knots.push(Knot { kind: kind.clone(), way: way.clone(), at }) }
+    w.knots.len() - 1
+}
+/// One beside another.
+fn Weave.beside(mut w: Weave, near: u64, kind: str, way: str) -> u64 {
+    let at = w.knots[near].at
+    w.add(kind, way, at)
+}
+/// The knot that a node became, and whether it is new.
+fn Weave.of(mut w: Weave, level: u64, n: At, which: u64, kind: str, way: str) -> (u64, bool) {
+    if w.known(level, n, which) is .Some(k) { return (k, false) }
+    let k = w.add(kind, way, drawn(n))
+    w.keep(level, n, which, k)
+    (k, true)
+}
+fn Weave.known(w: Weave, level: u64, n: At, which: u64) -> Option<u64> { w.had.lookup((level, n.old, which)) }
+fn Weave.keep(mut w: Weave, level: u64, n: At, which: u64, k: u64) { w.had.insert((level, n.old, which), k) }
+/// Gives an input its value. `one`: that is a number.
+fn Weave.put(mut w: Weave, k: u64, name: str, wire: Wire, one: bool) {
+    let value: [f32; 3] = [0.0; 3]
+    let from: Option<(u64, u8)> = .None
+    match wire {
+        .Fixed(v, sort) => value = if one || sort == 0 { [number_of(v, sort); 3] } else { v }
+        .By(j, o, single) => from = if single && !one { .Some((w.as_one(k, j, o), 0)) } else { .Some((j, o)) }
+    }
+    w.knots[k].ins.push(Into { name: name.clone(), value, from })
+}
+/// A knot that makes a number of an output, for what would take all three.
+priv fn Weave.as_one(mut w: Weave, near: u64, j: u64, o: u8) -> u64 {
+    let m = w.beside(near, "Math", "Add")
+    w.put(m, "A", .By(j, o, false), true)
+    w.put(m, "B", wire_of(0.0), true)
+    m
+}
+/// The same for a place, that is where it is on the object if nothing is said.
+fn Weave.put_place(mut w: Weave, k: u64, wire: Wire) {
+    if wire is .Fixed(v, sort) {
+        let p = if sort == 0 { [number_of(v, sort); 3] } else { v }
+        let j = w.beside(k, "Join", "Plain")
+        w.put(j, "X", wire_of(p[0]), true)
+        w.put(j, "Y", wire_of(p[1]), true)
+        w.put(j, "Z", wire_of(p[2]), true)
+        w.put(k, "Vector", .By(j, 0, false), false)
+    } else { w.put(k, "Vector", wire, false) }
+}
+fn Weave.sum(mut w: Weave, near: u64, way: str, a: Wire, b: f32) -> Wire {
+    let k = w.beside(near, "Math", way)
+    w.put(k, "A", a, true)
+    w.put(k, "B", wire_of(b), true)
+    .By(k, 0, false)
+}
+/// Not below 0 and not above 1.
+fn Weave.cut(mut w: Weave, near: u64, a: Wire) -> Wire {
+    let now = a
+    for high in [false, true] {
+        let k = w.beside(near, "Mix", if high { "Darken" } else { "Lighten" })
+        w.put(k, "Factor", wire_of(1.0), true)
+        w.put(k, "A", now, false)
+        w.put(k, "B", .Fixed([if high { 1.0 } else { 0.0 }; 3], 2), false)
+        now = .By(k, 0, false)
+    }
+    now
+}
+priv fn nearest(a: Wire, b: Wire) -> u64 { if b is .By(k, _, _) { k } else { a.knot() } }
+fn Weave.mix(mut w: Weave, f: Wire, a: Wire, b: Wire, one: bool) -> Wire {
+    if a == b { return a }
+    if f is .Fixed(p, s) && a is .Fixed(x, t) && b is .Fixed(y, u) {
+        let k = within(number_of(p, s))
+        let (from, to) = (if one { [number_of(x, t); 3] } else { x }, if one { [number_of(y, u); 3] } else { y })
+        return .Fixed(mixed(from, to, k), if one { 0 } else { 2 })
+    }
+    let k = w.beside(nearest(a, b), "Mix", "Mix")
+    w.put(k, "Factor", f, true)
+    w.put(k, "A", a, one)
+    w.put(k, "B", b, one)
+    .By(k, 0, false)
+}
+/// Two colours together.
+fn Weave.both(mut w: Weave, a: Wire, b: Wire) -> Wire {
+    if a is .Fixed(x, _) && b is .Fixed(y, _) { return .Fixed([x[0] + y[0], x[1] + y[1], x[2] + y[2]], 2) }
+    let k = w.beside(nearest(a, b), "Mix", "Add")
+    w.put(k, "Factor", wire_of(1.0), true)
+    w.put(k, "A", a, false)
+    w.put(k, "B", b, false)
+    .By(k, 0, false)
+}
+fn Weave.map(mut w: Weave, name: str) { if !w.maps.contains(name) { w.maps.push(name.clone()) } }
+fn Weave.stops(mut w: Weave, k: u64, all: [(f32, [f32; 3])]) {
+    let l: Vec<(f32, [f32; 3])> = [(within(s.0), s.1) for s in all]
+    l.sort_by({ (a: (f32, [f32; 3]), b: (f32, [f32; 3])) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    if l.is_empty() { l.push((0.0, GREY)) }
+    w.knots[k].stops = l
+}
+/// A ramp that follows a line, by 32 points of it: closer together where it is dark.
+fn Weave.line(mut w: Weave, near: u64, from: Wire, all: [(f32, [f32; 3])]) -> Wire {
+    let k = w.beside(near, "Ramp", "Linear")
+    w.put(k, "Factor", from, true)
+    w.stops(k, thin(all))
+    .By(k, 0, false)
+}
+/// Where a line that is followed by steps is looked at: closer together where it is dark.
+fn steps() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..32u64 {
+        let t = i.to_f32() / 31.0
+        out.push((t * t + t) * 0.5)
+    }
+    out
+}
+
+/// Where a node was drawn; with older files what it is in counts too.
+fn drawn(n: At) -> [f32; 2] {
+    let p = narrow(n.three("location"))
+    if p[0] != 0.0 || p[1] != 0.0 { return [p[0], 0.0 - p[1]] }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let now: Option<At> = .Some(n.clone())
+    for _ in 0..16 {
+        let .Some(a) = now else { break }
+        x += a.float("locx")
+        y -= a.float("locy")
+        now = a.go("parent")
+    }
+    [x, y]
+}
+/// Its colours are taken as they are in the file, as those of heights and directions.
+fn holds_numbers(i: At) -> bool {
+    let .Some(s) = i.sub("colorspace_settings") else { return false }
+    let c = s.text("name")
+    let low = i.text("name").lower()
+    !low.ends_with(".hdr") && !low.ends_with(".exr") && (c == "Non-Color" || c == "Raw" || c.starts_with("Linear") || c == "Generic Data")
+}

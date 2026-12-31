@@ -1,0 +1,481 @@
+/// The things of a scene, one after another, as things of a world that BeeModel can take over.
+namespace bee_blend
+
+const MOST_THINGS: u64 = 100_000
+const OTHER_THINGS: str = "curves, texts and other things that aren't meshes"
+const UNLIT: str = "that a light leaves out matt things, gloss or glass (Ray Visibility)"
+const FROM_OTHERS: str = "things from other files"
+const NO_FACES: str = "meshes without faces"
+/// The value of a Skeleton that says that nearness to bones counts too. It goes no further than here.
+const NEARNESS: str = "round"
+
+/// Something that another is cut with, or a skeleton: whose change that is, which object, and in which copy.
+struct Wait { thing: u64, change: u64, other: (u64, u64), copy: u64, by: [f64; 16] }
+/// Files that were opened, as a world. Objects are kept as their file and block. `things`: by their copy (0 is the scene itself),
+/// file and old place. `olds`: what each of the things was, and in which copy. `ties`: the joints: whose they are, and in which copy.
+/// `nodes`: lights always have them.
+struct Reader { world: World = World {}, ties: Vec<(u64, (u64, u64), u64)> = [], stuffs: Map<(u64, u64), u64> = Map.new(), photos: Map<(u64, u64), u64> = Map.new(), shapes: Map<(u64, u64), u64> = Map.new(), things: Map<(u64, u64, u64), u64> = Map.new(), places: Places = Places {}, waits: Vec<Wait> = [], olds: Vec<(u64, (u64, u64))> = [], nodes: bool, size: (f32, f32) }
+fn Reader.miss(mut r: Reader, what: str) { r.world.lost.miss(what) }
+fn Reader.about(mut r: Reader, name: str) { r.world.lost.about(name) }
+fn Reader.thing(r: Reader, copy: u64, o: At) -> Option<u64> { r.things.lookup((copy, o.n, o.old)) }
+
+/// What Cycles and others keep with a thing.
+priv fn told(p: At) -> Vec<At> { if p.sub("data") is .Some(d) { d.chain("group") } else { [] } }
+priv fn real_of(v: At) -> Option<f32> {
+    let d = v.sub("data")?
+    let kind = v.int("type")
+    let low = d.int("val").to_u32()
+    if kind == 2 { return .Some(std.f32.from_bits(low)) }
+    if kind == 8 { return .Some(std.f64.from_bits(d.int("val2").to_u32().to_u64() << 32 | low.to_u64()).to_f32()) }
+    .None
+}
+/// A setting that Cycles keeps with a scene, as far as it isn't the usual one.
+fn setting(o: At, name: str) -> Option<f32> {
+    let id = o.sub("id")?
+    for top in ["system_properties", "properties"] {
+        let .Some(p) = id.go(top) else { continue }
+        for g in told(p) { if g.text("name") == "cycles" { for v in told(g) { if v.text("name") == name { return if v.int("type") == 1 { .Some((v.sub("data")?).float("val")) } else { real_of(v) } } } } }
+    }
+    .None
+}
+/// The first number with a fraction among what somebody set, also in groups.
+priv fn first_real(p: At, deep: u64) -> Option<f32> {
+    for v in told(p) {
+        let r: Option<f32> = if v.int("type") == 6 && deep < 4 { first_real(v, deep + 1) } else { real_of(v) }
+        if r is .Some(x) && x.is_finite() { return r }
+    }
+    .None
+}
+/// Whether a switch is on among what somebody set, or in the group of that name.
+priv fn is_told(p: At, name: str, inside: bool, deep: u64) -> bool {
+    for v in told(p) {
+        let mine = inside || v.letters("name") == name
+        let kind = v.int("type")
+        if kind == 6 && deep < 4 && is_told(v, name, mine, deep + 1) { return true }
+        if (kind == 1 || kind == 10) && mine && v.sub("data") is .Some(d) && d.int("val") != 0 { return true }
+    }
+    false
+}
+
+// ---- pictures and materials
+priv fn packed(i: At) -> Vec<u8> {
+    let all: Vec<At> = []
+    for p in i.chain("packedfiles") { if p.go("packedfile") is .Some(q) { all.push(q) } }
+    if all.is_empty() && i.go("packedfile") is .Some(q) { all.push(q) }
+    if all.is_empty() { return [] }
+    let d = all[0].bytes("data")
+    d[0..std.num.min(all[0].count("size"), d.len())].to_vec()
+}
+/// `loud`: what is lost by it is said.
+fn Reader.photo(mut r: Reader, i: At, loud: bool) -> Option<u64> {
+    if r.photos.lookup(i.me()) is .Some(n) { return .Some(n) }
+    let data = packed(i)
+    let path = i.text("name").replace("\\", "/")
+    if data.is_empty() && (path.is_empty() || i.int("source") == 4) {
+        r.miss("pictures that Blender makes itself")
+        return .None
+    }
+    if loud && i.sub("colorspace_settings") is .Some(s) {
+        let c = s.text("name")
+        let low = path.lower()
+        // Those that hold light are linear, all others aren't.
+        let light = if data.is_empty() { low.ends_with(".hdr") || low.ends_with(".exr") } else { (data.len() > 1 && data[0] == 0x23 && data[1] == 0x3f) || u32_at(data, 0) == 0x01312f76 }
+        if !c.is_empty() && !path.is_empty() && light == (c == "sRGB") { r.miss("how the colours of some pictures are meant (Color Space)") }
+    }
+    let from = folder_of(path).len()
+    let name = path[from..].clone()
+    if name.is_empty() { name = i.name() }
+    let n = r.world.photos.len()
+    r.photos.insert(i.me(), n)
+    r.world.photos.push(Photo { name, data, path: i.beside(path) })
+    .Some(n)
+}
+/// Gives it the picture that is its colour. `loud`: what is lost by that is said.
+priv fn Reader.cover(mut r: Reader, mut n: Nodes, m: At, mut s: Stuff, photo: Option<Tex>, loud: bool) {
+    let .Some(p) = photo else { return }
+    let lost = Losses {}
+    s.lie = n.lie(p, m, mut lost)
+    if loud { for l in lost.list { r.miss(l.what) } }
+    if look(m, p.node).go("id") is .Some(i) {
+        let how = i.int("alpha_mode")
+        if how == 3 { s.solid = true } else if how != 2 { s.dims = s.solid && !n.is_clear_used(p, m) }
+        s.picture = r.photo(i, loud)
+    }
+}
+fn Reader.stuff(mut r: Reader, m: At) -> u64 {
+    if r.stuffs.lookup(m.me()) is .Some(n) { return n }
+    let before = r.world.lost.now.clone()
+    r.about(m.name())
+    let s = Stuff { name: m.name(), color: [m.float("r"), m.float("g"), m.float("b")], metallic: m.float("metallic"), roughness: m.float("roughness") }
+    if nodes_of(m) is .Some(n) {
+        let nodes = n
+        r.noded(m, mut nodes, mut s)
+    }
+    r.hues(m, mut s)
+    r.about(before)
+    let k = r.world.stuffs.len()
+    r.stuffs.insert(m.me(), k)
+    r.world.stuffs.push(s)
+    k
+}
+priv fn Reader.noded(mut r: Reader, m: At, mut n: Nodes, mut s: Stuff) {
+    let first = Losses {}
+    first.about(m.name())
+    let photo = n.surface(m, mut s, mut first)
+    let bare = s.clone()
+    if n.weave(m, mut s, photo, first, mut r.world.lost) is .Some(w) {
+        r.cover(mut n, m, mut bare, photo, false)
+        s.web[0].instead = [bare]
+        for l in first.list { s.web[0].lost.push(l.what.clone()) }
+        let all: Vec<Option<u64>> = []
+        for i in w.images { all.push(r.photo(look(m, i), false)) }
+        for k in 0..s.web[0].knots.len() { if s.web[0].knots[k].picture is .Some(p) { s.web[0].knots[k].picture = if p < all.len() { all[p] } else { .None } } }
+        if !w.holes {
+            photo = .None
+            s.tone = .None
+        }
+    } else { for l in first.list { r.miss(l.what) } }
+    r.cover(mut n, m, mut s, photo, true)
+}
+
+// ---- objects
+/// What hides an object: 1 it is hidden in views, 4 in pictures, 2 it can't be selected; 8 the camera doesn't see it, 16 light, 32
+/// mirrors and 64 glass don't, 256 no shadow, 512 a hole in the picture, 1024 only shadows on it.
+fn hidden(o: At) -> i64 { o.int(if o.has("visibility_flag") { "visibility_flag" } else { "restrictflag" }) }
+priv fn kept_from(hides: i64) -> u8 { (hides >> 4 & 7).to_u8() }
+/// What the copy of a collection makes of what is in it: see `hidden`.
+fn Reader.hide_more(mut r: Reader, me: u64, o: At, hides: i64) {
+    let kind = o.int("type")
+    if kind == 1 {
+        if hides & 8 != 0 { r.world.things[me].unseen = true }
+        if hides & 256 != 0 { r.world.things[me].shadowless = true }
+        r.world.things[me].kept_from = r.world.things[me].kept_from | kept_from(hides)
+    } else if kind == 10 && hides & 0x70 != 0 { r.miss(UNLIT) }
+}
+/// One object as a thing of its own; `None`: it can't be shown.
+fn Reader.bring(mut r: Reader, o: At, group: str, folder: Option<u64>, by: [f64; 16], shown: bool, copy: u64) -> Option<u64> {
+    let hides = hidden(o)
+    let type_ = o.int("type")
+    if hides & 0x600 != 0 && type_ == 1 { r.miss("holdouts and shadow catchers") }
+    if hides & 0x70 != 0 && type_ == 10 { r.miss(UNLIT) }
+    if o.go("light_linking") is .Some(l) && (l.pointer("receiver_collection") != 0 || l.pointer("blocker_collection") != 0) { r.miss("which things a light reaches (Light Linking)") }
+    let matrix = times(by, place(o, mut r.places, mut r.world.lost))
+    let data = o.go("data")
+    let kind = r.kind(o, data, matrix)?
+    if o.flag("transflag", 0x210) || !o.chain("particlesystem").is_empty() { r.miss("particles, and copies on faces or vertices") }
+    let stuffs: Vec<Option<u64>> = if kind is .Shape(_) && data is .Some(d) { r.slots(o, d) } else { [] }
+    let stops = if kind is .Camera(c) { c.stop > 0.0 } else { false }
+    let moves = r.turns(o, kind, stops)
+    let me = r.world.things.len()
+    let changes: Vec<Change> = if kind is .Shape(_) { r.changes(o, me, copy, by) } else { [] }
+    if !r.things.contains((copy, o.n, o.old)) { r.things.insert((copy, o.n, o.old), me) }
+    let falls: Option<Falls> = if kind is .Shape(_) { r.falls(o) } else { .None }
+    r.world.things.push(Thing { name: o.name(), group: group.clone(), folder, locked: hides & 2 != 0, kind, matrix, stuffs, shown, unseen: hides & 8 != 0, shadowless: hides & 256 != 0, kept_from: if type_ == 1 { kept_from(hides) } else { 0 }, changes, moves, falls })
+    r.olds.push((copy, o.spot()))
+    if o.go("rigidbody_constraint") is .Some(c) { r.ties.push((me, c.spot(), copy)) }
+    .Some(me)
+}
+priv fn Reader.kind(mut r: Reader, o: At, data: Option<At>, matrix: [f64; 16]) -> Option<Kind> {
+    let type_ = o.int("type")
+    if type_ == 0 { return .Some(.Empty(o.float("empty_drawsize").max(0.001).min(1.0e4))) }
+    if data is .Some(d) { match type_ {
+        1 => {
+            if d.is_elsewhere() {
+                r.miss(FROM_OTHERS)
+                return .None
+            }
+            return .Some(.Shape(r.shape(o, d)?))
+        }
+        10 => return .Some(.Light(r.light(d, matrix)))
+        11 => return .Some(.Camera(r.lens(d, matrix)))
+        25 => {
+            if d.is_elsewhere() {
+                r.miss(FROM_OTHERS)
+                return .None
+            }
+            // The skeleton itself is a bone that all others hang on.
+            let far: f32 = 0.0
+            for b in skeleton(d) { far = far.max(b.long + b.rest[12].abs().max(b.rest[13].abs()).max(b.rest[14].abs()).to_f32()) }
+            return .Some(.Bone((far * 0.1).max(0.001).min(1.0e4), ONE))
+        }
+        _ => {}
+    } }
+    r.miss(OTHER_THINGS)
+    .None
+}
+priv fn Reader.shape(mut r: Reader, o: At, m: At) -> Option<u64> {
+    let n: u64 = r.world.shapes.len()
+    if r.shapes.lookup(m.me()) is .Some(k) { n = k } else {
+        let s = shape_of(m, mut r.world.lost)
+        r.shapes.insert(m.me(), n)
+        r.world.shapes.push(s)
+    }
+    if m.pointer("key") != 0 { r.miss("shape keys") }
+    if !r.world.shapes[n].corners.is_empty() { return .Some(n) }
+    let made = false
+    for c in o.chain("modifiers") { if c.is_kind("NodesModifierData") { made = true } }
+    r.miss(if made { "what geometry nodes make (things that they put in place can stay hidden)" } else { NO_FACES })
+    .None
+}
+priv fn Reader.slots(mut r: Reader, o: At, d: At) -> Vec<Option<u64>> {
+    // A slot belongs to the object, or to its mesh.
+    let n = std.num.min(o.count("totcol"), 1000)
+    let mine = o.pointers("mat", n)
+    let its = d.pointers("mat", d.count("totcol"))
+    let bits = o.bytes("matbits").to_vec()
+    let out: Vec<Option<u64>> = []
+    for i in 0..n {
+        let own = i < bits.len() && bits[i] != 0
+        let m: Option<At> = if own { (if i < mine.len() { o.follow(mine[i]) } else { .None }) } else if i < its.len() { d.follow(its[i]) } else { .None }
+        out.push(if m is .Some(a) && !a.is_elsewhere() { .Some(r.stuff(a)) } else { .None })
+    }
+    out
+}
+priv fn Reader.light(mut r: Reader, l: At, matrix: [f64; 16]) -> Light {
+    let kind: u32 = match l.int("type") {
+        1 => 1
+        2 => 2
+        4 => 3
+        _ => 0
+    }
+    let form = l.int("area_shape")
+    if kind == 3 && form > 3 { r.miss("round lights (they are square here)") }
+    let w = l.float("area_size")
+    let height = if form == 1 || form == 5 { l.float("area_sizey") } else { w }
+    let round = if form > 3 { 0.7853982f32 } else { 1.0 }
+    let power = (if l.has("energy_new") { l.float("energy_new") } else { l.float("energy") }) * 2.0f32.pow(l.float("exposure").max(-30.0).min(30.0))
+    let color: [f32; 3] = [l.float("r"), l.float("g"), l.float("b")]
+    if l.flag("mode", 0x1000000) && l.has("temperature") {
+        let h = hot(l.float("temperature"))
+        for k in 0..3 { color[k] = color[k] * h[k] }
+    }
+    // As it is, rather than for all of it.
+    if l.flag("mode", 0x2000000) {
+        let a = l.float("sun_angle") * 0.5
+        let b = l.float("radius")
+        let own = (dot(column(matrix, 0), column(matrix, 0)) * dot(column(matrix, 1), column(matrix, 1))).sqrt().to_f32()
+        power = power * (match kind {
+            1 => if a > 0.0 { 3.1415927 * a * a } else { 1.0 }
+            3 => w * height * own * round
+            _ => if b > 0.0 { 12.566371 * b * b } else { 1.0 }
+        })
+    }
+    if kind == 3 && l.has("area_spread") && l.float("area_spread") < 3.1 { r.miss("lights that shine less wide (Spread)") }
+    if l.int("use_nodes") != 0 || r.nodes { r.lit_by(l, mut color, mut power) }
+    Light { kind, color, power, size: match kind {
+        1 => to_degrees(l.float("sun_angle"))
+        3 => w
+        _ => l.float("radius")
+    }, height, cone: to_degrees(l.float("spotsize")), soft: l.float("spotblend") }
+}
+/// Its nodes make it stronger, or give it another colour.
+priv fn Reader.lit_by(mut r: Reader, l: At, mut color: [f32; 3], mut power: f32) {
+    let .Some(found) = nodes_of(l) else { return }
+    let n = found
+    let .Some((e, at, more)) = n.last("ShaderNodeOutputLight", l) else { return }
+    if more { r.miss("lights made of several parts (only the main one)") }
+    if !e.is_named("ShaderNodeEmission") { return }
+    if n.get(at, e, ["Strength"]) is .Some(s) { if s.vague() { r.miss("lights whose strength nodes work out") } else { power = power * s.v[0] } }
+    if n.get(at, e, ["Color"]) is .Some(c) { if c.vague() { r.miss("lights whose colour nodes work out") } else { for k in 0..3 { color[k] = color[k] * c.v[k] } } }
+}
+priv fn Reader.lens(mut r: Reader, c: At, matrix: [f64; 16]) -> Lens {
+    let type_ = c.int("type")
+    if type_ > 1 { r.miss("cameras that see all around") }
+    let (w, h) = r.size
+    let most = w.max(h)
+    let fit = c.int("sensor_fit")
+    // Here a length is always for 36 mm along the longer side.
+    let wide = if fit == 1 { c.float("sensor_x") * most / w } else if fit == 2 { c.float("sensor_y") * most / h } else { c.float("sensor_x") }
+    // What Blender measures by is the longer side, unless it is told which.
+    let by = if fit == 1 { w / most } else if fit == 2 { h / most } else { 1.0 }
+    let broad = if type_ == 1 && by > 0.0 { (c.float("ortho_scale") / by).max(0.001).min(1.0e6) } else { 0.0 }
+    let shift: [f32; 2] = [c.float("shiftx") * by, c.float("shifty") * by]
+    for v in shift { if !(v.abs() <= 10.0) { r.miss("how far a camera is shifted, beyond 10") } }
+    for k in 0..2 { shift[k] = if shift[k].is_nan() { 0.0 } else { shift[k].max(-10.0).min(10.0) } }
+    let stop: f32 = 0.0
+    let focus: f32 = 10.0
+    if c.sub("dof") is .Some(d) && d.flag("flag", 1) {
+        stop = d.float("aperture_fstop")
+        focus = d.float("focus_distance")
+        if stop > 0.0 && d.go("focus_object") is .Some(f) { focus = length(minus(column(place(f, mut r.places, mut r.world.lost), 3), column(matrix, 3))).to_f32() }
+    }
+    // One number out of range isn't a reason to forget the others.
+    if stop > 0.0 {
+        if stop < 0.1 || stop > 128.0 { r.miss("an f-stop below 0.1 or above 128") }
+        stop = stop.max(0.1).min(128.0)
+    } else { stop = 0.0 }
+    Lens { length: if wide > 0.0 { c.float("lens") * 36.0 / wide } else { c.float("lens") }, stop, focus, wide: broad, shift, near: c.float("clipsta").max(0.0).min(1.0e6) }
+}
+
+// ---- modifiers
+priv fn on_of(b: bool) -> [f32; 3] { [if b { 1.0 } else { 0.0 }, 0.0, 0.0] }
+priv fn num(v: f32) -> [f32; 3] { [v, 0.0, 0.0] }
+priv fn Reader.changes(mut r: Reader, o: At, me: u64, copy: u64, by: [f64; 16]) -> Vec<Change> {
+    let out: Vec<Change> = []
+    // Bent by what it hangs on, as older files have it.
+    if o.int("partype") & 15 == 4 && o.go("parent") is .Some(p) && p.int("type") == 25 {
+        r.waits.push(Wait { thing: me, change: 0, other: p.spot(), copy, by })
+        out.push(Change { name: "Skeleton", on: true, drawn: true, values: [("soft", [0.0; 3])] })
+    }
+    let torn = false
+    for m in o.chain("modifiers") {
+        let .Some((c, other)) = r.change(m) else { continue }
+        if m.is_kind("EdgeSplitModifierData") { torn = true } else if torn && c.name == "Subdivision" { r.miss("Edge Split before a Subdivision (it tears the mesh open)") }
+        if other is .Some(p) { r.waits.push(Wait { thing: me, change: out.len(), other: p, copy, by }) }
+        out.push(c)
+    }
+    out
+}
+priv const NOT_ALIKE: str = "modifiers that aren't here"
+/// `None`: there is nothing here that does it.
+priv fn Reader.change(mut r: Reader, m: At) -> Option<(Change, Option<(u64, u64)>)> {
+    let base = m.sub("modifier")?
+    let other: Option<(u64, u64)> = .None
+    let v: Vec<(str, [f32; 3])> = []
+    let name = match m.kind() {
+        "MirrorModifierData" => {
+            r.mirrored(m, mut v)?
+            "Mirror"
+        }
+        "ArrayModifierData" => {
+            r.arrayed(m, mut v)?
+            "Array"
+        }
+        "SolidifyModifierData" => {
+            if m.int("mode") != 0 || !m.flag("flag", 1) { r.miss("ways to solidify that aren't here") }
+            if m.int("mat_ofs") != 0 || m.int("mat_ofs_rim") != 0 { r.miss("other materials on what Solidify adds") }
+            v = [("thickness", num(m.float("offset"))), ("side", num(m.float("offset_fac"))), ("even", on_of(m.flag("flag", 2)))]
+            "Solidify"
+        }
+        "SubsurfModifierData" => {
+            if m.int("levels") != m.int("renderLevels") { v.push(("finer", num(m.float("renderLevels")))) }
+            v.push(("levels", num(m.float("levels"))))
+            v.push(("simple", on_of(m.int("subdivType") == 1)))
+            v.push(("creases", on_of(m.flag("flags", 16))))
+            "Subdivision"
+        }
+        "BevelModifierData" => {
+            r.beveled(m, mut v)?
+            "Bevel"
+        }
+        "BooleanModifierData" => {
+            if m.go("object") is .Some(o) { other = .Some(o.spot()) } else {
+                r.miss(if m.pointer("collection") != 0 { "booleans with a collection" } else { "booleans without an object" })
+                return .None
+            }
+            if m.int("material_mode") == 1 { r.miss("booleans that bring materials along (they go by the same material here, or the number of its slot)") }
+            let how = m.int("operation")
+            v.push(("how", num(if how == 0 { 2.0 } else if how == 1 { 1.0 } else { 0.0 })))
+            "Boolean"
+        }
+        "ArmatureModifierData" => {
+            other = .Some(r.boned_by(m, mut v)?)
+            "Skeleton"
+        }
+        "DecimateModifierData" => {
+            if m.int("mode") != 0 {
+                r.miss(NOT_ALIKE)
+                return .None
+            }
+            v.push(("ratio", num(m.float("percent"))))
+            "Decimate"
+        }
+        "RemeshModifierData" => {
+            if m.int("mode") != 3 {
+                r.miss(NOT_ALIKE)
+                return .None
+            }
+            v.push(("size", num(m.float("voxel_size"))))
+            v.push(("sharp", [0.0; 3]))
+            "Remesh"
+        }
+        "NodesModifierData" => {
+            v.push(("angle", num(r.smooth_angle(m)?)))
+            "Smooth by angle"
+        }
+        "EdgeSplitModifierData" => {
+            if !m.flag("flags", 2) { return .None }
+            v.push(("angle", num(m.float("split_angle") * DEGREES)))
+            "Smooth by angle"
+        }
+        "WeightedNormalModifierData" | "TriangulateModifierData" => return .None
+        _ => {
+            r.miss(NOT_ALIKE)
+            return .None
+        }
+    }
+    if !m.text("defgrp_name").is_empty() { r.miss("groups of vertices that modifiers go by") }
+    // 1 while working, 2 in pictures.
+    .Some((Change { name, on: base.flag("mode", 1), drawn: base.flag("mode", 2), values: v }, other))
+}
+priv fn Reader.mirrored(mut r: Reader, m: At, mut v: Vec<(str, [f32; 3])>) -> Option<bool> {
+    let by_other = m.pointer("mirror_ob") != 0
+    if by_other || m.flag("flag", 0x700) { r.miss("mirrors about another object, or that cut") }
+    if by_other { return .None }
+    v.push(("x", on_of(m.flag("flag", 8))))
+    v.push(("y", on_of(m.flag("flag", 16))))
+    v.push(("z", on_of(m.flag("flag", 32))))
+    v.push(("merge", num(if m.flag("flag", 128) { 0.0 } else { m.float("tolerance") })))
+    v.push(("sides", num(if m.flag("flag", 64) { 1.0 } else { 2.0 })))
+    .Some(true)
+}
+priv fn Reader.arrayed(mut r: Reader, m: At, mut v: Vec<(str, [f32; 3])>) -> Option<bool> {
+    let along = m.int("fit_type") != 0 || m.flag("offset_type", 4)
+    if along || m.pointer("start_cap") != 0 || m.pointer("end_cap") != 0 { r.miss("arrays by length, along a curve, by another object or with caps") }
+    if along { return .None }
+    v.push(("count", num(m.float("count"))))
+    v.push(("relative", if m.flag("offset_type", 2) { narrow(m.three("scale")) } else { [0.0; 3] }))
+    v.push(("offset", if m.flag("offset_type", 1) { narrow(m.three("offset")) } else { [0.0; 3] }))
+    v.push(("merge", num(if m.flag("flags", 1) { m.float("merge_dist") } else { 0.0 })))
+    .Some(true)
+}
+priv fn Reader.beveled(mut r: Reader, m: At, mut v: Vec<(str, [f32; 3])>) -> Option<bool> {
+    if m.int("affect_type") == 0 || m.flag("lim_flags", 6) {
+        r.miss("bevels of vertices, or by weight or group")
+        return .None
+    }
+    // Along the faces; the other ways are the same as that at a right angle.
+    let way = m.int("val_flags")
+    if way == 3 {
+        r.miss("bevels by percent")
+        return .None
+    }
+    let k: f32 = if way == 1 { 0.70710677 } else if way == 2 { 1.4142135 } else { 1.0 }
+    if k != 1.0 { r.miss("the exact width of bevels at edges that aren't square") }
+    if (m.float("profile") - 0.5).abs() > 0.01 || m.int("profile_type") != 0 { r.miss("the profile of bevels (they are round here)") }
+    if m.has("mat") && m.int("mat") >= 0 { r.miss("another material on what Bevel adds") }
+    v.push(("width", num(m.float("value") * k)))
+    v.push(("segments", num(m.float("res"))))
+    v.push(("angle", num(if m.flag("lim_flags", 8) { to_degrees(m.float("bevel_angle")) } else { 0.0 })))
+    .Some(true)
+}
+priv fn Reader.boned_by(mut r: Reader, m: At, mut v: Vec<(str, [f32; 3])>) -> Option<(u64, u64)> {
+    let f = m.int("deformflag")
+    let o = m.go("object")
+    if o.is_none() { r.miss("bones of nothing") }
+    // By no groups and not by nearness: it does nothing.
+    if o.is_none() || f & 3 == 0 { return .None }
+    if f & 2 != 0 {
+        v.push((NEARNESS, on_of(true)))
+        r.miss("what bones move by their envelopes")
+    }
+    if f & 4 != 0 { r.miss("Preserve Volume of bones (joints keep their width in another way here)") }
+    if m.int("multi") != 0 { r.miss("several skeletons on one mesh (Multi Modifier)") }
+    v.push(("soft", on_of(f & 4 != 0)))
+    .Some((o?).spot())
+}
+/// The angle of Blender's own nodes that smooth by one.
+priv fn Reader.smooth_angle(mut r: Reader, m: At) -> Option<f32> {
+    let n = if m.go("node_group") is .Some(g) { g.name() } else { "" }
+    if !n.starts_with("Smooth by Angle") && !n.starts_with("Auto Smooth") {
+        r.miss("geometry nodes")
+        return .None
+    }
+    let angle: f32 = 0.5235988
+    if m.sub("settings") is .Some(s) && s.go("properties") is .Some(p) {
+        // The one number that it is given is the angle.
+        if first_real(p, 0) is .Some(a) { angle = a }
+        if is_told(p, "Socket_1", false, 0) { r.miss("Ignore Sharpness of Smooth by Angle") }
+    }
+    .Some(angle * DEGREES)
+}

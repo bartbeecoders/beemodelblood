@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 samples="$PWD/BeeModel/step/samples"
 crates="$PWD/BeeModel/exchange/samples"
+blends="$PWD/BeeModel/blend/samples"
 model="$PWD/build/beemodel"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME
@@ -47,7 +48,7 @@ echo "ok: from the page, with how it was done the last time"
 
 said="$(do_it --do "run file.import path=flat.stl scale=0.001 up=Z; run scene.list; key ctrl+z; run scene.list; try file.import path=likes; try file.import path=flat.stl scale=0")"
 [[ "$(grep -c '"flat" at=1.000,0.000,2.000' <<<"$said")" == 1 ]] || fail "by a command, and undone: $said"
-has "only OBJ, STL and STEP files can be imported"; has "the scale has to be more than 0"
+has "only Blender, OBJ, STL and STEP files can be imported"; has "the scale has to be more than 0"
 echo "ok: by a command, as one step to undo"
 
 # On the command line it comes alone, with its colours, and is saved as a scene.
@@ -87,9 +88,29 @@ grep -q "^import 2 0 2 " likes || fail "how round isn't kept: $(cat likes)"
 fine="$(faces "$said")"; said="$(do_it kinds.bee --do "run scene.list")"; ((fine > 2 * $(faces "$said"))) || fail "Fine isn't finer: $fine"
 echo "ok: STEP, in metres and as fine as chosen"
 
+# Blender: a whole scene, in the place of the one that is there to begin with, and beside one that was made.
+cp "$blends/scene_53.blend" "A scene.blend"; mkdir apart; cp "$blends/links_53.blend" apart/
+said="$(do_it "A scene.blend" --do "dump; key Escape; run scene.list; key ctrl+s; type ~/scene; key Enter; title")"
+grep -v '^place\|^mark' <<<"$said" > whole.txt
+hasnt '"Cube"'; has 'item "Close"'; has "scene.bee - BeeModel"
+grep -q " at=" whole.txt || fail "nothing came: $said"
+said="$(do_it scene.bee --do "run scene.list")"
+[[ "$(grep ' at=' <<<"$said")" == "$(grep ' at=' whole.txt)" ]] || fail "not the same after saving: $said"
+said="$(do_it --do "run file.import path=\"A scene.blend\"; key Escape; run scene.list; key ctrl+z; run scene.list; key ctrl+shift+z; run scene.list")"
+[[ "$(grep -c '"Cube"' <<<"$said")" == 1 ]] || fail "what is there to begin with has to go, and come back when undone: $said"
+said="$(do_it --do "run object.add kind=Cube name=Mine; run file.import path=\"A scene.blend\"; run scene.list")"
+has '"Cube"'; has '"Lamp"'
+echo "ok: a Blender file, alone and beside others"
+# It has things from another file, if that lies where it says.
+said="$(do_it --do "click File; click Import…; type ~/apart/links_53.blend; key Enter; dump")"; has "what is in it comes from other files, that aren't there"
+cp "$blends/scene_53.blend" apart/b.blend
+said="$(do_it apart/links_53.blend --do "dump; key Escape; run scene.list")"; grep -q " at=" <<<"$said" || fail "nothing came from the other file: $said"
+echo "ok: what a Blender file has from others"
+
+printf 'hello' > bad.blend; printf '\x1f\x8b old' > old.blend
 printf 'hello' > bad.obj; printf 'hello' > bad.stp; head -c 90 /dev/zero > bad.stl
 printf 'v 0 0 0\nv 9e6 0 0\nv 0 1 0\nf 1 2 3\n' > far.obj
-for one in "bad.obj it isn't an OBJ file" "bad.stl it isn't an STL file" "bad.stp it isn't a STEP file" "far.obj it reaches farther than a million metres"; do
+for one in "bad.blend it isn't a Blender file" "old.blend it is from Blender 2.9 or older: save it again with a newer one" "bad.obj it isn't an OBJ file" "bad.stl it isn't an STL file" "bad.stp it isn't a STEP file" "far.obj it reaches farther than a million metres"; do
     said="$(do_it --do "click File; click Import…; type ~/${one%% *}; key Enter; dump; key Escape; key Escape; run scene.list; title")"
     has "${one%% *} can't be imported: ${one#* }"; has '"Cube"'; hasnt "* Untitled"
 done

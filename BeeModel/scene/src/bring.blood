@@ -65,3 +65,115 @@ pub fn Scene.bring(mut s: Scene, move guests: Vec<Guest>, move meshes: Vec<Mesh>
     }
     s.select_only(new)
 }
+
+// ---- a whole scene
+/// A scene with nothing in it, to put one together from the file of another program.
+pub fn Scene.bare() -> Scene { Scene.of(bee_files.File {}) }
+/// `mesh`: its place among the meshes; `share`: see there. Both are 0 for what has no shape.
+pub fn Object.plain(name: str, mesh: u64, share: u64, move looks: Vec<Look>) -> Object { Object { name: name.clone(), mesh, share, shown: mesh, looks, place: Mat4.identity() } }
+/// One that was worked out: its file is a PNG.
+pub fn Picture.made(name: str, move image: bee_exchange.Image) -> Picture { Picture { name: name.clone(), data: image.to_png(), holes: image.has_holes(), image, bright: brights() } }
+/// All objects are there now: works out where they are, and what they show.
+pub fn Scene.put_together(mut s: Scene, film: Span, now: i32) {
+    if film.is_sound() { s.film = film }
+    s.now = std.num.clamp(now, s.film.first, s.film.last)
+    for i in 0..s.objects.len() {
+        s.objects[i].place = place_now(s, i)
+        // Things that have no shape have nothing in common either.
+        if s.objects[i].what != .Mesh { s.objects[i].share = s.meshes.len() + i }
+    }
+    work_out_all(mut s, Vec.filled(s.objects.len(), true))
+}
+/// The number that each folder of `from` gets here, or 0 for one with nothing in it.
+priv fn adopt_folders(mut s: Scene, from: Scene) -> Map<u32, u32> {
+    let used: Set<u32> = Set.new()
+    for o in from.objects {
+        let at = if o.gone { 0u32 } else { o.folder }
+        while at != 0 && used.insert(at) { at = if from.folder(at) is .Some(k) { from.folders[k].inside } else { 0 } }
+    }
+    let out: Map<u32, u32> = Map.new()
+    for f in from.folders { if used.contains(f.id) { out.insert(f.id, s.add_folder(f.name, out.lookup(f.inside) ?? 0, f.color) ?? 0) } }
+    out
+}
+/// Adds all of another scene, selected, as a part of the open transaction. `alone`: how its pictures are made and its film count
+/// too, and what was here goes.
+pub fn Scene.adopt(mut s: Scene, move from: Scene, alone: bool) {
+    open(mut s)
+    if alone { s.remove([i for i in 0..s.objects.len() if !s.objects[i].gone]) }
+    let folders = adopt_folders(mut s, from)
+    let Scene { meshes, objects, pictures, nets, setup, film, now, active, .. } = move from
+    let theirs: Vec<u64> = []
+    for p in move pictures { theirs.push(take_picture(mut s, move p)) }
+    let first_net = s.nets.len()
+    for n in move nets {
+        for k in 0..n.nodes.len() { if n.nodes[k].picture is .Some(p) { n.nodes[k].picture = .Some(theirs[p]) } }
+        s.nets.push(move n)
+        s.net_origins.push(.None)
+    }
+    let first = s.meshes.len()
+    for m in move meshes { s.meshes.push(move m) }
+    let share = s.shares + 1
+    // Where each is going to be; `None` for one that isn't there.
+    let to: Vec<Option<u64>> = []
+    let n = s.objects.len()
+    for o in objects {
+        to.push(if o.gone { .None } else { .Some(n) })
+        if !o.gone { n += 1 }
+    }
+    if alone {
+        let _ = s.set_film(film)
+        s.now = now
+        setup.camera = if setup.camera is .Some(c) && c < to.len() { to[c] } else { .None }
+        let _ = s.set_up(move setup)
+    }
+    let names = Adopted { names: Names.of(s), stuffs: Names { taken: Set.new(), next: Map.new() }, groups: Map.new(), called: Map.new() }
+    for m in s.materials() { let _ = names.stuffs.taken.insert(m.clone()) }
+    let new: Vec<u64> = []
+    for o in move objects { if !o.gone {
+        o.mesh += first
+        o.shown += first
+        o.share += share
+        s.shares = std.num.max(s.shares, o.share)
+        o.origin = .None
+        names.rename(mut o)
+        o.folder = folders.lookup(o.folder) ?? 0
+        for k in 0..o.looks.len() {
+            if o.looks[k].cover is .Some(c) { o.looks[k].cover = .Some(Cover { picture: theirs[c.picture], ..c }) }
+            if o.looks[k].net is .Some(w) { o.looks[k].net = .Some(first_net + w) }
+        }
+        o.hung = if o.hung is .Some(h) && h.to < to.len() && to[h.to] is .Some(p) { .Some(Hung { to: p, fix: h.fix }) } else { .None }
+        for k in 0..o.links.len() { if o.links[k] is .Some(l) { o.links[k] = if l < to.len() { to[l] } else { .None } } }
+        for k in 0..o.modifiers.len() { if o.modifiers[k].object is .Some(l) { o.modifiers[k].object = if l < to.len() { to[l] } else { .None } } }
+        new.push(settle_in(mut s, move o))
+    } }
+    s.fall_anew()
+    s.select_only(new)
+    s.active = if active is .Some(a) && a < to.len() && to[a] is .Some(k) { .Some(k) } else if new.is_empty() { .None } else { .Some(new[0]) }
+}
+/// Names that are free here, and what those of its groups and materials became.
+priv struct Adopted { names: Names, stuffs: Names, groups: Map<str, str>, called: Map<str, str> }
+priv fn Adopted.rename(mut a: Adopted, mut o: Object) {
+    if !o.group.is_empty() {
+        if !a.groups.contains(o.group) { a.groups.insert(o.group.clone(), a.names.take(o.group)) }
+        o.group = a.groups.lookup(o.group) ?? ""
+    }
+    o.name = a.names.take(o.name)
+    for k in 0..o.called.len() {
+        if o.called[k].is_empty() { continue }
+        if !a.called.contains(o.called[k]) { a.called.insert(o.called[k].clone(), a.stuffs.take(o.called[k])) }
+        o.called[k] = a.called.lookup(o.called[k]) ?? ""
+    }
+}
+/// Its modifiers are worked out already: only what its keys move has to be looked at again.
+priv fn settle_in(mut s: Scene, move o: Object) -> u64 {
+    let i = s.objects.len()
+    // Before this there was none.
+    s.objects.push(Object { name: o.name.clone(), gone: true, mesh: o.mesh, share: o.share, shown: o.mesh, looks: [o.looks[0]], place: Mat4.identity() })
+    s.touch(i)
+    let was = o.own()
+    o.posed = .None
+    pose_one(mut o, s.now)
+    if o.own() != was { s.moved.push(i) }
+    s.objects[i] = o
+    i
+}

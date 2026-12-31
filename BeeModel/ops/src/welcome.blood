@@ -1,0 +1,569 @@
+/// What a Blender file holds, as a scene: with it are its lights, camera, sky and film, and all that moves or falls.
+///
+/// It is put together apart from the open one, so that a thread can do it; `Editor.bring` then takes it over.
+namespace bee_ops
+
+/// `falls`, `moves`: something in it does. `gravity`: how it falls there. What of the file isn't there is in the scene's `missing`.
+struct Welcome { scene: bee_scene.Scene, falls: bool, moves: bool, gravity: Option<bee_scene.Vec3> }
+
+/// While it is done. `at`: of each thing the object that it is here; `slants`: what was done to its points; `exact`: see `exact_ones`.
+priv struct Host {
+    s: bee_scene.Scene
+    w: bee_blend.World
+    scale: f32
+    looks: Vec<bee_scene.Look> = []
+    called: Vec<str> = []
+    at: Vec<Option<u64>> = []
+    slants: Vec<Option<[f64; 16]>> = []
+    exact: Vec<bool> = []
+    names: bee_scene.Names
+    /// Meshes that are there already: by the shape, whether it has slots, and how its pictures lie.
+    lies: Vec<bee_blend.Lie> = [bee_blend.Lie {}]
+    known: Map<str, Option<u64>> = Map.new()
+}
+priv fn part(v: f32, low: f32, high: f32) -> f32 { if v >= low { v.min(high) } else { low } }
+priv fn part3(c: [f32; 3], k: f32) -> [f32; 3] { [shown(part(c[0] / k, 0.0, 1.0)), shown(part(c[1] / k, 0.0, 1.0)), shown(part(c[2] / k, 0.0, 1.0))] }
+priv fn brightest(c: [f32; 3]) -> f32 { c[0].max(c[1]).max(c[2]) }
+
+/// `beside`: gives a picture that isn't in the file itself.
+fn welcome(move w: bee_blend.World, scale: f32, beside: str -> Option<Vec<u8>> from { beside }) -> Result<Welcome, str> {
+    let s = bee_scene.Scene.bare()
+    let pictures = develop(mut w, mut s, beside)
+    let h = Host { names: bee_scene.Names.of(s), s, w: move w, scale }
+    h.stuffs(pictures)
+    h.exact = exact_ones(h.w)
+    h.folders()
+    let cutters: Set<u64> = Set.new()
+    for t in h.w.things { for c in t.changes { if c.thing is .Some(k) { let _ = cutters.insert(k) } } }
+    for i in 0..h.w.things.len() {
+        h.w.lost.about(h.w.things[i].name)
+        if !h.thing(i, cutters.contains(i)) { return .Err(TOO_FAR) }
+    }
+    h.hang()
+    let moves = h.move_all()
+    h.modify()
+    h.join()
+    h.w.lost.about("")
+    if h.w.around.is_some() { h.w.lost.miss("a photograph all around (this version has only a colour there)") }
+    h.camera_and_sky()
+    let film = bee_scene.Span {}
+    let now: i32 = 1
+    if h.w.film is .Some(f) {
+        let to = bee_scene.Span { first: f.first, last: f.last, rate: ((f.rate.to_f64() * 1000.0).round() / 1000.0).to_f32() }
+        if to.is_sound() { film = to }
+        now = f.now.max(-1.0e6).min(1.0e6).round().to_i32()
+    }
+    let falls = false
+    for t in h.w.things { if t.falls.is_some() { falls = true } }
+    let gravity: Option<bee_scene.Vec3> = if h.w.gravity is .Some(g) && falls { .Some(bee_scene.Vec3.of(g)) } else { .None }
+    if gravity is .Some(g) { film.gravity = g }
+    let any = false
+    for o in h.s.objects { if !o.gone { any = true } }
+    if !any { return .Err("nothing in it can be used") }
+    let Host { s: scene, w: world, .. } = move h
+    scene.put_together(film, now)
+    scene.missing = [l.text() for l in world.lost.list]
+    .Ok(Welcome { scene: move scene, falls, moves, gravity })
+}
+
+/// What each material looks like.
+priv fn Host.stuffs(mut h: Host, pictures: [Option<u64>]) {
+    let names = bee_scene.Names.of(bee_scene.Scene.bare())
+    for i in 0..h.w.stuffs.len() {
+        let net = h.net_of(i, pictures)
+        let m = h.w.stuffs[i].clone()
+        let l = bee_scene.Look { color: part3(m.color, 1.0), metallic: part(m.metallic, 0.0, 1.0), roughness: part(m.roughness, 0.0, 1.0) }
+        // Colours that glow may be brighter than white.
+        let k = brightest(m.glow)
+        if k > 0.0 && m.strength > 0.0 {
+            l.glow = part3(m.glow, k.max(1.0))
+            l.strength = part(m.strength * k.max(1.0), 0.0, 1.0e6)
+        }
+        l.glass = part(m.glass, 0.0, 1.0)
+        l.ior = part(m.ior, 1.0, 4.0)
+        l.coat = part(m.coat, 0.0, 1.0)
+        l.coat_roughness = part(m.coat_roughness, 0.0, 1.0)
+        l.alpha = part(m.alpha, 0.0, 1.0)
+        if m.picture is .Some(p) && p < pictures.len() && pictures[p] is .Some(q) { l.cover = .Some(bee_scene.Cover { picture: q }) }
+        // Without a line it is as plain as any.
+        if move net is .Some(n) && n.does_something() {
+            if n.nodes[0].ins[0].from.is_some() && mostly(n, h.s.pictures) is .Some(c) { l.color = c }
+            l.net = .Some(h.s.nets.len())
+            h.s.nets.push(move n)
+        }
+        h.looks.push(l)
+        h.called.push(if m.name.is_empty() { "" } else { names.take(m.name) })
+    }
+}
+/// One whose net can't be here is as it is without.
+priv fn Host.net_of(mut h: Host, i: u64, pictures: [Option<u64>]) -> Option<bee_scene.NodeNet> {
+    if h.w.stuffs[i].web.is_empty() { return .None }
+    let n = woven(h.w.stuffs[i].web[0], pictures)
+    if n.is_some() { return n }
+    h.w.lost.about(h.w.stuffs[i].name)
+    h.w.lost.miss("nets of nodes that are too large")
+    let web = std.mem.take(mut h.w.stuffs[i].web)
+    for l in web[0].lost { h.w.lost.miss(l) }
+    if !web[0].instead.is_empty() { h.w.stuffs[i] = web[0].instead[0].clone() }
+    .None
+}
+priv fn Host.folders(mut h: Host) {
+    for i in 0..h.w.folders.len() {
+        let f = h.w.folders[i].clone()
+        let inside: u32 = if f.inside is .Some(p) && p < i { p.to_u32() + 1 } else { 0 }
+        h.s.folders.push(bee_files.Folder { id: i.to_u32() + 1, inside, color: f.color.to_u32(), name: if f.name.trim().is_empty() { "Folder" } else { f.name } })
+    }
+}
+
+// ---- the things
+/// `false`: it is too far away.
+priv fn Host.thing(mut h: Host, i: u64, cuts: bool) -> bool {
+    let kind = h.w.things[i].kind
+    // By its own numbers if what it hangs on is all as it was: then nothing has to be made of a slant.
+    let p = if h.exact[i] && h.w.things[i].own is .Some(o) { parted_of(o.1, 1.0) } else { parted_of(h.w.things[i].matrix, h.scale.to_f64()) }
+    h.slants.push(p.slant)
+    for v in [p.stand.at, p.stand.scale] { for k in 0..3 { if !(v.get(k).abs() <= FAR) { return false } } }
+    let white = bee_scene.Look { color: [1.0, 1.0, 1.0] }
+    let o: Option<bee_scene.Object> = match kind {
+        .Shape(n) => h.solid(i, n, p.slant, cuts)
+        .Empty(l) => .Some(lamp_of(white, 17, [part(l, 0.001, 1.0e4)]))
+        .Bone(long, rest) => .Some(lamp_of(white, 18, bone_values(long, rest, h.w.things[i].parent.is_some())))
+        .Light(l) => {
+            let k = brightest(l.color).max(1.0)
+            .Some(lamp_of(bee_scene.Look { color: part3(l.color, k) }, std.num.min(l.kind, 3), h.light(i, l, k)))
+        }
+        .Camera(l) => .Some(lamp_of(white, 16, h.lens(l)))
+    }
+    let .Some(new) = move o else {
+        h.at.push(.None)
+        return true
+    }
+    let one = new
+    let plain = match kind { .Light(_) => "Light", .Camera(_) => "Camera", .Bone(_, _) => "Bone", .Empty(_) => "Empty", _ => "Object" }
+    one.name = h.names.take(if h.w.things[i].name.is_empty() { plain } else { h.w.things[i].name.clone() })
+    one.at = p.stand.at
+    one.turn = p.stand.turn
+    one.scale = p.stand.scale
+    if kind is .Light(_) || kind is .Camera(_) {
+        one.scale = bee_scene.Vec3.new(1.0, 1.0, 1.0)
+        one.turn = looks_along(if h.exact[i] && h.w.things[i].own is .Some(o) { o.1 } else { h.w.things[i].matrix })
+    }
+    h.put(i, mut one)
+    h.at.push(.Some(h.s.objects.len()))
+    h.s.objects.push(move one)
+    true
+}
+priv fn lamp_of(l: bee_scene.Look, kind: u32, move values: Vec<f32>) -> bee_scene.Object {
+    let o = bee_scene.Object.plain("", 0, 0, [l])
+    o.what = .Other
+    o.lamp = .Some(bee_files.Lamp { kind, values })
+    o
+}
+/// What is said of every thing.
+priv fn Host.put(h: Host, i: u64, mut o: bee_scene.Object) {
+    let t: view bee_blend.Thing = h.w.things[i]
+    o.visible = t.shown
+    o.unseen = t.unseen
+    o.shadowless = t.shadowless
+    o.kept_from = t.kept_from.to_u32()
+    o.locked = t.locked
+    o.folder = if t.folder is .Some(f) && f < h.s.folders.len() { f.to_u32() + 1 } else { 0 }
+    o.group = t.group.clone()
+    if t.falls is .Some(f) {
+        let shape = bee_scene.RIGIDS.find_index({ n => n == f.shape }) ?? 0
+        let r = bee_scene.Rigid { falls: f.falls, shape, mass: f.mass, friction: f.friction, bounce: f.bounce, drag: f.drag, spin_drag: f.spin_drag, until: f.until }
+        if r.is_sound() { o.rigid = .Some(r) }
+    }
+}
+priv fn bone_values(long: f32, rest: [f64; 16], hangs: bool) -> Vec<f32> {
+    let m = narrow16(rest)
+    // Only the top one rests just there.
+    if hangs && m == bee_scene.Mat4.identity() { m.m[13] = 1.0e-7 }
+    let v: Vec<f32> = [part(long, 1.0e-3, 1.0e4)]
+    if !(long >= 1.0e-4 && long <= 1.0e4 && m.m.all({ x => x.abs() <= 1.0e9 }) && m.inverse().is_some()) { return v }
+    for r in 0..3 { for c in 0..4 { v.push(m.m[c * 4 + r]) } }
+    v
+}
+priv fn Host.light(h: Host, i: u64, l: bee_blend.Light, k: f32) -> Vec<f32> {
+    let sun = l.kind == 1
+    let s: f32 = if sun { 1.0 } else { h.scale }
+    // An area's own scale is a part of its size.
+    let m = h.w.things[i].matrix
+    let x: f32 = if l.kind >= 3 { long3([m[0], m[1], m[2]]).to_f32() } else { 1.0 }
+    let y: f32 = if l.kind >= 3 { long3([m[4], m[5], m[6]]).to_f32() } else { 1.0 }
+    [(l.power * k * s * s).max(0.0).min(1.0e9), (l.size * s * x).max(0.0).min(if sun { 180.0 } else { 1.0e4 }), (l.height * s * y).max(0.0).min(1.0e4), l.cone.max(1.0).min(180.0), l.soft.max(0.0).min(1.0)]
+}
+priv fn Host.lens(h: Host, l: bee_blend.Lens) -> Vec<f32> {
+    let o = bee_scene.Optics { length: l.length.max(1.0).min(5000.0), stop: l.stop, focus: (l.focus * h.scale).max(0.001).min(1.0e6), wide: if l.wide > 0.0 { (l.wide * h.scale).max(0.001).min(1.0e6) } else { 0.0 }, shift: l.shift, near: (l.near * h.scale).max(0.0).min(1.0e6) }
+    if !o.is_sound() { o = bee_scene.Optics {} }
+    let v: Vec<f32> = [o.length, o.stop, o.focus]
+    if o.wide > 0.0 || o.near > 0.0 || o.shift != [0.0, 0.0] { for x in [o.wide, o.shift[0], o.shift[1], o.near] { v.push(x) } }
+    v
+}
+
+// ---- those with a shape
+/// How the picture of a material lies on it. Another one may have it lie elsewhere on the same mesh.
+priv fn Host.lie_of(h: Host, s: bee_blend.Shape, stuff: Option<u64>) -> bee_blend.Lie {
+    let .Some(k) = stuff else { return bee_blend.Lie {} }
+    if k >= h.w.stuffs.len() { return bee_blend.Lie {} }
+    let m: view bee_blend.Stuff = h.w.stuffs[k]
+    if m.picture.is_some() { return m.lie.clone() }
+    for w in m.web { for n in w.maps { if s.others.any({ o => o.name == n }) { return bee_blend.Lie { named: n.clone() } } } }
+    bee_blend.Lie {}
+}
+/// What a slot is made of, on this one.
+priv fn Host.worn(h: Host, s: bee_blend.Shape, stuff: Option<u64>, size: f32) -> bee_scene.Look {
+    if !(stuff is .Some(k) && k < h.looks.len()) { return bee_scene.Look { color: [shown(0.8), shown(0.8), shown(0.8)] } }
+    let l = h.looks[stuff ?? 0]
+    // By its own map, or one that was made for how it lies.
+    if l.cover is .Some(c) { l.cover = .Some(bee_scene.Cover { size, wrap: if h.lie_of(s, stuff).from != .Map || !s.uv.is_empty() { .Map } else { .Box }, ..c }) }
+    l
+}
+priv fn Host.told_lie(mut h: Host, s: bee_blend.Shape, l: bee_blend.Lie, changes: bool) {
+    if l.from == .Space && changes { h.w.lost.miss("pictures that lie by the object's own space, on what has modifiers") }
+    if l.edge && goes_beyond(s, l) { h.w.lost.miss(BEYOND) }
+}
+priv const BEYOND: str = "pictures that end at their edge, or turn back there (they begin again here)"
+/// What its nodes ask of the maps of a mesh, and it can't have.
+priv fn Host.told_webs(mut h: Host, s: bee_blend.Shape, stuffs: [Option<u64>]) {
+    for t in stuffs {
+        let .Some(k) = t else { continue }
+        if k >= h.w.stuffs.len() || h.w.stuffs[k].web.is_empty() { continue }
+        // The usual map may be named too: that is one that the others aren't.
+        let maps: Set<str> = Set.new()
+        for m in h.w.stuffs[k].web[0].maps { let _ = maps.insert(if s.others.any({ o => o.name == m }) { m.clone() } else { "" }) }
+        if maps.len() > 1 { h.w.lost.miss("more than one map (UV) in one material") }
+        let beyond = false
+        for l in h.w.stuffs[k].web[0].edges { if goes_beyond(s, l) { beyond = true } }
+        if beyond { h.w.lost.miss(BEYOND) }
+    }
+}
+/// Which slot of a mesh most of its faces are of, if those that are made of the same count as one; and whether there are several.
+priv fn main_slot(s: bee_blend.Shape, stuffs: [Option<u64>]) -> (u64, bool) {
+    // Blender takes the last one for a slot that isn't there.
+    let slots = s.slots.clone()
+    slots.sort()
+    slots.dedup()
+    let first: Map<u16, u16> = Map.new()
+    let apart: Vec<u16> = []
+    for a in slots {
+        let same = a
+        for b in apart { if same == a && stuff_at(stuffs, b.to_u64()) == stuff_at(stuffs, a.to_u64()) { same = b } }
+        if same == a { apart.push(a) }
+        first.insert(a, same)
+    }
+    let counts: Map<u16, u64> = Map.new()
+    for f in s.slots {
+        let k = first.lookup(f) ?? f
+        counts.insert(k, (counts.lookup(k) ?? 0) + 1)
+    }
+    let best: u64 = 0
+    let most: u64 = 0
+    for a in apart { if counts.lookup(a) is .Some(n) && n > most {
+        best = a.to_u64()
+        most = n
+    } }
+    (best, apart.len() > 1)
+}
+priv fn stuff_at(stuffs: [Option<u64>], slot: u64) -> Option<u64> { if stuffs.is_empty() { .None } else { stuffs[std.num.min(slot, stuffs.len() - 1)] } }
+priv fn Host.solid(mut h: Host, i: u64, n: u64, slant: Option<[f64; 16]>, cuts: bool) -> Option<bee_scene.Object> {
+    let s = std.mem.replace(mut h.w.shapes[n], bee_blend.Shape {})
+    let o = h.solid_as(i, n, s, slant, cuts)
+    h.w.shapes[n] = s
+    o
+}
+priv fn Host.solid_as(mut h: Host, i: u64, n: u64, s: bee_blend.Shape, slant: Option<[f64; 16]>, cuts: bool) -> Option<bee_scene.Object> {
+    let stuffs = h.w.things[i].stuffs.clone()
+    let changes = !h.w.things[i].changes.is_empty()
+    let boolean = h.w.things[i].changes.any({ c => c.name == "Boolean" })
+    let (main, several) = main_slot(s, stuffs)
+    // It has a slot for each also if another object cuts it, which may leave faces of a slot that has none yet. What cuts another
+    // one keeps the numbers of its slots too.
+    let slotted = stuffs.len() > 1 && (several || cuts || boolean)
+    if slotted && stuffs.len() > bee_scene.SLOTS { h.w.lost.miss("more than 1000 materials on one object") }
+    let covered = false
+    for t in stuffs { if t is .Some(k) && k < h.looks.len() && h.looks[k].cover.is_some() { covered = true } }
+    let size: f32 = if covered { (wide_on(s, h.w.things[i].matrix) * h.scale).max(1.0e-4) } else { 1.0 }
+    h.told_webs(s, stuffs)
+    if !s.looks.is_empty() { h.w.lost.miss("normals of its own (this version doesn't show them yet)") }
+    let worn: Vec<Option<u64>> = if slotted { stuffs.slice(0, std.num.min(stuffs.len(), bee_scene.SLOTS)) } else { [stuff_at(stuffs, main)] }
+    let lies: Vec<bee_blend.Lie> = [h.lie_of(s, t) for t in worn]
+    for l in lies { h.told_lie(s, l, changes) }
+    let key = "$n $slotted"
+    for l in lies { key = "$key ${h.lie_number(l)}" }
+    let mesh: Option<u64> = .None
+    if slant.is_none() && h.known.contains(key) { mesh = h.known.lookup(key) ?? .None } else {
+        if mesh_of(s, slant, lies, slotted && !s.slots.is_empty()) is .Some(m) {
+            mesh = .Some(h.s.meshes.len())
+            h.s.meshes.push(m)
+        }
+        if slant.is_none() { h.known.insert(key, mesh) }
+    }
+    let .Some(m) = mesh else {
+        h.w.lost.miss("meshes that are damaged or too large")
+        return .None
+    }
+    let o = bee_scene.Object.plain("", m, m, [h.worn(s, t, size) for t in worn])
+    o.called = [if t is .Some(k) && k < h.called.len() { h.called[k].clone() } else { "" } for t in worn]
+    o.smooth = s.smooth
+    .Some(o)
+}
+priv fn Host.lie_number(mut h: Host, l: bee_blend.Lie) -> u64 {
+    if h.lies.find_index({ o => o == l }) is .Some(k) { return k }
+    h.lies.push(l.clone())
+    h.lies.len() - 1
+}
+
+// ---- what they have with each other
+/// Parents first: where they are has to be known.
+priv fn Host.hang(mut h: Host) {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..h.w.things.len() {
+        let n: u64 = 0
+        let next = h.w.things[i].parent
+        while next is .Some(p) {
+            n += 1
+            if p >= h.w.things.len() || n > std.num.min(h.w.things.len(), 1000) { break }
+            next = h.w.things[p].parent
+        }
+        order.push((n, i))
+    }
+    order.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => a.cmp(b) })
+    let places: Vec<bee_scene.Mat4> = [o.own().place() for o in h.s.objects]
+    let deep: Vec<u64> = Vec.filled(h.s.objects.len(), 0)
+    for k in order {
+        let i = k.1
+        let .Some(me) = h.at[i] else { continue }
+        let .Some(p) = h.w.things[i].parent else { continue }
+        let to: Option<u64> = if p < h.at.len() { h.at[p] } else { .None }
+        let fix: Option<bee_scene.Mat4> = if to is .Some(t) { h.fix_of(i, me, places[t]) } else { .None }
+        if fix is .Some(f) && to is .Some(t) && t != me && deep[t] + 1 < DEEPEST_LINE && f.m.all({ v => v.abs() <= 1.0e12 }) {
+            h.s.objects[me].hung = .Some(bee_scene.Hung { to: t, fix: f })
+            deep[me] = deep[t] + 1
+            places[me] = places[t].times(f.times(places[me]))
+        } else {
+            h.w.lost.about(h.w.things[i].name)
+            h.w.lost.miss("what they hang on")
+        }
+    }
+}
+/// What is between what it hangs on and its own place.
+priv fn Host.fix_of(h: Host, i: u64, me: u64, there: bee_scene.Mat4) -> Option<bee_scene.Mat4> {
+    if h.exact[i] && h.w.things[i].own is .Some(o) {
+        let fix = narrow16(o.0)
+        // What is slanted of a bone is no part of its own numbers, but of what is between it and the one before.
+        if h.w.things[i].kind is .Bone(_, _) && h.slants[i] is .Some(k) {
+            let own = h.s.objects[me].own().place()
+            if own.inverse() is .Some(back) { return .Some(fix.times(own.times(narrow16(k)).times(back))) }
+        }
+        return .Some(fix)
+    }
+    there.inverse()
+}
+priv const OF_SLANTED: str = "movement of what hangs on something slanted"
+/// Gives them their keys; whether anything has some.
+priv fn Host.move_all(mut h: Host) -> bool {
+    let any = false
+    for i in 0..h.w.things.len() {
+        let .Some(me) = h.at[i] else { continue }
+        h.w.lost.about(h.w.things[i].name)
+        let all = h.tracks_of(i)
+        // Of its material, if that is the first one it has.
+        let name = h.s.objects[me].material(0)
+        if !name.is_empty() && h.called.find_index({ n => n == name }) is .Some(k) {
+            let times: f32 = if h.w.stuffs[k].strength > 0.0 { h.looks[k].strength / h.w.stuffs[k].strength } else { 1.0 }
+            for m in h.w.stuffs[k].moves { all.push(match m.prop { 9 | 10 | 11 => track_from(m, .Bent), 14 => track_from(m, .Times(times)), _ => track_from(m, .Times(1.0)) }) }
+        }
+        if all.is_empty() { continue }
+        all.sort_by({ (a: bee_scene.Track, b: bee_scene.Track) -> Ordering => a.prop.cmp(b.prop) })
+        let motion = bee_scene.Motion {}
+        let sound = true
+        for t in all {
+            if motion.of(t.prop).is_some() { continue }
+            if !t.is_sound() { sound = false }
+            motion.tracks.push(t.clone())
+        }
+        if sound {
+            h.s.objects[me].motion = motion
+            any = true
+        } else { h.w.lost.miss("movement that is out of bounds") }
+    }
+    any
+}
+priv fn Host.tracks_of(mut h: Host, i: u64) -> Vec<bee_scene.Track> {
+    let t = std.mem.take(mut h.w.things[i].moves)
+    let places = std.mem.take(mut h.w.things[i].places)
+    let hangs = h.w.things[i].parent.is_some()
+    let still = hangs && !(h.w.things[i].own.is_some() && h.exact[i])
+    if still && (!places.is_empty() || t.any({ m => m.prop < 9 })) { h.w.lost.miss(OF_SLANTED) }
+    // What hangs on another is as large as that makes it.
+    let k: f32 = if hangs { 1.0 } else { h.scale }
+    let solid = !(h.w.things[i].kind is .Light(_) || h.w.things[i].kind is .Camera(_))
+    let size: f32 = if h.w.things[i].kind is .Light(l) && l.kind == 1 { 1.0 } else { h.scale }
+    let all: Vec<bee_scene.Track> = []
+    for m in t {
+        let p = m.prop
+        if (p < 9 && still) || (p >= 6 && p < 9 && !solid) { continue }
+        all.push(track_from(m, if p < 3 || (p >= 6 && p < 9) { .Times(k) } else if p >= 9 && p < 12 { .Bent } else if p == 16 { .Times(size * size) } else if p == 17 { .Times(size) } else if p == 20 { .Times(h.scale) } else { .Times(1.0) }))
+    }
+    if !still && !places.is_empty() { for w in walked(places, k.to_f64(), solid) { all.push(w.clone()) } }
+    all
+}
+
+/// Where a value of a modifier is, by the name that it has there.
+priv const PLACES: [(str, str, u64, u64); 21] = [
+    ("Mirror", "x", 0, 1), ("Mirror", "y", 1, 1), ("Mirror", "z", 2, 1), ("Mirror", "merge", 3, 1), ("Array", "count", 0, 1), ("Array", "relative", 1, 3), ("Array", "offset", 4, 3),
+    ("Array", "merge", 7, 1), ("Solidify", "thickness", 0, 1), ("Solidify", "side", 1, 1), ("Solidify", "even", 2, 1), ("Subdivision", "levels", 0, 1), ("Subdivision", "simple", 1, 1),
+    ("Subdivision", "creases", 2, 1), ("Bevel", "width", 0, 1), ("Bevel", "segments", 1, 1), ("Bevel", "angle", 2, 1), ("Boolean", "how", 0, 1), ("Decimate", "ratio", 0, 1), ("Remesh", "size", 0, 1),
+    ("Remesh", "sharp", 1, 1),
+]
+priv fn Host.modify(mut h: Host) {
+    for i in 0..h.w.things.len() {
+        let .Some(me) = h.at[i] else { continue }
+        h.w.lost.about(h.w.things[i].name)
+        let all = std.mem.take(mut h.w.things[i].changes)
+        for c in all {
+            let kind = bee_scene.KINDS.find_index({ n => n == c.name }) ?? bee_scene.KINDS.len()
+            if bee_scene.READY.find_index({ k => k == kind }).is_none() {
+                h.w.lost.miss(if c.name == "Skeleton" { "how bones bend a mesh (this version can't yet: it is as it was made)" } else { "${c.name} modifiers (this version doesn't have them yet)" })
+                continue
+            }
+            let m = bee_scene.Modifier.new(kind)
+            m.on = c.on
+            if c.on != c.drawn { h.w.lost.miss("modifiers that pictures show, but not the view, or the other way round") }
+            for v in c.values { value_in(mut m, c.name, v) }
+            if h.slants[i] is .Some(k) {
+                // Along a slanted thing's own axes a step isn't what it was: it is given as it is.
+                if kind == bee_scene.ARRAY { step_along(mut m, k, h.size(i)) } else if kind != bee_scene.BOOLEAN { h.w.lost.miss("how modifiers work on what is slanted") }
+            }
+            m.object = if c.thing is .Some(t) && t < h.at.len() { h.at[t] } else { .None }
+            m.bound()
+            if h.s.objects[me].modifiers.len() < bee_scene.STACK { h.s.objects[me].modifiers.push(m) } else { h.w.lost.miss("modifiers beyond the 32nd") }
+        }
+    }
+}
+priv fn value_in(mut m: bee_scene.Modifier, kind: str, v: (str, [f32; 3])) {
+    if kind == "Smooth by angle" && v.0 == "angle" && v.1[0].is_finite() { m.values[0] = v.1[0] }
+    for p in PLACES { if p.0 == kind && p.1 == v.0 { for j in 0..p.3 { if v.1[j].is_finite() { m.values[p.2 + j] = v.1[j] } } } }
+}
+priv fn Host.size(h: Host, i: u64) -> [f32; 3] { if h.w.things[i].kind is .Shape(n) { size_of(h.w.shapes[n]) } else { [0.0; 3] } }
+priv fn step_along(mut m: bee_scene.Modifier, k: [f64; 16], size: [f32; 3]) {
+    let v: [f64; 3] = [0.0; 3]
+    for j in 0..3 { v[j] = (m.values[1 + j] * size[j] + m.values[4 + j]).to_f64() }
+    for j in 0..3 {
+        m.values[1 + j] = 0.0
+        m.values[4 + j] = (k[j] * v[0] + k[4 + j] * v[1] + k[8 + j] * v[2]).to_f32()
+    }
+}
+
+// ---- physics
+/// Takes one away that only had a meaning there. What hangs on it stays where it is.
+priv fn Host.drop(mut h: Host, me: u64) {
+    h.s.objects[me].gone = true
+    for k in 0..h.s.objects.len() { if h.s.objects[k].hung is .Some(u) && u.to == me && !h.s.objects[k].gone {
+        let now = h.s.stand(k)
+        h.s.objects[k].at = now.at
+        h.s.objects[k].turn = now.turn
+        h.s.objects[k].scale = now.scale
+        h.s.objects[k].hung = .None
+    } }
+}
+priv fn Host.join(mut h: Host) {
+    let wholes: Set<u64> = Set.new()
+    for t in h.w.things { if t.parent is .Some(p) && t.falls is .Some(f) && f.stands { let _ = wholes.insert(p) } }
+    // What only stands for the shape of something that is one with others: we put it there ourselves.
+    for i in 0..h.w.things.len() {
+        let .Some(f) = h.w.things[i].falls.clone() else { continue }
+        if f.stands { if h.at[i] is .Some(me) { h.drop(me) } } else if f.shape == "Children" && !wholes.contains(i) {
+            h.w.lost.about(h.w.things[i].name)
+            h.w.lost.miss("how compounds fall there (here their own mesh and all that hangs on them count, and their weight is in the middle of that)")
+        }
+    }
+    // What stands for the world there.
+    let nails: Set<u64> = Set.new()
+    for i in 0..h.w.things.len() { if h.w.things[i].name.starts_with("Held by the world") && h.w.things[i].falls is .Some(f) && !f.falls { let _ = nails.insert(i) } }
+    // What holds what, and then the motors, which are apart there.
+    for motors in [false, true] { for i in 0..h.w.things.len() {
+        let .Some(j) = h.w.things[i].joint.clone() else { continue }
+        if (j.kind == "Turns" || j.kind == "Pushes") == motors { h.joint(i, j, nails) }
+    } }
+    let held: Set<u64> = Set.new()
+    for o in h.s.objects { if !o.gone { for l in o.links { if l is .Some(k) { let _ = held.insert(k) } } } }
+    for i in nails.items_view() { if h.at[i] is .Some(me) && !held.contains(me) { h.drop(me) } }
+}
+priv fn Host.joint(mut h: Host, i: u64, j: bee_blend.Held, nails: Set<u64>) {
+    h.w.lost.about(h.w.things[i].name)
+    let n = h.at.len()
+    let there = j.who < n && j.on < n
+    let one: Option<u64> = if there { h.at[j.who] } else { .None }
+    let two: Option<u64> = if there { h.at[j.on] } else { .None }
+    let .Some(me) = h.at[i] else { return h.w.lost.miss(NOT_BOTH) }
+    if one.is_none() || two.is_none() { return h.w.lost.miss(NOT_BOTH) }
+    if nails.contains(j.who) && !nails.contains(j.on) { one = .None } else if nails.contains(j.on) { two = .None }
+    if j.kind == "Turns" || j.kind == "Pushes" { return h.motor(me, j, one, two) }
+    let .Some(kind) = bee_scene.JOINTS.find_index({ k => k == j.kind }) else { return }
+    // Held the other way round, what the world holds is the other one.
+    let turned = one.is_none()
+    let k: f32 = if kind == 3 { h.scale } else { 1.0 }
+    let to = bee_scene.Joint { ends: j.ends, breaks: j.breaks, meet: j.meet, ..bee_scene.Joint.new(kind) }
+    if to.has_way() && j.ends {
+        to.low = (if turned { -j.high } else { j.low }) * k
+        to.high = (if turned { -j.low } else { j.high }) * k
+    }
+    if h.s.objects[me].what == .Mesh || !to.is_sound() { return }
+    h.s.objects[me].joint = to.values()
+    h.s.objects[me].links = if turned { [two, .None] } else { [one, two] }
+}
+priv const NOT_BOTH: str = "joints whose two things aren't both here"
+/// It drives the joint of the same two, if that goes the way that the motor does.
+priv fn Host.motor(mut h: Host, me: u64, j: bee_blend.Held, one: Option<u64>, two: Option<u64>) {
+    let kind: u64 = if j.kind == "Turns" { 2 } else { 3 }
+    let way = bee_scene.axes_of(h.s.stand(me).turn).right
+    for k in 0..h.s.objects.len() {
+        let o: view bee_scene.Object = h.s.objects[k]
+        if o.gone || o.links.len() < 2 { continue }
+        let .Some(had) = bee_scene.Joint.of(o.joint) else { continue }
+        let sign: f32 = if o.links[0] == one && o.links[1] == two { 1.0 } else if o.links[0] == two && o.links[1] == one { -1.0 } else { 0.0 }
+        let a = bee_scene.axes_of(h.s.stand(k).turn)
+        let turn = way.dot(if kind == 2 { a.back } else { a.right })
+        if sign == 0.0 || had.kind != kind || !(turn.abs() >= 0.999) { continue }
+        had.speed = j.speed * sign * (if turn < 0.0 { -1.0 } else { 1.0 }) * (if kind == 3 { h.scale } else { 1.0 })
+        had.force = j.force
+        if had.is_sound() { h.s.objects[k].joint = had.values() }
+        h.drop(me)
+        return
+    }
+    h.w.lost.miss("motors without a hinge or a slider along the same axis")
+}
+
+// ---- how its pictures are made
+priv fn Host.camera_and_sky(mut h: Host) {
+    let s = bee_scene.Setup {}
+    if h.w.camera is .Some(c) && c < h.at.len() { s.camera = h.at[c] }
+    if h.w.sky is .Some(c) {
+        let k = brightest(c).max(1.0)
+        s.sky = part3(c, k)
+        s.strength = (h.w.strength * k).max(0.0).min(1.0e4)
+    }
+    if h.w.look is .Some(l) { s.tone = tone_of(l) }
+    if h.w.size is .Some(z) {
+        let k = (8192.0 / std.num.max(z.0, z.1).to_f64()).min(1.0)
+        s.width = std.num.clamp((z.0.to_f64() * k).to_u32(), 8, 8192)
+        s.height = std.num.clamp((z.1.to_f64() * k).to_u32(), 8, 8192)
+    }
+    if s.is_sound() { h.s.setup = s }
+}
+/// What Blender's pictures are developed with; what isn't sound stays as usual.
+priv fn tone_of(l: bee_blend.Shows) -> bee_scene.Tone {
+    let t = bee_scene.Tone {}
+    if l.exposure.is_finite() { t.exposure = l.exposure.max(-20.0).min(20.0) }
+    if bee_scene.FILMS.find_index({ n => n == l.film }) is .Some(k) { t.film = bee_scene.film_at(k) ?? .Agx }
+    t.look = bee_scene.TONES.find_index({ n => n == l.look }) ?? 0
+    if !t.film.takes(t.look) { t.look = 0 }
+    if l.gamma >= 0.01 && l.gamma <= 5.0 { t.gamma = l.gamma }
+    if l.bends is .Some(b) {
+        let c = bee_scene.Curves { lines: [[bee_scene.Knee { x: p.0, y: p.1, straight: p.2 } for p in line] for line in b.lines], black: b.black, white: b.white, on: b.on, off: false }
+        if c.is_sound() && !c.is_plain() { t.curves = .Some(c) }
+    }
+    t
+}

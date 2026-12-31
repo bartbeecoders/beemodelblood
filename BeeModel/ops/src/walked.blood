@@ -1,0 +1,102 @@
+/// What moves in a Blender file, as keys.
+namespace bee_ops
+
+/// What becomes of a value there: it is bent as a screen shows colours, or it is so many times as much.
+@derive(Copy)
+enum Made { Bent, Times(f32) }
+priv fn Made.of(m: Made, v: f32) -> f32 { match m { .Bent => shown(v.max(0.0).min(1.0)), .Times(k) => v * k } }
+priv fn within_values(prop: u32, v: f32) -> f32 { if bee_scene.values_with(prop) is .Some(k) { v.max(bee_scene.VALUES[k].low).min(bee_scene.VALUES[k].high) } else { v } }
+
+/// A curve of another program as keys here.
+fn track_from(m: bee_blend.Moves, how: Made) -> bee_scene.Track {
+    let t = bee_scene.Track { prop: m.prop, before: bee_scene.Beyond.at(m.before.to_u64()), after: bee_scene.Beyond.at(m.after.to_u64()) }
+    for k in m.keys {
+        let left = handle_from(k.value, k.left, how)
+        let right = handle_from(k.value, k.right, how)
+        let line = left[0] < -1.0e-6 && right[0] > 1.0e-6 && (left[1] / left[0] - right[1] / right[0]).abs() <= 1.0e-3 * (right[1] / right[0]).abs().max(1.0e-3)
+        let between: bee_scene.Between = match k.between { 0 => .Constant, 1 => .Linear, _ => .Bezier }
+        t.keys.push(bee_scene.Key { at: k.at, value: within_values(t.prop, how.of(k.value)), between, hand: if line { .Aligned } else { .Free }, left, right })
+    }
+    // Where the handles are as they would be made here, they are: then they follow what is changed.
+    let hands: [bee_scene.Hand; 2] = [.Auto, .Vector]
+    for hand in hands { as_made(mut t, hand) }
+    t.fit()
+    t
+}
+priv fn handle_from(v: f32, h: [f32; 2], how: Made) -> [f32; 2] {
+    let d = how.of(v + h[1]) - how.of(v)
+    [h[0], if d.is_finite() { d } else { 0.0 }]
+}
+priv fn is_alike(a: [f32; 2], b: [f32; 2], far: f32) -> bool { (a[0] - b[0]).abs() <= 0.02 && (a[1] - b[1]).abs() <= far }
+priv fn as_made(mut t: bee_scene.Track, hand: bee_scene.Hand) {
+    let made = t.clone()
+    for i in 0..made.keys.len() { made.keys[i].hand = hand }
+    made.fit()
+    let n = t.keys.len()
+    for i in 0..n {
+        let k = t.keys[i]
+        let m = made.keys[i]
+        if k.hand != .Aligned && k.hand != .Free { continue }
+        let far = k.value.abs().max(m.right[1].abs()).max(m.left[1].abs()).max(1.0e-3) * 1.0e-3
+        // One before the first key or after the last does nothing.
+        let left = is_alike(k.left, m.left, far) || (i == 0 && t.before != .Straight)
+        let right = is_alike(k.right, m.right, far) || (i + 1 == n && t.after != .Straight)
+        if (left && right) || (k.between != .Bezier && i == 0) { t.keys[i].hand = hand }
+    }
+}
+
+priv fn round_to(v: f32, was: f32) -> f32 { v + ((was - v) / 360.0).round() * 360.0 }
+/// The same turn in the way that is nearest to the one before it, so that nothing spins between two frames.
+priv fn nearest_turn(t: bee_scene.Vec3, was: bee_scene.Vec3) -> bee_scene.Vec3 {
+    let a = bee_scene.Vec3.new(round_to(t.x, was.x), round_to(t.y, was.y), round_to(t.z, was.z))
+    let b = bee_scene.Vec3.new(round_to(t.x + 180.0, was.x), round_to(180.0 - t.y, was.y), round_to(t.z + 180.0, was.z))
+    if how_far(b, was) < how_far(a, was) { b } else { a }
+}
+priv fn how_far(t: bee_scene.Vec3, was: bee_scene.Vec3) -> f32 { (t.x - was.x).abs() + (t.y - was.y).abs() + (t.z - was.z).abs() }
+/// Where something is at each frame, as keys. `solid`: it has a size.
+fn walked(all: [(f32, [f64; 16])], scale: f64, solid: bool) -> Vec<bee_scene.Track> {
+    let to: Vec<Vec<(f32, f32)>> = [[], [], [], [], [], [], [], [], []]
+    let was = bee_scene.Vec3.zero()
+    for n in 0..all.len() {
+        let f = all[n].0
+        let m = all[n].1
+        let one = bee_scene.Vec3.new(1.0, 1.0, 1.0)
+        let p = if solid { parted_of(m, scale).stand } else { bee_scene.Stand { at: bee_scene.Vec3.new((m[12] * scale).to_f32(), (m[13] * scale).to_f32(), (m[14] * scale).to_f32()), turn: looks_along(m), scale: one } }
+        let turn = if n == 0 { p.turn } else { nearest_turn(p.turn, was) }
+        was = turn
+        for k in 0..3 {
+            to[k].push((f, p.at.get(k)))
+            to[3 + k].push((f, turn.get(k)))
+            to[6 + k].push((f, p.scale.get(k)))
+        }
+    }
+    let out: Vec<bee_scene.Track> = []
+    for group in 0..(if solid { 3u64 } else { 2u64 }) {
+        // All three of them, if one moves.
+        if stands_still(to[group * 3]) && stands_still(to[group * 3 + 1]) && stands_still(to[group * 3 + 2]) { continue }
+        for i in group * 3..group * 3 + 3 { out.push(keys_for(to[i], i.to_u32())) }
+    }
+    out
+}
+priv fn stands_still(l: [(f32, f32)]) -> bool {
+    for k in l { if !((k.1 - l[0].1).abs() <= 1.0e-5 * l[0].1.abs().max(1.0)) { return false } }
+    true
+}
+/// Without those that are on the line between their neighbours: of each run at most 32 are looked at again.
+priv fn keys_for(l: [(f32, f32)], prop: u32) -> bee_scene.Track {
+    let t = bee_scene.Track { prop }
+    let from: u64 = 0
+    for n in 0..l.len() {
+        let needed = n == 0 || n + 1 == l.len() || n - from >= 32
+        if !needed { for k in from + 1..n + 1 {
+            let (a, b, c) = (l[from], l[k], l[n + 1])
+            if (a.1 + (c.1 - a.1) * (b.0 - a.0) / (c.0 - a.0) - b.1).abs() > 2.0e-5 * b.1.abs().max(1.0) { needed = true }
+        } }
+        if needed {
+            from = n
+            t.keys.push(bee_scene.Key { at: l[n].0, value: l[n].1, between: .Linear })
+        }
+    }
+    t.fit()
+    t
+}

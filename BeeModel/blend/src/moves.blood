@@ -1,0 +1,281 @@
+/// Movement from the files of others: what each value is at some frames, and how it goes on from there.
+namespace bee_blend
+
+/// `between`: 0 it stays until the next, 1 evenly, 2 by its handles, which are seen from the key itself.
+@derive(Copy, Eq)
+pub struct Moment { pub at: f32, pub value: f32, pub between: u8 = 1, pub left: [f32; 2] = [0.0, 0.0], pub right: [f32; 2] = [0.0, 0.0] }
+/// `prop`: which number of a thing it is, as BeeModel's own files count them. `before` and `after` its keys: 0 it stays, 1 straight
+/// on, 2 the same again, 3 again from there, 4 to and fro.
+@derive(Eq)
+pub struct Moves { pub prop: u32, pub keys: Vec<Moment>, pub before: u8 = 0, pub after: u8 = 0 }
+/// What a curve is of: as Blender writes it, and which of several numbers.
+struct Curve { path: str, index: u64, it: Moves }
+
+/// More than anybody makes by hand, or a program for a long film.
+priv const MOST_KEYS: u64 = 1_000_000
+
+/// The same for another number: each value so many times, and that much more.
+fn Moves.with(m: Moves, prop: u32, k: f32, more: f32) -> Moves {
+    let keys: Vec<Moment> = Vec.with_capacity(m.keys.len())
+    for o in m.keys { keys.push(Moment { at: o.at, value: o.value * k + more, between: o.between, left: [o.left[0], o.left[1] * k], right: [o.right[0], o.right[1] * k] }) }
+    Moves { prop, keys, before: m.before, after: m.after }
+}
+fn Moves.at(m: Moves, f: f32) -> f32 {
+    if m.keys.is_empty() { return 0.0 }
+    let a = m.keys[0]
+    let b = m.keys[m.keys.len() - 1]
+    let long = b.at - a.at
+    if f >= a.at && f <= b.at { return m.inside(f) }
+    let early = f < a.at
+    let end = if early { a } else { b }
+    if !(long > 0.0) { return end.value }
+    let times = ((f - a.at) / long).floor()
+    let on = (f - a.at - times * long).max(0.0).min(long)
+    match if early { m.before } else { m.after } {
+        1 => {
+            let near = if early { m.keys[1] } else { m.keys[m.keys.len() - 2] }
+            let hand = if early { end.left } else { end.right }
+            let slope: f32 = match end.between {
+                0 => 0.0
+                1 => (end.value - near.value) / (end.at - near.at)
+                _ => if hand[0].abs() > 1.0e-6 { hand[1] / hand[0] } else { 0.0 }
+            }
+            end.value + slope * (f - end.at)
+        }
+        // Where one round ends and the next begins it is at its end, as in Blender.
+        2 => if f > b.at && on <= 1.0e-4 { b.value } else { m.inside(a.at + on) }
+        3 => m.inside(a.at + on) + times * (b.value - a.value)
+        4 => m.inside(if times - (times * 0.5).floor() * 2.0 < 0.5 { a.at + on } else { b.at - on })
+        _ => end.value
+    }
+}
+priv fn along(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    a * u * u * u + 3.0 * b * u * u * t + 3.0 * c * u * t * t + d * t * t * t
+}
+priv fn Moves.inside(m: Moves, f: f32) -> f32 {
+    // How many keys there are up to here.
+    let low: u64 = 0
+    let high = m.keys.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if m.keys[mid].at <= f { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return m.keys[0].value }
+    let a = m.keys[low - 1]
+    if low == m.keys.len() { return a.value }
+    let b = m.keys[low]
+    let long = b.at - a.at
+    if a.between == 0 || !(long > 0.0) { return a.value }
+    let t = (f - a.at) / long
+    if a.between == 1 { return a.value + (b.value - a.value) * t }
+    let rx = a.right[0].max(0.0)
+    let lx = b.left[0].min(0.0)
+    // One that goes beyond the other key is shorter.
+    let k = if rx > long { long / rx } else { 1.0 }
+    let l = if 0.0 - lx > long { long / (0.0 - lx) } else { 1.0 }
+    let x1 = rx * k / long
+    let x2 = 1.0 + lx * l / long
+    let from: f32 = 0.0
+    let to: f32 = 1.0
+    for _ in 0..30 {
+        let mid = (from + to) * 0.5
+        if along(0.0, x1, x2, 1.0, mid) < t { from = mid } else { to = mid }
+    }
+    along(a.value, a.value + a.right[1] * k, b.value + b.left[1] * l, b.value, (from + to) * 0.5)
+}
+/// The first frame and the last.
+fn Moves.span(m: Moves) -> (f32, f32) { if m.keys.is_empty() { (0.0, 0.0) } else { (m.keys[0].at, m.keys[m.keys.len() - 1].at) } }
+
+priv fn bounce(u: f32) -> f32 {
+    let k: f32 = 7.5625
+    if u < 1.0 / 2.75 { return k * u * u }
+    if u < 2.0 / 2.75 {
+        let v = u - 1.5 / 2.75
+        return k * v * v + 0.75
+    }
+    if u < 2.5 / 2.75 {
+        let v = u - 2.25 / 2.75
+        return k * v * v + 0.9375
+    }
+    let v = u - 2.625 / 2.75
+    k * v * v + 0.984375
+}
+/// How far it is, of what goes from 0 to 1 in the ways that Blender calls easing. `t`: from 0 to 1; `of`: its number there.
+priv fn ease_in(of: i64, t: f32, back: f32) -> f32 {
+    match of {
+        12 => 1.0 - (t * 1.5707964).cos()
+        9 => t * t
+        6 => t * t * t
+        10 => t * t * t * t
+        11 => t * t * t * t * t
+        8 => if t <= 0.0 { 0.0 } else { (2.0f32).pow(10.0 * (t - 1.0)) }
+        5 => 1.0 - (1.0 - t * t).max(0.0).sqrt()
+        3 => t * t * ((back + 1.0) * t - back)
+        4 => 1.0 - bounce(1.0 - t)
+        _ => t
+    }
+}
+/// How much more it is than the first of two keys, of which the second is `up` more. `long`: how many frames there are between them.
+priv fn ease(k: At, of: i64, t: f32, up: f32, long: f32) -> f32 {
+    let back = k.float("back")
+    // Which way it goes by itself differs.
+    let way = k.int("easing")
+    if way == 0 { way = if of == 3 || of == 4 || of == 7 { 2 } else { 1 } }
+    if of == 7 { return spring(k, way, t, up, long) }
+    if way == 1 { return up * ease_in(of, t, back) }
+    if way == 2 { return up * (1.0 - ease_in(of, 1.0 - t, back)) }
+    let far = if of == 3 { back * 1.525 } else { back }
+    up * (if t < 0.5 { ease_in(of, t * 2.0, far) * 0.5 } else { 1.0 - ease_in(of, 2.0 - t * 2.0, far) * 0.5 })
+}
+/// As a spring, whose swings die out. How far, which can be less than the way there itself; how long each takes, in frames.
+priv fn spring(k: At, way: i64, t: f32, up: f32, long: f32) -> f32 {
+    let wide = k.float("amplitude")
+    let every = k.float("period")
+    if t <= 0.0 || t >= 1.0 { return up * t.max(0.0).min(1.0) }
+    let x = match way {
+        1 => t - 1.0
+        2 => 0.0 - t
+        _ => t * 2.0 - 1.0
+    }
+    let half = x >= 0.0 && way != 1 && way != 2
+    if half { x = 0.0 - x }
+    if every == 0.0 { every = long * (if way == 1 || way == 2 { 0.3 } else { 0.45 }) }
+    let less: f32 = 1.0
+    let turn: f32 = 6.2831855
+    let from: f32 = 0.0
+    if wide == 0.0 || wide < up.abs() {
+        from = every / 4.0
+        less = wide / up.abs()
+        let near = (x * long).abs()
+        if near < from {
+            let l = near / from
+            less = less * l + 1.0 - l
+        }
+        wide = up
+    } else { from = every / turn * (up / wide).asin() }
+    let v = less * wide * (2.0f32).pow(10.0 * x) * ((x * long - from) * turn / every).sin()
+    match way {
+        1 => 0.0 - v
+        2 => v + up
+        _ => if half { up + v * 0.5 } else { 0.0 - v * 0.5 }
+    }
+}
+
+/// The key at `x`, unless there is one already.
+priv fn put_key(mut keys: Vec<Moment>, m: Moment) -> bool {
+    if !keys.is_empty() && m.at - keys[keys.len() - 1].at < 1.0e-3 { return false }
+    keys.push(m)
+    true
+}
+priv fn keys_of(c: At) -> Vec<Moment> {
+    let n = std.num.min(c.count("totvert"), MOST_KEYS)
+    let keys: Vec<Moment> = []
+    let all = c.row("bezt", n)
+    for i in 0..all.len() {
+        let v: [f32; 9] = [0.0; 9]
+        for j in 0..9 { v[j] = all[i].number("vec", j).to_f32() }
+        let (x, y) = (v[3], v[4])
+        let of = all[i].int("ipo")
+        if !put_key(mut keys, Moment { at: x, value: y, between: if of == 0 { 0 } else if of == 2 { 2 } else { 1 }, left: [v[0] - x, v[1] - y], right: [v[6] - x, v[7] - y] }) { continue }
+        if of <= 2 || i + 1 >= all.len() { continue }
+        // What has a name of its own there has a key at every frame here.
+        let x2 = all[i + 1].number("vec", 3).to_f32()
+        let y2 = all[i + 1].number("vec", 4).to_f32()
+        let long = x2 - x
+        let f = x.floor() + 1.0
+        while f < x2 - 1.0e-3 && keys.len() < MOST_KEYS && f < 1.0e7 {
+            keys.push(Moment { at: f, value: y + ease(all[i], of, (f - x) / long, y2 - y, long) })
+            f += 1.0
+        }
+    }
+    if keys.is_empty() { for p in c.row("fpt", n) { let _ = put_key(mut keys, Moment { at: p.number("vec", 0).to_f32(), value: p.number("vec", 1).to_f32() }) } }
+    keys
+}
+priv fn onward(v: i64, usual: u8) -> u8 {
+    match v {
+        1 => 2
+        2 => 3
+        3 => 4
+        _ => usual
+    }
+}
+priv fn curve_of(c: At, mut lost: Losses) -> Option<Curve> {
+    // Off.
+    if c.flag("flag", 16) { return .None }
+    let keys = keys_of(c)
+    if keys.is_empty() { return .None }
+    for k in keys { if !(k.at.is_finite() && k.value.is_finite()) { return .None } }
+    let on: u8 = if c.int("extend") == 1 { 1 } else { 0 }
+    let it = Moves { prop: 0, keys, before: on, after: on }
+    for m in c.chain("modifiers") {
+        // Off, or not possible.
+        if m.flag("flag", 0x11) { continue }
+        if m.int("type") == 4 && m.go("data") is .Some(d) {
+            it.before = onward(d.int("before_mode"), it.before)
+            it.after = onward(d.int("after_mode"), it.after)
+            if d.int("before_cycles") != 0 || d.int("after_cycles") != 0 { lost.miss("how many times a movement repeats (it does so for ever here)") }
+        } else { lost.miss("what modifiers do to movement, such as noise") }
+    }
+    .Some(Curve { path: c.letters("rna_path"), index: c.count("array_index"), it })
+}
+/// All curves that move something of this.
+fn curves(o: At, mut lost: Losses) -> Vec<Curve> {
+    let out: Vec<Curve> = []
+    let .Some(a) = o.go("adt") else { return out }
+    if !a.chain("drivers").is_empty() { lost.miss("what drivers work out") }
+    if !a.chain("nla_tracks").is_empty() { lost.miss("strips of movement (NLA)") }
+    let .Some(act) = a.go("action") else { return out }
+    if act.is_elsewhere() {
+        lost.miss("things from other files")
+        return out
+    }
+    // Since 4.4 in layers, each with a part for everything that it moves. The old list is there too then, with just the first part.
+    if act.int("layer_array_num") <= 0 {
+        for c in act.chain("curves") { if curve_of(c, mut lost) is .Some(m) { out.push(m) } }
+        return out
+    }
+    let layers = act.pointers("layer_array", act.count("layer_array_num"))
+    if layers.len() > 1 { lost.miss("layers of movement but the first") }
+    if layers.is_empty() { return out }
+    if act.follow(layers[0]) is .Some(l) { in_layer(act, l, a.int("slot_handle"), mut out, mut lost) }
+    out
+}
+priv fn in_layer(act: At, layer: At, me: i64, mut out: Vec<Curve>, mut lost: Losses) {
+    let datas = act.pointers("strip_keyframe_data_array", act.count("strip_keyframe_data_array_num"))
+    for p in layer.pointers("strip_array", layer.count("strip_array_num")) {
+        let .Some(s) = act.follow(p) else { continue }
+        let k = s.count("data_index")
+        if s.int("strip_type") != 0 || k >= datas.len() { continue }
+        let .Some(d) = act.follow(datas[k]) else { continue }
+        for q in d.pointers("channelbag_array", d.count("channelbag_array_num")) {
+            let .Some(b) = act.follow(q) else { continue }
+            if b.int("slot_handle") != me { continue }
+            for f in b.pointers("fcurve_array", b.count("fcurve_array_num")) { if act.follow(f) is .Some(c) && curve_of(c, mut lost) is .Some(m) { out.push(m) } }
+        }
+    }
+}
+
+/// What is in quotes after `head`, and what follows those: of `nodes["Name"].inputs[3]` the name and `].inputs[3]`.
+fn quoted(path: str, head: str) -> Option<(str, str)> {
+    if !path.starts_with(head) { return .None }
+    let name = ""
+    let back = false
+    let at = head.len()
+    while at < path.len() {
+        let c = path.byte(at)
+        if back { back = false } else if c == '\\' { back = true } else if c == '"' { return .Some((name, path[at + 1..].clone())) }
+        let from = at
+        at += 1
+        while at < path.len() && path.byte(at) & 0xc0 == 0x80 { at += 1 }
+        if !back { name.push(path[from..at]) }
+    }
+    .None
+}
+/// In `nodes["Name"].inputs[3].default_value`: the name and the 3.
+fn socket(path: str) -> Option<(str, u64)> {
+    let (name, rest) = quoted(path, "nodes[\"")?
+    if !rest.starts_with("].inputs[") || !rest.ends_with("].default_value") { return .None }
+    let n = (try std.num.parse_u64(rest[9..rest.len() - 15])).ok()?
+    .Some((name, n))
+}

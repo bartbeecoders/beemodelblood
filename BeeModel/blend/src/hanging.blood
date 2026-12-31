@@ -1,0 +1,301 @@
+/// What hangs on what in a scene, and the bones of its skeletons as things that hang on them.
+namespace bee_blend
+
+/// A skeleton may have so many bones here, with itself.
+priv const MOST_LIMBS: u64 = 1000
+
+/// What hangs on what; and an empty that nothing hangs on is of no use here. `pace`: see `tie`.
+fn Reader.hang(mut r: Reader, all: [Blend], pace: f32) {
+    for i in 0..r.olds.len() {
+        let (copy, spot) = r.olds[i]
+        let .Some(o) = at_spot(all, spot) else { continue }
+        let (to, direct) = r.above(o, i, copy)
+        r.world.things[i].parent = to
+        if direct && to is .Some(p) { r.world.things[i].own = r.own_of(o, i, p) }
+    }
+    r.stir(all)
+    r.limbs(all)
+    r.tie(all, pace)
+    r.leave_out()
+}
+/// The nearest that is here, and whether that is its own parent.
+priv fn Reader.above(r: Reader, o: At, i: u64, copy: u64) -> (Option<u64>, bool) {
+    let up = o.go("parent")
+    let direct = true
+    for _ in 0..1000 {
+        let .Some(p) = up else { break }
+        if p.is_elsewhere() { break }
+        if r.thing(copy, p) is .Some(k) && k != i { return (.Some(k), direct) }
+        direct = false
+        up = p.go("parent")
+    }
+    (.None, false)
+}
+/// What is between it and its parent, and its own place, if those are all there is to say.
+priv fn Reader.own_of(mut r: Reader, o: At, i: u64, p: u64) -> Option<([f64; 16], [f64; 16])> {
+    let how = o.int("partype") & 15
+    if how != 0 && how != 4 && !(how == 7 && r.world.things[p].kind is .Bone(_, _)) { return .None }
+    let fix = o.matrix("parentinv")
+    let own = local(o, mut r.places)
+    let on: [f64; 16] = ONE
+    // Of a bone it is the far end; or it goes by how far that was moved from where it rests.
+    if how == 7 {
+        let a = o.go("parent")?
+        let (pose, before) = limb(a, o.text("parsubstr"))?
+        on = pose
+        fix = times(before, fix)
+    }
+    let m = times(times(times(r.world.things[p].matrix, on), fix), own)
+    // Not if constraints, or something else, had a hand in it.
+    let most: f64 = 1.0
+    for v in r.world.things[i].matrix { most = most.max(v.abs()) }
+    if is_near(m, r.world.things[i].matrix, most * 1.0e-6) { .Some((fix, own)) } else { .None }
+}
+priv fn is_needed(t: Thing) -> bool { !(t.kind is .Empty(_)) || t.joint.is_some() }
+/// Takes empties out that nothing hangs on, and counts the others anew.
+priv fn Reader.leave_out(mut r: Reader) {
+    let used: Vec<bool> = [is_needed(t) for t in r.world.things]
+    for i in 0..used.len() {
+        if !is_needed(r.world.things[i]) { continue }
+        let up = r.world.things[i].parent
+        while up is .Some(p) {
+            if p >= used.len() || used[p] { break }
+            used[p] = true
+            up = r.world.things[p].parent
+        }
+    }
+    let new: Vec<Option<u64>> = []
+    let n: u64 = 0
+    for u in used {
+        new.push(if u { .Some(n) } else { .None })
+        if u { n += 1 }
+    }
+    let old = std.mem.replace(mut r.world.things, [])
+    let i: u64 = 0
+    for t in move old {
+        i += 1
+        if !used[i - 1] { continue }
+        let t = t
+        t.parent = of(new, t.parent)
+        for k in 0..t.changes.len() { t.changes[k].thing = of(new, t.changes[k].thing) }
+        for k in 0..t.pullers.len() { t.pullers[k] = of(new, t.pullers[k]) }
+        let gone = false
+        if t.joint is .Some(h) { if of(new, .Some(h.who)) is .Some(who) && of(new, .Some(h.on)) is .Some(on) { t.joint = .Some(Held { who, on, ..h.clone() }) } else { gone = true } }
+        if gone { t.joint = .None }
+        r.world.things.push(t)
+    }
+    r.world.camera = of(new, r.world.camera)
+}
+priv fn of(new: [Option<u64>], i: Option<u64>) -> Option<u64> { if i is .Some(k) && k < new.len() { new[k] } else { .None } }
+
+// ---- bones
+/// A skeleton: which thing it is, and which things its bones became, by their names; and of those the ones that bend.
+priv struct Limbs { thing: u64, all: Map<str, u64> = Map.new(), bend: Map<str, u64> = Map.new() }
+/// Where a bone is in its skeleton, and which thing it became.
+@derive(Copy)
+priv struct Placed { at: [f64; 16], thing: Option<u64> }
+/// One that doesn't take all from the one before it: the bone, its thing, and what is between.
+@derive(Copy)
+priv struct Loose { bone: u64, thing: u64, fix: [f64; 16] }
+/// What is looked at while the bones of one skeleton are gone through. `rig`: its place in `Places.rigs`.
+priv struct Boning { me: u64, copy: u64, rig: u64, keep: Vec<bool>, moving: bool, stirs: bool, film: (f32, f32), taken: u64 = 0, placed: Vec<Placed> = [], loose: Vec<Loose> = [] }
+
+/// The bones of each skeleton, as things that hang on it; and what goes with them.
+priv fn Reader.limbs(mut r: Reader, all: [Blend]) {
+    let film: (f32, f32) = if r.world.film is .Some(f) { (f.first.to_f32(), f.last.to_f32()) } else { (0.0, 0.0) }
+    let stirs = has_actions(all, r.olds)
+    let rigs: Vec<Limbs> = []
+    for i in 0..r.olds.len() {
+        if !(r.world.things[i].kind is .Bone(_, _)) { continue }
+        let (copy, spot) = r.olds[i]
+        let .Some(o) = at_spot(all, spot) else { continue }
+        r.about(o.name())
+        let .Some(rig) = r.places.rig(o) else { continue }
+        let keep = r.kept(all, o, rig, copy)
+        let moving = false
+        for h in r.places.rigs[rig].hows { if !h.moves.is_empty() { moving = true } }
+        let b = Boning { me: i, copy, rig, keep, moving, stirs, film }
+        let l = Limbs { thing: i }
+        for n in 0..r.places.rigs[rig].all.len() { r.limb_of(mut b, mut l, n) }
+        r.follow_loose(mut b)
+        rigs.push(l)
+    }
+    r.about("")
+    for i in 0..r.olds.len() { if at_spot(all, r.olds[i].1) is .Some(o) { r.pulled(i, o, rigs) } }
+    r.about("")
+    r.warn_apart()
+}
+/// Of a large skeleton only what moves something, and what that hangs on.
+priv fn Reader.kept(mut r: Reader, all: [Blend], o: At, rig: u64, copy: u64) -> Vec<bool> {
+    let n = r.places.rigs[rig].all.len()
+    let curved = false
+    for b in r.places.rigs[rig].all { if b.bends && b.curved { curved = true } }
+    if curved { r.miss("bones that are curved themselves (Bendy Bones)") }
+    if n < MOST_LIMBS { return Vec.filled(n, true) }
+    r.miss("bones that move nothing themselves, of a skeleton with 1000 or more")
+    let ties: Set<str> = Set.new()
+    for e in r.olds { if e.0 == copy && at_spot(all, e.1) is .Some(k) && k.int("partype") & 15 == 7 && k.pointer("parent") == o.old { let _ = ties.insert(k.text("parsubstr")) } }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let b: view Bony = r.places.rigs[rig].all[i]
+        if !b.bends && !ties.contains(b.name) { continue }
+        let up: Option<u64> = .Some(i)
+        while up is .Some(k) {
+            if keep[k] { break }
+            keep[k] = true
+            up = r.places.rigs[rig].all[k].up
+        }
+    }
+    keep
+}
+priv fn between(b: Option<[f64; 16]>, a: [f64; 16]) -> [f64; 16] { if b is .Some(u) && undone(u) is .Some(back) { times(back, a) } else { ONE } }
+/// One bone as a thing.
+priv fn Reader.limb_of(mut r: Reader, mut w: Boning, mut l: Limbs, n: u64) {
+    let b = r.places.rigs[w.rig].all[n].clone()
+    let how = r.places.rigs[w.rig].hows[n].clone()
+    let rests = r.places.rigs[w.rig].rests
+    let on: [f64; 16] = ONE
+    let before: [f64; 16] = ONE
+    let parent: Option<u64> = .Some(w.me)
+    if b.up is .Some(u) {
+        on = w.placed[u].at
+        parent = w.placed[u].thing
+        before = r.places.rigs[w.rig].all[u].rest
+    }
+    let fix = between(.Some(before), b.rest)
+    let at = r.places.rigs[w.rig].saved[n]
+    // Its own numbers, or what comes to the same if those mean something else there.
+    let plain = !rests && how.stuck.is_none() && b.plain()
+    let own: [f64; 16] = if rests { ONE } else if how.stuck is .Some(m) { m } else if plain && how.chan is .Some(c) { stance(b, c, [], 0.0) } else { between(.Some(times(on, fix)), at) }
+    let wanted = w.keep[n]
+    if !wanted || w.taken + 1 >= MOST_LIMBS || r.world.things.len() >= MOST_THINGS || parent.is_none() {
+        w.placed.push(Placed { at, thing: .None })
+        if wanted { r.miss("bones beyond the 1000th") }
+        return
+    }
+    w.taken += 1
+    if w.stirs && !rests && (how.led || (w.moving && (how.tied || how.stuck.is_some()))) { r.miss("movement that constraints give to bones (in Blender, Bake Action makes keys of it)") }
+    let me = r.world.things.len()
+    if !b.plain() && !rests && how.stuck.is_none() && w.moving { w.loose.push(Loose { bone: n, thing: me, fix }) }
+    w.placed.push(Placed { at, thing: .Some(me) })
+    l.all.insert(b.name.clone(), me)
+    if b.bends { l.bend.insert(b.name.clone(), me) }
+    let base: view Thing = r.world.things[w.me]
+    let t = Thing { name: b.name.clone(), group: base.group.clone(), folder: base.folder, kind: .Bone(b.long.max(1.0e-4).min(1.0e4), b.rest), matrix: times(base.matrix, at), shown: base.shown && !b.hidden, parent, own: .Some((fix, own)) }
+    if plain && how.chan is .Some(c) { limb_moves(mut t, b, c, how.moves, w.film) }
+    r.world.things.push(t)
+}
+priv fn limb_moves(mut t: Thing, b: Bony, c: Stand, mine: [Curve], film: (f32, f32)) {
+    if mine.is_empty() { return }
+    let turned = false
+    for m in mine { if m.path.starts_with("rot") { turned = true } }
+    if c.mode == 1 || (!turned && c.is_straight()) {
+        for m in mine {
+            if m.index > 2 { continue }
+            let n = m.index.to_u32()
+            match m.path {
+                "location" => if !b.joined { t.moves.push(m.it.with(n, 1.0, 0.0)) }
+                "rotation_euler" => if c.mode == 1 { t.moves.push(m.it.with(n + 3, DEGREES, 0.0)) }
+                "scale" => t.moves.push(m.it.with(n + 6, 1.0, 0.0))
+                _ => {}
+            }
+        }
+        return
+    }
+    let to: (f32, f32) = (1.0e30, -1.0e30)
+    reach(mut to, mine, film)
+    let f = to.0
+    while f <= to.1 && t.places.len() < 100_000 {
+        t.places.push((f, stance(b, c, mine, f)))
+        f += 1.0
+    }
+}
+/// Those that don't take all from the one before them: what comes to the same, at each frame.
+priv fn Reader.follow_loose(mut r: Reader, mut w: Boning) {
+    if w.loose.is_empty() { return }
+    let to: (f32, f32) = (1.0e30, -1.0e30)
+    for h in r.places.rigs[w.rig].hows { reach(mut to, h.moves, w.film) }
+    if (to.1 - to.0).max(0.0) * w.loose.len().to_f32() > 2.0e6 {
+        r.miss("movement of bones that don't inherit all: there is too much of it")
+        return
+    }
+    let slant = false
+    let f = to.0
+    while f <= to.1 {
+        let l = r.places.rigs[w.rig].at(.Some(f))
+        for e in w.loose {
+            let on: [f64; 16] = if r.places.rigs[w.rig].all[e.bone].up is .Some(u) { l[u] } else { ONE }
+            let .Some(back) = undone(times(on, e.fix)) else { continue }
+            let own = times(back, l[e.bone])
+            if is_slanted(own) { slant = true }
+            r.world.things[e.thing].places.push((f, own))
+        }
+        f += 1.0
+    }
+    if slant { r.miss("bones that don't inherit all, on one that is scaled unevenly") }
+}
+priv fn skeleton_of(rigs: [Limbs], i: u64) -> Option<u64> {
+    for k in 0..rigs.len() { if rigs[k].thing == i { return .Some(k) } }
+    .None
+}
+/// What hangs on a bone rather than its skeleton, and which bones move which points.
+priv fn Reader.pulled(mut r: Reader, i: u64, o: At, rigs: [Limbs]) {
+    if o.int("partype") & 15 == 7 && r.world.things[i].own.is_some() && r.world.things[i].parent is .Some(p) && skeleton_of(rigs, p) is .Some(k) {
+        if rigs[k].all.lookup(o.text("parsubstr")) is .Some(b) { r.world.things[i].parent = .Some(b) } else { r.world.things[i].own = .None }
+    }
+    // The weights are for the first one that is on.
+    let which: Vec<u64> = []
+    for only in [true, false] { if which.is_empty() { for c in r.world.things[i].changes { if c.name == "Skeleton" && (c.on || !only) && c.thing is .Some(t) && (which.is_empty() || which[which.len() - 1] != t) { which.push(t) } } } }
+    r.about(r.world.things[i].name.clone())
+    if which.len() > 1 { r.miss("several skeletons on one mesh (its weights are for the first)") }
+    if !which.is_empty() && skeleton_of(rigs, which[0]) is .Some(k) && o.go("data") is .Some(d) { r.world.things[i].pullers = [rigs[k].bend.lookup(g) for g in groups(d, o)] }
+    // Without weights nothing moves it there, and here it would be worked out by itself.
+    let any = r.has_weights(i)
+    let was = std.mem.replace(mut r.world.things[i].changes, [])
+    for c in move was {
+        let near = false
+        for v in c.values { if v.0 == NEARNESS { near = true } }
+        if c.name == "Skeleton" && !any && !near { continue }
+        let c = c
+        if near { c.values = [v.clone() for v in c.values if v.0 != NEARNESS] }
+        r.world.things[i].changes.push(c)
+    }
+}
+priv fn Reader.has_weights(r: Reader, i: u64) -> bool {
+    let t: view Thing = r.world.things[i]
+    let .Shape(s) = t.kind else { return false }
+    for w in r.world.shapes[s].shares { if w.1 > 1.0e-4 && w.0.to_u64() < t.pullers.len() && t.pullers[w.0.to_u64()].is_some() { return true } }
+    false
+}
+priv fn Reader.line_up(r: Reader, i: u64) -> Vec<u64> {
+    let l: Vec<u64> = [i]
+    let at = r.world.things[i].parent
+    while at is .Some(p) {
+        if l.len() > 1000 { break }
+        l.push(p)
+        at = r.world.things[p].parent
+    }
+    l
+}
+priv fn Reader.stirs_before(r: Reader, a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in a {
+        if b.contains(i) { return false }
+        if !r.world.things[i].places.is_empty() { return true }
+        for m in r.world.things[i].moves { if m.prop < 9 { return true } }
+    }
+    false
+}
+/// What bends a shape goes by where the two are as the file was saved.
+priv fn Reader.warn_apart(mut r: Reader) {
+    let l: Vec<u64> = []
+    for i in 0..r.world.things.len() { for c in r.world.things[i].changes { if c.name == "Skeleton" && c.on && c.thing is .Some(b) {
+        let one = r.line_up(i)
+        let two = r.line_up(b)
+        if r.stirs_before(one, two) || r.stirs_before(two, one) { l.push(i) }
+    } } }
+    for i in l {
+        r.about(r.world.things[i].name.clone())
+        r.miss("bones that move as a whole without the shape that they bend, or it without them (hang it on the skeleton)")
+    }
+    r.about("")
+}

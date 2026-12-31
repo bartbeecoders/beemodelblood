@@ -1,16 +1,16 @@
 /// The files of other programs as objects of a scene. BeeModel's Z is up and a unit is a metre; in OBJ mostly Y is up,
-/// and STEP says itself what it is measured in.
+/// and STEP says itself what it is measured in. Blender's are whole scenes: see `welcome.blood`.
 namespace bee_ops
 
 @derive(Copy, Eq, Show)
-pub enum Form { Obj, Stl, Step }
+pub enum Form { Obj, Stl, Step, Blend }
 /// By the end of a file's name.
 pub fn Form.of(name: str) -> Option<Form> {
     let n = std.text.lower(name)
-    if n.ends_with(".obj") { .Some(.Obj) } else if n.ends_with(".stl") { .Some(.Stl) } else if n.ends_with(".step") || n.ends_with(".stp") { .Some(.Step) } else { .None }
+    if n.ends_with(".obj") { .Some(.Obj) } else if n.ends_with(".stl") { .Some(.Stl) } else if n.ends_with(".step") || n.ends_with(".stp") { .Some(.Step) } else if n.ends_with(".blend") { .Some(.Blend) } else { .None }
 }
 /// How the names of files end that can be imported.
-pub const IMPORTS: [str; 4] = [".obj", ".stl", ".step", ".stp"]
+pub const IMPORTS: [str; 5] = [".blend", ".obj", ".stl", ".step", ".stp"]
 /// Which axis is up in a file: as is usual for its form, or one of these.
 pub const UPS: [str; 3] = ["Usual", "Y", "Z"]
 
@@ -28,8 +28,8 @@ pub fn How.of(form: Form, up: str, scale: f32, round: f32) -> Result<How, str> {
     .Ok(How { y_up: match up { "Y" => true, "Z" => false, _ => form == .Obj }, scale, round: round.to_f64() })
 }
 
-/// Objects ready to be added, and what of the file isn't there.
-pub struct Incoming { pub guests: Vec<bee_scene.Guest>, pub meshes: Vec<bee_scene.Mesh>, pub lost: Vec<str>, pub pictures: Vec<bee_scene.Picture> = [], pub folders: Vec<bee_scene.Bringer> = [] }
+/// Objects ready to be added, and what of the file isn't there. `whole`: or all of a scene.
+pub struct Incoming { pub guests: Vec<bee_scene.Guest>, pub meshes: Vec<bee_scene.Mesh>, pub lost: Vec<str>, pub pictures: Vec<bee_scene.Picture> = [], pub folders: Vec<bee_scene.Bringer> = [], priv whole: Option<Welcome> = .None }
 
 /// The number of a point in the file as the place that it has here.
 priv fn turned_up(p: [f32; 3], how: How) -> [f32; 3] {
@@ -55,10 +55,12 @@ const GRAY: [f32; 3] = [0.72, 0.72, 0.72]
 /// `called`: for objects without a name. `beside`: gives the file of that name in the same folder. `stop`: whether it isn't
 /// wanted any more.
 pub fn read_incoming(form: Form, move data: Vec<u8>, how: How, called: str, beside: str -> Option<Vec<u8>> from { beside }, stop: () -> bool) -> Result<Incoming, str> {
+    if form == .Blend { return read_scene(move data, how.scale, beside) }
     let read = match form {
         .Obj => bee_exchange.read_obj(data, called)
         .Stl => bee_exchange.read_stl(data, called)
         .Step => return match bee_step.read_step(move data, called, how.round, stop) { .Ok(w) => parts_of(w, how), .Err(why) => .Err(why.clone()) }
+        .Blend => return .Err("it isn't a model")
     }
     match move read {
         .Err(why) => .Err(why)
@@ -71,6 +73,33 @@ pub fn read_incoming(form: Form, move data: Vec<u8>, how: How, called: str, besi
         }
     }
 }
+/// A Blender file, with those that it has things from: they are asked for by their names.
+priv fn read_scene(move data: Vec<u8>, scale: f32, beside: str -> Option<Vec<u8>> from { beside }) -> Result<Incoming, str> {
+    let files: Vec<bee_blend.Beside> = []
+    let wanted = bee_blend.blend_needs(data, "")
+    let k: u64 = 0
+    while k < wanted.len() && k < MOST_FILES {
+        let name = wanted[k].clone()
+        k += 1
+        if beside(name) is .Some(d) {
+            // Those may have things from others.
+            for n in bee_blend.blend_needs(d, name) { if !wanted.contains(n) { wanted.push(n.clone()) } }
+            files.push(bee_blend.Beside { path: name, data: d })
+        }
+    }
+    match move bee_blend.read_blend(move data, move files) {
+        .Err(why) => .Err(why)
+        .Ok(w) => match move welcome(move w, scale, beside) {
+            .Err(why) => .Err(why)
+            .Ok(got) => {
+                let lost = got.scene.missing.clone()
+                .Ok(Incoming { guests: [], meshes: [], lost, whole: .Some(got) })
+            }
+        }
+    }
+}
+/// So many files one can have things from.
+priv const MOST_FILES: u64 = 200
 /// The colours and pictures that an OBJ has in files beside it. `covers`: which picture a material has.
 priv fn colors_of(mut f: bee_exchange.Found, called: str, mut paints: Map<str, bee_exchange.Paint>, mut pictures: Vec<bee_scene.Picture>, mut covers: Map<str, u64>, beside: str -> Option<Vec<u8>> from { beside }) {
     let files: Vec<Vec<u8>> = []
@@ -184,19 +213,36 @@ priv fn parts_of(w: bee_step.World, how: How) -> Result<Incoming, str> {
     .Ok(Incoming { guests, meshes, lost, folders: [bee_scene.Bringer { name: f.name.clone(), inside: f.inside } for f in w.folders] })
 }
 
-/// Adds them, selected, as one step to undo, and looks at them. `what`: the name of the file.
-pub fn Editor.bring(mut e: Editor, move from: Incoming, what: str) -> Result<str, str> {
+/// Adds them, selected, as one step to undo, and looks at them. `what`: the name of the file. `fresh`: nothing was done yet with
+/// what is here, so that a whole scene takes its place. Gives what to say, and what of the file isn't there.
+pub fn Editor.bring(mut e: Editor, move from: Incoming, what: str, fresh: bool) -> Result<(str, Vec<str>), str> {
     if e.transform.is_some() { e.finish(false) }
     e.end_open("Edit")
-    let Incoming { guests, meshes, lost, pictures, folders } = move from
-    let n = guests.len()
+    let Incoming { guests, meshes, lost, pictures, folders, whole } = move from
     if e.scene.editing.is_some() {
         e.picks = e.level()
         e.scene.set_editing(.None)
     }
-    e.scene.bring(move guests, move meshes, move pictures, folders)
+    let missing = lost
+    if move whole is .Some(w) {
+        let empty = e.scene.objects.find_index({ o => !o.gone }).is_none()
+        if !(empty || fresh) { for l in strange(w, e.scene) { missing.push(l.clone()) } }
+        let Welcome { scene, .. } = move w
+        e.scene.adopt(move scene, empty || fresh)
+    } else { e.scene.bring(move guests, move meshes, move pictures, folders) }
+    // Its keys come along, and it gets none by itself.
+    e.follows = .Nothing
+    defer e.follows = .All
     if e.keep("Import $what") is .Err(why) { return .Err(why.clone()) }
+    let new = e.scene.selected()
     // They may lie far from where was looked.
-    e.frame(.Some(e.scene.selected()))
-    .Ok("Imported ${many(n)} from $what${if lost.is_empty() { "" } else { ". Not taken over: ${std.text.join(lost, "; ")}" }}")
+    e.frame(.Some(new))
+    .Ok(("Imported ${many(new.len())} from $what${if missing.is_empty() { "" } else { ". Not taken over: ${std.text.join(missing, "; ")}" }}", missing))
+}
+/// What of a scene doesn't count in one that has its own.
+priv fn strange(w: Welcome, s: bee_scene.Scene) -> Vec<str> {
+    let out: Vec<str> = ["its sky, camera choice and picture settings (the scene has its own)"]
+    if w.gravity is .Some(g) && g != s.film.gravity { out.push("how strong its gravity is (the scene has its own)") }
+    if w.moves && (w.scene.film.rate - s.film.rate).abs() > 0.01 { out.push("how fast its film goes (the scene has its own number of frames in a second)") }
+    out
 }
