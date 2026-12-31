@@ -545,7 +545,9 @@ fn World.split(mut w: World, k: u64, hits: [Blow]) -> bool {
         if a != b && (new[a] || new[b]) { w.fresh.push(in_order(a.to_u32(), b.to_u32())) }
     }
     sort_pairs(mut w.fresh)
-    for m in makes { for o in olds { if o.i == m.from { put_lot(mut w.bodies[m.to], g, m, o) } } }
+    for m in makes { for o in olds { if o.i == m.from {
+        if put_lot(mut w.bodies[m.to], g, m, o) is .Some(by) { w.shifts.push(Shifted { to: m.to, from: m.from, by }) }
+    } } }
     w.hold_on(g, makes, olds)
     // What it carries goes on being in it for a moment.
     for p in w.rides.clone() { for m in makes {
@@ -553,6 +555,8 @@ fn World.split(mut w: World, k: u64, hits: [Blow]) -> bool {
         if p.0.to_u64() == m.from { w.rides.push((m.to.to_u32(), p.1)) }
         if p.1.to_u64() == m.from { w.rides.push((m.to.to_u32(), p.0)) }
     } }
+    w.lie_on(g, makes, olds)
+    w.hang_on(g, makes, olds)
     // What rested on it has to look anew.
     let wake: Vec<u32> = []
     for c in w.contacts { if changed[c.a.to_u64()] || changed[c.b.to_u64()] {
@@ -565,14 +569,15 @@ fn World.split(mut w: World, k: u64, hits: [Blow]) -> bool {
     w.compare()
     true
 }
-/// The body is these pieces of what `was` there from now on, and goes on as that did.
-fn put_lot(mut b: Body, g: Glue, m: Lot, was: Before) {
+/// The body is these pieces of what `was` there from now on, and goes on as that did. Gives how far its middle is from the
+/// one before; `None` if it has none of them.
+fn put_lot(mut b: Body, g: Glue, m: Lot, was: Before) -> Option<V3> {
     if m.on.is_empty() {
         b.bare = true
         b.held = .None
         b.v = ZERO
         b.w = ZERO
-        return
+        return .None
     }
     let mass: f32 = 0.0
     for i in m.on { mass += g.shards[i].mass }
@@ -598,7 +603,8 @@ fn put_lot(mut b: Body, g: Glue, m: Lot, was: Before) {
     let stays = m.from == m.to && !was.moved
     let light = 1.0 / mass
     let ease = spin.inverse()
-    let r = was.q.matrix().of(mid.minus(was.start.plus(was.off)))
+    let by = mid.minus(was.start.plus(was.off))
+    let r = was.q.matrix().of(by)
     b.off = mid.minus(b.start)
     b.x = was.x.plus(r)
     b.q = was.q
@@ -621,7 +627,54 @@ fn put_lot(mut b: Body, g: Glue, m: Lot, was: Before) {
     b.bare = false
     b.calm = 0.0
     b.isle = ALONE
+    b.sails = []
+    b.sailed = false
+    b.borne = .None
+    b.felt = false
+    b.guided = b.guided && stays
     b.ready()
+    .Some(by)
+}
+/// Which of the new ones has what was at this place of an old one.
+priv fn Glue.shard_at(g: Glue, makes: [Lot], from: u64, place: V3) -> Option<u64> {
+    let near: f32 = 0.0
+    let to: Option<u64> = .None
+    for m in makes { if m.from == from { for s in m.on {
+        let d = g.shards[s].off(place)
+        if to.is_some() && !(d < near) { continue }
+        near = d
+        to = .Some(m.to)
+    } } }
+    to
+}
+/// What bends and was held by it is held by the piece that was there; and which of its corners touched that is not known.
+priv fn World.hang_on(mut w: World, g: Glue, makes: [Lot], olds: [Before]) {
+    for s in 0..w.sheets.len() {
+        for o in olds {
+            let i = o.i.to_u32()
+            w.sheets[s].tips.retain({ t => t.body != i })
+        }
+        for p in 0..w.sheets[s].pins.len() {
+            let pin = w.sheets[s].pins[p]
+            let h = pin.body.to_u64()
+            let .Some(o) = olds.find_index({ o => o.i == h }) else { continue }
+            let place = olds[o].start.plus(olds[o].off).plus(pin.local)
+            let .Some(to) = g.shard_at(makes, h, place) else { continue }
+            w.sheets[s].pins[p].body = to.to_u32()
+            w.sheets[s].pins[p].local = place.minus(w.bodies[to].start.plus(w.bodies[to].off))
+        }
+    }
+}
+/// Grains that lie on it lie on that piece of it.
+priv fn World.lie_on(mut w: World, g: Glue, makes: [Lot], olds: [Before]) {
+    for s in 0..w.sprays.len() { for i in 0..w.sprays[s].grains.len() {
+        let .Some(on) = w.sprays[s].grains[i].stuck else { continue }
+        let h = on.body.to_u64()
+        let .Some(o) = olds.find_index({ o => o.i == h }) else { continue }
+        let place = olds[o].start.plus(olds[o].off).plus(on.at)
+        let .Some(to) = g.shard_at(makes, h, place) else { continue }
+        w.sprays[s].grains[i].stuck = .Some(Stuck { body: to.to_u32(), at: place.minus(w.bodies[to].start.plus(w.bodies[to].off)), n: on.n })
+    } }
 }
 /// What held on to it holds on to the piece that was there.
 priv fn World.hold_on(mut w: World, g: Glue, makes: [Lot], olds: [Before]) {
@@ -630,17 +683,7 @@ priv fn World.hold_on(mut w: World, g: Glue, makes: [Lot], olds: [Before]) {
         let at = if second { w.ties[i].lb } else { w.ties[i].la }
         let .Some(o) = olds.find_index({ o => o.i == h }) else { continue }
         let place = olds[o].start.plus(olds[o].off).plus(at)
-        let to = h
-        let near: f32 = 0.0
-        let any = false
-        for m in makes { if m.from == h { for s in m.on {
-            let d = g.shards[s].off(place)
-            if any && !(d < near) { continue }
-            any = true
-            near = d
-            to = m.to
-        } } }
-        if !any { continue }
+        let .Some(to) = g.shard_at(makes, h, place) else { continue }
         let new = place.minus(w.bodies[to].start.plus(w.bodies[to].off))
         if second {
             w.ties[i].b = to

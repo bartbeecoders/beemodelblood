@@ -5,6 +5,12 @@
 #   ./run.sh FILE.bee           the same with a file; a .blend, .obj, .stl or .step file is imported
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
+#   ./run.sh cloth              a cloth over a table, a curtain and a net: Space plays it, here and in the next ones
+#   ./run.sh soft               jelly, rubber and a cushion under a weight
+#   ./run.sh wind               a flag, a fan, a whirl that lifts leaves, and a magnet
+#   ./run.sh rain               rain, snow, sparks, leaves and a fountain
+#   ./run.sh water              a tank in which a block of water falls over, and a tap that fills a bowl
+#   ./run.sh float              what floats in a pool and what sinks, and honey over a plate
 #   ./run.sh moving             a scene of things that move by keys, with the Timeline below it: Space plays it
 #   ./run.sh nodes              a scene of materials that are made of nodes: bricks, wood, marble, rust
 #   ./run.sh paint              a ball, a mug and a block to paint on, with the brush in your hand and the UV editor beside them
@@ -21,6 +27,7 @@
 #   ./run.sh editing            test selecting, moving, edit mode and undo in BeeModel, without a window (tools/test_editing.sh)
 #   ./run.sh areas              test dividing the window, several views, and the Outliner, without a window (tools/test_areas.sh)
 #   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
+#   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
 #   ./run.sh uv                 test unwrapping and the UV editor in BeeModel, without a window (tools/test_uv.sh)
 #   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
@@ -74,7 +81,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | moving | nodes | paint) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | moving | nodes | paint) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
@@ -84,6 +91,7 @@ case "$what" in
     editing) build_model; tools/test_editing.sh ;;
     areas) build_model; tools/test_areas.sh ;;
     timeline) build_model; tools/test_timeline.sh ;;
+    bending) build_model; tools/test_bending.sh ;;
     uv) build_model; tools/test_uv.sh ;;
     materials) build_model; tools/test_materials.sh ;;
     weaving) build_model; tools/test_nodes.sh "$@" ;;

@@ -1,0 +1,928 @@
+/// Where what bends touches what is hard, itself, and others that bend; and what holds it. Each touch pushes both, as much as
+/// each weighs: a ball sinks into a sheet, and a heavy cloth pulls a light thing off a table.
+namespace bee_physics
+
+/// A body as it lies, before and after a small step.
+@derive(Copy) struct Pose { x: V3, m: M3, x0: V3, m0: M3 }
+/// A point of one sheet that may touch a triangle of another, or of the same.
+@derive(Copy) struct Meet { a: u32, feel: u32, b: u32, tile: u32, side: f32 }
+/// A sharp point of a body and a triangle of a sheet that may touch each other within this step.
+@derive(Copy) struct Tip { body: u32, part: u32, tip: u32, tile: u32, side: f32 }
+/// Where two of them touched in this small step, and which way is apart.
+@derive(Copy) priv struct Knock { a: u32, b: u32, feel: u32, t: [u32; 3], k: V3, n: V3 }
+// What is in each other from the start comes out so fast, in metres a second.
+const OUT: f32 = 0.7
+// How many times as heavy as cloth that hangs something may be to it.
+const HEAVY: f32 = 1.0
+// Something that rests is woken by what comes faster than this.
+const KNOCK: f32 = 0.15
+// How far ahead cloth looks for itself, in how thick it is.
+const STORM: f32 = 10.0
+// And how far one part of it moves next to another within a step, as far as it looks.
+const QUICK: f32 = 3.0
+
+/// Its number, or `None` if it has no surface.
+pub fn World.drape(mut w: World, c: Cloth) -> Option<u64> {
+    let .Some(s) = Sheet.cloth(c) else { return .None }
+    w.sheets.push(move s)
+    .Some(w.sheets.len() - 1)
+}
+pub fn World.jelly(mut w: World, j: Jelly) -> Option<u64> {
+    let .Some(s) = Sheet.jelly(j) else { return .None }
+    w.sheets.push(move s)
+    .Some(w.sheets.len() - 1)
+}
+/// These points of a sheet are held by a body, as it lies now: before any time has gone by.
+pub fn World.hang(mut w: World, sheet: u64, points: [u32], body: u64) { w.sheets[sheet].hold(points, body, w.bodies[body].x, w.bodies[body].q.matrix()) }
+/// Whether a place is in a body, or that near to it.
+pub fn World.is_at(w: World, body: u64, p: V3, near: f32) -> bool {
+    let m = w.bodies[body].q.matrix()
+    for part in w.bodies[body].parts { if part.is_at(m.back(p.minus(w.bodies[body].x)).minus(part.mid), near) { return true } }
+    false
+}
+priv fn Part.is_at(p: Part, q: V3, near: f32) -> bool {
+    match p.kind {
+        .Ball => q.length() <= p.r + near
+        .Hull => {
+            for f in p.hull.faces { if !(f.normal.dot(q) <= f.far + near) { return false } }
+            true
+        }
+        .Ground => {
+            let l: Vec<u32> = []
+            p.ground.tree.near(Bounds { low: q, high: q }.grown(near), mut l)
+            for t in l {
+                let c = p.ground.tiles[t.to_u64()].c
+                if spread(nearest_in(q, c[0], c[1], c[2]), c[0], c[1], c[2]).minus(q).length() <= near { return true }
+            }
+            false
+        }
+    }
+}
+/// Where the points of its surface are now.
+pub fn World.surface(w: World, sheet: u64) -> Vec<V3> { w.sheets[sheet].surface() }
+pub fn World.lies_still(w: World, sheet: u64) -> bool { !w.sheets[sheet].awake }
+/// How many things there are that bend.
+pub fn World.bends(w: World) -> u64 { w.sheets.len() }
+fn World.has_loose(w: World) -> bool {
+    for s in w.sheets { if s.awake { return true } }
+    false
+}
+
+/// The corners of a part that stick out, of which the faces look different ways: cloth feels those between its own points.
+priv fn Part.find_tips(mut p: Part) {
+    p.sharp = true
+    match p.kind {
+        .Ball => {}
+        .Hull => {
+            let l: Vec<Vec<V3>> = [[] for _ in p.hull.points]
+            for e in p.hull.edges { for i in [e.a, e.b] { for f in [e.left, e.right] { l[i.to_u64()].push(p.hull.faces[f.to_u64()].normal) } } }
+            for i in 0..l.len() { if is_sharp(l[i]) { p.tips.push(p.hull.points[i]) } }
+        }
+        .Ground => {
+            let known: Map<(u32, u32, u32), u64> = Map.new()
+            let at: Vec<V3> = []
+            let looks: Vec<Vec<V3>> = []
+            let ways: Vec<V3> = []
+            for t in p.ground.tiles {
+                let mid = t.c[0].plus(t.c[1]).plus(t.c[2]).times(1.0 / 3.0)
+                for c in t.c {
+                    let k = at.len()
+                    if known.lookup(key_of(c)) is .Some(i) { k = i } else {
+                        known.insert(key_of(c), k)
+                        at.push(c)
+                        looks.push([])
+                        ways.push(ZERO)
+                    }
+                    if looks[k].len() < 64 { looks[k].push(t.normal) }
+                    ways[k] = ways[k].plus(mid.minus(c))
+                }
+            }
+            for i in 0..at.len() {
+                let sum = ZERO
+                for n in looks[i] { sum = sum.plus(n) }
+                if sum.dot(ways[i]) < 0.0 && is_sharp(looks[i]) { p.tips.push(at[i]) }
+            }
+            p.tips.sort_by({ (a: V3, b: V3) -> Ordering => if a.x != b.x { order_of(a.x, b.x) } else if a.y != b.y { order_of(a.y, b.y) } else { order_of(a.z, b.z) } })
+        }
+    }
+}
+priv fn order_of(a: f32, b: f32) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+priv fn is_sharp(l: [V3]) -> bool {
+    for i in 0..l.len() { for k in i + 1..l.len() { if l[i].dot(l[k]) < 0.8 { return true } } }
+    false
+}
+
+/// A part of a body, and a box around it with the way that it may go.
+@derive(Copy) struct Boxed { body: u32, part: u32 }
+struct Around { boxes: Vec<Bounds> = [], of: Vec<Boxed> = [], reach: Vec<f32> = [], led: f32 = 0.0, fall: f32 = 0.0 }
+/// Before each step: which points may touch something before the next one.
+fn World.feel(mut w: World, dt: f32, crew: (mut [Hand], Stint) -> ()) {
+    if w.sheets.is_empty() { return }
+    let pull = w.gravity.length()
+    let r = Around { fall: pull * dt * dt }
+    let guided = false
+    for i in 0..w.bodies.len() {
+        let way = w.bodies[i].reach(pull, dt)
+        r.reach.push(way)
+        if w.bodies[i].guided { guided = true }
+        if w.bodies[i].bare { continue }
+        // What is led may push something so far within this step.
+        if w.bodies[i].is_led() { r.led = most(r.led, way) }
+        for k in 0..w.bodies[i].parts.len() {
+            if !w.bodies[i].parts[k].sharp { w.bodies[i].parts[k].find_tips() }
+            r.boxes.push(around(w.bodies[i], w.bodies[i].parts[k]).grown(way))
+            r.of.push(Boxed { body: i.to_u32(), part: k.to_u32() })
+        }
+    }
+    r.led = most(least(r.led, 0.2), if guided { 0.05 } else { 0.0 })
+    let tree = Tree.new(r.boxes)
+    // One that lies still is woken by what comes near and moves, or by what holds it.
+    for i in 0..w.sheets.len() { if !w.sheets[i].awake && w.is_stirred(i, r, tree) { w.sheets[i].wake() } }
+    let hands = std.mem.take(mut w.hands)
+    for i in 0..w.sheets.len() {
+        if !w.sheets[i].awake { continue }
+        w.sheets[i].begin(dt)
+        let n = deal(mut hands, w.sheets[i].feels.len(), 8, w.crew)
+        crew(mut hands[0..n], .Feel(Feeling { s: w.sheets[i], bodies: w.bodies, r, tree, held: w.sheets[i].holders(), dt }))
+        let new: Vec<Feeler> = []
+        for k in 0..n { new.append_copy(hands[k].feelers) }
+        w.sheets[i].near = move new
+    }
+    for i in 0..w.sheets.len() {
+        let new = w.sheets[i].tipped(w.bodies, r, dt)
+        w.sheets[i].tips = move new
+    }
+    w.cross(dt, r.fall, mut hands, crew)
+    w.hands = hands
+}
+/// What a hand needs to find which points of a sheet may touch something.
+struct Feeling { s: view Sheet, bodies: view Vec<Body>, r: view Around, tree: view Tree, held: view Vec<u32>, dt: f32 }
+fn Hand.feel(mut h: Hand, o: Feeling) {
+    h.feelers.clear()
+    o.s.feelers(h.from, h.to, o.bodies, o.r, o.tree, o.held, o.dt, mut h.feelers)
+}
+priv fn stirs(b: Body) -> bool { (b.awake && b.v.length() > 0.06) || b.is_led() }
+priv fn World.is_stirred(w: World, i: u64, r: Around, tree: Tree) -> bool {
+    let round = w.sheets[i].around().grown(w.sheets[i].thick * 1.5)
+    let l: Vec<u32> = []
+    tree.near(round, mut l)
+    for k in l { if r.boxes[k.to_u64()].meets(round) && stirs(w.bodies[r.of[k.to_u64()].body.to_u64()]) { return true } }
+    for p in w.sheets[i].pins { if stirs(w.bodies[p.body.to_u64()]) { return true } }
+    false
+}
+/// What holds each weight, or `ALONE`; or nothing at all if nothing is held.
+priv fn Sheet.holders(s: Sheet) -> Vec<u32> {
+    if s.pins.is_empty() { return [] }
+    let held: Vec<u32> = Vec.filled(s.x.len(), ALONE)
+    for p in s.pins { held[p.node.to_u64()] = p.body }
+    held
+}
+priv fn feeler_before(a: Feeler, b: Feeler) -> bool { if a.feel != b.feel { a.feel < b.feel } else if a.body != b.body { a.body < b.body } else if a.part != b.part { a.part < b.part } else { a.tile < b.tile } }
+/// On which side of its tile it was in the last step; they are in order.
+priv fn side_of(l: [Feeler], k: Feeler) -> f32 {
+    let a: u64 = 0
+    let b = l.len()
+    while a < b {
+        let m = (a + b) / 2
+        if feeler_before(l[m], k) { a = m + 1 } else { b = m }
+    }
+    if a < l.len() && !feeler_before(k, l[a]) { l[a].side } else { 0.0 }
+}
+priv fn Sheet.feelers(s: Sheet, from: u64, to: u64, bodies: Vec<Body>, r: Around, tree: Tree, held: Vec<u32>, dt: f32, mut out: Vec<Feeler>) {
+    let l: Vec<u32> = []
+    let tiles: Vec<u32> = []
+    for f in from..to {
+        if s.give_at(f) == 0.0 { continue }
+        let p = s.at(f).plus(s.home)
+        let far = s.thick + s.speed(f).length() * dt * 1.5 + r.fall * 2.0 + s.thick * 0.5
+        let mine = Bounds { low: p, high: p }.grown(far + r.led)
+        l.clear()
+        tree.near(mine, mut l)
+        l.sort_unstable()
+        for k in l {
+            if !r.boxes[k.to_u64()].meets(mine) { continue }
+            let who = r.of[k.to_u64()]
+            // What holds it would be in its own way.
+            if !held.is_empty() && s.is_held(f, who.body, held) { continue }
+            let i = who.body.to_u64()
+            let at = who.part.to_u64()
+            let one = Feeler { feel: f.to_u32(), body: who.body, part: who.part, tile: 0, side: 1.0 }
+            if bodies[i].parts[at].kind != .Ground {
+                out.push(one)
+                continue
+            }
+            let q = bodies[i].q.matrix().back(p.minus(bodies[i].x)).minus(bodies[i].parts[at].mid)
+            let reach = far + r.reach[i] + r.led
+            tiles.clear()
+            bodies[i].parts[at].ground.tree.near(Bounds { low: q, high: q }.grown(reach), mut tiles)
+            tiles.sort_unstable()
+            for t in tiles {
+                let c = bodies[i].parts[at].ground.tiles[t.to_u64()]
+                let d = c.normal.dot(q.minus(c.c[0]))
+                if !(std.f32.abs(d) <= reach) { continue }
+                one.tile = t
+                one.side = if d < 0.0 { -1.0 } else { 1.0 }
+                // Pressed through it since the step before: it belongs on the side where it was.
+                let was = side_of(s.near, one)
+                if was != 0.0 && was != one.side {
+                    let aside = q.minus(spread(nearest_in(q, c.c[0], c.c[1], c.c[2]), c.c[0], c.c[1], c.c[2])).minus(c.normal.times(d))
+                    if aside.dot(aside) <= s.thick * s.thick * 0.01 { one.side = -one.side }
+                }
+                out.push(one)
+            }
+        }
+    }
+}
+/// How fast the fastest of its weights goes.
+priv fn Sheet.fastest(s: Sheet) -> f32 {
+    let far: f32 = 0.0
+    for v in s.v { far = most(far, v.dot(v)) }
+    std.f32.sqrt(far)
+}
+/// How fast the corners of one of its triangles go at most, next to that.
+priv fn Sheet.tile_speed(s: Sheet, t: [u32; 3], go: V3) -> f32 { most(most(s.speed(t[0].to_u64()).minus(go).length(), s.speed(t[1].to_u64()).minus(go).length()), s.speed(t[2].to_u64()).minus(go).length()) }
+/// A sharp point of a body near a sheet, as seen from that.
+@derive(Copy) priv struct Point { body: u32, part: u32, tip: u32, at: V3, far: f32 }
+/// The sharp points of bodies that may touch this sheet between its own points.
+priv fn Sheet.tipped(s: Sheet, bodies: [Body], r: Around, dt: f32) -> Vec<Tip> {
+    let out: Vec<Tip> = []
+    if !s.awake || !s.is_open() { return out }
+    let fast = s.fastest()
+    let round = s.around()
+    let l: Vec<Point> = []
+    for i in 0..bodies.len() {
+        if bodies[i].bare { continue }
+        let far = s.thick * 1.5 + r.fall * 2.0 + r.reach[i]
+        let near = round.grown(far + fast * dt)
+        let m = bodies[i].q.matrix()
+        for k in 0..bodies[i].parts.len() {
+            if bodies[i].parts[k].tips.is_empty() || !around(bodies[i], bodies[i].parts[k]).meets(near) { continue }
+            for j in 0..bodies[i].parts[k].tips.len() {
+                let at = bodies[i].x.plus(m.of(bodies[i].parts[k].mid.plus(bodies[i].parts[k].tips[j])))
+                if near.meets(Bounds { low: at, high: at }) { l.push(Point { body: i.to_u32(), part: k.to_u32(), tip: j.to_u32(), at: at.minus(s.home), far }) }
+            }
+        }
+    }
+    if l.is_empty() { return out }
+    // Most of it is far from all of them.
+    let all = NOTHING
+    for p in l { all = all.and(Bounds { low: p.at, high: p.at }.grown(p.far)) }
+    let boxes: Vec<Bounds> = []
+    let which: Vec<u32> = []
+    for i in 0..s.tiles.len() {
+        let t = s.tiles[i]
+        let b = NOTHING.with(s.at(t[0].to_u64())).with(s.at(t[1].to_u64())).with(s.at(t[2].to_u64())).grown(s.tile_speed(t, ZERO) * dt * 1.5)
+        if !b.meets(all) { continue }
+        boxes.push(b)
+        which.push(i.to_u32())
+    }
+    let tree = Tree.new(boxes)
+    let held = s.holders()
+    let found: Vec<u32> = []
+    for p in l {
+        found.clear()
+        tree.near(Bounds { low: p.at, high: p.at }.grown(p.far), mut found)
+        found.sort_unstable()
+        for nth in found {
+            let tile = which[nth.to_u64()]
+            let c = s.tiles[tile.to_u64()]
+            if !held.is_empty() && (s.is_held(c[0].to_u64(), p.body, held) || s.is_held(c[1].to_u64(), p.body, held) || s.is_held(c[2].to_u64(), p.body, held)) { continue }
+            let u = s.at(c[0].to_u64())
+            let v = s.at(c[1].to_u64())
+            let w = s.at(c[2].to_u64())
+            let one = Tip { body: p.body, part: p.part, tip: p.tip, tile, side: if v.minus(u).cross(w.minus(u)).dot(p.at.minus(u)) < 0.0 { -1.0 } else { 1.0 } }
+            let was = tip_side(s.tips, one)
+            if was != 0.0 && was != one.side && over_tile(p.at, u, v, w).is_some() { one.side = -one.side }
+            out.push(one)
+        }
+    }
+    out
+}
+priv fn tip_before(a: Tip, b: Tip) -> bool { if a.body != b.body { a.body < b.body } else if a.part != b.part { a.part < b.part } else if a.tip != b.tip { a.tip < b.tip } else { a.tile < b.tile } }
+priv fn tip_side(l: [Tip], k: Tip) -> f32 {
+    let a: u64 = 0
+    let b = l.len()
+    while a < b {
+        let m = (a + b) / 2
+        if tip_before(l[m], k) { a = m + 1 } else { b = m }
+    }
+    if a < l.len() && !tip_before(k, l[a]) { l[a].side } else { 0.0 }
+}
+/// Where on a triangle a point is over it or under it, which way that looks, and how far off it is.
+@derive(Copy) priv struct Over { k: V3, n: V3, d: f32 }
+priv fn over_tile(p: V3, u: V3, v: V3, w: V3) -> Option<Over> {
+    let across = v.minus(u).cross(w.minus(u))
+    let long = across.length()
+    if !(long > 0.0) { return .None }
+    let n = across.times(1.0 / long)
+    let d = n.dot(p.minus(u))
+    let q = p.minus(n.times(d))
+    let a = w.minus(v).cross(q.minus(v)).dot(n) / long
+    let b = u.minus(w).cross(q.minus(w)).dot(n) / long
+    let c = v.minus(u).cross(q.minus(u)).dot(n) / long
+    if a >= -1.0e-3 && b >= -1.0e-3 && c >= -1.0e-3 { .Some(Over { k: v3(most(a, 0.0), most(b, 0.0), most(c, 0.0)), n, d }) } else { .None }
+}
+/// How easily it is pushed at `r` from its middle, along `n`.
+@inline(always) fn easy_at(e: (f32, M3), r: V3, n: V3) -> f32 { let a = r.cross(n); e.0 + a.dot(e.1.of(a)) }
+
+/// A sharp point of a body, held off the triangle that it would go through.
+priv fn poke(mut bodies: [Body], mut s: Sheet, nth: u32, c: Tip, mut at: [Pose], h: f32) {
+    let i = c.body.to_u64()
+    let local = bodies[i].parts[c.part.to_u64()].mid.plus(bodies[i].parts[c.part.to_u64()].tips[c.tip.to_u64()])
+    let p = at[i].x.plus(at[i].m.of(local)).minus(s.home)
+    let was = at[i].x0.plus(at[i].m0.of(local)).minus(s.home)
+    let t = s.tiles[c.tile.to_u64()]
+    let t0 = t[0].to_u64()
+    let t1 = t[1].to_u64()
+    let t2 = t[2].to_u64()
+    let .Some(o) = over_tile(p, s.at(t0), s.at(t1), s.at(t2)) else { return }
+    let n = o.n.times(c.side)
+    let d = o.d * c.side
+    // What is far on the other side came around it.
+    if d >= s.thick || d < -s.thick * 3.0 { return }
+    let before = was.minus(spread(o.k, s.was(t0), s.was(t1), s.was(t2))).dot(n)
+    let deep = least(s.thick - d, most(before - d, 0.0) + OUT * h)
+    let real = bodies[i].eased()
+    let more: f32 = if real.0 > 0.0 && !s.pins.is_empty() { most(s.whole / (HEAVY * real.0), 1.0) } else { 1.0 }
+    let r = at[i].m.of(local)
+    let mine = s.ease_on(t, o.k)
+    if !(mine > 0.0) { return }
+    let push = deep / (mine + easy_at(real, r, n) * more)
+    if !push.is_finite() { return }
+    let all = n.times(push)
+    // It slides over it no easier than over the rest.
+    let slid = p.minus(was).minus(spread(o.k, s.at(t0).minus(s.was(t0)), s.at(t1).minus(s.was(t1)), s.at(t2).minus(s.was(t2))))
+    let along = slid.minus(n.times(slid.dot(n)))
+    let far = along.length()
+    if far > 1.0e-9 {
+        let u = along.times(1.0 / far)
+        all = all.minus(u.times(least(far / (mine + easy_at(real, r, u) * more), push * s.friction * bodies[i].friction)))
+    }
+    if o.k.x > 0.0 { s.push(t0, all.times(-o.k.x)) }
+    if o.k.y > 0.0 { s.push(t1, all.times(-o.k.y)) }
+    if o.k.z > 0.0 { s.push(t2, all.times(-o.k.z)) }
+    s.touched = true
+    if bodies[i].light > 0.0 {
+        bodies[i].borne = .Some(nth)
+        bodies[i].felt = true
+        if bodies[i].awake { bodies[i].shift(mut at[i], all.times(more), r, h) }
+    }
+}
+/// Where sheets may touch each other, or themselves.
+priv fn World.cross(mut w: World, dt: f32, fall: f32, mut hands: Vec<Hand>, crew: (mut [Hand], Stint) -> ()) {
+    w.meets.clear()
+    let n = w.sheets.len()
+    let round: Vec<Bounds> = [s.around().grown(s.thick + (if s.awake { s.fastest() } else { 0.0 }) * dt + fall) for s in w.sheets]
+    let trees: Vec<Option<Tree>> = [.None for _ in 0..n]
+    for b in 0..n { for a in 0..n {
+        if a == b {
+            if !w.sheets[a].meets || !w.sheets[a].awake { continue }
+        } else {
+            if !round[a].meets(round[b]) || (!w.sheets[a].awake && !w.sheets[b].awake) { continue }
+            if !w.sheets[a].awake && w.sheets[b].fastest() > 0.06 { w.sheets[a].wake() }
+            if !w.sheets[b].awake && w.sheets[a].awake && w.sheets[a].fastest() > 0.06 { w.sheets[b].wake() }
+        }
+        let gap = if a == b { w.sheets[a].gap } else { w.sheets[a].thick + w.sheets[b].thick }
+        let wide: f32 = if a == b { gap * 2.0 } else { 0.0 }
+        // What was found a while ago holds until something has moved so far that it may be elsewhere.
+        if a == b && w.sheets[a].holds_still(wide, dt, fall) {
+            w.pick_from(a, gap, dt, fall, mut hands, crew)
+            continue
+        }
+        if trees[b].is_none() { trees[b] = .Some(w.sheets[b].tile_tree(a == b && n == 1, gap, dt)) }
+        let .Some(tree) = trees[b] else { continue }
+        let new: Vec<Meet> = []
+        let k = deal(mut hands, if a == b { w.sheets[a].skin } else { w.sheets[a].feels.len() }, 30, w.crew)
+        crew(mut hands[0..k], .Cross(Nearing { s: w.sheets[a], t: w.sheets[b], tree, who: Pair { a: a.to_u32(), b: b.to_u32(), done: false }, gap, wide, dt, fall }))
+        for i in 0..k { new.append_copy(hands[i].meets) }
+        if a == b {
+            w.sheets[a].folds = move new
+            w.pick_from(a, gap, dt, fall, mut hands, crew)
+        } else { w.meets.append_copy(new) }
+    } }
+}
+/// What a hand needs to find which points of a sheet may meet which triangles of another, or of itself.
+struct Nearing { s: view Sheet, t: view Sheet, tree: view Tree, who: Pair, gap: f32, wide: f32, dt: f32, fall: f32 }
+fn Hand.cross(mut h: Hand, o: Nearing) {
+    h.meets.clear()
+    o.s.crossings(o.t, h.from, h.to, o.tree, o.who, o.gap, o.wide, o.dt, o.fall, mut h.meets)
+}
+/// Of all places where a sheet may meet itself, those where it can within this step.
+priv fn World.pick_from(mut w: World, a: u64, gap: f32, dt: f32, fall: f32, mut hands: Vec<Hand>, crew: (mut [Hand], Stint) -> ()) {
+    let x: Vec<V3> = Vec.with_capacity(w.sheets[a].skin)
+    let fast: Vec<V3> = Vec.with_capacity(w.sheets[a].skin)
+    for f in 0..w.sheets[a].skin {
+        x.push(w.sheets[a].at(f))
+        fast.push(w.sheets[a].speed(f).times(dt * 1.2))
+    }
+    let n = deal(mut hands, w.sheets[a].folds.len(), 1, w.crew)
+    crew(mut hands[0..n], .Pick(Picking { s: w.sheets[a], x, fast, gap, fall }))
+    for i in 0..n { w.meets.append_copy(hands[i].meets) }
+}
+struct Picking { s: view Sheet, x: view Vec<V3>, fast: view Vec<V3>, gap: f32, fall: f32 }
+/// Whether what was found a while ago still holds. If not, where it is now is remembered: it is looked for again.
+priv fn Sheet.holds_still(mut s: Sheet, wide: f32, dt: f32, fall: f32) -> bool {
+    let (mid, go) = s.middle()
+    if s.seen.len() == s.x.len() {
+        let moved: f32 = 0.0
+        let fast: f32 = 0.0
+        for i in 0..s.x.len() {
+            let v = s.v[i].minus(go)
+            fast = most(fast, v.dot(v))
+            let d = s.x[i].minus(mid).minus(s.seen[i])
+            moved = most(moved, d.dot(d))
+        }
+        if 2.0 * std.f32.sqrt(moved) + 2.4 * std.f32.sqrt(fast) * dt + fall <= wide { return true }
+    }
+    s.seen.clear()
+    for x in s.x { s.seen.push(x.minus(mid)) }
+    false
+}
+/// Around each of its triangles, with the way that it may go. `alone`: it goes along with itself; seen by another it goes as it does.
+priv fn Sheet.tile_tree(s: Sheet, alone: bool, gap: f32, dt: f32) -> Tree {
+    let go = if alone { s.middle().1 } else { ZERO }
+    let l: Vec<Bounds> = Vec.with_capacity(s.tiles.len())
+    for t in s.tiles {
+        let way = s.tile_speed(t, go) * dt
+        l.push(NOTHING.with(s.at(t[0].to_u64())).with(s.at(t[1].to_u64())).with(s.at(t[2].to_u64())).grown(if alone { least(way, gap * STORM) } else { way }))
+    }
+    Tree.new(l)
+}
+@derive(Copy) priv struct Found { off: f32, m: Meet }
+/// Which points of the first may meet which triangles of the second, which may be the same one.
+priv fn Sheet.crossings(s: Sheet, t: Sheet, from: u64, to: u64, tree: Tree, who: Pair, gap: f32, wide: f32, dt: f32, fall: f32, mut out: Vec<Meet>) {
+    let own = who.a == who.b
+    let off = s.home.minus(t.home)
+    let go = if own { s.middle().1 } else { ZERO }
+    let l: Vec<u32> = []
+    let few: Vec<Found> = []
+    let open = t.is_open()
+    for f in from..to {
+        few.clear()
+        let p = s.at(f).plus(off)
+        let mine = s.speed(f)
+        // In a storm all of it would be near all of it: then it may go through itself here and there.
+        let ahead = mine.minus(go).length() * dt * 1.2 + fall
+        let far = gap * 1.3 + most(if own { least(ahead, gap * STORM) } else { ahead }, wide)
+        l.clear()
+        tree.near(Bounds { low: p, high: p }.grown(far), mut l)
+        l.sort_unstable()
+        for k in l {
+            let c = t.tiles[k.to_u64()]
+            let c0 = c[0].to_u64()
+            let c1 = c[1].to_u64()
+            let c2 = c[2].to_u64()
+            // Neighbours are near each other anyway.
+            if own && spread(nearest_in(s.rest[f], s.rest[c0], s.rest[c1], s.rest[c2]), s.rest[c0], s.rest[c1], s.rest[c2]).minus(s.rest[f]).length() < gap * 1.8 { continue }
+            let u = t.at(c0)
+            let v = t.at(c1)
+            let w = t.at(c2)
+            let away = spread(nearest_in(p, u, v, w), u, v, w).minus(p).length()
+            // Those that lie on each other go along together: they needn't be looked at from afar.
+            let past = far * 2.0
+            if open {
+                let way = most(most(mine.minus(t.speed(c0)).length(), mine.minus(t.speed(c1)).length()), mine.minus(t.speed(c2)).length()) * dt * 1.2
+                past = (if own { least(way, gap * QUICK) } else { way }) + gap * 1.2 + fall
+            }
+            // Found once, those of its own hold for a while.
+            if away > past + wide { continue }
+            let d = v.minus(u).cross(w.minus(u)).dot(p.minus(u))
+            // A soft thing is full: whatever is in it has to come out.
+            let side: f32 = if !own && !open { 1.0 } else if d < 0.0 { -1.0 } else { 1.0 }
+            let m = Meet { a: who.a, feel: f.to_u32(), b: who.b, tile: k, side }
+            if own { out.push(m) } else { few.push(Found { off: away, m }) }
+        }
+        // The nearest are enough, or what is squeezed would never be done.
+        let limit: u64 = if open { 6 } else { 12 }
+        if few.len() > limit {
+            few.sort_by({ (a: Found, b: Found) -> Ordering => if a.off != b.off { order_of(a.off, b.off) } else { a.m.tile.cmp(b.m.tile) } })
+            few.truncate(limit)
+        }
+        for m in few { out.push(m.m) }
+    }
+}
+fn Hand.pick(mut h: Hand, o: Picking) {
+    h.meets.clear()
+    let (gap, fall) = (o.gap, o.fall)
+    for i in h.from..h.to {
+        let m = o.s.folds[i]
+        let f = m.feel.to_u64()
+        let c = o.s.tiles[m.tile.to_u64()]
+        let c0 = c[0].to_u64()
+        let c1 = c[1].to_u64()
+        let c2 = c[2].to_u64()
+        // Neighbours that go along together don't come nearer.
+        let a = o.fast[f].minus(o.fast[c0])
+        let b = o.fast[f].minus(o.fast[c1])
+        let e = o.fast[f].minus(o.fast[c2])
+        let far = gap * 1.2 + fall + least(std.f32.sqrt(most(most(a.dot(a), b.dot(b)), e.dot(e))), gap * QUICK)
+        let p = o.x[f]
+        let u = o.x[c0]
+        let v = o.x[c1]
+        let w = o.x[c2]
+        let across = v.minus(u).cross(w.minus(u))
+        let d = across.dot(p.minus(u))
+        if d * d > far * far * across.dot(across) { continue }
+        let off = spread(nearest_in(p, u, v, w), u, v, w).minus(p)
+        if off.dot(off) <= far * far { h.meets.push(Meet { a: m.a, feel: m.feel, b: m.b, tile: m.tile, side: if d < 0.0 { -1.0 } else { 1.0 } }) }
+    }
+}
+fn World.poses(w: World, mut out: Vec<Pose>) {
+    out.clear()
+    for b in w.bodies {
+        let x = b.x.plus(b.gone)
+        let m = b.q.matrix()
+        out.push(Pose { x, m, x0: x, m0: m })
+    }
+}
+/// What holds it takes it along: what isn't pushed itself.
+priv fn Sheet.led_by(mut s: Sheet, bodies: Vec<Body>, at: Vec<Pose>) {
+    for i in 0..s.pins.len() {
+        let p = s.pins[i]
+        let b = p.body.to_u64()
+        let n = p.node.to_u64()
+        if bodies[b].light == 0.0 {
+            s.x[n] = at[b].x.plus(at[b].m.of(bodies[b].growth.of(p.local))).minus(s.home)
+            s.light[n] = 0.0
+        } else { s.light[n] = p.light }
+    }
+}
+struct Bending { bodies: view Vec<Body>, at: view Vec<Pose>, pull: V3, h: f32 }
+fn Hand.bend(mut l: Hand, o: Bending) {
+    l.sheet.fall(o.h, o.pull)
+    l.sheet.led_by(o.bodies, o.at)
+    l.sheet.solve(o.h)
+}
+/// One small step of all that bends, after the bodies went theirs.
+fn World.bend(mut w: World, h: f32, mut at: Vec<Pose>, crew: (mut [Hand], Stint) -> ()) {
+    for i in 0..at.len() {
+        at[i].x = w.bodies[i].x.plus(w.bodies[i].gone)
+        at[i].m = w.bodies[i].q.matrix()
+    }
+    // Each hand takes one of them along, and gives it back.
+    let up: Vec<u64> = [i for i in 0..w.sheets.len() if w.sheets[i].awake]
+    let hands = std.mem.take(mut w.hands)
+    while hands.len() < up.len() { hands.push(Hand {}) }
+    for k in 0..up.len() { hands[k].sheet = std.mem.replace(mut w.sheets[up[k]], Sheet {}) }
+    crew(mut hands[0..up.len()], .Bend(Bending { bodies: w.bodies, at, pull: w.gravity, h }))
+    for k in 0..up.len() { w.sheets[up[k]] = std.mem.replace(mut hands[k].sheet, Sheet {}) }
+    w.hands = hands
+    // Of a closed one only the nearest triangle pushes: near an edge the others would push aside what lies on top.
+    let knocks: Vec<Knock> = []
+    let i: u64 = 0
+    while i < w.meets.len() {
+        let m = w.meets[i]
+        let j = i + 1
+        if m.a != m.b && !w.sheets[m.b.to_u64()].is_open() { while j < w.meets.len() && w.meets[j].a == m.a && w.meets[j].b == m.b && w.meets[j].feel == m.feel { j += 1 } }
+        let k = if j - i > 1 { i + first_of(w.sheets, w.meets[i..j]) } else { i }
+        if meet_sheets(mut w.sheets, w.meets[k], h) is .Some(c) { knocks.push(c) }
+        i = j
+    }
+    for nth in 0..w.sheets.len() { if w.sheets[nth].awake { bend_one(mut w.bodies, mut w.sheets[nth], nth.to_u32(), mut at, h) } }
+    // As with bodies: they don't leave each other faster than a little.
+    for k in knocks { part_sheets(mut w.sheets, k) }
+}
+priv fn part_sheets(mut sheets: [Sheet], k: Knock) {
+    let a = k.a.to_u64()
+    let b = k.b.to_u64()
+    let f = k.feel.to_u64()
+    let go = sheets[a].speed(f).minus(sheets[b].speed(k.t[0].to_u64()).times(k.k.x)).minus(sheets[b].speed(k.t[1].to_u64()).times(k.k.y)).minus(sheets[b].speed(k.t[2].to_u64()).times(k.k.z))
+    let away = go.dot(k.n)
+    if away <= OUT { return }
+    let (mine, theirs) = eases_of(sheets, a, b, f, k.t, k.k)
+    if !(mine + theirs > 0.0) { return }
+    let by = k.n.times((OUT - away) / (mine + theirs))
+    if mine > 0.0 { sheets[a].kick(f, by) }
+    if theirs > 0.0 { for i in 0..3 { if k.k.get(i) > 0.0 { sheets[b].kick(k.t[i].to_u64(), by.times(-k.k.get(i))) } } }
+}
+/// What one of them touches among what is hard, and what holds it.
+priv fn bend_one(mut bodies: [Body], mut s: Sheet, nth: u32, mut at: Vec<Pose>, h: f32) {
+    // What falls and holds it is pulled as well.
+    for i in 0..s.pins.len() {
+        let p = s.pins[i]
+        let b = p.body.to_u64()
+        let n = p.node.to_u64()
+        if bodies[b].light == 0.0 { continue }
+        let ease = bodies[b].eased()
+        let r = at[b].m.of(p.local)
+        let d = at[b].x.plus(r).minus(s.x[n].plus(s.home))
+        let far = d.length()
+        if !(far > 0.0) { continue }
+        let u = d.times(1.0 / far)
+        let across = r.cross(u)
+        let push = far / (s.light[n] + ease.0 + across.dot(ease.1.of(across)))
+        s.x[n] = s.x[n].plus(u.times(push * s.light[n]))
+        bodies[b].shift(mut at[b], u.times(-push), r, h)
+    }
+    for i in 0..s.tips.len() { let c = s.tips[i]; poke(mut bodies, mut s, nth, c, mut at, h) }
+    s.push_all(mut bodies, nth, mut at, h, false)
+    // At last what never gives way: or what is squeezed would end up under the floor.
+    let soft = !s.tips.is_empty()
+    if !soft { for c in s.near { if !bodies[c.body.to_u64()].is_wall() { soft = true; break } } }
+    if soft { s.push_all(mut bodies, nth, mut at, h, true) }
+    s.end(h)
+    // Pushes that overlap would throw it back up: what was touched doesn't leave faster than a little.
+    for k in 0..s.hits.len() {
+        let c = s.hits[k]
+        let f = c.feel.to_u64()
+        let i = c.body.to_u64()
+        let away = c.n.dot(s.speed(f).minus(bodies[i].v).minus(bodies[i].w.cross(c.r)))
+        if away <= OUT { continue }
+        let ease = bodies[i].eased()
+        let across = c.r.cross(c.n)
+        let by = (away - OUT) / (s.tame(f) + ease.0 + across.dot(ease.1.of(across)))
+        if !by.is_finite() { continue }
+        s.kick(f, c.n.times(-by))
+        if bodies[i].awake {
+            bodies[i].v = bodies[i].v.plus(c.n.times(by * ease.0))
+            bodies[i].w = bodies[i].w.plus(ease.1.of(across).times(by))
+        }
+    }
+    s.hits.clear()
+}
+@inline(always) priv fn Body.is_wall(b: Body) -> bool { b.light == 0.0 && !b.guided }
+priv fn Sheet.push_all(mut s: Sheet, mut bodies: [Body], nth: u32, mut at: [Pose], h: f32, last: bool) {
+    let i: u64 = 0
+    while i < s.near.len() {
+        let j = i + 1
+        while j < s.near.len() && s.near[j].feel == s.near[i].feel { j += 1 }
+        s.push_out(mut bodies, nth, i, j, mut at, h, last)
+        i = j
+    }
+}
+/// One point, out of all that it may touch: the deepest first.
+priv fn Sheet.push_out(mut s: Sheet, mut bodies: [Body], nth: u32, from: u64, to: u64, mut at: [Pose], h: f32, last: bool) {
+    let f = s.near[from].feel.to_u64()
+    for _ in 0..(if last { 1 } else { std.num.min(2, to - from) }) {
+        let now = s.at(f).plus(s.home)
+        let was = s.was(f).plus(s.home)
+        let any = false
+        let i: u64 = 0
+        let best = Gap { n: ZERO, gap: 0.0, before: 0.0 }
+        for k in from..to {
+            let c = s.near[k]
+            let b = c.body.to_u64()
+            if last && !bodies[b].is_wall() { continue }
+            let mid = bodies[b].parts[c.part.to_u64()].mid
+            let q = at[b].m.back(now.minus(at[b].x)).minus(mid)
+            let q0 = at[b].m0.back(was.minus(at[b].x0)).minus(mid)
+            if bodies[b].parts[c.part.to_u64()].gap_to(c, q, q0, s.thick) is .Some(g) { if g.gap < 0.0 && (!any || g.gap < best.gap) {
+                any = true
+                i = b
+                best = Gap { n: at[b].m.of(g.n), gap: g.gap, before: g.before }
+            } }
+        }
+        if !any { return }
+        let n = best.n
+        // No faster out than it came in, or a little.
+        let deep = if last && best.gap < -s.thick { -best.gap } else { least(-best.gap, most(best.before - best.gap, 0.0) + OUT * h) }
+        let r = now.minus(at[i].x)
+        // What hangs somewhere holds a heavy thing up too, as if that weighed no more than so many times the cloth: in the
+        // little time there is, its threads couldn't pull hard enough.
+        let real = bodies[i].eased()
+        let more: f32 = if real.0 > 0.0 && !s.pins.is_empty() && s.is_open() { most(s.whole / (HEAVY * real.0), 1.0) } else { 1.0 }
+        let ease = (real.0 * more, real.1.times(more))
+        let mine = s.tame(f)
+        let across = r.cross(n)
+        let push = deep / (mine + ease.0 + across.dot(ease.1.of(across)))
+        if !push.is_finite() || !(mine > 0.0) { return }
+        s.push(f, n.times(push))
+        s.touched = true
+        s.hits.push(Bump { feel: f.to_u32(), body: i.to_u32(), n, r })
+        // Against sliding: at most so much of how hard it is pushed.
+        let there = at[i].x0.plus(at[i].m0.of(at[i].m.back(r)))
+        let slid = s.at(f).plus(s.home).minus(was).minus(now.minus(there))
+        let along = slid.minus(n.times(slid.dot(n)))
+        let far = along.length()
+        let all = n.times(-push)
+        if far > 1.0e-9 {
+            let u = along.times(1.0 / far)
+            let across = r.cross(u)
+            let hold = least(far / (mine + ease.0 + across.dot(ease.1.of(across))), push * s.friction * bodies[i].friction)
+            s.push(f, u.times(-hold))
+            all = all.plus(u.times(hold))
+        }
+        if !(bodies[i].light > 0.0) { continue }
+        bodies[i].borne = .Some(nth)
+        bodies[i].felt = true
+        if bodies[i].awake { bodies[i].shift(mut at[i], all.times(more), r, h) } else if (best.before - best.gap) / h > KNOCK && push * bodies[i].light / h > KNOCK * 0.1 {
+            bodies[i].awake = true
+            bodies[i].calm = 0.0
+        }
+    }
+}
+/// After each step: what has come to lie still, and what is kept awake by what bends.
+fn World.settle(mut w: World, dt: f32) {
+    // How fast what holds each of them goes up.
+    let l = w.gravity.length()
+    let up = if l > 0.0 { w.gravity.times(-1.0 / l) } else { ZERO }
+    let lifts: Vec<f32> = []
+    for i in 0..w.sheets.len() { for p in w.sheets[i].pins {
+        let b = p.body.to_u64()
+        if !(w.bodies[b].light > 0.0) { continue }
+        w.bodies[b].borne = .Some(i.to_u32())
+        w.bodies[b].felt = true
+        w.bodies[b].hangs = true
+    } }
+    for s in w.sheets {
+        let lift: f32 = 0.0
+        for p in s.pins { lift = most(lift, w.bodies[p.body.to_u64()].v.dot(up)) }
+        lifts.push(lift)
+    }
+    for i in 0..w.bodies.len() {
+        let .Some(k) = w.bodies[i].borne else { continue }
+        if w.sheets[k.to_u64()].awake { w.bodies[i].borne_by(w.sheets[k.to_u64()], lifts[k.to_u64()], up, dt) }
+    }
+    for i in 0..w.sheets.len() {
+        if !w.sheets[i].awake { continue }
+        let stirred = false
+        let pulled = false
+        for p in w.sheets[i].pins {
+            let b = p.body.to_u64()
+            let led = w.bodies[b].is_led()
+            if led { pulled = true }
+            if led || (w.bodies[b].light > 0.0 && w.bodies[b].awake) { stirred = true }
+        }
+        let last = ALONE
+        for n in w.sheets[i].near {
+            if n.body == last { continue }
+            last = n.body
+            let b = n.body.to_u64()
+            if w.bodies[b].is_led() || (w.bodies[b].light > 0.0 && w.bodies[b].awake && w.bodies[b].v.length() > 0.05) { stirred = true }
+        }
+        w.sheets[i].pulled = pulled
+        w.sheets[i].rests(dt, stirred)
+        w.sheets[i].lay = w.sheets[i].touched
+        w.sheets[i].touched = false
+    }
+}
+priv fn Body.borne_by(mut b: Body, s: Sheet, lift: f32, up: V3, dt: f32) {
+    // What it lay on is gone, or is moved by something.
+    let gone = !b.felt
+    if !b.awake && (gone || s.pulled || s.fast > 0.12) {
+        b.awake = true
+        b.calm = 0.0
+    }
+    // Cloth that is held up swallows the last of a bounce.
+    if !gone && b.awake && (!s.pins.is_empty() || !s.is_open()) && b.v.length() < 0.6 {
+        let k = power(if b.hangs { 0.5 } else { 0.25 }, if s.is_open() && !b.hangs { dt * most(s.dull, 0.15) } else { dt })
+        b.v = b.v.times(k)
+        b.w = b.w.times(k)
+    }
+    // As cloth takes the swing out of what it catches: only of the way up.
+    if !gone && b.awake && !b.hangs && !s.pins.is_empty() && s.dull > 0.0 {
+        let fast = b.v.dot(up) - lift
+        if fast > 0.0 { b.v = b.v.minus(up.times(fast * s.dull * (1.0 - power(1.0e-26, dt)))) }
+    }
+    if gone { b.borne = .None }
+    b.felt = false
+}
+/// Pushed at `r` from its middle, in a small step that it already went.
+fn Body.shift(mut b: Body, mut at: Pose, by: V3, r: V3, h: f32) {
+    let (light, ease) = b.eased()
+    if light == 0.0 { return }
+    let x = by.times(light)
+    let w = ease.of(r.cross(by))
+    b.gone = b.gone.plus(x)
+    at.x = at.x.plus(x)
+    b.v = b.v.plus(x.times(1.0 / h))
+    if w.dot(w) > 0.0 {
+        b.w = b.w.plus(w.times(1.0 / h))
+        b.q = b.q.turned(w, 1.0)
+        at.m = b.q.matrix()
+        b.twist = b.q.after(b.from.undone()).matrix()
+    }
+}
+/// How far a point is from a shape, less than 0 if it is nearer than it may be; which way is out; and how far it was before.
+@derive(Copy) struct Gap { n: V3, gap: f32, before: f32 }
+priv fn Part.gap_to(p: Part, c: Feeler, q: V3, q0: V3, thick: f32) -> Option<Gap> {
+    match p.kind {
+        .Ball => {
+            let d = q.length()
+            if !(d > 1.0e-9) { return .None }
+            .Some(Gap { n: q.times(1.0 / d), gap: d - p.r - thick, before: q0.length() - p.r - thick })
+        }
+        .Hull => {
+            // By the face through which it came in; or else the nearest.
+            let enter: f32 = -1.0
+            let leave: f32 = 2.0
+            let by = std.u64.MAX
+            let far = -FAR
+            let side: u64 = 0
+            let i: u64 = 0
+            for f in p.hull.faces {
+                let a = f.normal.dot(q0) - f.far - thick
+                let b = f.normal.dot(q) - f.far - thick
+                if b > far { far = b; side = i }
+                if a >= 0.0 && b >= 0.0 { return .None }
+                if a >= 0.0 {
+                    let t = a / (a - b)
+                    if t > enter { enter = t; by = i }
+                } else if b >= 0.0 { leave = least(leave, a / (a - b)) }
+                i += 1
+            }
+            if by == std.u64.MAX {
+                if far >= 0.0 { return .None }
+                by = side
+            } else if enter > leave { return .None }
+            let f = p.hull.faces[by]
+            .Some(Gap { n: f.normal, gap: f.normal.dot(q) - f.far - thick, before: f.normal.dot(q0) - f.far - thick })
+        }
+        .Ground => {
+            let t = p.ground.tiles[c.tile.to_u64()]
+            let n = t.normal.times(c.side)
+            let d = n.dot(q.minus(t.c[0]))
+            let before = n.dot(q0.minus(t.c[0])) - thick
+            if d >= thick { return .None }
+            let off = q.minus(spread(nearest_in(q, t.c[0], t.c[1], t.c[2]), t.c[0], t.c[1], t.c[2]))
+            if d > 0.0 {
+                let far = off.length()
+                if far >= thick || !(far > 1.0e-9) { return .None }
+                return .Some(Gap { n: off.times(1.0 / far), gap: far - thick, before })
+            }
+            // Through it: only if that was here.
+            let aside = off.minus(n.times(d))
+            if aside.dot(aside) > thick * thick * 0.01 { return .None }
+            .Some(Gap { n, gap: d - thick, before })
+        }
+    }
+}
+/// A point of one sheet and a triangle of another, or of the same.
+priv fn meet_sheets(mut sheets: [Sheet], m: Meet, h: f32) -> Option<Knock> {
+    let a = m.a.to_u64()
+    let b = m.b.to_u64()
+    let f = m.feel.to_u64()
+    let t = sheets[b].tiles[m.tile.to_u64()]
+    let t0 = t[0].to_u64()
+    let t1 = t[1].to_u64()
+    let t2 = t[2].to_u64()
+    let off = sheets[a].home.minus(sheets[b].home)
+    let gap = if a == b { sheets[a].gap } else { sheets[a].thick + sheets[b].thick }
+    let p = sheets[a].at(f).plus(off)
+    let u = sheets[b].at(t0)
+    let v = sheets[b].at(t1)
+    let w = sheets[b].at(t2)
+    let across = v.minus(u).cross(w.minus(u))
+    let long = across.length()
+    if !(long > 0.0) { return .None }
+    let n = across.times(m.side / long)
+    let d = n.dot(p.minus(u))
+    if d >= gap || d < -gap * 4.0 { return .None }
+    let k = nearest_in(p, u, v, w)
+    let c = spread(k, u, v, w)
+    let away = p.minus(c)
+    let far = away.length()
+    let deep = gap - d
+    if d > 0.0 {
+        if far >= gap || !(far > 1.0e-9) { return .None }
+        n = away.times(1.0 / far)
+        deep = gap - far
+    } else {
+        let side = away.minus(n.times(d))
+        if side.dot(side) > gap * gap * 0.01 { return .None }
+    }
+    let (mine, theirs) = eases_of(sheets, a, b, f, t, k)
+    if !(mine + theirs > 0.0) { return .None }
+    let was = sheets[a].was(f).plus(off).minus(spread(k, sheets[b].was(t0), sheets[b].was(t1), sheets[b].was(t2)))
+    let slid = p.minus(c).minus(was)
+    let push = least(deep, most(-slid.dot(n), 0.0) + OUT * h) / (mine + theirs)
+    let along = slid.minus(n.times(slid.dot(n)))
+    let way = along.length()
+    let by = n.times(push)
+    if way > 1.0e-9 { by = by.minus(along.times(least(way / (mine + theirs), push * sheets[a].friction * sheets[b].friction * 0.5) / way)) }
+    if mine > 0.0 { sheets[a].push(f, by) }
+    if theirs > 0.0 {
+        if k.x > 0.0 { sheets[b].push(t0, by.times(-k.x)) }
+        if k.y > 0.0 { sheets[b].push(t1, by.times(-k.y)) }
+        if k.z > 0.0 { sheets[b].push(t2, by.times(-k.z)) }
+    }
+    sheets[a].touched = true
+    sheets[b].touched = true
+    .Some(Knock { a: m.a, b: m.b, feel: m.feel, t, k, n })
+}
+/// How easily each of the two is pushed there. One that rests is as firm as a wall.
+priv fn eases_of(sheets: [Sheet], a: u64, b: u64, f: u64, t: [u32; 3], k: V3) -> (f32, f32) { (if sheets[a].awake { sheets[a].tame(f) } else { 0.0 }, if sheets[b].awake { sheets[b].ease_on(t, k) } else { 0.0 }) }
+/// Which of these triangles is nearest to their point; of those that are as near, the one that it looks at most.
+priv fn first_of(sheets: [Sheet], l: [Meet]) -> u64 {
+    let a = l[0].a.to_u64()
+    let b = l[0].b.to_u64()
+    let p = sheets[a].at(l[0].feel.to_u64()).plus(sheets[a].home.minus(sheets[b].home))
+    let best: u64 = 0
+    let near = FAR
+    let faces: f32 = 0.0
+    for i in 0..l.len() {
+        let t = sheets[b].tiles[l[i].tile.to_u64()]
+        let u = sheets[b].at(t[0].to_u64())
+        let v = sheets[b].at(t[1].to_u64())
+        let w = sheets[b].at(t[2].to_u64())
+        let off = p.minus(spread(nearest_in(p, u, v, w), u, v, w)).length()
+        let across = v.minus(u).cross(w.minus(u))
+        let d: f32 = if across.length() > 0.0 { std.f32.abs(across.dot(p.minus(u)) / across.length()) } else { 0.0 }
+        if i == 0 || off < near - 1.0e-6 || (off <= near + 1.0e-6 && d > faces) {
+            best = i
+            near = off
+            faces = d
+        }
+    }
+    best
+}

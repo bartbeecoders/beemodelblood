@@ -1,0 +1,451 @@
+/// Many small grains that something sprays: sparks, rain, snow, leaves. Air takes them along and forces pull at them; they
+/// hit bodies, but push nothing, and don't feel each other. Each has a number, and all that is by chance follows from that.
+namespace bee_physics
+
+/// What a grain does when it hits something. `Stay`: it sticks, and goes along with that. `Pass`: it feels nothing of it.
+@derive(Copy, Eq) pub enum Meets { Bounce, Stay, Vanish, Pass }
+/// Where they come from, and how they are. Times are in seconds from the start; before it is less than 0.
+///
+/// `faces`: triangles that they come out of, on the side that those look to. `life`: 0: they stay. `speed`: metres a second,
+/// straight out; `spread`: what part of that goes any way. `size`: how large one is; `vary`: how uneven they are in size,
+/// speed and life, 0 to 1. `weight`: how much of gravity they feel. `air`: how soon the air takes them along: what part of
+/// what is missing in a second, about. `spin`: turns a second. `round`: how far its middle stays from what it touches, as a
+/// part of its size. `own`: the body that it is itself; `closed`: its faces go all around, so that it has an inside.
+pub struct Source { pub faces: Vec<[V3; 3]>, pub count: u32, pub first: f32, pub last: f32, pub life: f32, pub speed: f32, pub spread: f32, pub size: f32, pub vary: f32, pub weight: f32, pub air: f32, pub meets: Meets, pub bounce: f32, pub spin: f32, pub round: f32, pub seed: u32, pub own: Option<u64> = .None, pub closed: bool = false }
+/// One of them. `turned`: how often it has turned. `on`: which way what it lies on looks; 0 while it flies.
+@derive(Copy) pub struct Grain { pub n: u32, pub at: V3, pub v: V3, pub turned: f32, pub on: V3 }
+
+/// From 0 up to 1, by chance: always the same for the same grain.
+fn roll(seed: u32, n: u32, k: u32) -> f32 {
+    let h = n.wrapping_mul(0x9e37_79b1) ^ seed.wrapping_mul(0x85eb_ca77) ^ k.wrapping_mul(0xc2b2_ae3d)
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d)
+    h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b)
+    h = h ^ (h >> 16)
+    (h >> 8).to_f32() / 16_777_216.0
+}
+pub fn Source.born(s: Source, n: u32) -> f32 { s.first + most(s.last - s.first, 0.0) * (n.to_f32() / std.num.max(s.count, 1).to_f32()) }
+pub fn Source.lasts(s: Source, n: u32) -> f32 { if s.life > 0.0 { s.life * (1.0 - 0.6 * s.vary * roll(s.seed, n, 1)) } else { std.f32.INFINITY } }
+pub fn Source.large(s: Source, n: u32) -> f32 { s.size * (1.0 - 0.8 * s.vary * roll(s.seed, n, 2)) }
+/// Any way at all, for what it turns about.
+pub fn Source.way(s: Source, n: u32, k: u32) -> V3 {
+    let z = roll(s.seed, n, k) * 2.0 - 1.0
+    let a = roll(s.seed, n, k + 1) * 6.2831853
+    let r = std.f32.sqrt(most(1.0 - z * z, 0.0))
+    v3(r * cosine(a), r * sine(a), z)
+}
+
+/// How a source lies: its axes, with how long they are, and where it is.
+@derive(Copy) struct Stand { m: M3, at: V3 }
+fn Stand.point(s: Stand, p: V3) -> V3 { s.m.of(p).plus(s.at) }
+fn Stand.between(s: Stand, o: Stand, k: f32) -> Stand { Stand { m: M3 { x: mixed(s.m.x, o.m.x, k), y: mixed(s.m.y, o.m.y, k), z: mixed(s.m.z, o.m.z, k) }, at: mixed(s.at, o.at, k) } }
+/// Whether it is mirrored: then what looks out looks in.
+fn Stand.is_mirrored(s: Stand) -> bool { s.m.x.cross(s.m.y).dot(s.m.z) < 0.0 }
+/// What a grain sticks to: where on that, and which way that looks.
+@derive(Copy) struct Stuck { body: u32, at: V3, n: V3 }
+/// `left`: seconds of this step that it has.
+@derive(Copy) struct Loose { g: Grain, stuck: Option<Stuck>, left: f32 }
+/// `sums`: how large its triangles are, each with all before it. `on`: what it is on: then where it lies is seen from there.
+struct Spray { source: Source, sums: Vec<f32>, on: Option<u64>, from: Stand, to: Stand, time: f64 = 0.0, next: u32 = 0, grains: Vec<Loose> = [] }
+// Nothing of these bounces that comes slower than this.
+const SOFTLY: f32 = 0.4
+// Farther away it is gone.
+const AWAY: f32 = 5000.0
+// So many seconds before the start are followed at most.
+const LONG: f32 = 60.0
+// So often a grain looks for the next thing within a step.
+const LOOKS: u64 = 4
+
+/// Where a body was before the step, and whether that is another place than now.
+@derive(Copy) struct Was { x: V3, q: Quat, moves: bool }
+fn since(bodies: [Body], was: [(V3, Quat)]) -> Vec<Was> {
+    let out: Vec<Was> = Vec.with_capacity(bodies.len())
+    for i in 0..bodies.len() {
+        let x = bodies[i].x
+        let q = bodies[i].q
+        let w: (V3, Quat) = if i < was.len() { was[i] } else { (x, q) }
+        out.push(Was { x: w.0, q: w.1, moves: !x.is(w.0) || !same_turn(q, w.1) })
+    }
+    out
+}
+fn same_turn(a: Quat, b: Quat) -> bool { a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
+/// How the body lay after that part of the step.
+fn Was.at(o: Was, b: Body, s: f32) -> (V3, M3) {
+    if !o.moves { return (b.x, b.q.matrix()) }
+    (o.x.plus(b.x.minus(o.x).times(s)), o.q.between(b.q, s).matrix())
+}
+/// So far something of it went in this step at most.
+fn Was.way(o: Was, b: Body) -> f32 { if o.moves { b.x.minus(o.x).length() + least(o.q.speed_to(b.q, 1.0).length() * 1.2 + 1.0e-3, 2.0) * b.radius } else { 0.0 } }
+/// Around a part that lies so.
+fn Part.box_there(p: Part, x: V3, m: M3) -> Bounds {
+    match p.kind {
+        .Ball => Bounds { low: x, high: x }.grown(p.r)
+        .Hull => {
+            let b = NOTHING
+            for k in p.hull.points { b = b.with(x.plus(m.of(k))) }
+            b
+        }
+        .Ground => {
+            let l = p.ground.bounds()
+            let b = NOTHING
+            for i in 0..8 { b = b.with(x.plus(m.of(l.corner(i)))) }
+            b
+        }
+    }
+}
+/// `t`: how far along its way it is; `n`: which way what it meets looks there; `back`: how far it has to be put back.
+@derive(Copy) struct Stop { t: f32, n: V3, back: f32 }
+/// A ball that goes from `a` to `b` meets a part.
+fn Part.stops(p: Part, a: V3, b: V3, r: f32, mut tiles: Vec<u32>) -> Option<Stop> {
+    let deep = most(r * 0.5, 0.002)
+    let way = b.minus(a)
+    match p.kind {
+        .Ball => {
+            let all = p.r + r
+            let far = a.length()
+            if far <= all {
+                if far < all - deep || !(far > 0.0) || !(a.dot(way) < -1.0e-6 * far) { return .None }
+                return .Some(Stop { t: 0.0, n: a.times(1.0 / far), back: all - far })
+            }
+            let x = way.dot(way)
+            let y = a.dot(way)
+            let z = a.dot(a) - all * all
+            let d = y * y - x * z
+            if !(y < 0.0) || !(d > 0.0) { return .None }
+            let t = (-y - std.f32.sqrt(d)) / x
+            if !(t <= 1.0) { return .None }
+            .Some(Stop { t: most(t, 0.0), n: a.plus(way.times(t)).unit(), back: 0.0 })
+        }
+        .Hull => {
+            let enter: f32 = -1.0
+            let leave: f32 = 1.0
+            let by = std.u64.MAX
+            let far = -FAR
+            let side: u64 = 0
+            let i: u64 = 0
+            for f in p.hull.faces {
+                let u = f.normal.dot(a) - f.far - r
+                let v = f.normal.dot(b) - f.far - r
+                if u > far { far = u; side = i }
+                if u > 0.0 {
+                    if v >= u { return .None }
+                    let t = u / (u - v)
+                    if t > enter { enter = t; by = i }
+                } else if v > 0.0 { leave = least(leave, u / (u - v)) }
+                i += 1
+            }
+            if by == std.u64.MAX {
+                if side >= p.hull.faces.len() { return .None }
+                let n = p.hull.faces[side].normal
+                if far < -deep || !(n.dot(way) < -1.0e-6) { return .None }
+                return .Some(Stop { t: 0.0, n, back: -far })
+            }
+            if enter > leave { return .None }
+            .Some(Stop { t: enter, n: p.hull.faces[by].normal, back: 0.0 })
+        }
+        .Ground => p.ground.stops(a, b, r, mut tiles)
+    }
+}
+priv fn Tile.is_over(t: Tile, p: V3) -> bool {
+    for e in 0..3 {
+        let u = t.c[(e + 1) % 3].minus(t.c[e])
+        if !(u.cross(p.minus(t.c[e])).dot(t.normal) >= -1.0e-4 * u.dot(u)) { return false }
+    }
+    true
+}
+priv fn Ground.stops(g: Ground, a: V3, b: V3, r: f32, mut tiles: Vec<u32>) -> Option<Stop> {
+    let way = b.minus(a)
+    tiles.clear()
+    g.tree.near(NOTHING.with(a).with(b).grown(r), mut tiles)
+    let best: Option<Stop> = .None
+    for i in tiles {
+        let t = g.tiles[i.to_u64()]
+        let over = t.normal.dot(a.minus(t.c[0]))
+        let n = if over < 0.0 { t.normal.times(-1.0) } else { t.normal }
+        let u = std.f32.abs(over) - r
+        let v = n.dot(b.minus(t.c[0])) - r
+        // Over a ridge it may touch neither side, and yet its middle goes through.
+        if v < -r && u >= -r {
+            let k = (u + r) / most(u - v, 1.0e-12)
+            let sooner = if best is .Some(s) { !(s.t <= k) } else { true }
+            if sooner && t.is_over(a.plus(way.times(k))) { best = .Some(Stop { t: k, n, back: r }) }
+        }
+        if !(v < least(u, 0.0) - 1.0e-6) { continue }
+        let k: f32 = if u > 0.0 { u / (u - v) } else { 0.0 }
+        if best is .Some(s) && (s.t < k || (s.t == k && s.back >= -u)) { continue }
+        if t.is_over(a.plus(way.times(k))) { best = .Some(Stop { t: k, n, back: most(-u, 0.0) }) }
+    }
+    best
+}
+/// The parts of all that can be hit, with boxes around the whole way that each went.
+struct Hard { old: Vec<Was> = [], boxes: Vec<Bounds> = [], of: Vec<Boxed> = [], tree: Tree = Tree { nodes: [], order: [] } }
+
+/// Something that sprays; its number. `on`: a body that it goes along with, and then it lies so as seen from there.
+pub fn World.spray(mut w: World, move s: Source, on: Option<u64>, m: M3, at: V3) -> u64 {
+    let to = Stand { m, at }
+    let sum: f32 = 0.0
+    let sums: Vec<f32> = []
+    for f in s.faces {
+        let p = m.of(f[0])
+        sum += m.of(f[1]).minus(p).cross(m.of(f[2]).minus(p)).length()
+        sums.push(sum)
+    }
+    w.sprays.push(Spray { source: move s, sums, on, from: to, to })
+    w.sprays.len() - 1
+}
+/// Where it lies at the end of the time that goes by next.
+pub fn World.aim(mut w: World, i: u64, m: M3, at: V3) { w.sprays[i].to = Stand { m, at } }
+pub fn World.source(w: World, i: u64) -> view Source { w.sprays[i].source }
+pub fn World.grains(w: World, i: u64) -> Vec<Grain> { [l.g for l in w.sprays[i].grains] }
+fn World.stood(w: World) -> Vec<(V3, Quat)> { [(b.x, b.q) for b in w.bodies] }
+fn World.sprayed(mut w: World) { for i in 0..w.sprays.len() { w.sprays[i].from = w.sprays[i].to } }
+/// What began to spray before the start did so while all else stood still: so it already rains at the first frame. So many
+/// steps of that are done at most; `true` once all are.
+pub fn World.warm_up(mut w: World, steps: u64) -> bool { w.warm_with(steps, { mut l, s => for i in 0..l.len() { l[i].work(s) } }) }
+pub fn World.warm_up_by_many(mut w: World, steps: u64) -> bool needs { std.tasks.Tasks } {
+    w.crew = std.num.min(std.tasks.Tasks.width(), 16)
+    w.warm_with(steps, { mut l, s => std.tasks.par_for_chunks_mut(mut l, 1) { _, mut m => m[0].work(s) } })
+}
+priv fn World.warm_with(mut w: World, steps: u64, crew: (mut [Hand], Stint) -> ()) -> bool {
+    // Those that are gone by then needn't be followed; and what lies there for long, lies there.
+    let first: f32 = 0.0
+    for s in w.sprays { if s.source.count > 0 { first = least(first, most(s.source.first, if s.source.life > 0.0 { -s.source.life } else { -LONG })) } }
+    first = most(first, -LONG)
+    if !(first < 0.0) { return true }
+    let n = std.num.clamp(std.f32.ceil(-first * 40.0), 1.0, 1200.0).to_u64()
+    w.fields.part(1.0)
+    let was = w.stood()
+    for _ in 0..steps {
+        if w.warm >= n { break }
+        if w.warm == 0 { for i in 0..w.sprays.len() { w.sprays[i].time = first.to_f64() } }
+        w.pour(-first / n.to_f32(), 1.0, 1.0, was, crew)
+        w.warm += 1
+    }
+    if w.warm < n { return false }
+    for i in 0..w.sprays.len() { w.sprays[i].time = 0.0 }
+    true
+}
+/// After each step: grains go on. `k`, `end`: how far within what goes by the step began and ended; `was`: where all bodies
+/// lay before it.
+fn World.pour(mut w: World, dt: f32, k: f32, end: f32, was: [(V3, Quat)], crew: (mut [Hand], Stint) -> ()) {
+    let hard = Hard { old: since(w.bodies, was) }
+    let some = false
+    for s in w.sprays { if s.source.meets != .Pass && (!s.grains.is_empty() || s.next < s.source.count) { some = true } }
+    if some { for i in 0..w.bodies.len() {
+        if w.bodies[i].bare { continue }
+        let far = hard.old[i].way(w.bodies[i])
+        let m = w.bodies[i].q.matrix()
+        for n in 0..w.bodies[i].parts.len() {
+            hard.boxes.push(w.bodies[i].parts[n].box_there(w.bodies[i].x.plus(m.of(w.bodies[i].parts[n].mid)), m).grown(far))
+            hard.of.push(Boxed { body: i.to_u32(), part: n.to_u32() })
+        }
+    } }
+    hard.tree = Tree.new(hard.boxes)
+    let hands = std.mem.take(mut w.hands)
+    let pull = w.gravity
+    for i in 0..w.sprays.len() { w.sprays[i].bear(w.bodies, hard, dt, k, end) }
+    for i in 0..w.sprays.len() {
+        let had = std.mem.take(mut w.sprays[i].grains)
+        let n = deal(mut hands, had.len(), 4, w.crew)
+        crew(mut hands[0..n], .Fly(Flight { spray: w.sprays[i], had, bodies: w.bodies, hard, fields: w.fields, pull, dt }))
+        had.clear()
+        for h in 0..n { had.append_copy(hands[h].grains) }
+        w.sprays[i].grains = move had
+    }
+    w.hands = move hands
+}
+/// The first of these sums that is over that; or the last one.
+fn first_over(sums: [f32], pick: f32) -> u64 {
+    let a: u64 = 0
+    let b = sums.len()
+    while a < b {
+        let m = (a + b) / 2
+        if sums[m] <= pick { a = m + 1 } else { b = m }
+    }
+    std.num.min(a, sums.len() - 1)
+}
+/// Those whose time has come: where the source was just then, and as fast as that went.
+priv fn Spray.bear(mut s: Spray, bodies: [Body], hard: Hard, dt: f32, k: f32, end: f32) {
+    s.time += dt.to_f64()
+    let now = s.time.to_f32()
+    if s.sums.is_empty() || !(s.sums[s.sums.len() - 1] > 0.0) { return }
+    let sum = s.sums[s.sums.len() - 1]
+    let a = s.stood(bodies, hard, k)
+    let z = s.stood_then(bodies, hard, end)
+    let near: Vec<u32> = []
+    let tiles: Vec<u32> = []
+    while s.next < s.source.count {
+        let n = s.next
+        let left = now - s.source.born(n)
+        if left < 0.0 { break }
+        s.next += 1
+        if left >= s.source.lasts(n) { continue }
+        left = least(left, dt)
+        let lies = a.between(z, 1.0 - (if dt > 0.0 { left / dt } else { 0.0 }))
+        let f = s.source.faces[first_over(s.sums, roll(s.source.seed, n, 3) * sum)]
+        let u = roll(s.source.seed, n, 4)
+        let v = roll(s.source.seed, n, 5)
+        if u + v > 1.0 {
+            u = 1.0 - u
+            v = 1.0 - v
+        }
+        let p = f[0].plus(f[1].minus(f[0]).times(u)).plus(f[2].minus(f[0]).times(v))
+        let w0 = lies.m.of(f[0])
+        // Out is out, also of what is mirrored.
+        let out = lies.m.of(f[1]).minus(w0).cross(lies.m.of(f[2]).minus(w0)).unit().times(if lies.is_mirrored() { -1.0 } else { 1.0 })
+        let speed = s.source.speed * (1.0 - 0.6 * s.source.vary * roll(s.source.seed, n, 6))
+        let along = if dt > 0.0 { z.point(p).minus(a.point(p)).times(1.0 / dt) } else { ZERO }
+        let go = out.times(speed).plus(s.source.way(n, 7).times(std.f32.abs(speed) * s.source.spread * std.f32.sqrt(roll(s.source.seed, n, 9)))).plus(along)
+        let r = s.source.large(n) * s.source.round
+        let at = lies.point(p).plus(out.times((r + 1.0e-4) * (if s.source.speed < 0.0 { -1.0 } else { 1.0 })))
+        // What stands on a floor doesn't spray through that: from its inside to there nothing may be in the way.
+        if s.source.closed && s.source.speed >= 0.0 && s.source.meets != .Pass {
+            let inner = lies.point(p).minus(out.times(r + 0.01))
+            if s.source.shut_off(bodies, hard, inner, at, r, mut near, mut tiles) is .Some(t) {
+                if s.source.meets == .Vanish { continue }
+                at = inner.plus(at.minus(inner).times(t))
+            }
+        }
+        s.grains.push(Loose { g: Grain { n, at, v: go, turned: 0.0, on: ZERO }, stuck: .None, left })
+    }
+}
+/// How it lay when the step began, and when it ended.
+priv fn Spray.stood(s: Spray, bodies: [Body], hard: Hard, k: f32) -> Stand { s.stood_at(bodies, hard, k, 0.0) }
+priv fn Spray.stood_then(s: Spray, bodies: [Body], hard: Hard, k: f32) -> Stand { s.stood_at(bodies, hard, k, 1.0) }
+priv fn Spray.stood_at(s: Spray, bodies: [Body], hard: Hard, k: f32, t: f32) -> Stand {
+    let l = s.from.between(s.to, k)
+    let .Some(i) = s.on else { return l }
+    let (x, m) = hard.old[i].at(bodies[i], t)
+    Stand { m: m.after(l.m), at: x.plus(m.of(l.at.minus(bodies[i].off))) }
+}
+/// How far from its inside to its outside something is in the way.
+priv fn Source.shut_off(s: Source, bodies: [Body], hard: Hard, inner: V3, at: V3, r: f32, mut near: Vec<u32>, mut tiles: Vec<u32>) -> Option<f32> {
+    let mine = NOTHING.with(inner).with(at).grown(r)
+    near.clear()
+    hard.tree.near(mine, mut near)
+    let first: Option<f32> = .None
+    for k in near {
+        let i = hard.of[k.to_u64()].body.to_u64()
+        let part = hard.of[k.to_u64()].part.to_u64()
+        if s.own is .Some(o) && o == i { continue }
+        if !hard.boxes[k.to_u64()].meets(mine) { continue }
+        let m = bodies[i].q.matrix()
+        let mid = bodies[i].parts[part].mid
+        if bodies[i].parts[part].stops(m.back(inner.minus(bodies[i].x)).minus(mid), m.back(at.minus(bodies[i].x)).minus(mid), r, mut tiles) is .Some(t) {
+            let sooner = if first is .Some(f) { t.t < f } else { true }
+            if sooner { first = .Some(t.t) }
+        }
+    }
+    first
+}
+/// What a hand needs to let grains fly.
+struct Flight { spray: view Spray, had: view Vec<Loose>, bodies: view Vec<Body>, hard: view Hard, fields: view Fields, pull: V3, dt: f32 }
+fn Hand.fly(mut h: Hand, f: Flight) {
+    h.grains.clear()
+    let now = f.spray.time.to_f32()
+    for i in h.from..h.to {
+        let g = f.had[i]
+        if !(now - f.spray.source.born(g.g.n) < f.spray.source.lasts(g.g.n)) { continue }
+        if f.goes_on(g, mut h.near, mut h.spots) is .Some(o) { h.grains.push(o) }
+    }
+}
+/// One goes on for the rest of the step. `None` if it is gone.
+priv fn Flight.goes_on(f: Flight, l: Loose, mut near: Vec<u32>, mut tiles: Vec<u32>) -> Option<Loose> {
+    let dt = f.dt
+    let o = l
+    o.left = dt
+    if l.stuck is .Some(s) {
+        let i = s.body.to_u64()
+        if f.hard.old[i].moves {
+            let m = f.bodies[i].q.matrix()
+            o.g.at = f.bodies[i].x.plus(m.of(s.at))
+            o.g.on = m.of(s.n)
+        }
+        return .Some(o)
+    }
+    let p = l.g.at
+    let left = l.left
+    let air = f.spray.source.air
+    let meets = f.spray.source.meets
+    let by = f.pull.times(f.spray.source.weight).plus(f.fields.force(p, .None))
+    // It gets as fast as the air, and as much faster as the pull at it says.
+    let v = l.g.v.plus(by.times(left))
+    if air > 0.0 {
+        let end = f.fields.air_at(p, .None).plus(by.times(1.0 / air))
+        v = end.plus(l.g.v.minus(end).times(growth_of(-air * left)))
+    }
+    let way = l.g.v.plus(v).times(0.5)
+    let on = ZERO
+    let r = f.spray.source.large(l.g.n) * f.spray.source.round
+    let last: Option<(u64, V3)> = .None
+    let wall = false
+    for _ in 0..LOOKS {
+        if !(left > 0.0) { break }
+        let q = p.plus(way.times(left))
+        let gone = if dt > 0.0 { 1.0 - left / dt } else { 1.0 }
+        let best: Option<(u64, Stop)> = if meets == .Pass { .None } else { f.first_stop(p, q, r, gone, mut near, mut tiles) }
+        let .Some(b) = best else {
+            p = q
+            last = .None
+            break
+        }
+        if meets == .Vanish { return .None }
+        let i = b.0
+        left *= 1.0 - b.1.t
+        let s = if dt > 0.0 { 1.0 - left / dt } else { 1.0 }
+        let (x, m) = f.hard.old[i].at(f.bodies[i], s)
+        let n = m.of(b.1.n)
+        p = p.plus(q.minus(p).times(b.1.t)).plus(n.times(b.1.back))
+        let local = m.back(p.minus(x))
+        last = .Some((i, local))
+        if !f.hard.old[i].moves { wall = true }
+        if meets == .Stay {
+            let e = f.bodies[i].q.matrix()
+            return .Some(Loose { g: Grain { n: o.g.n, at: f.bodies[i].x.plus(e.of(local)), v: ZERO, turned: o.g.turned, on: e.of(b.1.n) }, stuck: .Some(Stuck { body: i.to_u32(), at: local, n: b.1.n }), left: dt })
+        }
+        // As fast as what it hit goes there.
+        let along = ZERO
+        if f.hard.old[i].moves && dt > 0.0 {
+            let (x0, m0) = f.hard.old[i].at(f.bodies[i], 0.0)
+            along = f.bodies[i].x.plus(f.bodies[i].q.matrix().of(local)).minus(x0.plus(m0.of(local))).times(1.0 / dt)
+        }
+        let rel = v.minus(along)
+        let hard = -rel.dot(n)
+        if hard > 0.0 {
+            let up: f32 = if hard > SOFTLY { hard * f.spray.source.bounce } else { 0.0 }
+            let slide = rel.plus(n.times(hard))
+            let fast = slide.length()
+            let lost = f.bodies[i].friction * (hard + up)
+            v = along.plus(slide.times(if fast > lost { 1.0 - lost / fast } else { 0.0 })).plus(n.times(up))
+            if up == 0.0 { on = n }
+        }
+        way = v
+    }
+    // In a corner there is no end to it: then it goes along with what it hit last, but never into what stands still.
+    if last is .Some(e) && left > 0.0 && !wall && f.hard.old[e.0].moves { p = f.bodies[e.0].x.plus(f.bodies[e.0].q.matrix().of(e.1)) }
+    if !p.is_finite() || !v.is_finite() || p.length() > AWAY { return .None }
+    o.g.at = p
+    o.g.v = v
+    o.g.on = on
+    if on.is(ZERO) { o.g.turned += f.spray.source.spin * l.left }
+    .Some(o)
+}
+/// What it meets first on its way, and which body that is. `gone`: this part of the step is over.
+priv fn Flight.first_stop(f: Flight, p: V3, q: V3, r: f32, gone: f32, mut near: Vec<u32>, mut tiles: Vec<u32>) -> Option<(u64, Stop)> {
+    let mine = NOTHING.with(p).with(q).grown(r + 1.0e-4)
+    near.clear()
+    f.hard.tree.near(mine, mut near)
+    let best: Option<(u64, Stop)> = .None
+    for k in near {
+        if !f.hard.boxes[k.to_u64()].meets(mine) { continue }
+        let i = f.hard.of[k.to_u64()].body.to_u64()
+        let part = f.hard.of[k.to_u64()].part.to_u64()
+        let (x, m) = f.hard.old[i].at(f.bodies[i], gone)
+        let n = f.bodies[i].q.matrix()
+        let mid = f.bodies[i].parts[part].mid
+        if f.bodies[i].parts[part].stops(m.back(p.minus(x)).minus(mid), n.back(q.minus(f.bodies[i].x)).minus(mid), r, mut tiles) is .Some(s) {
+            let sooner = if best is .Some(b) { s.t < b.1.t } else { true }
+            if sooner { best = .Some((i, s)) }
+        }
+    }
+    best
+}

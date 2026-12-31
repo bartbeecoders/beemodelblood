@@ -143,8 +143,8 @@ meshes flat here and in beemodelrt and compares them; like the next one, it need
 ## Modifiers
 
 What an object goes through before it is shown; its own mesh stays as it is. `BeeModel/scene/src/modify.blood` has the table
-of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Boolean, Decimate, Remesh and Smooth by angle. Not yet:
-Skeleton, Cloth, Soft body, Particles and Liquid; a file that has them says so at the bottom of the view. Select an object, and
+of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Boolean, Decimate, Remesh and Smooth by angle, and
+Cloth, Soft body, Particles and Liquid, which Physics below is about. Not yet: Skeleton; a file that has it says so at the bottom of the view. Select an object, and
 Modifiers in Properties has them. File, Save keeps what was changed.
 
 Boolean cuts an object with another one, joins the two, or leaves what they share: choose the other one under it, and hide
@@ -176,7 +176,7 @@ copies and X deletes. T says how it goes on to the next key (it jumps, goes even
 and after the last, such as the same again. The right button has a menu of all that. Ctrl+Tab shows the same keys as curves, whose handles can be dragged while the
 view follows. What has keys pushes what falls. `./run.sh timeline` tests it.
 
-Not yet: films as files, and keys of bones, winds and liquids, which stay in the file.
+Not yet: films as files, and keys of bones, which stay in the file.
 
 ## Physics
 
@@ -193,10 +193,19 @@ before they break.
 The joint is an object of its own, which can be moved and turned, and its panel has what it holds, its ends, a motor and the force that breaks it.
 
 `BeeModel/physics` has the engine, which knows nothing of scenes, and `BeeModel/scene/src/fall.blood` joins the two.
-`./run.sh physics` plays fifteen worlds here and in beemodelrt, and wants every place to be the same to the last bit after every frame.
+`./run.sh physics` plays twenty-two worlds here and in beemodelrt, and wants every place to be the same to the last bit after every frame.
 It needs `rustc` and a checkout of beemodelrt beside this one.
 
-Not yet: cloth, soft bodies, particles, liquid, wind and fields, and changing gravity. The window follows what falls on one thread; the engine can use more.
+Cloth hangs, falls and folds over what takes part, and a soft body gives way and comes back to its shape. Physics in Properties makes them of what is selected, says how
+heavy, stiff and firm they are, and where they are held: at an edge, the corners, the rim or by another object. "Keep this shape" makes the shape at this
+frame their own mesh. The menu Add has wind, a fan, a whirl, a magnet and a force that pushes away, whose strength can have keys; rain, snow, sparks, leaves and a
+fountain; and a block of water, a tap and one with honey. Any object can spray particles or be liquid as well. `./run.sh cloth`, `soft`, `wind`, `rain`, `water` and
+`float` open scenes to try them with, and `./run.sh bending` tests them.
+
+Gravity is at the bottom of Physics in Properties. Object, Bake to keys gives what falls keys for how it does, in place of physics, so that they can be changed.
+
+The window uses all processor cores for this, and the result doesn't depend on how many there are. Liquid takes the most: the first time a fine one plays slower
+than it should, and after that from memory.
 
 ## Opening and saving
 

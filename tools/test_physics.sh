@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Whether things fall as they do in beemodelrt: both let the same worlds go, heaps, walls, slopes, chains, lifts, what breaks, and
+# Whether things fall as they do in beemodelrt: both let the same worlds go, heaps, walls, slopes, chains, lifts, what breaks, cloth, soft things, wind, and
 # where everything is has to be the same to the last bit after each frame.
 #
 #   tools/test_physics.sh [BEEMODELRT]    beemodelrt's checkout (../beemodelrt)
@@ -19,14 +19,15 @@ cp "$rt"/BeeModel/physics/plain/*.rs "$tmp/src/"
 python3 -I - "$tmp/src" <<'P'
 import pathlib, re, sys
 d = pathlib.Path(sys.argv[1])
-for n in ("vector.rs", "joint.rs", "touch.rs", "world.rs", "parts.rs"):
+for n in ("vector.rs", "joint.rs", "touch.rs", "world.rs", "field.rs", "sheet.rs", "drape.rs", "spray.rs", "pool.rs", "parts.rs"):
     s = (d / n).read_text()
     if n != "parts.rs":
         s = re.sub(r"\.(sin|cos)\(\)", r".\1_64()", s)
+        s = re.sub(r"\.(exp|cbrt)\(\)", r".\1_64()", s)
         s = re.sub(r"\.(atan2|powf)\(", r".\1_64(", s)
         s = s.replace("use crate::", "use crate::vector::In64;\nuse crate::", 1) if n != "vector.rs" else s + """
-pub trait In64 { fn sin_64(self) -> f32; fn cos_64(self) -> f32; fn atan2_64(self, o: f32) -> f32; fn powf_64(self, o: f32) -> f32; }
-impl In64 for f32 { fn sin_64(self) -> f32 { (self as f64).sin() as f32 } fn cos_64(self) -> f32 { (self as f64).cos() as f32 } fn atan2_64(self, o: f32) -> f32 { (self as f64).atan2(o as f64) as f32 } fn powf_64(self, o: f32) -> f32 { (self as f64).powf(o as f64) as f32 } }
+pub trait In64 { fn sin_64(self) -> f32; fn cos_64(self) -> f32; fn atan2_64(self, o: f32) -> f32; fn powf_64(self, o: f32) -> f32; fn exp_64(self) -> f32; fn cbrt_64(self) -> f32; }
+impl In64 for f32 { fn sin_64(self) -> f32 { (self as f64).sin() as f32 } fn cos_64(self) -> f32 { (self as f64).cos() as f32 } fn atan2_64(self, o: f32) -> f32 { (self as f64).atan2(o as f64) as f32 } fn powf_64(self, o: f32) -> f32 { (self as f64).powf(o as f64) as f32 } fn exp_64(self) -> f32 { (self as f64).exp() as f32 } fn cbrt_64(self) -> f32 { (self as f64).cbrt() as f32 } }
 """
     (d / n).write_text(s)
 P

@@ -1,0 +1,250 @@
+/// What bends by physics: an object with a modifier Cloth or Soft body. At the first frame it is as the modifiers before
+/// that leave it; later ones get it as physics has it by then. As with what falls, nothing of that is saved.
+namespace bee_scene
+
+/// Of its first shape: what is held where it is, or by the other object if it has one.
+pub const HOLDS: [str; 7] = ["Nothing", "Top edge", "Top corners", "Corners", "Rim", "Left edge", "Right edge"]
+
+/// Where its points are, in its own space; and from what that follows: which surface, and how it lay.
+struct Fold { surface: u64, place: Mat4, points: Vec<Vec3> }
+
+/// Which of its modifiers bends it by physics: the first that is on.
+pub fn Object.bender(o: Object) -> Option<u64> { if o.what != .Mesh { .None } else { o.modifiers.find_index({ m => m.on && m.is_bending() }) } }
+/// It is cloth, or soft.
+pub fn Scene.bends(s: Scene, i: u64) -> bool { s.is_there(i) && s.objects[i].bender().is_some() }
+fn Mesh.moved_to(m: Mesh, points: Vec<Vec3>) -> Mesh {
+    if points.len() != m.points.len() { return m.clone() }
+    let out = m.clone()
+    out.points = points.clone()
+    out
+}
+
+/// The points of a surface that are at its rim, and those where that turns a corner.
+priv fn rim_of(m: Mesh, at: [Vec3]) -> (Vec<u32>, Vec<u32>) {
+    let uses: Map<(u32, u32), u32> = Map.new()
+    for f in 0..m.count() {
+        let c = face(m, f)
+        for i in 0..c.len() {
+            let a = c[i]
+            let b = c[(i + 1) % c.len()]
+            let key = if a < b { (a, b) } else { (b, a) }
+            uses.insert(key, (uses.lookup(key) ?? 0) + 1)
+        }
+    }
+    // Which others each is joined to along the rim.
+    let next: Vec<Vec<u32>> = [[] for _ in 0..at.len()]
+    for e in uses.keys_view() { if uses.lookup(e) == .Some(1) {
+        next[e.0.to_u64()].push(e.1)
+        next[e.1.to_u64()].push(e.0)
+    } }
+    let rim: Vec<u32> = []
+    let corners: Vec<u32> = []
+    for i in 0..at.len() {
+        if next[i].is_empty() { continue }
+        rim.push(i.to_u32())
+        if next[i].len() == 2 {
+            let u = at[next[i][0].to_u64()].minus(at[i])
+            let v = at[next[i][1].to_u64()].minus(at[i])
+            if !(way(u).dot(way(v)) > -0.75) { continue }
+        }
+        corners.push(i.to_u32())
+    }
+    (rim, corners)
+}
+/// Of these points those that are farthest that way.
+priv fn at_end(at: [Vec3], l: [u32], d: Vec3, near: f32) -> Vec<u32> {
+    let high = -std.f32.INFINITY
+    for i in l { high = high.max(at[i.to_u64()].dot(d)) }
+    [i for i in l if at[i.to_u64()].dot(d) > high - near]
+}
+/// Which points of what lies so are held.
+priv fn held_points_of(m: Mesh, at: [Vec3], place: Mat4, how: u64) -> Vec<u32> {
+    let used = used_places(m)
+    if how == 0 || used.is_empty() { return [] }
+    let first = at[used[0].to_u64()]
+    let size: f32 = 0.0
+    let low = std.f32.INFINITY
+    let high = -std.f32.INFINITY
+    for i in used {
+        let p = at[i.to_u64()]
+        size = size.max(p.minus(first).length())
+        low = low.min(p.z)
+        high = high.max(p.z)
+    }
+    let near = size * 0.005
+    // What lies flat has its top where its own Y goes.
+    let up = if high - low > size * 0.02 { Vec3.axis(2) } else { way(place.direction(Vec3.axis(1))) }
+    let x = way(place.direction(Vec3.axis(0)))
+    match how {
+        1 => at_end(at, used, up, near)
+        2 => {
+            let t = at_end(at, rim_of(m, at).1, up, near)
+            if t.is_empty() { at_end(at, used, up, near) } else { t }
+        }
+        3 => rim_of(m, at).1
+        5 => at_end(at, used, x.times(-1.0), near)
+        6 => at_end(at, used, x, near)
+        _ => rim_of(m, at).0
+    }
+}
+/// The places of the points that its faces have.
+priv fn used_places(m: Mesh) -> Vec<u32> {
+    let used: Vec<bool> = Vec.filled(m.points.len(), false)
+    for c in m.corners { used[c.to_u64()] = true }
+    [i.to_u32() for i in 0..used.len() if used[i]]
+}
+
+/// What a modifier gets of the other object at a frame.
+priv fn other_then(s: Scene, i: u64, m: Modifier, f: i32) -> Option<Other> {
+    let .Some(k) = shape_from(m) else { return .None }
+    if k >= s.objects.len() || !s.objects[k].is_there() || s.objects[k].what != .Mesh || s.needs(k, i) { return .None }
+    let .Some(to) = place_at(s, i, f).to_other(place_at(s, k, f)) else { return .None }
+    .Some(Other { mesh: s.meshes[s.objects[k].shown].clone(), to, off: off_by(s, i, k), slots: s.objects[i].slots_for(s.objects[k]) })
+}
+/// The shape that physics begins with: what the modifiers before the one for it make at the first frame. What sprays and
+/// takes part as a thing too has all of its shape, but for what comes out of it.
+priv fn first_mesh(s: Scene, i: u64) -> Mesh {
+    let o = s.objects[i]
+    let l: Vec<Modifier> = o.modifiers.clone()
+    if o.bender() is .Some(k) { l.truncate(k) } else if o.sprayer() is .Some(k) && !is_struck(s, i) { l.truncate(k) }
+    for k in 0..l.len() { if l[k].is_spray() { l[k].on = false } }
+    let others: Vec<Option<Other>> = []
+    for m in l { others.push(other_then(s, i, m, s.film.first)) }
+    run_stack(l, others, s.meshes[o.mesh]).0
+}
+/// Its points in the world, as it lies at the first frame.
+priv fn first_points(s: Scene, i: u64, m: Mesh) -> Vec<Vec3> {
+    let place = place_at(s, i, s.film.first)
+    [place.point(p) for p in m.points]
+}
+/// Those points that another object holds: what is in that one, or touches it.
+priv fn held_by_other(mut s: Scene, at: [Vec3], by: u64, near: f32) -> Vec<u32> {
+    if !s.is_there(by) || s.objects[by].what != .Mesh { return [] }
+    let m = place_at(s, by, s.film.first)
+    let mesh = s.meshes[s.objects[by].shown].clone()
+    let .Some(form) = form_of(mut s.falls.cuts, mesh, m, AUTO, true) else { return [] }
+    let w = bee_physics.World.new(to_v3(Vec3.zero()))
+    let n = w.add(bee_physics.Thing { at: to_v3(origin_of(m)), form, still: true, mass: 1.0, friction: 0.0, bounce: 0.0, drag: 0.0, spin_drag: 0.0 })
+    [i.to_u32() for i in 0..at.len() if w.is_at(n, to_v3(at[i]), near)]
+}
+/// What a modifier says of how thick it is, half of it, and which points are held.
+priv fn half_thick(m: Modifier) -> f32 { m.values[if m.is_cloth() { THICK_CLOTH } else { THICK_SOFT }].max(1.0e-4) * 0.5 }
+priv fn hold_of(m: Modifier) -> u64 { m.values[if m.is_cloth() { HELD_CLOTH } else { HELD_SOFT }].to_u64() }
+
+/// What holds something that bends: it, or what it hangs on, if that takes part; or else a place that goes along with it.
+priv fn grip(s: Scene, mut run: Run, bodies: Map<u64, u64>, mut hands: Map<u64, u64>, of: u64) -> u64 {
+    let l: Vec<u64> = [of]
+    l.append_copy(s.above(of))
+    for i in l {
+        let root = root_of(s, i)
+        if bodies.lookup(root) is .Some(b) && (root == of || falls_itself(s, root)) { return b }
+    }
+    if hands.lookup(of) is .Some(n) { return n }
+    let m = place_at(s, of, s.film.first)
+    let n = run.world.hand(to_v3(origin_of(m)))
+    if s.is_led(of) { run.led.push(Faller { i: of, n, from: m }) }
+    hands.insert(of, n)
+    n
+}
+/// Puts one in the world, held as it says.
+priv fn put_bent(mut s: Scene, mut run: Run, i: u64, bodies: Map<u64, u64>, mut hands: Map<u64, u64>) -> Result<(), str> {
+    let .Some(k) = s.objects[i].bender() else { return .Ok(()) }
+    let m = s.objects[i].modifiers[k]
+    let mesh = first_mesh(s, i)
+    let place = place_at(s, i, s.film.first)
+    if mesh.count() == 0 { return .Err("it has no faces") }
+    if place.inverse().is_none() { return .Err("its size is 0") }
+    if mesh.points.len() > bee_physics.NODES { return .Err("it has too many points: 200,000 at most") }
+    let at = first_points(s, i, mesh)
+    let points: Vec<bee_physics.V3> = [to_v3(p) for p in at]
+    let v = m.values
+    let thick = half_thick(m)
+    let made: Option<u64> = .None
+    if m.is_cloth() {
+        made = run.world.drape(bee_physics.Cloth { points, starts: mesh.starts.clone(), corners: mesh.corners.clone(), mass: v[0].max(1.0e-3), stretch: v[1] * 0.01, fold: v[2], air: v[3], friction: v[4], thick, meets: holds_at(m, 6) })
+    } else {
+        // Its cells lie as the object does.
+        let x = way(place.direction(Vec3.axis(0)))
+        let z = x.cross(way(place.direction(Vec3.axis(1))))
+        if !(z.length() > 1.0e-6) { return .Err("its size is 0") }
+        z = z.times(1.0 / z.length())
+        made = run.world.jelly(bee_physics.Jelly { points, starts: mesh.starts.clone(), corners: mesh.corners.clone(), axes: bee_physics.M3 { x: to_v3(x), y: to_v3(z.cross(x)), z: to_v3(z) }, mass: v[0].max(1.0e-3), firm: v[1], damp: v[2], friction: v[3], thick, cells: v[5].to_u64() })
+    }
+    let .Some(sheet) = made else { return .Err("it has no surface") }
+    let own = held_points_of(mesh, at, place, hold_of(m))
+    if !own.is_empty() {
+        let b = grip(s, mut run, bodies, mut hands, i)
+        run.world.hang(sheet, own, b)
+    }
+    if m.object is .Some(by) && !s.bends(by) {
+        let had: Vec<bool> = Vec.filled(at.len(), false)
+        for p in own { had[p.to_u64()] = true }
+        let l: Vec<u32> = [p for p in held_by_other(mut s, at, by, thick * 1.2 + 0.001) if !had[p.to_u64()]]
+        if !l.is_empty() {
+            let b = grip(s, mut run, bodies, mut hands, by)
+            run.world.hang(sheet, l, b)
+        }
+    }
+    run.reel.bent.push(Bent { i, sheet })
+    s.falls.firsts.insert(i, mesh)
+    .Ok(())
+}
+/// How many of its points are held, by itself and by the other object: as it lies at the first frame.
+pub fn Scene.held_points(mut s: Scene, i: u64) -> (u64, u64) {
+    let .Some(k) = s.objects[i].bender() else { return (0, 0) }
+    let m = s.objects[i].modifiers[k]
+    let mesh = first_mesh(s, i)
+    let at = first_points(s, i, mesh)
+    let own = held_points_of(mesh, at, place_at(s, i, s.film.first), hold_of(m)).len()
+    let near = half_thick(m) * 1.2 + 0.001
+    (own, if m.object is .Some(by) { held_by_other(mut s, at, by, near).len() } else { 0 })
+}
+/// How many faces it has at the first frame, before physics; how many once each is cut from its middle; and how wide those
+/// then are.
+pub fn Scene.first_faces(s: Scene, i: u64) -> (u64, u64, f32) {
+    let m = first_mesh(s, i)
+    let at = first_points(s, i, m)
+    let all: f32 = 0.0
+    for f in 0..m.count() {
+        let c = face(m, f)
+        let n = Vec3.zero()
+        for j in 2..c.len() { n = n.plus(at[c[j - 1].to_u64()].minus(at[c[0].to_u64()]).cross(at[c[j].to_u64()].minus(at[c[0].to_u64()]))) }
+        all += n.length() * 0.5
+    }
+    (m.count(), m.corners.len(), (all / std.num.max(m.corners.len(), 1).to_f32()).sqrt())
+}
+/// Why one that should bend, spray or flow doesn't. As far as it was worked out.
+pub fn Scene.trouble(s: Scene, i: u64) -> Option<str> {
+    if s.falls.run is .Some(r) { for t in r.reel.trouble { if t.0 == i { return .Some(t.1.clone()) } } }
+    .None
+}
+/// What it is by now becomes its own mesh, and the modifier for physics goes; those before it are done with by then.
+pub fn Scene.keep_shape(mut s: Scene, i: u64) -> Result<(), str> {
+    let o = s.objects[i].clone()
+    let bent = o.bender()
+    let .Some(k) = if bent.is_some() { bent } else { o.sprayer() } else { return .Err("it is neither cloth, soft nor liquid, and sprays nothing") }
+    if s.trouble(i) is .Some(why) { return .Err(why) }
+    if bent.is_some() && s.falls.folds.get_view(i).is_none() { return .Err("at the first frame it is as it was: go to a later one first") }
+    if bent.is_none() && s.motes(i) == 0 && (s.sea(i) ?? 0) == 0 { return .Err("nothing of it is there at this frame: the surface of a liquid is with the one that it is part of") }
+    let others: Vec<Option<Other>> = []
+    for m in o.modifiers { others.push(other_of(s, i, m)) }
+    let (mesh, _) = run_with(o.modifiers.slice(0, k + 1), others, s.meshes[o.mesh], worked_of(s, i))
+    if mesh.count() == 0 { return .Err("nothing would be left") }
+    let rest = o.modifiers.slice(k + 1, o.modifiers.len())
+    // It stands where it does now, and not where it began.
+    s.touch_shape(i)
+    s.shares += 1
+    s.objects[i].mesh = new_place(mut s, mesh)
+    s.objects[i].share = s.shares
+    s.objects[i].chosen = .None
+    s.objects[i].picked = []
+    s.objects[i].modifiers = rest
+    .Ok(())
+}
+/// What physics has made of it by now.
+priv fn worked_of(s: Scene, i: u64) -> Worked {
+    let w = Worked {}
+    if s.falls.folds.get_view(i) is .Some(f) && s.falls.firsts.lookup(i) is .Some(m) { w.fold = .Some((m, f.points.clone())) }
+    w.cloud = s.falls.clouds.lookup(i)
+    w
+}

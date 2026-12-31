@@ -1,0 +1,343 @@
+/// What liquid goes around: which sides of the cells are shut by something solid, thin or not, and how fast that goes.
+namespace bee_physics
+
+/// How near a drop comes to what it hits, in cells.
+const DROP_ROUND: f32 = 0.1
+/// A part of a body, and where it is.
+@derive(Copy) struct Solid { body: u32, part: u32, x: V3, m: M3, bounds: Bounds }
+/// All that is solid, as it is now; `old`: where bodies were before; `stays`: which of them stand still.
+struct Solids { h: f32, dt: f32, solids: Vec<Solid>, boxes: Vec<Bounds>, tree: Tree, old: Vec<Was>, stays: Vec<bool> }
+/// What stands between a cell and the one before it, each way: a bit for each quarter of that side. `speed`: how fast that
+/// goes; and `who`: what moves there, if that shuts it; empty if nothing does. `cut`: something goes through the cell itself.
+/// `room`: how many eighths of a cell belong to it: with what of others only it is open to.
+struct Wall { shut: [[u8; 512]; 3], speed: Vec<[f32; 3]>, who: Vec<[u32; 3]>, cut: [bool; 512], room: [u8; 512] }
+/// Of each block, which of the walls it has, or `ALONE`.
+@derive(std.Default) struct Walls { list: Vec<Wall> = [], of: Vec<u32> = [] }
+const HOW_MANY: [f32; 16] = [0.0, 1.0, 1.0, 2.0, 1.0, 2.0, 2.0, 3.0, 1.0, 2.0, 2.0, 3.0, 2.0, 3.0, 3.0, 4.0]
+/// How much of the side of a cell is shut: 0 to 1.
+@inline fn Walls.shut(w: Walls, i: u64, a: u64) -> f32 {
+    let k = w.of[i / BLOCK]
+    if k == ALONE { 0.0 } else { HOW_MANY[w.list[k.to_u64()].shut[a][i % BLOCK].to_u64()] * 0.25 }
+}
+@inline fn Walls.open(w: Walls, i: u64, a: u64) -> f32 { 1.0 - w.shut(i, a) }
+fn Walls.speed(w: Walls, i: u64, a: u64) -> f32 {
+    let k = w.of[i / BLOCK]
+    if k == ALONE || w.list[k.to_u64()].speed.is_empty() { 0.0 } else { w.list[k.to_u64()].speed[i % BLOCK][a] }
+}
+fn Walls.who(w: Walls, i: u64, a: u64) -> u32 {
+    let k = w.of[i / BLOCK]
+    if k == ALONE || w.list[k.to_u64()].who.is_empty() { ALONE } else { w.list[k.to_u64()].who[i % BLOCK][a] }
+}
+/// Whether there is something in the block, or beside it.
+fn Walls.are_near(w: Walls, net: Net, b: u64) -> bool {
+    for k in net.beside[b] { if k != ALONE && w.of[k.to_u64()] != ALONE { return true } }
+    false
+}
+fn on_axis(k: u64, by: f32) -> V3 { v3(if k == 0 { by } else { 0.0 }, if k == 1 { by } else { 0.0 }, if k == 2 { by } else { 0.0 }) }
+fn is_smaller(b: Body, h: f32) -> bool { b.moves() && b.radius < 1.3 * h }
+fn there(p: V3) -> Bounds { Bounds { low: p, high: p } }
+
+/// What the liquid goes around: not what is smaller than its cells, that only goes along.
+fn World.around(w: World, h: f32, dt: f32, move old: Vec<Was>) -> Solids {
+    let solids: Vec<Solid> = []
+    let boxes: Vec<Bounds> = []
+    let stays: Vec<bool> = []
+    for i in 0..w.bodies.len() {
+        stays.push(!w.bodies[i].moves() && !w.bodies[i].is_led() && !old[i].moves)
+        if w.bodies[i].bare || is_smaller(w.bodies[i], h) { continue }
+        let m = w.bodies[i].q.matrix()
+        for n in 0..w.bodies[i].parts.len() {
+            let x = w.bodies[i].x.plus(m.of(w.bodies[i].parts[n].mid))
+            let bounds = w.bodies[i].parts[n].box_there(x, m)
+            solids.push(Solid { body: i.to_u32(), part: n.to_u32(), x, m, bounds })
+            boxes.push(bounds)
+        }
+    }
+    Solids { h, dt, tree: Tree.new(boxes), solids, boxes, old, stays }
+}
+/// Whether a way from `a` to `b` goes through what a part is, or into it.
+priv fn Part.is_in_way(p: Part, a: V3, b: V3, near: f32) -> bool {
+    match p.kind {
+        .Ball => {
+            let w = b.minus(a)
+            let t = least(most(-a.dot(w) / most(w.dot(w), 1.0e-30), 0.0), 1.0)
+            a.plus(w.times(t)).length() < p.r
+        }
+        .Hull => {
+            let enter: f32 = 0.0
+            let leave: f32 = 1.0
+            for f in p.hull.faces {
+                let u = f.normal.dot(a) - f.far - near
+                let v = f.normal.dot(b) - f.far - near
+                if u > 0.0 && v > 0.0 { return false }
+                if u > 0.0 { enter = most(enter, u / (u - v)) } else if v > 0.0 { leave = least(leave, u / (u - v)) }
+            }
+            enter <= leave
+        }
+        .Ground => false
+    }
+}
+/// Whether a way goes through a triangle.
+priv fn Tile.is_in_way(t: Tile, a: V3, b: V3, near: f32) -> bool {
+    let u = t.normal.dot(a.minus(t.c[0]))
+    let v = t.normal.dot(b.minus(t.c[0]))
+    if u * v > 0.0 && least(std.f32.abs(u), std.f32.abs(v)) > near * 0.1 { return false }
+    let p = a.plus(b.minus(a).times(if u != v { least(most(u / (u - v), 0.0), 1.0) } else { 0.5 }))
+    for i in 0..3 {
+        let e = t.c[(i + 1) % 3].minus(t.c[i])
+        if !(e.cross(p.minus(t.c[i])).dot(t.normal) >= -near * e.length()) { return false }
+    }
+    true
+}
+/// Whether one can see from the one place to the other past these.
+priv fn Solids.is_clear(o: Solids, bodies: Vec<Body>, l: [u32], a: V3, b: V3, near: f32, mut tiles: Vec<u32>) -> bool {
+    let mine = NOTHING.with(a).with(b).grown(near)
+    for n in l {
+        if !o.boxes[n.to_u64()].meets(mine) { continue }
+        let k = o.solids[n.to_u64()]
+        let p = k.m.back(a.minus(k.x))
+        let q = k.m.back(b.minus(k.x))
+        let i = k.body.to_u64()
+        let j = k.part.to_u64()
+        if bodies[i].parts[j].kind != .Ground {
+            if bodies[i].parts[j].is_in_way(p, q, 0.0) { return false }
+            continue
+        }
+        tiles.clear()
+        bodies[i].parts[j].ground.tree.near(NOTHING.with(p).with(q).grown(near), mut tiles)
+        for t in tiles { if bodies[i].parts[j].ground.tiles[t.to_u64()].is_in_way(p, q, near) { return false } }
+    }
+    true
+}
+fn middle_at(c: [i32; 3], h: f32) -> V3 { v3(c[0].to_f32() + 0.5, c[1].to_f32() + 0.5, c[2].to_f32() + 0.5).times(h) }
+/// Which cell a place belongs to: the nearest one whose middle it sees, or its own one.
+fn Solids.home_of(o: Solids, bodies: Vec<Body>, l: [u32], p: V3, c: [i32; 3], mut tiles: Vec<u32>) -> [i32; 3] {
+    // Mostly it is its own.
+    if o.is_clear(bodies, l, p, middle_at(c, o.h), o.h * 1.0e-3, mut tiles) { return c }
+    let all: Vec<(f32, [i32; 3], V3)> = []
+    for i in 0..27i32 {
+        if i == 13 { continue }
+        let b: [i32; 3] = [c[0] + i % 3 - 1, c[1] + i / 3 % 3 - 1, c[2] + i / 9 - 1]
+        let m = middle_at(b, o.h)
+        let d = m.minus(p)
+        all.push((d.dot(d), b, m))
+    }
+    all.sort_by({ (a: (f32, [i32; 3], V3), b: (f32, [i32; 3], V3)) -> Ordering => order_of(a.0, b.0) })
+    for k in all { if o.is_clear(bodies, l, p, k.2, o.h * 1.0e-3, mut tiles) { return k.1 } }
+    c
+}
+/// How high a line straight up goes through a triangle, and whether that looks up there.
+fn crossed_up(c: [V3; 3], x: f32, y: f32) -> Option<(f32, bool)> {
+    let u = beside_line(c[1], c[2], x, y)
+    let v = beside_line(c[2], c[0], x, y)
+    let w = beside_line(c[0], c[1], x, y)
+    if !((u >= 0.0 && v >= 0.0 && w >= 0.0) || (u <= 0.0 && v <= 0.0 && w <= 0.0)) { return .None }
+    let all = u + v + w
+    if all == 0.0 { return .None }
+    .Some((((u * c[0].z.to_f64() + v * c[1].z.to_f64() + w * c[2].z.to_f64()) / all).to_f32(), all > 0.0))
+}
+priv fn beside_line(a: V3, b: V3, x: f32, y: f32) -> f64 { (b.x.to_f64() - a.x.to_f64()) * (y.to_f64() - a.y.to_f64()) - (b.y.to_f64() - a.y.to_f64()) * (x.to_f64() - a.x.to_f64()) }
+/// Whether a place, as the part sees it, is inside of it.
+fn Part.has_inside(p: Part, q: V3) -> bool {
+    match p.kind {
+        .Ball => q.length() < p.r
+        .Hull => {
+            for f in p.hull.faces { if !(f.normal.dot(q) < f.far) { return false } }
+            true
+        }
+        .Ground => {
+            let b = p.ground.bounds()
+            if p.ground.open || !b.meets(there(q)) { return false }
+            let near: Vec<u32> = []
+            p.ground.tree.near(Bounds { low: q, high: v3(q.x, q.y, b.high.z) }, mut near)
+            let k = q.plus(v3(1.0e-5, 0.7e-5, 0.0))
+            let n: u64 = 0
+            for i in near { if crossed_up(p.ground.tiles[i.to_u64()].c, k.x, k.y) is .Some(z) && z.0 > k.z { n += 1 } }
+            n % 2 == 1
+        }
+    }
+}
+fn Solid.holds(s: Solid, bodies: Vec<Body>, p: V3) -> bool { bodies[s.body.to_u64()].parts[s.part.to_u64()].has_inside(s.m.back(p.minus(s.x))) }
+/// How fast a place on a body goes. What is pushed by the liquid goes as fast as it is now, and what is led as far as it went.
+fn Solids.goes_at(o: Solids, bodies: Vec<Body>, i: u64, p: V3) -> V3 {
+    if bodies[i].firm { return ZERO }
+    if bodies[i].moves() { return if bodies[i].awake { bodies[i].v.plus(bodies[i].w.cross(p.minus(bodies[i].x))) } else { ZERO } }
+    if !o.old[i].moves { return ZERO }
+    p.minus(o.old[i].x.plus(o.old[i].q.matrix().of(bodies[i].q.matrix().back(p.minus(bodies[i].x))))).times(1.0 / o.dt)
+}
+
+/// The cells of a block that a box reaches: beside their low sides that way.
+priv fn reached(k: Bounds, low: V3, h: f32, a: u64) -> Option<([i32; 3], [i32; 3])> {
+    let lo: [i32; 3] = [0; 3]
+    let hi: [i32; 3] = [0; 3]
+    for i in 0..3 {
+        let more: f32 = if i == a { 0.51 } else { 0.76 }
+        let p = (k.low.get(i) - low.get(i)) / h - more
+        let q = (k.high.get(i) - low.get(i)) / h + more
+        lo[i] = std.num.max(std.f32.floor(most(p, -1.0)).to_i32(), 0)
+        hi[i] = std.num.min(std.f32.floor(least(most(q, -2.0), 9.0)).to_i32(), 7)
+        if lo[i] > hi[i] || p >= 8.0 { return .None }
+    }
+    .Some((lo, hi))
+}
+/// A triangle seen along an axis: `n`: how far it looks that way; `sides`: a corner of each, and which way it goes from there.
+@derive(Copy) priv struct Flat { n: f32, sides: [[f32; 4]; 3], c: V3, normal: V3 }
+priv fn Flat.new(t: [V3; 4], a: u64) -> Flat {
+    let u = (a + 1) % 3
+    let v = (a + 2) % 3
+    let n = t[3].get(a)
+    let turn: f32 = if n < 0.0 { -1.0 } else { 1.0 }
+    let sides: [[f32; 4]; 3] = [[0.0; 4]; 3]
+    for i in 0..3 {
+        let p = t[i]
+        let q = t[(i + 1) % 3]
+        let x = (q.get(u) - p.get(u)) * turn
+        let y = (q.get(v) - p.get(v)) * turn
+        let long = most(std.f32.sqrt(x * x + y * y), 1.0e-30)
+        sides[i] = [p.get(u), p.get(v), x / long, y / long]
+    }
+    Flat { n, sides, c: t[0], normal: t[3] }
+}
+priv fn Flat.is_there(f: Flat, a: u64, to: V3, h: f32, near: f32) -> bool {
+    let u = to.get((a + 1) % 3)
+    let v = to.get((a + 2) % 3)
+    for s in f.sides { if !(s[2] * (v - s[1]) - s[3] * (u - s[0]) >= -near) { return false } }
+    let d = f.normal.dot(to.minus(f.c)) / f.n
+    d >= -near && d <= h + near
+}
+@inline fn close_at(x: i32, y: i32, z: i32) -> u64 { (x + 1 + (y + 1) * 10 + (z + 1) * 100).to_u64() }
+priv fn cells_to(v: f32, low: f32, h: f32, by: f32) -> i32 { std.f32.floor(least(most((v - low) / h + by, -3.0), 12.0)).to_i32() }
+priv fn eighth(mid: V3, k: u64, by: f32, h: f32) -> V3 { mid.plus(v3(if k & 1 == 0 { -by } else { by }, if k & 2 == 0 { -by } else { by }, if k & 4 == 0 { -by } else { by }).times(h)) }
+/// What these shut in a block. `moves`: some of them do.
+fn Solids.shut_in(o: Solids, bodies: Vec<Body>, b: [i32; 3], l: [u32], moves: bool, mut tiles: Vec<u32>) -> Option<Wall> {
+    let h = o.h
+    let w = Wall { shut: [[0; 512]; 3], speed: [], who: [], cut: [false; 512], room: [0; 512] }
+    if moves {
+        w.speed = Vec.filled(BLOCK, [0.0, 0.0, 0.0])
+        w.who = Vec.filled(BLOCK, [ALONE, ALONE, ALONE])
+    }
+    let any = false
+    // Cells beside which there is something, also of the blocks around this one.
+    let close: [bool; 1000] = [false; 1000]
+    let first: [i32; 3] = [b[0] * 8, b[1] * 8, b[2] * 8]
+    let low = v3(first[0].to_f32(), first[1].to_f32(), first[2].to_f32()).times(h)
+    let near = h * 1.0e-3
+    for n in l {
+        let k = o.solids[n.to_u64()]
+        let i = k.body.to_u64()
+        let j = k.part.to_u64()
+        // What moves says how fast a side goes, also where something stands behind it.
+        let stirs = moves && !o.stays[i]
+        let all: Vec<(Bounds, [V3; 4])> = []
+        let ground = bodies[i].parts[j].kind == .Ground
+        if ground {
+            tiles.clear()
+            let seen = NOTHING
+            for c in 0..8 { seen = seen.with(k.m.back(low.plus(v3(if c & 1 == 0 { -h } else { 9.0 * h }, if c & 2 == 0 { -h } else { 9.0 * h }, if c & 4 == 0 { -h } else { 9.0 * h })).minus(k.x))) }
+            bodies[i].parts[j].ground.tree.near(seen, mut tiles)
+            for t in tiles {
+                let c = bodies[i].parts[j].ground.tiles[t.to_u64()].c
+                let p: [V3; 4] = [k.x.plus(k.m.of(c[0])), k.x.plus(k.m.of(c[1])), k.x.plus(k.m.of(c[2])), k.m.of(bodies[i].parts[j].ground.tiles[t.to_u64()].normal)]
+                all.push((NOTHING.with(p[0]).with(p[1]).with(p[2]), p))
+            }
+        } else { all.push((k.bounds, [ZERO; 4])) }
+        for t in all {
+            let p: [i32; 3] = [0; 3]
+            let q: [i32; 3] = [0; 3]
+            for e in 0..3 {
+                p[e] = std.num.max(cells_to(t.0.low.get(e), low.get(e), h, -0.01), -1)
+                q[e] = std.num.min(cells_to(t.0.high.get(e), low.get(e), h, 0.01), 8)
+            }
+            for z in p[2]..q[2] + 1 { for y in p[1]..q[1] + 1 { for x in p[0]..q[0] + 1 {
+                close[close_at(x, y, z)] = true
+                any = true
+            } } }
+            for a in 0..3 {
+                let .Some(r) = reached(t.0, low, h, a) else { continue }
+                let u = (a + 1) % 3
+                let v = (a + 2) % 3
+                let flat = Flat.new(t.1, a)
+                if ground && std.f32.abs(flat.n) < 1.0e-6 { continue }
+                for z in r.0[2]..r.1[2] + 1 { for y in r.0[1]..r.1[1] + 1 { for x in r.0[0]..r.1[0] + 1 {
+                    let c = in_block(x, y, z)
+                    if w.shut[a][c] == 15 && !moves { continue }
+                    let mid = low.plus(v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5).times(h))
+                    let bits: u8 = 0
+                    for e in 0..4u8 {
+                        let to = mid.plus(on_axis(u, (if e & 1 == 0 { -0.25 } else { 0.25 }) * h)).plus(on_axis(v, (if e & 2 == 0 { -0.25 } else { 0.25 }) * h))
+                        let on = if ground { flat.is_there(a, to, h, near) } else { bodies[i].parts[j].is_in_way(k.m.back(to.minus(on_axis(a, h)).minus(k.x)), k.m.back(to.minus(k.x)), near) }
+                        if on { bits = bits | (1u8 << e) }
+                    }
+                    if bits == 0 { continue }
+                    any = true
+                    w.shut[a][c] = w.shut[a][c] | bits
+                    if stirs {
+                        w.speed[c][a] = o.goes_at(bodies, i, mid.minus(on_axis(a, 0.5 * h))).get(a)
+                        w.who[c][a] = k.body
+                    }
+                } } }
+            }
+        }
+    }
+    if !any { return .None }
+    for z in -1..9i32 { for y in -1..9i32 { for x in -1..9i32 {
+        let me: [i32; 3] = [first[0] + x, first[1] + y, first[2] + z]
+        let own = in_eight(x, y, z)
+        let mid = middle_at(me, h)
+        let free = true
+        if close[close_at(x, y, z)] { for k in 0..8 { if free && !o.is_clear(bodies, l, mid, eighth(mid, k, 0.5, h), near, mut tiles) { free = false } } }
+        if free {
+            if own { w.room[in_block(x, y, z)] += 8 }
+            continue
+        }
+        if own { w.cut[in_block(x, y, z)] = true }
+        for k in 0..8 {
+            let p = eighth(mid, k, 0.25, h)
+            let solid = false
+            for n in l { if !solid && o.boxes[n.to_u64()].meets(there(p)) && o.solids[n.to_u64()].holds(bodies, p) { solid = true } }
+            if solid { continue }
+            let c = o.home_of(bodies, l, p, me, mut tiles)
+            if in_eight(c[0] - first[0], c[1] - first[1], c[2] - first[2]) { w.room[in_block(c[0] - first[0], c[1] - first[1], c[2] - first[2])] += 1 }
+        }
+    } } }
+    // Two of which the middles don't see each other are apart: also if there is a way around at the side, or something
+    // slips between the four ways that were tried.
+    for a in 0..3 { for i in 0..BLOCK {
+        if w.shut[a][i] == 15 { continue }
+        let s = spot_of(i)
+        let t = stepped(a, s, -1)
+        if !(close[close_at(s[0], s[1], s[2])] || close[close_at(t[0], t[1], t[2])]) { continue }
+        let mid = middle_at([first[0] + s[0], first[1] + s[1], first[2] + s[2]], h)
+        let back = on_axis(a, h)
+        if o.is_clear(bodies, l, mid.minus(back), mid, near, mut tiles) { continue }
+        w.shut[a][i] = 15
+        if moves { for n in l {
+            let k = o.solids[n.to_u64()].body
+            if o.stays[k.to_u64()] || o.is_clear(bodies, [n], mid.minus(back), mid, near, mut tiles) { continue }
+            w.speed[i][a] = o.goes_at(bodies, k.to_u64(), mid.minus(back.times(0.5))).get(a)
+            w.who[i][a] = k
+        } }
+    } }
+    .Some(w)
+}
+/// Which solid things a block meets, those that stand still: `still`: their numbers, as `tree` has them.
+fn block_box(b: [i32; 3], h: f32) -> Bounds { Bounds { low: v3((b[0] * 8).to_f32(), (b[1] * 8).to_f32(), (b[2] * 8).to_f32()).times(h), high: v3((b[0] * 8 + 8).to_f32(), (b[1] * 8 + 8).to_f32(), (b[2] * 8 + 8).to_f32()).times(h) }.grown(h) }
+/// What to find the walls of these blocks from. `moving`: empty: only what stands still.
+struct Walling { around: view Solids, bodies: view Vec<Body>, still: view Vec<u32>, moving: view Vec<u32>, tree: view Tree, blocks: view Vec<[i32; 3]>, moves: bool }
+fn Hand.wall_in(mut h: Hand, w: Walling) {
+    h.walls.clear()
+    h.flags.clear()
+    for i in h.from..h.to {
+        let of = block_box(w.blocks[i], w.around.h)
+        h.near.clear()
+        w.tree.near(of, mut h.near)
+        h.near.sort_unstable()
+        // With what stands still there: which cell something belongs to follows from all of it.
+        h.nums.clear()
+        for k in h.near { if w.around.boxes[w.still[k.to_u64()].to_u64()].meets(of) { h.nums.push(w.still[k.to_u64()]) } }
+        if w.moves { for k in w.moving { if w.around.boxes[k.to_u64()].meets(of) { h.nums.push(k) } } }
+        let found: Option<Wall> = if h.nums.is_empty() { .None } else { w.around.shut_in(w.bodies, w.blocks[i], h.nums, w.moves, mut h.spots) }
+        h.flags.push(found.is_some())
+        if found is .Some(k) { h.walls.push(k) }
+    }
+}
