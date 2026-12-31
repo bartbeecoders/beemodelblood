@@ -2,14 +2,14 @@
 # Lets an AI into BeeModel's window, by scripts and without a real one: a program from outside, by `beemodel --mcp`, and a stand-in for
 # Claude Code (tools/fake_claude.py) that the assistant starts. The parts work at the same time, each in a folder of its own.
 #
-#   tools/test_ai.sh [PART...]    outside, limits, files, assistant, script, trouble
+#   tools/test_ai.sh [PART...]    outside, limits, files, film, assistant, script, trouble
 set -euo pipefail
 cd "$(dirname "$0")/.."
 top="$PWD"; model="$PWD/build/beemodel"
 fail() { head -c 5000 <<<"FAIL: ${part:-}: $*" >&2; exit 1; }
 if (($# != 1)); then
     here="$(mktemp -d)"; trap 'rm -rf "$here"' EXIT
-    (($#)) && parts=("$@") || parts=(outside limits files assistant script trouble)
+    (($#)) && parts=("$@") || parts=(outside limits files film assistant script trouble)
     pids=()
     for p in "${parts[@]}"; do "$0" "$p" >"$here/$p" 2>&1 & pids+=($!); done
     bad=0
@@ -162,6 +162,29 @@ file {\"do\":\"sing\"}" --do "run app.ai may=Edit files=true; run app.ai_wait co
     wait $w || fail "$(cat window)"
     good 1 again.obj; bad 2 "changed since"; [[ "$(tail -1 again.obj)" == changed ]] || fail "it wrote over it"
     echo "ok: files are saved, opened, imported and exported without a question, and only its own are written over"
+    ;;
+film)
+    # It asks for the film each time, and the user says yes or no in the window. A film of two short shots.
+    small='run render.set width=64 height=36 samples=1 bounces=1 noise=0; run shot.add name=One start=1 end=6 here=true; run shot.add name=Two start=1 end=4 here=true'
+    start='film {"do":"start","path":"~/its.mp4"}'
+    both "film {\"do\":\"start\",\"path\":\"its.mp4\"}
+film {\"do\":\"start\",\"path\":\"~/its.gif\"}
+film {\"do\":\"wait\"}
+$start
+film {\"do\":\"wait\"}
+$start
+film {\"do\":\"stop\"}" --do "$small; run app.ai may=Edit; run app.ai_wait count=4 proposal=true; dump; try app.ai_accept; run app.ai_wait count=6 proposal=true; dump; click No; run app.ai_wait count=7; dump"
+    bad 1 "whole path"; bad 2 "has to end with .mp4"; bad 3 "No film of yours"; good 4 "The user agreed, and the film is being made to $HOME/its.mp4"; good 5 "The film is ready: $HOME/its.mp4 with 10 frames"; good 6 "doesn't want the film"; bad 7 "No film of yours"
+    has 'label "AI asks to make the film: 2 shots, 0:00.4, 64 × 36, to ~/its.mp4"'; has 'in place of the file ~/its.mp4"'; has 'fact "One" done'
+    [[ -s its.mp4 ]] || fail "no film: $(ls)"
+    # Who may only look can't ask, and the question goes when that is taken back.
+    both "$start" --do "$small; run app.ai may=Look; run app.ai_wait count=1"; bad 1 "The user lets you look"
+    both "$start" --do "$small; run app.ai may=Edit; run app.ai_wait count=1 proposal=true; run app.ai may=Look; dump; try app.ai_accept; run app.ai_wait"; bad 1 "No film of yours"; hasnt "asks to make the film"
+    # The assistant, whose question stands while a picture is looked at, too.
+    said="$(do_it --do "$small; run app.assistant; run assistant.say text=\"film {\\\"do\\\":\\\"start\\\"}\" background=true; run app.ai_wait proposal=true; dump; key F11; wait 1; dump; click Make film; run assistant.wait; key Escape; dump")" || fail "$said"
+    has "Asks to make the film"; has "Waits for your answer: Make film or No, below"; [[ "$(grep -c '^main "Make film"\|^button "Make film"' <<<"$said")" == 2 && -s Film.mp4 ]] || fail "the assistant's film: $said"
+    told "The user agreed"
+    echo "ok: an AI has the film made, once the user says yes"
     ;;
 assistant)
     python3 -I - <<'P'

@@ -31,7 +31,8 @@ struct Stamp { size: u64, when: i64, file: u64 }
 /// the colours of an OBJ beside it.
 struct Errand { own: bool, number: u64, tool: str, given: bee_mcp.Json, there: Option<Stamp> = .None, beside: Option<Stamp> = .None }
 /// What an answer waits for: the user, about the proposal; or a file, and what is done with it.
-enum Awaited { User, File { what: str, path: str } }
+/// `Film`: the user, whether it may be made, or with `ends` the film itself.
+enum Awaited { User, File { what: str, path: str }, Film { ends: bool } }
 struct Waiting { own: bool, number: u64, since: f64, what: Awaited }
 struct Reply { own: bool, number: u64, answer: bee_link.Answer }
 
@@ -39,7 +40,7 @@ struct Reply { own: bool, number: u64, answer: bee_link.Answer }
 struct Until { count: u64, proposal: bool, seconds: f64, since: f64 }
 fn Ai.has_come(a: Ai, w: Until, now: f64) -> bool {
     let rests = a.asked.is_empty() && a.shots.is_empty() && a.replies.is_empty() && a.waits.find_index({ k => k.what is .File { .. } }).is_none()
-    let asks = !w.proposal || a.waits.find_index({ k => k.what is .User }).is_some()
+    let asks = !w.proposal || a.waits.find_index({ k => k.what is .User || (k.what is .Film { .. } && a.film.is_some()) }).is_some()
     (rests && asks && a.count >= w.count && now - w.since >= w.seconds) || now - w.since > 60.0
 }
 struct Ai {
@@ -72,6 +73,9 @@ struct Ai {
     /// The one that the GPU has in place of the scene, and which of its meshes aren't the scene's.
     seen: Option<(u64, bool)> = .None
     strange: Vec<u64> = []
+    /// It asks whether it may have the film made; and what became of the last time, for the one that asked.
+    film: Option<FilmAsked> = .None
+    filmed: Vec<Filmed> = []
     /// The ground behind the scene.
     back: [f32; 3] = [0.0, 0.0, 0.0]
     until: Option<Until> = .None
@@ -104,11 +108,11 @@ fn ai_order(mut m: Model, now: f64, order: str) -> Option<Result<str, str>> {
         }
         "app.ai_accept" => {
             m.view.changed()
-            m.doc.ed.accept()
+            if m.ai.film.is_some() && m.doc.ed.proposal().is_none() { answer_film(mut m, true) } else { m.doc.ed.accept() }
         }
         "app.ai_reject" => {
             m.view.changed()
-            m.doc.ed.reject()
+            if m.ai.film.is_some() && m.doc.ed.proposal().is_none() { answer_film(mut m, false) } else { m.doc.ed.reject() }
         }
         _ => {
             m.ai.until = .Some(Until { count: (g.number("count") ?? 0.0).max(0.0).to_u64(), proposal: g.flag("proposal") == .Some(true), seconds: (g.number("seconds") ?? 0.0).to_f64(), since: now })
@@ -119,6 +123,7 @@ fn ai_order(mut m: Model, now: f64, order: str) -> Option<Result<str, str>> {
 /// `files`: also those, if it may edit.
 priv fn let_ai(mut m: Model, may: str, files: bool) -> str {
     let k = MAY.find_index({ w => w == may }) ?? 0
+    if k < 2 { drop_film(mut m, false) }
     if k == 0 {
         m.ai.opens = false
         m.ai.waits.retain({ w => w.own })
@@ -253,7 +258,7 @@ priv fn shoot(mut m: Model, w: Errand, back: [f32; 3]) -> bee_link.Answer needs 
 
 // ---- what is asked
 priv fn why_not(tool: str, may: u64, files: bool) -> Option<str> {
-    if may < 2 && (tool == "change" || tool == "undo" || tool == "file") { return .Some("The user lets you look, and not change anything. If it is needed, ask the user to choose \"Look and edit\" in the AI menu of BeeModel, or at the top of the Assistant.") }
+    if may < 2 && (tool == "change" || tool == "undo" || tool == "file" || tool == "film") { return .Some("The user lets you look, and not change anything. If it is needed, ask the user to choose \"Look and edit\" in the AI menu of BeeModel, or at the top of the Assistant.") }
     if !files && tool == "file" { return .Some("The user doesn't let you use files. If it is needed, ask the user to choose \"Files too\" in the AI menu of BeeModel, or \"Look, edit and files\" at the top of the Assistant.") }
     .None
 }
@@ -318,6 +323,10 @@ fn serve_ai(mut m: Model, mut u: bee_ui.Ui) -> bee_shell.Tick {
             .Ok(what) => m.ai.waits.push(Waiting { own: w.own, number: w.number, since: u.now, what })
             .Err(why) => answer(mut m, w, .Err(why.clone()))
         }
+        "film" => match ai_film(mut m, u.now, w) {
+            .Ok(ends) => m.ai.waits.push(Waiting { own: w.own, number: w.number, since: u.now, what: .Film { ends } })
+            .Err(r) => answer(mut m, w, r)
+        }
         _ => answer(mut m, w, .Err("there is no such tool"))
     }
     t
@@ -335,6 +344,12 @@ priv fn wait_on(mut m: Model, now: f64, mut t: bee_shell.Tick) -> bool {
                     .None
                 }
             }
+            .Film { ends } => {
+                let left = WAIT - (now - w.since)
+                let r = film_news(m, w.own, ends, left <= 0.0)
+                if r.is_none() { t.next = .Some((t.next ?? 60.0).min(left.to_f32() + 0.01)) }
+                r
+            }
             .File { what, path } => if m.files.works() { .None } else { .Some(filed(mut m, what, path)) }
         }
         if r is .Some(a) {
@@ -347,7 +362,7 @@ priv fn wait_on(mut m: Model, now: f64, mut t: bee_shell.Tick) -> bool {
 
 // ---- files
 /// The path that a file is asked for at, whole; or "".
-priv fn path_given(given: bee_mcp.Json, home: str) -> str {
+fn path_given(given: bee_mcp.Json, home: str) -> str {
     let p = given.word("path")
     if p.starts_with("~/") && !home.is_empty() { "$home${p[1..]}" } else if p.starts_with("/") { p } else { "" }
 }
@@ -506,6 +521,6 @@ fn carry_ai(mut m: Model, w: Way, g: Ground) needs { std.sys.Fs } {
     }
     m.ai.knocks = false
     let .Some(one) = a else { return }
-    let path = if one.tool == "file" { path_given(one.given, m.home) } else { "" }
+    let path = if one.tool == "file" { path_given(one.given, m.home) } else if one.tool == "film" { film_path(m, one.given) } else { "" }
     m.ai.asked.push(Errand { own, number: one.number, tool: one.tool.clone(), given: one.given.clone(), there: if path.is_empty() { .None } else { mark_of(path) }, beside: if std.text.lower(path).ends_with(".obj") { mark_of(beside(path)) } else { .None } })
 }

@@ -1,0 +1,120 @@
+/// An AI has the film made. That takes long and writes a file, so the user is asked each time, in a strip at the bottom of the window.
+namespace beemodel
+
+/// What it asks: whose AI it is, where the film goes and whether a file is there; which scene that is about, and since when it is shown.
+struct FilmAsked { own: bool, path: str, again: bool, scene: u64, since: f64, about: str }
+/// `id`: which picture it was; `None`: the user said no.
+struct Filmed { own: bool, id: Option<u64>, path: str }
+
+/// Where it goes if the AI doesn't say: beside the scene, with its name.
+fn film_path(m: Model, given: bee_mcp.Json) -> str {
+    if !given.word("path").is_empty() { return path_given(given, m.home) }
+    if given.word("do") != "start" { return "" }
+    if m.files.path is .Some(p) { return "${if p.ends_with(".bee") { p[..p.len() - 4].clone() } else { p.clone() }}.mp4" }
+    let title = ""
+    for c in m.doc.ed.scene.movie.title.chars() { if c != '/' && c >= ' ' { title.push_char(c) } }
+    let name = title.trim().clone()
+    while name.starts_with(".") { name = name[1..].clone() }
+    if m.home.is_empty() { "" } else { "${m.home}/${if name.is_empty() { "Film" } else { bee_ops.shorter(name, 80) }}.mp4" }
+}
+/// `Ok`: the answer comes later, with `true` once the film is over.
+fn ai_film(mut m: Model, now: f64, w: Errand) -> Result<bool, Result<str, str>> {
+    let runs = its_film_runs(m, w.own)
+    let asks = m.ai.film is .Some(f) && f.own == w.own
+    match w.given.word("do") {
+        "wait" => return if asks || runs { .Ok(true) } else { .Err(film_news(m, w.own, true, true) ?? .Err(NO_FILM)) }
+        "stop" => {
+            if asks {
+                m.ai.film = .None
+                return .Err(.Ok("Took the question back. No film is made."))
+            }
+            if !runs { return .Err(.Err("No film of yours is being made.")) }
+            m.render.ended = m.render.id
+            m.doc.ed.say("AI: stopped the film", false)
+            return .Err(.Ok("The film stops. What is done of it is kept for the next time."))
+        }
+        "start" => {}
+        _ => return .Err(.Err("\"do\" is one of start, wait, stop"))
+    }
+    let path = film_path(m, w.given)
+    if path.is_empty() || bee_ops.on_a_line(path, 100_000) != path { return .Err(.Err("\"path\" should be a whole path, from / or ~/")) }
+    match Kind.of(path) { .Some(.Mp4) | .Some(.Mkv) | .Some(.Webm) => {}, _ => return .Err(.Err("\"path\" has to end with .mp4, .webm or .mkv")) }
+    let n = m.doc.ed.scene.movie.shots.len()
+    if n == 0 { return .Err(.Err("There are no shots yet: shot.add makes one.")) }
+    if !m.render.has_ffmpeg { return .Err(.Err("A video needs the program ffmpeg, which isn't on this computer: the user has to install it, and start BeeModel again.")) }
+    if m.render.films && m.render.works() { return .Err(.Err("A film is being made already.")) }
+    if m.doc.ed.proposal().is_some() { return .Err(.Err("The user is still asked about a proposal. Wait for that answer first.")) }
+    if m.ai.film.is_some() && !asks { return .Err(.Err("The user is asked about another program's film now. Try again later.")) }
+    let s: view bee_scene.Setup = m.doc.ed.scene.setup
+    let length = clocked(m.doc.ed.scene.film_frames().to_f32(), m.doc.ed.scene.film.rate)
+    let shown = if !m.home.is_empty() && path.starts_with("${m.home}/") { "~${path[m.home.len()..]}" } else { path.clone() }
+    let about = "AI asks to make the film: $n ${if n == 1 { "shot" } else { "shots" }}, $length, ${s.width} × ${s.height}, ${if w.there.is_some() { "in place of the file $shown" } else { "to $shown" }}"
+    m.ai.filmed.retain({ f => f.own != w.own })
+    m.ai.film = .Some(FilmAsked { own: w.own, path, again: w.there.is_some(), scene: m.doc.nth, since: now, about })
+    .Ok(false)
+}
+const NO_FILM: str = "No film of yours is asked for or being made."
+priv fn its_film(m: Model, own: bool) -> Option<Filmed> {
+    for f in m.ai.filmed { if f.own == own { return .Some(f.clone()) } }
+    .None
+}
+priv fn its_film_runs(m: Model, own: bool) -> bool { its_film(m, own) is .Some(f) && f.id == .Some(m.render.id) && m.render.films && m.render.works() }
+/// What there is to tell the AI. `ends`: it waits for the film, and not only for the user; `late`: it has waited long enough.
+fn film_news(m: Model, own: bool, ends: bool, late: bool) -> Option<Result<str, str>> {
+    if m.ai.film is .Some(f) && f.own == own { return if late { .Some(.Ok("The user hasn't answered yet. The question stays in the window. You can wait again with \"wait\", or end your turn.")) } else { .None } }
+    let .Some(f) = its_film(m, own) else { return .Some(.Err(NO_FILM)) }
+    let .Some(id) = f.id else { return .Some(.Ok("The user doesn't want the film made now. Ask in words what should be different, and don't ask again by yourself.")) }
+    if m.render.id != id { return .Some(.Ok("The film isn't being made any more: the user has begun another picture.")) }
+    if m.render.films && m.render.works() {
+        if ends && !late { return .None }
+        let queue = std.text.join(["${b.name}: ${b.told()}" for b in m.render.queue], "; ")
+        let far = "${m.render.told()}${if queue.is_empty() { "" } else { ". Shots: $queue" }}"
+        return .Some(.Ok(if ends { "It is still being made. $far" } else { "The user agreed, and the film is being made to ${f.path}. $far" }))
+    }
+    .Some(if m.render.said.starts_with("The film is ready") { .Ok(m.render.said.clone()) } else if m.render.said.starts_with("Stopped") { .Ok("The film was stopped. ${m.render.said}") } else { .Err(if m.render.said.is_empty() { "The film wasn't made." } else { m.render.said.clone() }) })
+}
+/// The user said yes or no.
+fn answer_film(mut m: Model, yes: bool) -> Result<str, str> {
+    let .Some(f) = std.mem.take(mut m.ai.film) else { return .Err("nothing is asked") }
+    m.ai.filmed.retain({ k => k.own != f.own })
+    if !yes {
+        m.ai.filmed.push(Filmed { own: f.own, id: .None, path: f.path.clone() })
+        return .Ok("The film isn't made")
+    }
+    let r = start_film(mut m, f.path, .Some(true), .None, .None, f.again, false, false, .None)
+    if r is .Err(why) { m.render.said = why.clone() }
+    m.ai.filmed.push(Filmed { own: f.own, id: .Some(m.render.id), path: f.path.clone() })
+    r
+}
+/// It asks no more: it was stopped, or may not any longer.
+fn drop_film(mut m: Model, own: bool) { if m.ai.film is .Some(f) && f.own == own { m.ai.film = .None } }
+fn film_strip(mut m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect) {
+    let (about, since, scene) = if m.ai.film is .Some(f) { (f.about.clone(), f.since, f.scene) } else { return }
+    // It was about another file.
+    if scene != m.doc.nth {
+        m.ai.film = .None
+        u.again = true
+        return
+    }
+    let rest = SOON - (u.now - since)
+    if rest > 0.0 { u.wake_in(rest.to_f32() + 0.01) }
+    u.bar("film question", r)
+    let t = u.theme
+    u.draw.rect(bee_ui.Rect.new(r.x, r.y, r.w, 2.0), 0.0, t.accent)
+    let two = r.h > 40.0
+    let y = r.y + if two { 7.0 } else { ((r.h - t.row) * 0.5).floor() + 1.0 }
+    let ends: f32 = 178.0
+    u.label_in(bee_ui.Rect.new(r.x + 12.0, y, ((if two { r.w } else { r.w - ends }) - 24.0).max(0.0), t.row), about)
+    u.tip(about)
+    let left = (r.x + r.w - ends).max(r.x + 6.0)
+    let top = y + if two { 24.0 } else { 0.0 }
+    let order = ""
+    if u.main_button_in(bee_ui.Rect.new(left, top, 90.0, t.row), "Make film", rest <= 0.0) { order = "app.ai_accept" }
+    u.tip("It begins at once, and may take long. Stop ends it, and it goes on from there the next time")
+    if u.button_in(bee_ui.Rect.new(left + 98.0, top, 68.0, t.row), "No") { order = "app.ai_reject" }
+    u.end_panel()
+    if !order.is_empty() {
+        let _ = m.run(u, order)
+        u.again = true
+    }
+}

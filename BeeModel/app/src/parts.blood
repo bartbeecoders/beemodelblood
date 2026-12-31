@@ -1,0 +1,209 @@
+/// A whole film, shot by shot. Each shot becomes a video of its own in a folder beside the film, and these are joined, with the sound. So
+/// it goes on where it was stopped, and after a change only those shots are made again that look otherwise.
+/// What is in that folder has marks for names (`Marker` of bee_render): of all that is seen in a picture, or in a shot. What is
+/// there with the right name is right; so nothing has to remember what was made of what, and the folder can be deleted at any time.
+namespace beemodel
+
+/// `Kept`: it is there from an earlier time.
+@derive(Copy, Eq)
+enum Batched { Waits, Works, Done, Kept }
+/// A shot in the queue. `there`: how many of its frames have their pictures.
+struct Batch { name: str, frames: u64, there: u64 = 0, stage: Batched = .Waits }
+fn Batch.told(b: Batch) -> str {
+    match b.stage {
+        .Kept => "as before"
+        .Done => "done"
+        .Works => "${b.there} of ${b.frames} frames"
+        .Waits => if b.there > 0 { "waits, has ${b.there} of ${b.frames} frames" } else { "waits" }
+    }
+}
+/// What is to be made for one: the marks of its frames, and the name of its video.
+struct Piece { id: u32, first: i32, marks: Vec<str>, name: str }
+
+fn parts_folder(path: str) -> str { "${path[..(path.rfind(".") ?? path.len())]}.parts" }
+/// Videos that can be joined without being made anew: MP4 also for an MKV, whose own times are too coarse.
+priv fn Kind.piece(k: Kind) -> Kind { if k == .Webm { .Webm } else { .Mp4 } }
+priv fn Kind.ending(k: Kind) -> str { if k == .Webm { ".webm" } else { ".mp4" } }
+priv fn is_part(name: str) -> bool {
+    if name.len() < 34 || !name.is_char_boundary(32) || name[32..33] != "." { return false }
+    for c in name[..32].chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+/// What isn't needed goes: pictures and what was left half done, and videos that end so. Files that aren't ours stay.
+priv fn clear_parts(folder: str, ending: str, needed: Vec<str>) needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return }
+    for e in all { if e.kind == .File && is_part(e.name) && !needed.contains(e.name) && (e.name.ends_with(".png") || e.name.ends_with(".part") || e.name.ends_with(ending)) { let _ = try std.sys.Fs.remove("$folder/${e.name}") } }
+}
+priv fn show_queue(t: Tray, q: Vec<Batch>) needs { bee_window.Waker } {
+    t.board.with { mut b => b.queue = q.clone() }
+    bee_window.wake()
+}
+
+/// As `make_video`, for all of a film.
+fn make_whole(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, w: Wish, gpu: Option<bool>, mut how: How, mut next: Option<Order>, mut last: Option<bee_render.Exposed>) -> Result<str, str> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let .Some(program) = find_ffmpeg(w.programs) else { return .Err(NO_FFMPEG) }
+    let stop = bee_render.Halt.of(t.ended, id)
+    let heard = heard_in(scene, w)
+    scene.sounds = []
+    let .Some(marks) = marks_of(t, id, mut scene, eye, w, stop) else { return .Ok("Stopped before the first picture was done: nothing was written") }
+    let folder = parts_folder(w.path)
+    if kind_of(folder).is_none() && (try std.sys.Fs.create_dir(folder)).is_err() { return .Err("$folder can't be made") }
+    if kind_of(folder) != .Some(.Dir) { return .Err("$folder is no folder: the shots of the film go there") }
+    let .Ok(lock) = move try std.sys.Fs.open("$folder/lock", .ReadWriteCreateNoFollow) else { return .Err("$folder can't be written") }
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { return .Err("another window is making the same film") }
+    if w.fresh { clear_parts(folder, w.kind.ending(), []) }
+    let pieces = pieces_of(scene, w, marks)
+    make_pieces(t, id, move scene, eye, w, gpu, mut how, mut next, mut last, program, folder, pieces, heard)
+}
+/// The mark of each frame of the film. Nothing is drawn for that, so it takes little. `None`: it was stopped.
+priv fn marks_of(t: Tray, id: u64, mut scene: bee_scene.Scene, eye: bee_scene.Camera, w: Wish, stop: bee_render.Halt) -> Option<Vec<str>> needs { bee_window.Waker, std.sys.Clock, std.tasks.Tasks } {
+    let marker = bee_render.Marker.new()
+    let out: Vec<str> = []
+    let seen = std.sys.Clock.now()
+    for f in w.first..w.last + 1 {
+        let now = std.sys.Clock.now()
+        if out.is_empty() || (now - seen).to_f64() > 1.0e8 {
+            pin(t, Progress { id, stage: .Works, reel: .Some(Reel { first: w.first, last: w.last, now: f, looks: true }) })
+            seen = now
+        }
+        if !go_to_frame(mut scene, w, f, stop) { return .None }
+        for k in scene.take_stale() { marker.renew(k) }
+        out.push(marker.of(scene, eye))
+    }
+    .Some(out)
+}
+priv fn pieces_of(scene: bee_scene.Scene, w: Wish, marks: Vec<str>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    for s in scene.movie.shots {
+        let to = at + s.length.to_u64()
+        let own: Vec<str> = [marks[i].clone() for i in at..to]
+        // Another version may draw otherwise.
+        let all = "$VERSION\n${std.text.join(w.kind.picture_words(), " ")}\n${scene.film.rate}\n${std.text.join(own, "\n")}"
+        out.push(Piece { id: s.id, first: at.to_i32() + 1, marks: own, name: "${bee_render.short_mark(std.bytes.of_str(all))}${w.kind.ending()}" })
+        at = to
+    }
+    out
+}
+priv fn make_pieces(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, w: Wish, gpu: Option<bool>, mut how: How, mut next: Option<Order>, mut last: Option<bee_render.Exposed>, program: str, folder: str, pieces: Vec<Piece>, heard: Option<Vec<u8>>) -> Result<str, str> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let stop = bee_render.Halt.of(t.ended, id)
+    let queue: Vec<Batch> = []
+    // Frames that look the same are made once.
+    let due: Set<str> = Set.new()
+    let kept: u64 = 0
+    for k in 0..pieces.len() {
+        let b = Batch { name: scene.movie.shots[k].name.clone(), frames: pieces[k].marks.len() }
+        if kind_of("$folder/${pieces[k].name}") == .Some(.File) {
+            b.stage = .Kept
+            b.there = b.frames
+            kept += 1
+        } else { for m in pieces[k].marks { if kind_of("$folder/$m.png") == .Some(.File) { b.there += 1 } else { let _ = due.insert(m.clone()) } } }
+        queue.push(b)
+    }
+    show_queue(t, queue)
+    let reel = Reel { first: w.first, last: w.last, now: w.first, kept: marks_in(pieces) - due.len() }
+    let tone = scene.setup.tone.clone()
+    let clean = scene.setup.denoise
+    let began = std.sys.Clock.now()
+    for k in 0..pieces.len() {
+        if queue[k].stage == .Kept { continue }
+        queue[k].stage = .Works
+        queue[k].there = 0
+        show_queue(t, queue)
+        for i in 0..pieces[k].marks.len() {
+            if stop.is_over() { break }
+            let file = "$folder/${pieces[k].marks[i]}.png"
+            if kind_of(file) != .Some(.File) {
+                reel.now = pieces[k].first + i.to_i32()
+                if !go_to_frame(mut scene, w, reel.now, stop) { break }
+                last = expose(t, id, scene.clone(), eye, .Some(reel), gpu, mut how, mut next)
+                // Half a picture is none.
+                if stop.is_over() { break }
+                let .Some(e) = last else { break }
+                if write_picture(file, e.develop(tone, clean).to_png(), true) is .Err(why) { return .Err(why.clone()) }
+                reel.done += 1
+                let took = ((std.sys.Clock.now() - began).to_f64() / 1.0e9).to_f32()
+                reel.left = took / reel.done.to_f32() * (reel.many() - reel.kept - std.num.min(reel.done, reel.many() - reel.kept)).to_f32()
+            }
+            queue[k].there = i + 1
+            show_queue(t, queue)
+        }
+        if queue[k].there < queue[k].frames {
+            let n = [q for q in 0..queue.len() if queue[q].stage == .Kept || queue[q].stage == .Done].len()
+            queue[k].stage = .Waits
+            show_queue(t, queue)
+            return .Ok("Stopped at frame ${reel.now}: $n of ${pieces.len()} shots are done. To make it again goes on from there")
+        }
+        if encode_piece(program, folder, pieces[k], w, scene.film.rate) is .Some(why) { return .Err("${queue[k].name}: $why") }
+        queue[k].stage = .Done
+        show_queue(t, queue)
+        // Its pictures take much more room than it does.
+        let later: Set<str> = Set.new()
+        for o in k + 1..pieces.len() { if queue[o].stage != .Kept { for m in pieces[o].marks { let _ = later.insert(m.clone()) } } }
+        for m in pieces[k].marks { if !later.contains(m) { let _ = try std.sys.Fs.remove("$folder/$m.png") } }
+    }
+    pin(t, Progress { id, stage: .Works, reel: .Some(Reel { ends: true, ..reel }) })
+    if join_pieces(program, folder, pieces, w, heard) is .Some(why) { return .Err(why.clone()) }
+    clear_parts(folder, w.kind.ending(), [p.name.clone() for p in pieces])
+    let n = marks_in(pieces)
+    let same = if kept == 0 { "" } else if kept == pieces.len() { "; no shot looks otherwise than before" } else { "; $kept of ${pieces.len()} shots were there already" }
+    .Ok("The film is ready: ${w.path} with $n frame${if n == 1 { "" } else { "s" }}$same")
+}
+priv fn marks_in(pieces: Vec<Piece>) -> u64 {
+    let n: u64 = 0
+    for p in pieces { n += p.marks.len() }
+    n
+}
+priv fn quiet_ffmpeg(program: str) -> std.sys.Command {
+    let c = std.sys.command(program)
+    for a in ["-hide_banner", "-loglevel", "error", "-nostats", "-y"] { std.sys.arg(mut c, a) }
+    c
+}
+/// The video of a shot, of its pictures. Gives why there is none.
+priv fn encode_piece(program: str, folder: str, p: Piece, w: Wish, rate: f32) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let part = "$folder/${p.name}.part"
+    let c = quiet_ffmpeg(program)
+    for a in ["-f", "image2pipe", "-c:v", "png", "-framerate", "$rate", "-i", "pipe:0", "-an"] { std.sys.arg(mut c, a) }
+    for a in w.kind.picture_words() { std.sys.arg(mut c, a) }
+    for a in w.kind.piece().file_words() { std.sys.arg(mut c, a) }
+    std.sys.arg(mut c, "file:$part")
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }) { .Ok(k) => k, .Err(_) => return .Some("ffmpeg can't start") }
+    let wrong: Option<str> = .None
+    for m in p.marks {
+        let d = try std.sys.Fs.read("$folder/$m.png")
+        if d is .Ok(l) { if (try child.write_all(l)) is .Err(_) { wrong = .Some("ffmpeg ended") } } else { wrong = .Some("a picture in $folder has gone") }
+        if wrong.is_some() { break }
+    }
+    let ended = how_it_ended(move child)
+    let why: Option<str> = if ended is .Some(y) { .Some(y.clone()) } else if wrong is .Some(y) { .Some(y.clone()) } else if (try std.sys.Fs.rename(part, "$folder/${p.name}")) is .Err(_) { .Some("$folder can't be written") } else { .None }
+    if why.is_some() { let _ = try std.sys.Fs.remove(part) }
+    why
+}
+/// The film: its shots as they are, one after another, with what is heard. Gives why there is none.
+priv fn join_pieces(program: str, folder: str, pieces: Vec<Piece>, w: Wish, heard: Option<Vec<u8>>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let above = (try std.path.parent(w.path)).ok() ?? "/"
+    let part = std.path.join(above, ".${name_of(w.path)}.${std.sys.Process.pid()}.part")
+    let list = "$folder/shots.txt"
+    let hum = "$folder/sound.wav"
+    let why = pieces_joined(program, pieces, w, heard, part, list, hum)
+    for f in [list, hum] { if kind_of(f).is_some() { let _ = try std.sys.Fs.remove(f) } }
+    if why.is_some() { let _ = try std.sys.Fs.remove(part) }
+    why
+}
+priv fn pieces_joined(program: str, pieces: Vec<Piece>, w: Wish, heard: Option<Vec<u8>>, part: str, list: str, hum: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    // They are beside the list.
+    let names = std.text.join(["file ${p.name}\n" for p in pieces], "")
+    if (try std.sys.Fs.write(list, std.bytes.of_str(names))).is_err() { return .Some("$list can't be written") }
+    if heard is .Some(d) && (try std.sys.Fs.write(hum, d)).is_err() { return .Some("there is no room for the sound") }
+    let c = quiet_ffmpeg(program)
+    for a in ["-f", "concat", "-i", "file:$list"] { std.sys.arg(mut c, a) }
+    if heard.is_some() { for a in ["-i", "file:$hum", "-map", "0:v", "-map", "1:a"] { std.sys.arg(mut c, a) } } else { std.sys.arg(mut c, "-an") }
+    for a in ["-c:v", "copy"] { std.sys.arg(mut c, a) }
+    if heard.is_some() { for a in w.kind.sound_words() { std.sys.arg(mut c, a) } }
+    for a in w.kind.file_words() { std.sys.arg(mut c, a) }
+    std.sys.arg(mut c, "file:$part")
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }) { .Ok(k) => k, .Err(_) => return .Some("ffmpeg can't start") }
+    if how_it_ended(move child) is .Some(y) { return .Some(y.clone()) }
+    put_there(w, part)
+}

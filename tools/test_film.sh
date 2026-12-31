@@ -81,4 +81,32 @@ if command -v ffmpeg >/dev/null; then
     has "f.mp4 with 6 frames"
 fi
 echo "ok: a film is rendered shot by shot"
+
+# The whole film, of which each shot is kept: after a change only that one is made again, and what was stopped goes on. Its pictures are
+# those that a folder of numbered ones gets, whose names say what is in them.
+if command -v ffmpeg >/dev/null; then
+    tiny="wait 1; run render.set width=64 height=36 samples=1 bounces=1 noise=0; run shot.set name=\"The garden\" end=10; run shot.set name=\"The flower\" end=79; run shot.set name=\"Oh!\" end=127; run shot.set name=\"In the hive\" end=163"
+    whole="run render.film path=~/w.mp4 device=CPU replace=true; run render.told"
+    said="$(BEE_FFMPEG=/bin/false do_it film --do "$tiny; $whole; run render.film path=~/n.png start=1 end=10 device=CPU")"
+    has "The film wasn't finished: The garden: "; [[ ! -e w.mp4 ]] || fail "half a film is left"
+    is "pictures that are named by what is in them" "$(cat w.parts/*.png | wc -c) $(sha256sum w.parts/*.png | cut -c1-64 | sort -u | sha256sum)" "$(sha256sum n/*.png | sort -u -k1,1 | cut -c67- | xargs cat | wc -c) $(sha256sum n/*.png | cut -c1-64 | sort -u | sha256sum)"
+    said="$(do_it film --do "$tiny; run render.film path=~/w.mp4 device=CPU; run render.told; dump; run render.film path=~/x.mkv device=CPU; run render.told; key Escape; key ctrl+s; type ~/whole; key Enter")"
+    has "w.mp4 with 31 frames"; hasnt "w.mp4 with 31 frames;"; has 'fact "The garden" done'; has "x.mkv with 31 frames"
+    is "its frames, and as long as they last" "$(ffprobe -v error -count_frames -select_streams v -show_entries stream=nb_read_frames,duration -of csv=p=0 w.mp4)" "1.291667,31"
+    is "one time after another" "$(ffprobe -v error -select_streams v -show_entries packet=pts -of csv=p=0 w.mp4 | tr -d , | sort -n | awk 'NR > 1 { print $1 - p } { p = $1 }' | sort -u | wc -l)" 1
+    is "what is left there" "$(ls w.parts | sed 's/.*\.//' | sort | uniq -c | xargs)" "1 lock 4 mp4"
+    printf mine >w.parts/notes.png
+    said="$(do_it whole.bee --do "$whole; run render.set samples=2; run render.film path=~/x.mkv device=CPU background=true; run render.stop; key Escape; key ctrl+z; run shot.go name=\"The flower\"; run shot.set who=Mo; $whole; dump; run render.film path=~/w.mp4 replace=true fresh=true device=CPU; run render.told")"
+    has "no shot looks otherwise than before"; has "3 of 4 shots were there already"; has 'fact "The garden" as before'; has 'fact "The flower" done'
+    [[ "$(tail -1 <<<"$said")" == *"w.mp4 with 31 frames" ]] || fail "fresh: $said"
+    is "files that aren't ours" "$(cat w.parts/notes.png)" mine
+    # Another window is at it.
+    ( exec 9>w.parts/lock; flock 9; do_it whole.bee --do "$whole" ) >held; said="$(cat held)"; has "another window is making the same film"
+    # Stopped in the middle, by an end of all of it.
+    timeout -s KILL 6 "$model" whole.bee --do "run render.set samples=600 width=128 height=72; run render.film path=~/k.mp4 device=CPU" >/dev/null 2>&1 || true
+    n="$(ls k.parts/*.png | wc -l)"; ((n > 0)) || fail "nothing of it was kept"
+    said="$(do_it whole.bee --do "run render.set samples=600 width=128 height=72; run render.film path=~/k.mp4 device=CPU background=true; run app.ai_wait seconds=2; dump; run render.stop; run app.ai_wait seconds=1; run render.told")"
+    has "To make it again goes on from there"; (($(ls k.parts/*.png | wc -l) >= n)) || fail "pictures have gone"
+    echo "ok: a whole film goes on where it was stopped, and only shots that changed are made again"
+fi
 echo "ok: test_film"
