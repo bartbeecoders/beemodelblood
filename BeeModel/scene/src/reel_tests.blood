@@ -1,0 +1,304 @@
+namespace bee_scene
+
+/// A flat mesh of so many squares each way, two metres wide.
+priv fn a_sheet(n: u32) -> Mesh {
+    let m = Mesh { points: [], starts: [0], corners: [] }
+    for y in 0..n + 1 { for x in 0..n + 1 { m.points.push(Vec3.new(x.to_f32() / n.to_f32() * 2.0 - 1.0, y.to_f32() / n.to_f32() * 2.0 - 1.0, 0.0)) } }
+    for y in 0..n { for x in 0..n {
+        let a = y * (n + 1) + x
+        for c in [a, a + 1, a + n + 2, a + n + 1] { m.corners.push(c) }
+        m.starts.push(m.corners.len().to_u32())
+    } }
+    m
+}
+priv fn put_made(mut s: Scene, name: str, m: Mesh, at: Vec3) -> u64 {
+    let i = s.add("Cube", name, at)
+    s.touch_shape(i)
+    s.objects[i].mesh = new_place(mut s, m.clone())
+    i
+}
+/// A floor, and something above it with this modifier.
+priv fn above_floor(m: Mesh, at: Vec3, by: Modifier) -> (Scene, u64) {
+    let s = Scene.of(bee_files.File {})
+    let floor = s.add("Plane", "Floor", Vec3.zero())
+    s.objects[floor].scale = Vec3.new(20.0, 20.0, 1.0)
+    s.set_rigid(floor, .Some(Rigid { falls: false }))
+    let i = put_made(mut s, "It", m, at)
+    let _ = s.modify(i, by)
+    let _ = s.commit("")
+    (s, i)
+}
+priv fn with_values(kind: u64, l: [(u64, f32)]) -> Modifier {
+    let m = Modifier.new(kind)
+    for v in l { m.values[v.0] = v.1 }
+    m
+}
+priv fn set_value_of(mut s: Scene, i: u64, k: u64, at: u64, v: f32) {
+    s.touch_shape(i)
+    s.objects[i].modifiers[k].values[at] = v
+    let _ = s.commit("")
+}
+priv fn seen_points(s: Scene, i: u64) -> Vec<Vec3> { [s.objects[i].place.point(p) for p in s.meshes[s.objects[i].shown].points] }
+priv fn low_end(s: Scene, i: u64) -> f32 {
+    let v: f32 = 9.0e9
+    for p in seen_points(s, i) { v = v.min(p.z) }
+    v
+}
+priv fn high_end(s: Scene, i: u64) -> f32 {
+    let v: f32 = -9.0e9
+    for p in seen_points(s, i) { v = v.max(p.z) }
+    v
+}
+priv fn shown_of(s: Scene, i: u64) -> view Mesh { s.meshes[s.objects[i].shown] }
+
+test "cloth falls with the film, and comes back" {
+    let (s, c) = above_floor(a_sheet(12), Vec3.new(0.0, 0.0, 1.5), Modifier.new(CLOTH))
+    assert s.has_falls() && s.show_frame(1, ALWAYS) && low_end(s, c) == 1.5
+    assert s.show_frame(60, ALWAYS) && low_end(s, c) > 0.0 && high_end(s, c) < 0.02 && s.trouble(c).is_none()
+    let there = shown_of(s, c).points.clone()
+    assert s.show_frame(1, ALWAYS) && low_end(s, c) == 1.5
+    assert s.show_frame(60, ALWAYS) && shown_of(s, c).points == there
+    // Its own mesh, and what a file has, is untouched.
+    for p in s.meshes[s.objects[c].mesh].points { assert p.z == 0.0 }
+    // What it has nothing to do with changes nothing; how it falls does.
+    let other = s.add("Cube", "Other", Vec3.new(9.0, 0.0, 3.0))
+    let _ = s.commit("")
+    assert s.fallen_to() == 60 && shown_of(s, c).points == there
+    s.touch_place(other)
+    s.objects[other].at = Vec3.new(9.0, 1.0, 3.0)
+    let _ = s.commit("")
+    assert s.fallen_to() == 60 && s.objects[other].place.m[13] == 1.0
+    set_value_of(mut s, c, 0, 0, 1.0)
+    assert s.fallen_to() == 1 && low_end(s, c) == 1.5
+}
+test "what comes after cloth goes along, and it stays when that is changed" {
+    let (s, c) = above_floor(a_sheet(8), Vec3.new(0.0, 0.0, 1.5), Modifier.new(CLOTH))
+    let _ = s.modify(c, Modifier.new(SUBDIVISION))
+    let _ = s.commit("")
+    assert s.show_frame(60, ALWAYS) && shown_of(s, c).count() == 256 && high_end(s, c) < 0.03
+    set_value_of(mut s, c, 1, 0, 2.0)
+    assert s.fallen_to() == 60 && shown_of(s, c).count() == 1024 && high_end(s, c) < 0.03
+}
+test "it hangs from itself and from others" {
+    let (s, c) = above_floor(a_sheet(12), Vec3.new(0.0, 0.0, 1.5), Modifier.new(CLOTH))
+    s.touch_place(c)
+    s.objects[c].turn = Vec3.new(90.0, 0.0, 0.0)
+    for l in [(1u64, 13u64), (2, 2), (3, 4), (4, 48), (5, 13), (6, 13)] {
+        set_value_of(mut s, c, 0, HELD_CLOTH, l.0.to_f32())
+        assert s.held_points(c) == (l.1, 0u64)
+    }
+    set_value_of(mut s, c, 0, HELD_CLOTH, 1.0)
+    assert s.show_frame(60, ALWAYS) && near_by(high_end(s, c), 2.5, 1.0e-3) && low_end(s, c) > 0.45
+    // By a rod through its top, and then that falls: both do.
+    set_value_of(mut s, c, 0, HELD_CLOTH, 0.0)
+    let rod = s.add("Cube", "Rod", Vec3.new(0.0, 0.0, 2.5))
+    s.objects[rod].scale = Vec3.new(0.1, 0.1, 0.1)
+    s.touch_shape(c)
+    s.objects[c].modifiers[0].object = .Some(rod)
+    let _ = s.commit("")
+    let n = s.held_points(c)
+    assert n.0 == 0 && n.1 > 0
+    assert s.show_frame(60, ALWAYS) && near_by(high_end(s, c), 2.5, 0.05)
+    s.set_rigid(rod, .Some(Rigid {}))
+    let _ = s.commit("")
+    assert s.show_frame(60, ALWAYS) && high_end(s, c) < 0.4 && s.objects[rod].place.m[14] < 0.3
+}
+test "a soft thing lies on the floor, and what bends is no hard thing" {
+    let (s, b) = above_floor(Mesh.cube(1.0), Vec3.new(0.0, 0.0, 1.0), Modifier.new(SOFT))
+    s.set_rigid(b, .Some(Rigid { shape: BOX }))
+    let _ = s.commit("")
+    assert s.rigids().len() == 1 && s.show_frame(90, ALWAYS)
+    assert low_end(s, b) > 0.0 && low_end(s, b) < 0.03 && high_end(s, b) > 0.8 && high_end(s, b) < 1.01
+    // Switched off it falls as what is hard.
+    s.touch_shape(b)
+    s.objects[b].modifiers[0].on = false
+    let _ = s.commit("")
+    assert s.rigids().len() == 2 && s.show_frame(90, ALWAYS) && near_by(s.objects[b].place.m[14], 0.5, 0.02)
+    // Of two only the first does something; and what can't bend says why.
+    s.touch_place(b)
+    s.objects[b].modifiers[0].on = true
+    s.objects[b].scale = Vec3.new(1.0, 0.0, 1.0)
+    let _ = s.modify(b, Modifier.new(CLOTH))
+    let _ = s.commit("")
+    let _ = s.show_frame(20, ALWAYS)
+    assert s.objects[b].said[1].is_some() && s.trouble(b).is_some()
+}
+test "it can stay as it is by then" {
+    let (s, c) = above_floor(a_sheet(10), Vec3.new(0.0, 0.0, 1.5), Modifier.new(CLOTH))
+    let _ = s.modify(c, Modifier.new(SOLIDIFY))
+    let _ = s.commit("")
+    assert s.show_frame(1, ALWAYS) && s.keep_shape(c).is_err()
+    assert s.show_frame(40, ALWAYS)
+    let shape = shown_of(s, c).points.clone()
+    assert s.keep_shape(c).is_ok() && s.commit("").is_some() && !s.bends(c) && s.objects[c].modifiers.len() == 1
+    assert s.show_frame(1, ALWAYS) && shown_of(s, c).points == shape
+}
+test "a field blows cloth away, and goes into a file and back" {
+    let (s, c) = above_floor(a_sheet(6), Vec3.new(0.0, 0.0, 3.0), Modifier.new(CLOTH))
+    let w = s.add_field("Wind", Field { strength: 12.0, ..Field.new(WIND) }, Vec3.new(-3.0, 0.0, 2.0), Vec3.new(0.0, 90.0, 0.0), 0.5)
+    let _ = s.commit("")
+    assert s.show_frame(20, ALWAYS)
+    let x: f32 = 0.0
+    for p in seen_points(s, c) { x += p.x }
+    assert x / seen_points(s, c).len().to_f32() > 0.5 && s.field_lines(w, 0.5).len() > 40
+    let f = s.to_file(bee_files.File {}, Camera.new())
+    let t = Scene.of(f)
+    assert t.missing.is_empty() && t.objects[w].field == s.objects[w].field && t.objects[c].modifiers == s.objects[c].modifiers
+    assert t.show_frame(20, ALWAYS) && shown_of(t, c).points == shown_of(s, c).points
+    // Its strength can have keys.
+    s.touch_place(w)
+    s.objects[w].motion.put(STRENGTH, 1.0, 0.0, .None)
+    let _ = s.commit("")
+    assert s.show_frame(20, ALWAYS) && s.objects[w].field.is_some()
+    let still: f32 = 0.0
+    for p in seen_points(s, c) { still += p.x }
+    assert still.abs() / seen_points(s, c).len().to_f32() < 0.1
+    for v in Field.new(WHIRL).values() { assert v.is_finite() }
+    assert Field.of([0.0, 1.0]).is_none() && Field.of(Field.new(FORCE).values()) == .Some(Field.new(FORCE))
+}
+
+/// A square that lets a hundred grains fall on a floor three metres below.
+priv fn a_cloud(l: [(u64, f32)]) -> (Scene, u64) {
+    let m = with_values(PARTICLES, [(0, 100.0), (2, 1.0), (3, 0.0), (4, 0.0), (7, 0.0), (6, 0.1)])
+    for v in l { m.values[v.0] = v.1 }
+    above_floor(a_sheet(1), Vec3.new(0.0, 0.0, 3.0), m)
+}
+test "it sprays balls that come to lie" {
+    let (s, c) = a_cloud([])
+    assert s.show_frame(1, ALWAYS) && shown_of(s, c).count() == 1 && s.motes(c) == 0
+    assert s.show_frame(60, ALWAYS) && shown_of(s, c).count() == 1 + 100 * 20 && s.motes(c) == 100
+    let l = seen_points(s, c)
+    for p in l[4..] { assert p.z > -1.0e-3 && p.z < 0.101 && p.x.abs() < 1.06 }
+    // How they look changes nothing of how they fly; how fast they come does.
+    set_value_of(mut s, c, 0, 15, 0.0)
+    assert s.fallen_to() == 60 && shown_of(s, c).count() == 2000 && s.is_unseen(c) && s.box_lines(c).len() == 4
+    assert s.keep_shape(c).is_ok() && s.commit("").is_some() && s.meshes[s.objects[c].mesh].count() == 2000
+    let (t, d) = a_cloud([])
+    assert t.show_frame(30, ALWAYS)
+    set_value_of(mut t, d, 0, 4, 1.0)
+    assert t.fallen_to() == 1 && t.motes(d) == 0
+}
+test "balls look outward, also from a mirrored one" {
+    for k in [1.0f32, -1.0] {
+        let (s, c) = a_cloud([(15, 0.0)])
+        s.touch_place(c)
+        s.objects[c].scale = Vec3.new(k, 2.0, 0.5)
+        let _ = s.commit("")
+        assert s.show_frame(10, ALWAYS) && shown_of(s, c).count() == 2000 && holds_water(shown_of(s, c))
+        assert volume(shown_of(s, c)) > 0.0
+        // As round in the world as if it weren't scaled.
+        let (low, high) = box_of(seen_points(s, c)[0..12])
+        for a in 0..3 { assert near_by(high.get(a) - low.get(a), 0.09, 0.012) }
+    }
+}
+test "grains look like another object, and lie flat" {
+    let (s, c) = a_cloud([(15, 0.0), (6, 0.4), (12, 2.0)])
+    let leaf = put_made(mut s, "Leaf", Mesh.cube(1.0), Vec3.new(9.0, 0.0, 0.0))
+    s.objects[leaf].scale = Vec3.new(4.0, 2.0, 0.2)
+    s.touch_shape(c)
+    s.objects[c].modifiers[0].object = .Some(leaf)
+    let _ = s.commit("")
+    assert s.show_frame(70, ALWAYS) && shown_of(s, c).count() == 600 && volume(shown_of(s, c)) > 0.0
+    // 0.02 thick, on the floor.
+    for p in seen_points(s, c) { assert p.z > -1.0e-3 && p.z < 0.0215 }
+    // One that is gone leaves balls, and says so.
+    s.remove([leaf])
+    let _ = s.commit("")
+    assert s.show_frame(5, ALWAYS) && shown_of(s, c).count() == 2000 && s.objects[c].said[0].is_some()
+}
+test "rain falls already at the first frame" {
+    let (s, c) = a_cloud([(1, -48.0), (2, 50.0), (3, 5.0)])
+    assert s.is_behind() && s.catch_up(ALWAYS) && !s.is_behind()
+    let n = s.motes(c)
+    assert n > 40 && n < 55 && shown_of(s, c).count() == 1 + n * 20
+    assert s.show_frame(40, ALWAYS) && s.motes(c) > n
+    assert s.show_frame(1, ALWAYS) && s.motes(c) == n
+    // With little time it gets there too.
+    let (t, d) = a_cloud([(1, -48.0), (2, 50.0), (3, 5.0)])
+    let k: u64 = 0
+    while !t.catch_up(0) && k < 1000 { k += 1 }
+    assert k > 3 && k < 1000 && t.motes(d) == n
+}
+test "what falls can spray, and falls as without it" {
+    let last = Mat4.identity()
+    for on in [true, false] {
+        let (s, b) = above_floor(Mesh.cube(1.0), Vec3.new(0.2, 0.0, 4.0), with_values(PARTICLES, [(0, 300.0), (2, 40.0), (3, 0.5), (4, 1.0)]))
+        s.touch_place(b)
+        s.objects[b].turn = Vec3.new(20.0, 10.0, 0.0)
+        s.objects[b].modifiers[0].on = on
+        s.set_rigid(b, .Some(Rigid {}))
+        let _ = s.commit("")
+        assert s.show_frame(50, ALWAYS)
+        if on { assert s.motes(b) > 5 } else { assert s.motes(b) == 0 && s.objects[b].place == last }
+        last = s.objects[b].place
+    }
+}
+test "frames of grains are kept once, and thinned out" {
+    let r = Reel {}
+    let zero = to_v3(Vec3.zero())
+    let a: Vec<bee_physics.Grain> = [bee_physics.Grain { n: i, at: zero, v: zero, turned: 0.0, on: zero } for i in 0u32..1000]
+    let one = r.put_grains(a, [])
+    let was = r.flown
+    let b: Vec<bee_physics.Grain> = [bee_physics.Grain { n: i, at: to_v3(Vec3.new(if i < 600 { 0.0 } else { 1.0 }, 0.0, 0.0)), v: zero, turned: 0.0, on: zero } for i in 0u32..1100]
+    let two = r.put_grains(b, one)
+    // What lies still needs no room again.
+    assert was > 44000 && r.flown - was < 30000 && one[0] == two[0] && one[1] == two[1] && one[2] != two[2]
+    for i in 0..5 { r.moments.push(Moment { bent: [], grains: .Some([if i == 1 { two.clone() } else { one.clone() }]), skins: .None }) }
+    r.thin_out()
+    assert r.has_at(0, true) && !r.has_at(1, true) && r.has_at(2, true) && !r.has_at(3, true) && r.has_at(4, true) && r.flown == was && r.near(1, true) == (0u64, 2u64)
+    assert r.grains_at(2, 0).len() == 1000 && r.blocks[two[3]].is_empty()
+}
+
+/// A tank of two metres, open above, and a block of water of one metre in its corner.
+priv fn a_tank(l: [(u64, f32)]) -> (Scene, u64) {
+    let (s, w) = above_floor(Mesh.cube(1.0), Vec3.new(-0.5, -0.5, 0.5), with_values(LIQUID, [(1, 0.12)]))
+    for v in l { s.objects[w].modifiers[0].values[v.0] = v.1 }
+    let m = Mesh.cube(2.0)
+    let on: Vec<bool> = [m.normal(f).z < 0.5 for f in 0..m.count()]
+    let tank = put_made(mut s, "Tank", only_faces(m, on), Vec3.new(0.0, 0.0, 1.0))
+    s.set_rigid(tank, .Some(Rigid { falls: false }))
+    let _ = s.commit("")
+    (s, w)
+}
+priv fn wet_volume(s: Scene, i: u64) -> f32 { volume(shown_of(s, i)).to_f32() * s.objects[i].place.volume() }
+test "water falls over and fills the tank" {
+    let (s, w) = a_tank([])
+    assert s.catch_up(ALWAYS) && shown_of(s, w).count() > 200 && holds_water(shown_of(s, w)) && near_by(wet_volume(s, w), 1.0, 0.06) && s.is_unseen(w)
+    assert s.show_frame(120, ALWAYS) && near_by(wet_volume(s, w), 1.0, 0.08) && high_end(s, w) < 0.6
+    for p in seen_points(s, w) { assert p.x.abs() < 1.001 && p.y.abs() < 1.001 && p.z > -0.001 }
+    assert s.show_frame(1, ALWAYS) && s.meshes[s.objects[w].mesh].count() == 6 && high_end(s, w) > 0.9
+    // A tap pours into it, and they are one.
+    let t = put_made(mut s, "Tap", a_sheet(1), Vec3.new(0.5, 0.5, 1.8))
+    s.objects[t].turn = Vec3.new(180.0, 0.0, 0.0)
+    s.objects[t].scale = Vec3.new(0.15, 0.15, 1.0)
+    let m = with_values(LIQUID, [(0, 1.0), (1, 0.12), (4, 49.0), (5, 1.0)])
+    m.object = .Some(w)
+    let _ = s.modify(t, m)
+    let _ = s.commit("")
+    assert s.catch_up(ALWAYS) && s.sea_of(t) == .Ok(w) && s.trouble(t).is_none() && shown_of(s, t).count() == 0
+    let before = s.sea(w) ?? 0
+    assert s.show_frame(70, ALWAYS) && shown_of(s, t).count() == 0 && s.sea(t).is_none() && (s.sea(w) ?? 0) > before && near_by(wet_volume(s, w), 1.18, 0.09)
+}
+test "what can't be liquid says why" {
+    let (s, w) = a_tank([])
+    s.touch_shape(w)
+    s.objects[w].modifiers[0].object = .Some(0)
+    let _ = s.commit("")
+    let _ = s.show_frame(3, ALWAYS)
+    assert s.trouble(w).is_some()
+    s.touch_shape(w)
+    s.objects[w].modifiers[0].object = .None
+    s.objects[w].mesh = new_place(mut s, a_sheet(1))
+    let _ = s.commit("")
+    let _ = s.show_frame(3, ALWAYS)
+    assert (s.trouble(w) ?? "").contains("holes") && shown_of(s, w).count() == 1
+    // In a circle.
+    let (t, a) = a_tank([])
+    let b = put_made(mut t, "Other", Mesh.cube(0.5), Vec3.new(0.5, 0.5, 0.5))
+    let _ = t.modify(b, Modifier { object: .Some(a), ..with_values(LIQUID, [(1, 0.12)]) })
+    t.touch_shape(a)
+    t.objects[a].modifiers[0].object = .Some(b)
+    let _ = t.commit("")
+    let _ = t.show_frame(3, ALWAYS)
+    assert (t.trouble(a) ?? "").contains("circle")
+}
