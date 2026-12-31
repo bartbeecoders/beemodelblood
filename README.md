@@ -176,7 +176,9 @@ which Bones below is about, and Cloth, Soft body, Particles and Liquid, which Ph
 Modifiers in Properties has them. File, Save keeps what was changed.
 
 Boolean cuts an object with another one, joins the two, or leaves what they share: choose the other one under it, and hide
-that with the eye in the list of objects. The edges that it makes stay sharp: it can't round them yet, as beemodelrt can.
+that with the eye in the list of objects. Round edges rounds the edges where the two meet, or fills them up where they are
+joined, with a radius in metres; Cut off straight makes a slant of it. Where there is no room for that the edges stay sharp, and
+it says why. Between flat sides, cylinders and the like that meet squarely they are exact in STEP files too: `./run.sh rounds`.
 
 `./run.sh modifiers` runs four thousand stacks of them here and in beemodelrt and compares what they make. It needs `rustc`
 and a checkout of beemodelrt beside this one.

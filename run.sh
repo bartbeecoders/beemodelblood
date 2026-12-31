@@ -21,6 +21,7 @@
 #   ./run.sh sketch             a bracket that is a sketch, to draw on: L, R, C and A draw, a click on a size changes it, Tab ends it
 #   ./run.sh cad                parts that are made of sketches: a plate, a wheel, a pin
 #   ./run.sh cuts               parts that are cut from each other, which go into a STEP file with their true round sides
+#   ./run.sh rounds             parts whose cuts have round edges, or edges that are cut off
 #   ./run.sh blender            a file that Blender made, with its materials, lights and camera: F12 makes a picture of it
 #   ./run.sh rig                skeletons that Blender made, with what they move: Space plays them
 #   ./run.sh toys               a GLB file, which Blender made too, in which a ring turns: Space plays it
@@ -95,7 +96,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;

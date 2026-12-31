@@ -1,0 +1,560 @@
+/// Round or slanted edges where a solid was cut. It is done as more cuts, by strips along those edges that know which surfaces they have:
+/// see `strip.blood`. Here is where they go, and where one ends or goes on in the next.
+namespace bee_exact
+
+/// The surface of what has none: nothing lies on it.
+const NOWHERE: Surface = Surface.Ball { at: [0.0, 0.0, 0.0], z: [0.0, 0.0, 1.0], r: 1.0e12 }
+/// Points on each side behind the edge, at most.
+const BACK: u64 = 4
+/// In how many parts a strip goes past a corner.
+const BENDS: u64 = 12
+/// More stations than this along the edges would take too long.
+const MOST: u64 = 60_000
+
+@derive(Copy)
+priv struct Seg { from: u32, to: u32, left: Edging, right: Edging, kinds: (u64, u64), face: u32 }
+priv struct Run { left: Edging, right: Edging, face: u32, spots: Vec<[f64; 3]> }
+/// Runs that follow each other: all around if it is `closed`, and else from corner to corner of the mesh.
+priv struct Line { runs: Vec<Run>, closed: bool, ends: [u32; 2], rank: (u32, u32, f64) }
+/// Strips that are apart from each other, as one solid that cuts or is joined. `beside`: for each face of it one of the solid that it is
+/// beside.
+pub struct Strips { pub solid: bee_files.Shape, pub beside: Vec<u32>, priv of: Vec<u32> }
+/// `slack`: how far the flat faces may be off. `out`: what no face that is left may be of.
+pub struct Blend { pub groups: Vec<Strips>, priv slack: f64, priv out: u32 }
+
+/// A face, and the box around it.
+@derive(Copy)
+priv struct Boxed { face: u32, low: [f64; 3], high: [f64; 3] }
+priv fn boxed(k: Known, f: u64) -> Boxed {
+    let b = Bounds.new()
+    for c in k.around(f) { b.add(k.points[c.to_u64()]) }
+    Boxed { face: f.to_u32(), low: b.low, high: b.high }
+}
+/// Whether a place that lies on a side is within one of these faces, or no farther out than `slack`.
+priv fn is_within(k: Known, faces: [Boxed], p: [f64; 3], z: [f64; 3], slack: f64) -> bool {
+    let x = beside(z)
+    let y = cross(z, x)
+    for f in faces {
+        if !(p[0] > f.low[0] - slack && p[0] < f.high[0] + slack && p[1] > f.low[1] - slack && p[1] < f.high[1] + slack && p[2] > f.low[2] - slack && p[2] < f.high[2] + slack) { continue }
+        let c = k.around(f.face.to_u64())
+        let inside = false
+        for i in 0..c.len() {
+            let (u, v) = (less(k.points[c[i].to_u64()], p), less(k.points[c[(i + 1) % c.len()].to_u64()], p))
+            let (a, b) = ((dot(u, x), dot(u, y)), (dot(v, x), dot(v, y)))
+            if (a.1 > 0.0) != (b.1 > 0.0) && a.0 - a.1 * (b.0 - a.0) / (b.1 - a.1) > 0.0 { inside = !inside }
+            let d = (b.0 - a.0, b.1 - a.1)
+            let t = (-(a.0 * d.0 + a.1 * d.1) / (d.0 * d.0 + d.1 * d.1).max(1.0e-300)).max(0.0).min(1.0)
+            let (s, w) = (a.0 + d.0 * t, a.1 + d.1 * t)
+            if (s * s + w * w).sqrt() < slack { return true }
+        }
+        if inside { return true }
+    }
+    false
+}
+/// The solid whose edges are rounded. `out_by`: whether a face's surface looks out of the solid by itself, or 0 or less. `second`: which are
+/// of what it was cut with. `home`: where each side has its faces.
+priv struct Whole { k: Known, j: Joined, out_by: Vec<f64>, second: Vec<bool>, size: f64, grain: f64, home: Map<u64, Vec<Boxed>> }
+priv fn Whole.side(w: Whole, f: u64) -> Edging {
+    let kind = w.j.kinds[f]
+    Edging { surface: w.j.single[single_of(kind)], sign: if w.out_by[f] < 0.0 { -1.0 } else { 1.0 }, patch: w.j.name(kind), whole: single_of(kind) }
+}
+/// Whether that side has a face there.
+priv fn Whole.is_there(w: Whole, s: Edging, p: [f64; 3], slack: f64) -> bool { if w.home.get_view(s.whole) is .Some(l) { is_within(w.k, l[0..l.len()], p, s.out(p), slack) } else { false } }
+/// Which way is out, by all that hangs together: a needle says nothing about that.
+priv fn outward(k: Known, j: Joined) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(k.count(), 0.0)
+    let seen: Vec<bool> = Vec.filled(k.count(), false)
+    for first in 0..k.count() {
+        if seen[first] { continue }
+        seen[first] = true
+        let l: Vec<u64> = [first]
+        let at: u64 = 0
+        let sum: f64 = 0.0
+        while at < l.len() {
+            let f = l[at]
+            at += 1
+            sum += dot(j.single[single_of(j.kinds[f])].off(k.middle(f)).1, k.double(f))
+            for i in k.starts[f].to_u64()..k.starts[f + 1].to_u64() {
+                let g = j.face[j.twin[i].to_u64()].to_u64()
+                if !seen[g] && j.kinds[g] == j.kinds[f] {
+                    seen[g] = true
+                    l.push(g)
+                }
+            }
+        }
+        for f in l { out[f] = sum }
+    }
+    out
+}
+priv fn whole_of(k: Known, second: [bool]) -> Whole fails { NotRound } {
+    let .Some(j) = joined(k, k.bounds().0) else { fail unround("its sides are too thin to round its edges") }
+    let out_by = outward(k, j)
+    let of = second.to_vec()
+    // A leftover that became a part of what is beside it is of the same one as that.
+    for _ in 0..4 { for i in 0..k.corners.len() {
+        let (f, g) = (j.face[i].to_u64(), j.face[j.twin[i].to_u64()].to_u64())
+        if j.changed[f] && !j.changed[g] && j.kinds[f] == j.kinds[g] { of[f] = of[g] }
+    } }
+    let all = Bounds.new()
+    for p in k.points { all.add(p) }
+    let size = all.long()
+    let lists: Vec<Vec<Boxed>> = [[] for _ in j.single]
+    for f in 0..k.count() { lists[single_of(j.kinds[f])].push(boxed(k, f)) }
+    let home: Map<u64, Vec<Boxed>> = Map.new()
+    for i in 0..lists.len() { home.insert(i, std.mem.take(mut lists[i])) }
+    Whole { k: k.clone(), j, out_by, second: of, size, grain: size * 3.0 / 131072.0, home }
+}
+/// The pieces of the edges between what is of the second one and what isn't.
+priv fn segs_of(w: Whole, rim: Rim) -> Vec<Seg> fails { NotRound } {
+    let k: view Known = w.k
+    let j: view Joined = w.j
+    let ways: Vec<u64> = []
+    for i in 0..k.corners.len() {
+        let (f, g) = (j.face[i].to_u64(), j.face[j.twin[i].to_u64()].to_u64())
+        if !w.second[f] && w.second[g] && j.kinds[f] != j.kinds[g] { ways.push(i) }
+    }
+    if ways.len() > MOST { fail unround("it has too many edges to round") }
+    let out: Vec<Seg> = []
+    for i in ways {
+        let (f, g) = (j.face[i].to_u64(), j.face[j.twin[i].to_u64()].to_u64())
+        let (left, right) = (w.side(f), w.side(g))
+        let (from, to) = (k.corners[i], k.corners[j.next[i].to_u64()])
+        let (a, b) = (k.points[from.to_u64()], k.points[to.to_u64()])
+        let p = mid(a, b)
+        let (n, o) = (left.out(p), right.out(p))
+        let ahead = unit(less(b, a))
+        // Too short to have a direction: it only joins what is on each end.
+        let short = long(less(b, a)) < w.grain * 0.25
+        // A cut along what lies in one plane can leave a thorn on a side, with nothing in it.
+        if !short && (!has_beside(w, f, left, p, cross(n, ahead)) || !has_beside(w, g, right, p, cross(ahead, o))) { continue }
+        // They go on in each other there.
+        if dot(n, o) > 0.9998 { continue }
+        if k.patches[left.patch.to_u64()].free || k.patches[right.patch.to_u64()].free { fail unround("it can't round an edge beside a round edge that has no plain shape") }
+        if !short && (dot(cross(n, o), less(b, a)) > 0.0) == rim.inward { fail unround(KNOT) }
+        out.push(Seg { from, to, left, right, kinds: (j.kinds[f], j.kinds[g]), face: f.to_u32() })
+    }
+    out
+}
+priv fn has_beside(w: Whole, f: u64, s: Edging, p: [f64; 3], way: [f64; 3]) -> bool {
+    let q = add(p, way, w.grain * 2.0)
+    is_within(w.k, [boxed(w.k, f)], q, s.out(q), w.grain * 0.5) || w.is_there(s, q, w.grain * 0.5)
+}
+/// How much a side bends from the edge to where the strip ends on it.
+priv fn bend_from(s: Surface, p: [f64; 3], size: f64) -> f64 {
+    match s {
+        .Plane { .. } => 0.0
+        .Cylinder { r, .. } | .Ball { r, .. } => size / r
+        .Ring { small, .. } => size / small
+        .Cone { at, half, .. } => size / (long(less(p, at)) * half.sin()).max(1.0e-9)
+    }
+}
+/// The same order each time, also if the flat faces come in another one: what is tried twice is compared by it.
+priv fn rank_of(w: Whole, s: Seg) -> (u32, u32, f64) { (s.left.patch, s.right.patch, dot(w.k.points[s.from.to_u64()], [1.0, 0.6180339887, 0.2718281828])) }
+priv fn is_before(a: (u32, u32, f64), b: (u32, u32, f64)) -> bool { if a.0 != b.0 { a.0 < b.0 } else if a.1 != b.1 { a.1 < b.1 } else { a.2 < b.2 } }
+/// From end to end, or around.
+priv fn lines_of(w: Whole, segs: [Seg], rim: Rim) -> Vec<Line> fails { NotRound } {
+    let leave: Map<u32, u64> = Map.new()
+    let come: Map<u32, u64> = Map.new()
+    for i in 0..segs.len() {
+        if leave.contains(segs[i].from) || come.contains(segs[i].to) { fail unround(KNOT) }
+        leave.insert(segs[i].from, i)
+        come.insert(segs[i].to, i)
+    }
+    let used: Vec<bool> = Vec.filled(segs.len(), false)
+    let order: Vec<u64> = [i for i in 0..segs.len() if !come.contains(segs[i].from)]
+    for i in 0..segs.len() { order.push(i) }
+    let out: Vec<Line> = []
+    for s in order {
+        if used[s] { continue }
+        let l: Vec<Seg> = []
+        let at = s
+        let closed = false
+        loop {
+            used[at] = true
+            l.push(segs[at])
+            let .Some(n) = leave.lookup(segs[at].to) else { break }
+            if n == s {
+                closed = true
+                break
+            }
+            if used[n] { fail unround(KNOT) }
+            at = n
+        }
+        let first = w.k.points[l[0].from.to_u64()]
+        if l.all({ g => long(less(w.k.points[g.to.to_u64()], first)) < w.grain * 0.5 }) { continue }
+        if closed { l = begun(w, l) }
+        out.push(line_of(w, l, closed, rim)?)
+    }
+    // Those that are as good stay in this order.
+    for i in 1..out.len() {
+        let n = i
+        while n > 0 && is_before(out[n].rank, out[n - 1].rank) {
+            out.swap(n, n - 1)
+            n -= 1
+        }
+    }
+    out
+}
+/// One that goes around, from where something changes.
+priv fn begun(w: Whole, l: [Seg]) -> Vec<Seg> {
+    let n = l.len()
+    let turns: Vec<u64> = [i for i in 0..n if l[i].kinds != l[(i + n - 1) % n].kinds]
+    if turns.is_empty() { for i in 0..n { turns.push(i) } }
+    let best = turns[0]
+    for i in turns { if is_before(rank_of(w, l[i]), rank_of(w, l[best])) { best = i } }
+    [l[(best + i) % n] for i in 0..n]
+}
+priv fn line_of(w: Whole, l: [Seg], closed: bool, rim: Rim) -> Line fails { NotRound } {
+    let runs: Vec<Run> = []
+    let single = closed && l.all({ s => s.kinds == l[0].kinds })
+    for i in 0..l.len() {
+        let s = l[i]
+        // All around it is two.
+        if i == 0 || s.kinds != l[i - 1].kinds || (single && i == l.len() / 2) { runs.push(Run { left: s.left, right: s.right, face: s.face, spots: [w.k.points[s.from.to_u64()]] }) }
+        let last = runs.len() - 1
+        runs[last].spots.push(w.k.points[s.to.to_u64()])
+    }
+    let n = runs.len()
+    for r in 0..n { for p in 0..runs[r].spots.len() {
+        let .Some(q) = settle(runs[r].spots[p], [runs[r].left.surface, runs[r].right.surface], w.size) else { fail unround(KNOT) }
+        runs[r].spots[p] = q
+    } }
+    // Where a side ends and goes on in the next one it says so itself, better than the corner does.
+    for i in 0..(if closed { n } else { n - 1 }) {
+        let o = (i + 1) % n
+        let p = runs[o].spots[0]
+        let sides: [Edging; 4] = [runs[i].left, runs[i].right, runs[o].left, runs[o].right]
+        let ahead = cross(sides[0].out(p), sides[1].out(p))
+        if dot(sides[0].out(p), sides[2].out(p)).min(dot(sides[1].out(p), sides[3].out(p))) < 1.0 - 1.0e-5 { continue }
+        let end: Option<Surface> = .None
+        for s in sides { for b in w.k.patches[s.patch.to_u64()].borders { if end.is_none() {
+            let (d, g) = b.off(p)
+            if d.abs() < w.size * 1.0e-5 && dot(g, ahead).abs() > long(ahead) * 0.99 { end = .Some(b) }
+        } } }
+        let .Some(b) = end else { continue }
+        let .Some(q) = settle(p, [sides[0].surface, sides[1].surface, b], w.size) else { continue }
+        runs[o].spots[0] = q
+        let last = runs[i].spots.len() - 1
+        runs[i].spots[last] = q
+    }
+    for r in 0..n { runs[r].spots = thinned(runs[r].spots, runs[r].left, runs[r].right, (w.grain * 1.5).max(rim.size * 0.01), w.size) }
+    Line { runs, closed, ends: [l[0].from, l[l.len() - 1].to], rank: rank_of(w, l[0]) }
+}
+
+/// What is worked out of all strips. `more`: the number of the next patch; `most`: how much an edge turns, at most.
+priv struct Working { shape: Profile, most: f64, slack: f64, out: u32, more: u32, fresh: Vec<Patch>, tools: Vec<Tool> }
+/// Where two runs turn away from the side that they share: which run, its first end or its last, and the side that it ends beyond.
+@derive(Copy)
+priv struct Nook { run: u64, last: bool, beyond: Edging }
+/// The strips of one line. `past`: what each run ends beyond, at its beginning and at its end.
+priv struct Laid { rings: Vec<Vec<Across>>, go: Vec<[Going; 2]>, past: Vec<[Option<Edging>; 2]>, caps: Vec<[u32; 2]>, nooks: Vec<[Nook; 2]> = [] }
+priv fn Laid.at(l: Laid, i: u64, last: bool) -> u64 { if last { l.rings[i].len() - 1 } else { 0 } }
+priv fn Run.end(r: Run, last: bool) -> [f64; 3] { r.spots[if last { r.spots.len() - 1 } else { 0 }] }
+
+priv fn lay_line(w: Whole, line: Line, mut g: Working, meet: (bee_files.Shape, bee_files.Shape) -> Result<(bee_files.Shape, Vec<u32>), str>) fails { NotRound } {
+    let n = line.runs.len()
+    let shape = g.shape
+    let rim = shape.rim
+    let l = Laid { rings: [], go: [], past: Vec.filled(n, [.None, .None]), caps: Vec.filled(n, [g.out, g.out]) }
+    let known: Vec<Option<(Surface, [Surface; 2])>> = []
+    for r in line.runs {
+        let rings: Vec<Across> = []
+        let m = r.spots.len()
+        for i in 0..m {
+            let .Some(a) = shape.across(r.spots[i], r.left, r.right, less(r.spots[std.num.min(i + 1, m - 1)], r.spots[if i > 0 { i - 1 } else { 0 }])) else { fail unround(NO_SPACE) }
+            rings.push(a)
+        }
+        let goes = going_of(rings, r.spots, w.size)
+        known.push(surface_of(rings[0], goes, r.left, r.right, shape.parts, rim))
+        l.go.push(if goes is .Some(o) { [o, o] } else { [.Ahead(rings[0].ahead), .Ahead(rings[m - 1].ahead)] })
+        l.rings.push(rings)
+    }
+    for i in 0..(if line.closed { n } else { n - 1 }) { meet_next(w, line.runs, mut l, i, rim)? }
+    if !line.closed { for last in [false, true] {
+        let i = if last { n - 1 } else { 0 }
+        let r: view Run = line.runs[i]
+        let others: Vec<Edging> = []
+        for c in 0..w.k.corners.len() { if w.k.corners[c] == line.ends[if last { 1 } else { 0 }] {
+            let s = w.side(w.j.face[c].to_u64())
+            if s.patch != r.left.patch && s.patch != r.right.patch && !others.any({ o => o.patch == s.patch }) { others.push(s) }
+        } }
+        if others.len() != 1 { fail unround(KNOT) }
+        l.past[i][if last { 1 } else { 0 }] = .Some(others[0])
+    } }
+    end_runs(line.runs, mut l, shape)?
+    // Where it touches the two sides these have to be there.
+    for i in 0..n { for q in 0..l.rings[i].len() {
+        if (q == 0 && l.past[i][0].is_some()) || (q + 1 == l.rings[i].len() && l.past[i][1].is_some()) { continue }
+        let r: view Run = line.runs[i]
+        if !w.is_there(r.left, l.rings[i][q].points[0], g.slack) || !w.is_there(r.right, l.rings[i][q].points[shape.parts], g.slack) { fail unround(NO_SPACE) }
+    } }
+    let stations: u64 = 0
+    for r in l.rings { stations += r.len() }
+    if stations * l.rings[0][0].points.len() > MOST * 20 { fail unround("it has too many edges to round") }
+    let patches: Vec<Patch> = [patch_of(l.rings[i], known[i], shape.parts, w.size) for i in 0..n]
+    for i in 0..n { patches[i].area = arc_area(l.rings[i], shape.parts) }
+    put_strips(line.runs, l, patches, w.size, mut g)?
+    for nook in l.nooks { put_nook(line.runs, l, patches, nook, w.size, mut g, meet)? }
+    g.more += n.to_u32()
+    for p in patches { g.fresh.push(p.clone()) }
+}
+/// Where one run comes to the next they end in one strip, or each goes on past the other.
+priv fn meet_next(w: Whole, runs: [Run], mut l: Laid, i: u64, rim: Rim) fails { NotRound } {
+    let o = (i + 1) % runs.len()
+    let a: view Run = runs[i]
+    let b: view Run = runs[o]
+    let p = b.spots[0]
+    let x = l.rings[i].len() - 1
+    let (lefts, rights) = (dot(a.left.out(p), b.left.out(p)) > 1.0 - 1.0e-5, dot(a.right.out(p), b.right.out(p)) > 1.0 - 1.0e-5)
+    let one: Vec<[f64; 3]> = []
+    if lefts && rights { one = l.rings[i][x].points.clone() } else {
+        if !lefts && !rights { fail unround(KNOT) }
+        let (s, t) = if lefts { (a.right, b.right) } else { (a.left, b.left) }
+        let u = until(l.rings[i][x].points, l.go[i][1], p, rim.size, { q => s.off(q).0 - t.off(q).0 })
+        let v = until(l.rings[o][0].points, l.go[o][0], p, rim.size, { q => s.off(q).0 - t.off(q).0 })
+        if u is .Some(u) { if v is .Some(v) {
+            let same = true
+            for q in 0..std.num.min(u.len(), v.len()) { if !(long(less(u[q], v[q])) < w.size * 1.0e-6) { same = false } }
+            if same { one = [mid(u[q], v[q]) for q in 0..std.num.min(u.len(), v.len())] }
+        } }
+        if one.is_empty() {
+            // If it turns towards the side that they share there is nothing past the corner that shouldn't go, or come.
+            let turn = dot(cross(l.rings[i][x].ahead, l.rings[o][0].ahead), if lefts { a.left.out(p) } else { a.right.out(p) })
+            if turn.abs() < 0.05 { fail unround(KNOT) }
+            // Where they turn away from it, what both have past the corner has to go, or come, as well.
+            if (turn > 0.0) != lefts { l.nooks.push([Nook { run: i, last: true, beyond: t }, Nook { run: o, last: false, beyond: s }]) }
+            l.past[i][1] = .Some(t)
+            l.past[o][0] = .Some(s)
+            return
+        }
+    }
+    l.rings[i][x].points = one.clone()
+    l.rings[o][0].points = one
+}
+priv fn end_runs(runs: [Run], mut l: Laid, shape: Profile) fails { NotRound } {
+    for i in 0..runs.len() { for last in [false, true] {
+        let e: u64 = if last { 1 } else { 0 }
+        let .Some(g) = l.past[i][e] else { continue }
+        let at = l.at(i, last)
+        let p = runs[i].end(last)
+        let over = dot(g.out(p), l.rings[i][at].ahead) * (if last { 1.0 } else { -1.0 })
+        if over.abs() < 0.05 { fail unround(KNOT) }
+        // In the air, or within what is there, it goes on for a bit. Otherwise it ends as they do.
+        let to: f64 = 0.0
+        if (over > 0.0) != shape.rim.inward { to = if over > 0.0 { shape.behind } else { -shape.behind } } else { l.caps[i][e] = g.patch }
+        let .Some(points) = until(l.rings[i][at].points, l.go[i][e], p, shape.rim.size, { q => g.off(q).0 - to }) else { fail unround(NO_SPACE) }
+        l.rings[i][at].points = points
+    } }
+}
+/// What a strip is. Only if it is that everywhere.
+priv fn patch_of(rings: [Across], known: Option<(Surface, [Surface; 2])>, parts: u64, size: f64) -> Patch {
+    let nothing = Patch { surface: NOWHERE, free: true, blend: true }
+    let .Some((s, b)) = known else { return nothing }
+    for r in rings { for c in 0..parts + 1 { if !(s.off(r.points[c]).0.abs() < size * 1.0e-6) { return nothing } } }
+    // And where it goes on in the next one.
+    let (first, last) = (rings[0].clone(), rings[rings.len() - 1].clone())
+    Patch { surface: s, borders: [b[0], b[1], .Plane { at: first.middle, z: first.ahead }, .Plane { at: last.middle, z: last.ahead }], blend: true }
+}
+priv fn arc_area(rings: [Across], parts: u64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..rings.len() {
+        let one: f64 = 0.0
+        for c in 0..parts { one += long(cross(less(rings[i].points[c + 1], rings[i - 1].points[c]), less(rings[i].points[c], rings[i - 1].points[c + 1]))) * 0.5 }
+        sum += one
+    }
+    sum
+}
+/// Moves a place on the arc outward: see `swollen`.
+priv fn swelled(p: Patch, f: Profile, most: f64, c: u64, q: [f64; 3]) -> [f64; 3] {
+    let rim = f.rim
+    if rim.slant || p.free || rim.swell == 0.0 || c == 0 || c >= f.parts { return q }
+    add(q, p.surface.off(q).1, rim.size * (1.0 - (most * 0.5 / f.parts.to_f64()).cos()) * 2.0 * rim.swell)
+}
+priv fn labels_of(runs: [Run], i: u64, g: Working) -> Labels { Labels { arc: g.more + i.to_u32(), left: runs[i].left.patch, right: runs[i].right.patch, out: g.out, face: runs[i].face } }
+/// Each strip from one end to the other, or all around.
+priv fn put_strips(runs: [Run], l: Laid, patches: [Patch], size: f64, mut g: Working) fails { NotRound } {
+    let n = runs.len()
+    let first = l.past.find_index({ p => p[0].is_some() })
+    let i: u64 = 0
+    while i < n {
+        let start = (first ?? 0) + i
+        let own: Vec<u64> = [start % n]
+        while i + own.len() < n && l.past[(start + own.len()) % n][0].is_none() { own.push((start + own.len()) % n) }
+        i += own.len()
+        // Each part of it is of the run that it comes to; the last one, all around, of the last.
+        let strip: Vec<Vec<[f64; 3]>> = []
+        let of: Vec<u64> = []
+        for r in own { for q in 0..l.rings[r].len() { if q > 0 || strip.is_empty() {
+            strip.push(l.rings[r][q].points.clone())
+            of.push(r)
+        } } }
+        let (a, b) = (own[0], own[own.len() - 1])
+        let ends: Option<[([f64; 3], u32); 2]> = .None
+        if first.is_none() {
+            let _ = strip.try_pop()
+            let _ = of.try_pop()
+        } else { ends = .Some([(l.rings[a][0].ahead, l.caps[a][0]), (l.rings[b][l.rings[b].len() - 1].ahead, l.caps[b][1])]) }
+        let (shape, most) = (g.shape, g.most)
+        let labels: Vec<Labels> = [labels_of(runs, r, g) for r in of]
+        let beyond = labels_of(runs, b, g)
+        let .Some(t) = tube(strip, { i => if i < labels.len() { labels[i] } else { beyond } }, ends, shape.parts, size, { i, c, p => swelled(patches[of[i]], shape, most, c, p) }) else { fail unround(NO_SPACE) }
+        g.tools.push(t)
+    }
+}
+/// What two strips share past a corner.
+priv fn put_nook(runs: [Run], l: Laid, patches: [Patch], nook: [Nook; 2], size: f64, mut g: Working, meet: (bee_files.Shape, bee_files.Shape) -> Result<(bee_files.Shape, Vec<u32>), str>) fails { NotRound } {
+    let (a, b) = (past_corner(runs, l, patches, nook[0], size, g)?, past_corner(runs, l, patches, nook[1], size, g)?)
+    match meet(a.solid(), b.solid()) {
+        .Err(why) => fail unround(why)
+        .Ok((r, from)) => {
+            if r.starts.len() < 2 { return }
+            let t = Tool { points: [wide(p) for p in r.points], faces: [], beside: [] }
+            let n = a.faces.len()
+            for f in 0..from.len() {
+                let c: Vec<u32> = r.corners[r.starts[f].to_u64()..r.starts[f + 1].to_u64()].to_vec()
+                let o = from[f].to_u64()
+                if o < n { put_part(mut t, c, a.faces[o].1, a.beside[o]) } else { put_part(mut t, c, b.faces[o - n].1, b.beside[o - n]) }
+            }
+            g.tools.push(t)
+        }
+    }
+}
+/// The end of a strip as it goes on well past the corner. The other way it is within the strip, and gets smaller: two round sides that lie
+/// on each other but for a hair would leave skins.
+priv fn past_corner(runs: [Run], l: Laid, patches: [Patch], o: Nook, size: f64, g: Working) -> Tool fails { NotRound } {
+    let shape = g.shape
+    let at = l.at(o.run, o.last)
+    let p = runs[o.run].end(o.last)
+    let ring: view Across = l.rings[o.run][at]
+    let side: f64 = if o.last { 1.0 } else { -1.0 }
+    let up: f64 = if dot(o.beyond.out(p), ring.ahead) * side > 0.0 { 1.0 } else { -1.0 }
+    let going = l.go[o.run][if o.last { 1 } else { 0 }]
+    let by = shape.rim.size
+    let .Some(within) = until(ring.points, going, p, by, { q => o.beyond.off(q).0 + up * shape.behind * 2.0 }) else { fail unround(KNOT) }
+    let tip = within[shape.parts + 1 + shape.back]
+    for q in 0..shape.parts + 1 { within[q] = add(within[q], less(tip, within[q]), 0.05) }
+    let all: Vec<Vec<[f64; 3]>> = [within, ring.points.clone()]
+    for n in 1..BENDS + 1 {
+        let far = up * ((by * 1.5 + shape.behind) * n.to_f64() / BENDS.to_f64())
+        let .Some(r) = until(ring.points, going, p, by, { q => o.beyond.off(q).0 - far }) else { fail unround(KNOT) }
+        all.push(r)
+    }
+    let label = labels_of(runs, o.run, g)
+    let way = times(ring.ahead, side)
+    let most = g.most
+    let .Some(t) = tube(all, { _ => label }, .Some([(way, g.out), (way, g.out)]), shape.parts, size, { _, c, q => swelled(patches[o.run], shape, most, c, q) }) else { fail unround(NO_SPACE) }
+    t
+}
+
+/// What cuts, or is joined, to round the edges between what is of the `second` one and what isn't: one group after another. `meet` gives what
+/// two solids share, and of which face of the two each of the new ones is. The patches of the round edges are among those of the solid then.
+pub fn Known.blend(mut k: Known, second: [bool], rim: Rim, meet: (bee_files.Shape, bee_files.Shape) -> Result<(bee_files.Shape, Vec<u32>), str>) -> Blend fails { NotRound } {
+    let out = k.patches.len().to_u32()
+    if k.count() == 0 { return Blend { groups: [], slack: 0.0, out } }
+    let w = whole_of(k, second)?
+    let segs = segs_of(w, rim)?
+    // How far the flat faces are from the true sides; how much an edge turns, and how much its sides bend.
+    let (miss, most, bend) = (0.0f64, 0.0f64, 0.0f64)
+    for s in segs {
+        let (a, b) = (k.points[s.from.to_u64()], k.points[s.to.to_u64()])
+        for p in [a, b, mid(a, b)] { miss = miss.max(s.left.off(p).0.abs()).max(s.right.off(p).0.abs()) }
+        most = most.max(dot(s.left.out(a), s.right.out(a)).max(-1.0).min(1.0).acos())
+        bend = bend.max(bend_from(s.left.surface, a, rim.size)).max(bend_from(s.right.surface, a, rim.size))
+    }
+    if rim.size < w.grain { fail unround("the edge is too small to round, for something so large") }
+    let slack = miss * 2.0 + w.grain * 2.0
+    let parts: u64 = if rim.slant { 1 } else { std.num.max((most * rim.steps / std.f64.TAU).ceil().to_u64(), 2) }
+    let shape = Profile { rim, parts, behind: rim.size * 0.1 + slack * 2.0, back: std.num.clamp((bend * 2.5).sqrt().ceil().to_u64(), 1, BACK) }
+    let g = Working { shape, most, slack, out, more: out + 1, fresh: [], tools: [] }
+    for line in lines_of(w, segs, rim)? { lay_line(w, line, mut g, meet)? }
+    k.patches.push(Patch { surface: NOWHERE, area: std.f64.INFINITY, free: true })
+    for p in g.fresh { k.patches.push(p.clone()) }
+    k.grain = k.grain.max(w.grain)
+    Blend { groups: grouped(g.tools, slack), slack, out }
+}
+/// All that are apart from each other go at once.
+priv fn grouped(tools: [Tool], slack: f64) -> Vec<Strips> {
+    let boxes: Vec<Vec<Bounds>> = []
+    let out: Vec<Strips> = []
+    for t in tools {
+        let b = Bounds.new()
+        for p in t.points { b.add(p) }
+        let to = out.len()
+        for i in 0..out.len() { if to == out.len() && boxes[i].all({ o => is_clear(b, o, slack) }) { to = i } }
+        if to == out.len() {
+            boxes.push([])
+            out.push(Strips { solid: bee_files.Shape { starts: [0] }, beside: [], of: [] })
+        }
+        boxes[to].push(b)
+        let s = t.solid()
+        let first = out[to].solid.points.len().to_u32()
+        for p in s.points { out[to].solid.points.push(p) }
+        for f in t.faces {
+            for c in f.0 { out[to].solid.corners.push(c + first) }
+            out[to].solid.starts.push(out[to].solid.corners.len().to_u32())
+            out[to].of.push(f.1)
+        }
+        out[to].beside.append_copy(t.beside)
+    }
+    out
+}
+priv fn is_clear(a: Bounds, b: Bounds, slack: f64) -> bool {
+    for i in 0..3 { if a.low[i] > b.high[i] + slack || b.low[i] > a.high[i] + slack { return true } }
+    false
+}
+/// It was cut with these strips, or they were joined: `m` came of that, and `from` says of which face of the two each of its own is, those of
+/// the strips after its own. Which of them stay; or nothing if all do. The others are loose crumbs: without those it has to `wear` that mesh.
+pub fn Known.blended(mut k: Known, b: Blend, s: Strips, m: bee_files.Shape, from: [u32]) -> Vec<bool> fails { NotRound } {
+    let n = k.count()
+    k.wear(m)
+    let of: Vec<u32> = Vec.with_capacity(from.len())
+    for f in 0..from.len() {
+        let i = from[f].to_u64()
+        if i < n {
+            of.push(k.of[i])
+            continue
+        }
+        let l = s.of[i - n]
+        of.push(l)
+        // Rounding can leave a bit that is next to nothing.
+        if long(k.double(f)) < around_of(k, f) * b.slack + b.slack * b.slack { continue }
+        // It reached something else than the edge.
+        let far: f64 = 0.0
+        if l == b.out { far = std.f64.INFINITY } else if !k.patches[l.to_u64()].blend { for p in k.around(f) { far = far.max(k.patches[l.to_u64()].surface.off(k.points[p.to_u64()]).0.abs()) } }
+        if far > b.slack { fail unround(NO_SPACE) }
+    }
+    k.of = of
+    let some = solid_ones(k)
+    if !some.contains(false) || !some.contains(true) { return [] }
+    k.of = [k.of[f] for f in 0..some.len() if some[f]]
+    some
+}
+priv fn around_of(k: Known, f: u64) -> f64 {
+    let c = k.around(f)
+    let sum: f64 = 0.0
+    for i in 0..c.len() { sum += long(less(k.points[c[(i + 1) % c.len()].to_u64()], k.points[c[i].to_u64()])) }
+    sum
+}
+/// Which faces belong to a part that isn't a loose crumb of the cut: one with nothing but faces of next to no width.
+priv fn solid_ones(k: Known) -> Vec<bool> {
+    let up: Vec<u32> = [i.to_u32() for i in 0..k.points.len()]
+    for f in 0..k.count() {
+        let c = k.around(f)
+        let a = top_of(mut up, c[0])
+        for i in c {
+            let b = top_of(mut up, i)
+            up[b.to_u64()] = a
+        }
+    }
+    let some: Vec<bool> = Vec.filled(k.points.len(), false)
+    for f in 0..k.count() { if long(k.double(f)) > around_of(k, f) * k.grain { some[top_of(mut up, k.around(f)[0]).to_u64()] = true } }
+    [some[top_of(mut up, k.around(f)[0]).to_u64()] for f in 0..k.count()]
+}
+priv fn top_of(mut up: Vec<u32>, i: u32) -> u32 {
+    let k = i
+    while up[k.to_u64()] != k {
+        up[k.to_u64()] = up[up[k.to_u64()].to_u64()]
+        k = up[k.to_u64()]
+    }
+    k
+}

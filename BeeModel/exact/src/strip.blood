@@ -1,0 +1,305 @@
+/// Strips along the edges that a cut made. A ball that touches both sides rolls along such an edge: what is between it and the edge goes,
+/// or comes where two were joined. This is the shape of that, which `blend.blood` puts along the edges.
+namespace bee_exact
+
+/// `size`: the radius, or how much is cut off each side. `inward`: what is hollow is filled, instead of what sticks out cut off. `steps`:
+/// parts of a whole circle. `swell`: see `swollen`.
+@derive(Copy)
+pub struct Rim { pub size: f64, pub slant: bool, pub inward: bool, pub steps: f64, pub swell: f64 }
+/// Why edges can't be rounded.
+pub struct NotRound { pub why: str }
+
+const NO_SPACE: str = "there is no room to round an edge that much"
+const KNOT: str = "edges come together there in a way that can't be rounded"
+priv fn unround(why: str) -> NotRound { NotRound { why: why.clone() } }
+/// It bends less than 3 degrees: too little for another station.
+const BENT: f64 = 0.99863
+
+/// One of the two sides of an edge: which way of its surface is out of the solid, and its patch. `whole`: all that is one with it, by its
+/// place in `Joined.single`.
+@derive(Copy)
+struct Edging { surface: Surface, sign: f64, patch: u32, whole: u64 }
+fn Edging.off(s: Edging, p: [f64; 3]) -> (f64, [f64; 3]) {
+    let (d, g) = s.surface.off(p)
+    (d * s.sign, times(g, s.sign))
+}
+/// Which way is out there.
+fn Edging.out(s: Edging, p: [f64; 3]) -> [f64; 3] { times(s.surface.off(p).1, s.sign) }
+/// The strip across: first the arc from one side to the other, then back behind the edge.
+struct Across { points: Vec<[f64; 3]>, middle: [f64; 3], ahead: [f64; 3] }
+
+/// Where three such measures are what they should be. Each gives how far off it is, and which way that grows.
+priv fn meet(from: [f64; 3], size: f64, f: ([f64; 3]) -> [(f64, [f64; 3]); 3]) -> Option<[f64; 3]> {
+    let p = from
+    for _ in 0..60 {
+        let l = f(p)
+        let det = dot(l[0].1, cross(l[1].1, l[2].1))
+        if !(det.abs() > 1.0e-9) { return .None }
+        let (a, b, c) = (cross(l[1].1, l[2].1), cross(l[2].1, l[0].1), cross(l[0].1, l[1].1))
+        let step = add(add(times(a, -l[0].0 / det), b, -l[1].0 / det), c, -l[2].0 / det)
+        if !(long(step) < size * 4.0) { return .None }
+        p = add(p, step, 1.0)
+        if long(step) < size * 1.0e-13 { break }
+    }
+    for l in f(p) { if !(l.0.abs() < size * 1.0e-9) { return .None } }
+    .Some(p)
+}
+/// How an edge goes on: straight ahead, or around an axis.
+@derive(Copy)
+enum Going { Ahead([f64; 3]), Around([f64; 3], [f64; 3]) }
+/// So far along it. `edge`: a place on it.
+fn Going.by(g: Going, p: [f64; 3], l: f64, edge: [f64; 3]) -> [f64; 3] {
+    match g {
+        .Ahead(t) => add(p, t, l)
+        .Around(at, z) => {
+            let e = less(edge, at)
+            let r = long(add(e, z, -dot(e, z))).max(1.0e-300)
+            let (sin, cos) = (l / r).sin_cos()
+            let q = less(p, at)
+            let h = dot(q, z)
+            let v = add(q, z, -h)
+            add(add(add(at, z, h), v, cos), cross(z, v), sin)
+        }
+    }
+}
+/// Moves each along until `f` is nothing.
+priv fn until(points: [[f64; 3]], going: Going, edge: [f64; 3], size: f64, f: ([f64; 3]) -> f64) -> Option<Vec<[f64; 3]>> {
+    let out: Vec<[f64; 3]> = Vec.with_capacity(points.len())
+    for p in points {
+        let (a, b) = (0.0f64, size * 0.01)
+        let (u, v) = (f(going.by(p, a, edge)), f(going.by(p, b, edge)))
+        for _ in 0..80 {
+            if u.abs() < size * 1.0e-12 { break }
+            if !((v - u).abs() > size * 1.0e-15) { return .None }
+            let c = a - u * (b - a) / (v - u)
+            b = a
+            v = u
+            a = c
+            if !(a.abs() < size * 20.0) { return .None }
+            u = f(going.by(p, a, edge))
+        }
+        if !(u.abs() < size * 1.0e-7) { return .None }
+        out.push(going.by(p, a, edge))
+    }
+    .Some(out)
+}
+/// The parts of the arc across, how far behind the edge it reaches, and at how many places there.
+@derive(Copy)
+struct Profile { rim: Rim, parts: u64, behind: f64, back: u64 }
+/// As far from the edge on this side as is cut off.
+priv fn slant_end(p: [f64; 3], s: Edging, way: [f64; 3], t: [f64; 3], r: f64) -> Option<[f64; 3]> {
+    meet(add(p, way, r), r, { x =>
+        let q = less(x, p)
+        [s.off(x), (long(q) - r, unit(q)), (dot(q, t), t)]
+    })
+}
+/// The strip across the edge at this place. `ahead`: about which way it goes.
+fn Profile.across(f: Profile, p: [f64; 3], left: Edging, right: Edging, ahead: [f64; 3]) -> Option<Across> {
+    let r = f.rim.size
+    let e: f64 = if f.rim.inward { 1.0 } else { -1.0 }
+    let (n, m) = (left.out(p), right.out(p))
+    let w = cross(n, m)
+    if long(w) < 1.0e-3 { return .None }
+    let u = unit(w)
+    let t = if dot(u, ahead) < 0.0 { times(u, -1.0) } else { u }
+    let open = 1.0 + dot(n, m)
+    if open < 1.0e-4 { return .None }
+    let .Some(middle) = meet(add(add(p, n, e * r / open), m, e * r / open), r, { x =>
+        let (a, b) = (left.off(x), right.off(x))
+        [(a.0 - e * r, a.1), (b.0 - e * r, b.1), (dot(less(x, p), t), t)]
+    }) else { return .None }
+    let points: Vec<[f64; 3]> = Vec.with_capacity(f.parts + f.back * 2 + 2)
+    if f.rim.slant {
+        let .Some(a) = slant_end(p, left, cross(n, t), t, r) else { return .None }
+        let .Some(b) = slant_end(p, right, cross(t, m), t, r) else { return .None }
+        points.push(a)
+        points.push(b)
+    } else {
+        let (a, b) = (times(left.out(middle), -e), times(right.out(middle), -e))
+        let turn = dot(a, b).max(-1.0).min(1.0).acos()
+        if !(turn > 1.0e-3) { return .None }
+        for i in 0..f.parts + 1 {
+            let k = i.to_f64() / f.parts.to_f64()
+            points.push(add(middle, add(times(a, ((1.0 - k) * turn).sin() / turn.sin()), b, (k * turn).sin() / turn.sin()), r))
+        }
+    }
+    let (a, b) = (points[0], points[points.len() - 1])
+    for i in 0..f.back { points.push(f.behind_side(right, add(b, less(p, b), i.to_f64() / f.back.to_f64()), e)) }
+    let k = -e * f.behind / open.max(0.2)
+    points.push(add(add(p, n, k), m, k))
+    for i in 1..f.back + 1 { points.push(f.behind_side(left, add(p, less(a, p), i.to_f64() / f.back.to_f64()), e)) }
+    .Some(Across { points, middle, ahead: t })
+}
+fn Profile.behind_side(f: Profile, s: Edging, q: [f64; 3], e: f64) -> [f64; 3] {
+    let (d, g) = s.off(q)
+    add(q, g, -d - e * f.behind)
+}
+/// What a line through `p` along `d` is, when it turns around this axis.
+priv fn turned_line(p: [f64; 3], d: [f64; 3], at: [f64; 3], z: [f64; 3]) -> Surface {
+    let q = less(p, at)
+    let h = dot(q, z)
+    let out = unit(add(q, z, -h))
+    let (x, y) = (dot(d, out), dot(d, z))
+    let (r, l) = (dot(q, out), (x * x + y * y).sqrt())
+    if y.abs() <= l * 1.0e-7 { return .Plane { at: add(at, z, h), z } }
+    if x.abs() <= l * 1.0e-7 { return .Cylinder { at, z, r } }
+    .Cone { at: add(at, z, h - r * y / x), z: if y / x > 0.0 { z } else { times(z, -1.0) }, half: (x / y).abs().atan() }
+}
+/// The axis that all of these go around, if there is one.
+priv fn axis_of(l: [[f64; 3]], rings: [Across], size: f64) -> Option<([f64; 3], [f64; 3])> {
+    let n = l.len()
+    if n < 3 { return .None }
+    let a = l[0]
+    let (u, v) = (less(l[n / 3], a), less(l[n * 2 / 3], a))
+    let w = cross(u, v)
+    let k = dot(w, w)
+    if !(k > dot(u, u) * dot(v, v) * 1.0e-14) { return .None }
+    let at = add(a, add(times(cross(v, w), dot(u, u)), cross(w, u), dot(v, v)), 0.5 / k)
+    let z = unit(w)
+    let r = long(less(a, at))
+    let near = size * 1.0e-7
+    for i in 0..std.num.min(n, rings.len()) {
+        let q = less(l[i], at)
+        let t = rings[i].ahead
+        if !(dot(q, z).abs() < near && (long(q) - r).abs() < near && dot(t, z).abs() < 1.0e-5 && dot(t, q).abs() < r * 1.0e-5) { return .None }
+    }
+    .Some((at, z))
+}
+/// How it goes along these strips, if that is one way all along.
+priv fn going_of(l: [Across], spots: [[f64; 3]], size: f64) -> Option<Going> {
+    let t = l[0].ahead
+    if l.all({ r => long(less(r.ahead, t)) < 1.0e-6 }) { return .Some(.Ahead(t)) }
+    let .Some((at, z)) = axis_of(spots, l, size) else { return .None }
+    // The way that it goes.
+    .Some(.Around(at, if dot(cross(z, less(spots[0], at)), t) < 0.0 { times(z, -1.0) } else { z }))
+}
+/// The true surface of a strip, and what it ends at on both sides.
+priv fn surface_of(first: Across, going: Option<Going>, left: Edging, right: Edging, parts: u64, rim: Rim) -> Option<(Surface, [Surface; 2])> {
+    let .Some(g) = going else { return .None }
+    let (a, b, c) = (first.points[0], first.points[parts], first.middle)
+    let (n, m) = (left.surface.off(a).1, right.surface.off(b).1)
+    let found: (Surface, [Surface; 2]) = match g {
+        .Ahead(t) => {
+            let ends: [Surface; 2] = [.Plane { at: a, z: unit(cross(t, n)) }, .Plane { at: b, z: unit(cross(t, m)) }]
+            (if rim.slant { .Plane { at: a, z: unit(cross(t, less(b, a))) } } else { .Cylinder { at: c, z: t, r: rim.size } }, ends)
+        }
+        .Around(at, z) => {
+            let ends: [Surface; 2] = [turned_line(a, n, at, z), turned_line(b, m, at, z)]
+            if rim.slant { (turned_line(a, less(b, a), at, z), ends) } else {
+                let q = less(c, at)
+                let h = dot(q, z)
+                let way = add(q, z, -h)
+                let big = long(way)
+                if big < rim.size * 1.0e-6 { (.Ball { at: c, z, r: rim.size }, ends) } else {
+                    let out = unit(way)
+                    let (d, f) = (less(a, c), less(b, c))
+                    let u = dot(d, z).atan2(dot(d, out))
+                    let v = dot(f, z).atan2(dot(f, out))
+                    while v - u > std.f64.PI { v -= std.f64.TAU }
+                    while v - u < -std.f64.PI { v += std.f64.TAU }
+                    (.Ring { at: add(at, z, h), z, big, small: rim.size, arc: [u.min(v), u.max(v)] }, ends)
+                }
+            }
+        }
+    }
+    .Some(found)
+}
+/// The corners along it that count: not too near each other, and enough where it bends.
+priv fn thinned(spots: [[f64; 3]], left: Edging, right: Edging, near: f64, size: f64) -> Vec<[f64; 3]> {
+    let first = spots[0]
+    let last = spots[spots.len() - 1]
+    if left.surface.is_flat() && right.surface.is_flat() { return [first, last] }
+    let l: Vec<[f64; 3]> = [first]
+    for i in 1..spots.len() - 1 {
+        let p = spots[i]
+        let was = l[l.len() - 1]
+        if long(less(p, was)) > near && long(less(p, last)) > near && dot(goes_at(left, right, p), goes_at(left, right, was)) < BENT { l.push(p) }
+    }
+    l.push(last)
+    let way = unit(less(last, first))
+    if l.all({ p => long(cross(less(p, first), way)) < size * 1.0e-7 }) && long(less(goes_at(left, right, first), goes_at(left, right, last))) < 1.0e-6 { return [first, last] }
+    while l.len() < 5 {
+        let m: Vec<[f64; 3]> = []
+        for i in 1..l.len() {
+            m.push(l[i - 1])
+            if settle(mid(l[i - 1], l[i]), [left.surface, right.surface], size) is .Some(p) { m.push(p) }
+        }
+        m.push(last)
+        if m.len() == l.len() { break }
+        l = m
+    }
+    l
+}
+/// Which way the edge between the two goes there.
+priv fn goes_at(left: Edging, right: Edging, p: [f64; 3]) -> [f64; 3] { unit(cross(left.out(p), right.out(p))) }
+
+/// What the parts of a strip are of: the arc across, the two sides, and what should never be seen. `face`: one that it is beside.
+@derive(Copy)
+struct Labels { arc: u32, left: u32, right: u32, out: u32, face: u32 }
+/// A closed solid that cuts, or is joined. Each face has its corners and what it is of, and `beside` a face of the solid that it is beside.
+struct Tool { points: Vec<[f64; 3]>, faces: Vec<(Vec<u32>, u32)>, beside: Vec<u32> }
+fn Tool.solid(t: Tool) -> bee_files.Shape {
+    let s = bee_files.Shape { points: [[p[0].to_f32(), p[1].to_f32(), p[2].to_f32()] for p in t.points], starts: [0] }
+    for f in t.faces {
+        for c in f.0 { s.corners.push(c) }
+        s.starts.push(s.corners.len().to_u32())
+    }
+    s
+}
+priv fn put_part(mut t: Tool, move c: Vec<u32>, of: u32, face: u32) {
+    t.faces.push((c, of))
+    t.beside.push(face)
+}
+/// A closed strip through these places across it. `labels`: of the part that comes to each. `ends`: which way it goes there, and what its
+/// ends are of; without, it goes around. `swell` moves the places on the arc.
+priv fn tube(l: [Vec<[f64; 3]>], labels: (u64) -> Labels, ends: Option<[([f64; 3], u32); 2]>, parts: u64, size: f64, swell: (u64, u64, [f64; 3]) -> [f64; 3]) -> Option<Tool> {
+    let across = l[0].len()
+    let t = Tool { points: Vec.with_capacity(l.len() * across), faces: [], beside: [] }
+    for i in 0..l.len() { for c in 0..across { t.points.push(swell(i, c, l[i][c])) } }
+    for at in 0..(if ends.is_some() { l.len() - 1 } else { l.len() }) {
+        let next = (at + 1) % l.len()
+        let s = labels(at + 1)
+        for c in 0..across {
+            let d = (c + 1) % across
+            let q: [u32; 4] = [(at * across + c).to_u32(), (at * across + d).to_u32(), (next * across + d).to_u32(), (next * across + c).to_u32()]
+            let of = if c < parts { s.arc } else if c == parts { s.right } else if d == 0 { s.left } else { s.out }
+            let (u, v, w) = (less(l[at][d], l[at][c]), less(l[next][d], l[at][c]), less(l[next][c], l[at][c]))
+            if dot(cross(u, v), w).abs() > long(u) * long(v) * size * 1.0e-7 {
+                put_part(mut t, [q[0], q[1], q[2]], of, s.face)
+                put_part(mut t, [q[0], q[2], q[3]], of, s.face)
+            } else { put_part(mut t, [q[0], q[1], q[2], q[3]], of, s.face) }
+        }
+    }
+    if ends is .Some(e) { for n in 0..2 {
+        let at = if n == 0 { 0 } else { l.len() - 1 }
+        if !put_end(mut t, l[at], (at * across).to_u32(), e[n], n == 0, labels(std.num.max(at, 1)).face) { return .None }
+    } }
+    let c = t.points[0]
+    let volume: f64 = 0.0
+    for f in t.faces {
+        let o = less(t.points[f.0[0].to_u64()], c)
+        for i in 1..f.0.len() - 1 { volume += dot(o, cross(less(t.points[f.0[i].to_u64()], c), less(t.points[f.0[i + 1].to_u64()], c))) }
+    }
+    if volume < 0.0 { for f in 0..t.faces.len() { t.faces[f].0.reverse() } }
+    .Some(t)
+}
+/// Closes one end. `first`: the strip uses each side of it the way it goes at the first end, so there it is turned around.
+priv fn put_end(mut t: Tool, l: [[f64; 3]], from: u32, end: ([f64; 3], u32), first: bool, face: u32) -> bool {
+    // Seen along the edge.
+    let x = beside(end.0)
+    let y = cross(end.0, x)
+    let flat: Vec<(f64, f64)> = [(dot(less(p, l[0]), x), dot(less(p, l[0]), y)) for p in l]
+    let turn: f64 = 0.0
+    for i in 0..flat.len() {
+        let (a, b) = (flat[i], flat[(i + 1) % flat.len()])
+        turn += a.0 * b.1 - a.1 * b.0
+    }
+    if turn < 0.0 { for i in 0..flat.len() { flat[i] = (-flat[i].0, flat[i].1) } }
+    let tri: Vec<[u32; 3]> = []
+    if !bee_sketch.ears(move flat, mut tri) { return false }
+    for c in tri {
+        let (a, b, d) = (from + c[0], from + c[1], from + c[2])
+        put_part(mut t, if first { [a, d, b] } else { [a, b, d] }, end.1, face)
+    }
+    true
+}

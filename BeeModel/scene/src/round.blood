@@ -1,0 +1,128 @@
+/// The edges that a Boolean leaves, rounded or cut off: see `bee_exact`, which says where and with what. Here the mesh is cut with that.
+namespace bee_scene
+
+priv fn frame_of(t: Mat4) -> bee_exact.Frame {
+    let at = t.point(Vec3.zero())
+    let x = t.direction(Vec3.axis(0))
+    let y = t.direction(Vec3.axis(1))
+    let z = t.direction(Vec3.axis(2))
+    bee_exact.Frame.of(bee_exact.wide([at.x, at.y, at.z]), [bee_exact.wide([x.x, x.y, x.z]), bee_exact.wide([y.x, y.y, y.z]), bee_exact.wide([z.x, z.y, z.z])])
+}
+pub fn Modifier.rounds(m: Modifier) -> bool { m.kind == BOOLEAN && m.values[1] > 0.0 }
+/// `None`: its edges stay as they are. `steps`: in how many parts a whole circle is.
+fn Modifier.rim(m: Modifier, steps: f64, swell: f64) -> Option<bee_exact.Rim> {
+    if !m.rounds() { return .None }
+    .Some(bee_exact.Rim { size: m.values[1].to_f64(), slant: holds_at(m, 2), inward: way_of(m) == .Union, steps, swell })
+}
+/// What two solids share.
+priv fn shared_by(a: bee_files.Shape, b: bee_files.Shape) -> Result<(bee_files.Shape, Vec<u32>), str> {
+    let .Some(x) = Mesh.from_shape(a) else { return .Err(bee_exact.NO_SPACE) }
+    let .Some(y) = Mesh.from_shape(b) else { return .Err(bee_exact.NO_SPACE) }
+    match boolean(x, y, .Intersection, [0.0; 3], [0.0; 3]) {
+        .Ok(got) => .Ok((got.0.to_shape(), got.1.clone()))
+        .Err(why) => .Err(why)
+    }
+}
+/// Rounds the edges between faces that are of the `second` one and those that aren't. `m` is the mesh of `k`. If it can't, both are useless
+/// after that.
+priv fn round_edges(mut k: bee_exact.Known, m: Mesh, second: [bool], rim: bee_exact.Rim) -> Result<Mesh, str> {
+    let b = match try k.blend(second, rim, { x, y => shared_by(x, y) }) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e.why.clone())
+    }
+    let now = m.clone()
+    for s in b.groups {
+        let .Some(tool) = Mesh.from_shape(s.solid) else { return .Err(bee_exact.NO_SPACE) }
+        // It has the material of what it is beside.
+        if !m.slots.is_empty() { tool.slots = [slot_of(m, f.to_u64()) for f in s.beside] }
+        if !m.flat.is_empty() { tool.flat = [m.is_flat(f.to_u64()) for f in s.beside] }
+        let (r, from) = match cut_both(now, tool, [], if rim.inward { .Union } else { .Difference }, [0.0; 3], [0.0; 3]) {
+            .Ok(got) => (got.0.clone(), got.1.clone())
+            .Err(why) => return .Err(why)
+        }
+        match try k.blended(b, s, r.to_shape(), from) {
+            .Err(e) => return .Err(e.why.clone())
+            .Ok(some) => {
+                now = r
+                if !some.is_empty() {
+                    now = only_faces(now, some)
+                    k.wear(now.to_shape())
+                }
+            }
+        }
+    }
+    .Ok(now)
+}
+
+/// What is known of the surfaces of what goes through a stack, for its Booleans that round their edges.
+/// `own`: what the mesh was at first, until something else than a Boolean changed it. `others`: the object of each modifier. `known`: what
+/// its faces are of, since the first cut. `why`: why the last one left its edges sharp.
+priv struct Told { any: bool = false, own: bee_exact.Kin = bee_exact.Kin {}, others: Vec<Option<bee_exact.Kin>> = [], known: Option<bee_exact.Known> = .None, blends: Vec<bee_exact.Patch> = [], why: Option<str> = .None }
+priv fn told_nothing(l: [Modifier]) -> Told { Told { any: l.any({ m => m.on && m.rounds() }) } }
+/// Of an object and its modifiers.
+priv fn told_by(s: Scene, i: u64, l: [Modifier]) -> Told {
+    let t = told_nothing(l)
+    if !t.any { return t }
+    t.own.sketch = s.objects[i].sketch.clone()
+    for m in l { t.others.push(if m.on && m.kind == BOOLEAN && m.object is .Some(o) { .Some(kin_of(s, o, 1)) } else { .None }) }
+    t
+}
+/// What an object that is shown is made of.
+priv fn kin_of(s: Scene, i: u64, deep: u64) -> bee_exact.Kin {
+    let out = bee_exact.Kin {}
+    if deep >= 16 || i >= s.objects.len() { return out }
+    out.sketch = s.objects[i].sketch.clone()
+    if s.blends.get_view(i) is .Some(l) { out.blends = [q.clone() for q in l] }
+    for m in s.objects[i].modifiers {
+        if !m.on || m.kind != BOOLEAN { continue }
+        let .Some(o) = m.object else { continue }
+        if o == i { continue }
+        let .Some(b) = s.beside(i, o) else { continue }
+        out.others.push((frame_of(b.0), kin_of(s, o, deep + 1)))
+    }
+    out
+}
+/// Something else changed the mesh: its faces are flat ones now.
+priv fn lose(mut t: Told) {
+    t.own = bee_exact.Kin {}
+    t.known = .None
+}
+/// `m` was cut with `o`, which was at `to`, to `r`: rounds the edges of that, if they can be. `from`: which face of the two each of its own is.
+priv fn round_after(mut t: Told, at: u64, by: Modifier, m: Mesh, o: Mesh, to: Mat4, move r: Mesh, from: [u32]) -> Mesh {
+    let kin = bee_exact.Kin {}
+    if at < t.others.len() && t.others[at] is .Some(k) { kin = k.clone() }
+    let steps = t.own.steps(kin)
+    let first = std.mem.take(mut t.known)
+    if first.is_none() { first = t.own.known(m.to_shape(), bee_exact.Frame.here()) }
+    let second = kin.known(o.to_shape(), frame_of(to))
+    let rim = by.rim(steps, 0.0)
+    if first is .Some(k) { if second is .Some(p) { if k.of.len() == m.count() {
+        let k = k.clone()
+        let n = m.count()
+        let more = k.patches.len().to_u32()
+        k.of = [if f.to_u64() < n { k.of[f.to_u64()] } else { more + p.of[f.to_u64() - n] } for f in from]
+        for q in p.patches { k.patches.push(q.clone()) }
+        k.grain = k.grain.max(p.grain)
+        k.wear(r.to_shape())
+        let made = move r
+        if rim is .Some(rim) {
+            let sharp = k.clone()
+            let had = k.patches.len()
+            match round_edges(mut k, made, [f.to_u64() >= n for f in from], rim) {
+                .Ok(m) => {
+                    made = m.clone()
+                    for q in k.patches.slice(had, k.patches.len()) { if q.blend { t.blends.push(q.clone()) } }
+                }
+                .Err(why) => {
+                    t.why = .Some("$SHARP$why")
+                    k = sharp
+                }
+            }
+        }
+        t.known = .Some(k)
+        return made
+    } } }
+    t.own = bee_exact.Kin {}
+    if rim.is_some() { t.why = .Some("${SHARP}it has too many flat faces to round them") }
+    r
+}

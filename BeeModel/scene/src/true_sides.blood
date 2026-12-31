@@ -1,0 +1,91 @@
+/// What an object is with its true sides, for exact files, if it was made of sketches: see `bee_exact`.
+namespace bee_scene
+
+/// In how many parts a round edge is around a whole circle, where it is worked out like that.
+const ROUND_IN: f64 = 24.0
+
+priv fn known(s: Scene, i: u64, deep: u64, steps: f64, swell: f64, stop: () -> bool) -> Option<bee_exact.Known> {
+    if deep > 16 || i >= s.objects.len() || !s.objects[i].is_there() || s.objects[i].what != .Mesh { return .None }
+    let o: view Object = s.objects[i]
+    for m in o.modifiers { if m.on && m.kind != BOOLEAN { return bee_exact.of_faces(s.meshes[o.shown].to_shape()) } }
+    let first: Option<bee_exact.Known> = if o.sketch is .Some(k) { bee_exact.of_sketch(k, steps, swell) } else { bee_exact.of_faces(s.meshes[o.mesh].to_shape()) }
+    let .Some(k) = first else { return .None }
+    for at in 0..o.modifiers.len() {
+        let m = o.modifiers[at]
+        if !m.on { continue }
+        if stop() { return .None }
+        let .Some(other) = m.object else { return .None }
+        let .Some((t, off)) = s.beside(i, other) else { return .None }
+        let .Some(p) = known(s, other, deep + 1, steps, swell, stop) else { return .None }
+        let f = frame_of(t)
+        // What isn't stretched evenly has other sides than these: then it counts as it is, with flat faces.
+        let moved = bee_exact.patches_moved(p.patches, f, true)
+        if moved.is_none() {
+            let .Some(q) = bee_exact.of_faces(s.meshes[s.objects[other].shown].to_shape()) else { return .None }
+            p = q
+            moved = bee_exact.patches_moved(p.patches, f, false)
+        }
+        let .Some(more) = moved else { return .None }
+        // What stays sharp in the view does so here.
+        let sharp = false
+        if at < o.said.len() { if o.said[at] is .Some(why) { sharp = why.starts_with(SHARP) } }
+        if !cut_known(mut k, p, more, f, m, off, if sharp { .None } else { m.rim(ROUND_IN * steps, swell) }) { return .None }
+    }
+    .Some(k)
+}
+/// `more`: the patches of the other one, here. `false`: it can't be done.
+priv fn cut_known(mut k: bee_exact.Known, p: bee_exact.Known, more: Vec<bee_exact.Patch>, f: bee_exact.Frame, m: Modifier, off: [f64; 3], rim: Option<bee_exact.Rim>) -> bool {
+    let far = p.reach()
+    let b = bee_exact.Known { points: [bee_exact.rounded(f.place(v)) for v in p.points], starts: p.starts.clone(), corners: p.corners.clone(), of: [], patches: [] }
+    if f.is_mirror() { for n in 0..b.count() {
+        let (x, y) = (b.starts[n].to_u64(), b.starts[n + 1].to_u64())
+        for i in 0..(y - x) / 2 { b.corners.swap(x + i, y - 1 - i) }
+    } }
+    let loose: [f64; 3] = [0.0; 3]
+    for n in 0..3 { loose[n] = bee_exact.long([f.axes[0][n], f.axes[1][n], f.axes[2][n]]) * far + f.at[n].abs() }
+    let bounds = bee_exact.Bounds.new()
+    for v in k.points { bounds.add(v) }
+    for v in b.points { bounds.add(v) }
+    let .Some(x) = Mesh.from_shape(k.solid()) else { return false }
+    let .Some(y) = Mesh.from_shape(b.solid()) else { return false }
+    let .Ok(got) = boolean(x, y, way_of(m), loose, off) else { return false }
+    let n = k.count()
+    let first = k.patches.len().to_u32()
+    k.of = [if o.to_u64() < n { k.of[o.to_u64()] } else { first + p.of[o.to_u64() - n] } for o in got.1]
+    if p.drawn { k.drawn = true }
+    if p.coarse { k.coarse = true }
+    // Three cells of the grid on which it is cut.
+    k.grain = k.grain.max(p.grain).max(bounds.widest() * 3.0 / 131072.0)
+    for q in more { k.patches.push(q.clone()) }
+    k.wear(got.0.to_shape())
+    if rim is .Some(rim) { return round_edges(mut k, got.0, [o.to_u64() >= n for o in got.1], rim).is_ok() }
+    true
+}
+/// What an object is, with the true surfaces of the sketches that it was made of. Each solid with the hollows in it. `None`: it isn't
+/// made of sketches that are only cut, joined or shared, or its true sides don't meet as the flat ones do; or it was told to `stop`. And whether
+/// something round in it, that isn't a sketch or was stretched, still has flat faces.
+pub fn exact(s: Scene, i: u64, stop: () -> bool) -> Option<(Vec<Vec<bee_exact.Exact>>, bool)> {
+    // Where it is a near thing the flat faces can meet in another way than the true ones, which are between those and swollen ones. So
+    // both have to meet alike. Where they don't, finer ones may tell.
+    for steps in bee_exact.FINER {
+        let .Some(k) = known(s, i, 0, steps, 0.0, stop) else { return .None }
+        if !k.drawn { return .None }
+        // Finer ones wouldn't help.
+        if k.has_free() { return .None }
+        let shape: Vec<str> = []
+        if bee_exact.sewn(k, mut shape, false) is .Some(all) {
+            // The inside of a ring is hollow one way and round the other: the true one can be to either side.
+            let rings = false
+            for p in k.patches { if p.surface is .Ring { .. } { rings = true } }
+            let same = is_alike(s, i, steps, 1.0, shape, stop) && (!rings || is_alike(s, i, steps, -1.0, shape, stop))
+            if same { return .Some((all, k.coarse)) }
+        }
+        if k.count() > bee_exact.PATIENCE { return .None }
+    }
+    .None
+}
+priv fn is_alike(s: Scene, i: u64, steps: f64, swell: f64, shape: [str], stop: () -> bool) -> bool {
+    let .Some(k) = known(s, i, 0, steps, swell, stop) else { return false }
+    let other: Vec<str> = []
+    bee_exact.sewn(k, mut other, true).is_some() && other == shape
+}
