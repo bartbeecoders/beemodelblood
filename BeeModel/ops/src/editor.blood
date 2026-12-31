@@ -3,7 +3,7 @@
 namespace bee_ops
 
 @derive(Copy, Eq, Show)
-pub enum Tool { Select, Do(Way), Paint }
+pub enum Tool { Select, Do(Way), Paint, Sculpt, Weigh }
 
 /// Which changes get keys by themselves: all that can have some, or only what has some already, or none.
 @derive(Copy, Eq)
@@ -30,6 +30,16 @@ pub struct Editor {
     pub tip: Tip = Tip {}
     priv painting: Option<Painting> = .None
     priv skin: Option<bee_scene.Skin> = .None
+    /// The same for sculpting: with the clay that is or was worked on, and of which object it is. `masked` is another number whenever
+    /// other faces may be masked.
+    pub chisel: Chisel = Chisel {}
+    priv sculpting: Option<Sculpting> = .None
+    priv clay: Option<(u64, bee_scene.Clay)> = .None
+    pub masked: u64 = 0
+    /// And for how much bones pull, with the one that was painted last.
+    pub weigh: Weigh = Weigh {}
+    priv weighing: Option<Weighing> = .None
+    priv weighs_bone: Option<u64> = .None
     /// In edit mode: what is behind other parts is shown and selected too.
     pub through: bool = false
     /// In edit mode: what is near goes along with what is moved, turned or scaled, and how near that is, in metres.
@@ -76,6 +86,11 @@ pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
     e.transform = .None
     e.painting = .None
     e.skin = .None
+    e.sculpting = .None
+    e.clay = .None
+    e.masked += 1
+    e.weighing = .None
+    e.weighs_bone = .None
     e.net_of = (0, 0)
     e.chart = .None
     e.ring = []
@@ -102,20 +117,20 @@ pub fn Editor.keep(mut e: Editor, name: str) -> Result<bool, str> {
 }
 /// What a panel changed is a step too, once it is done.
 pub fn Editor.end_open(mut e: Editor, name: str) {
-    if e.transform.is_some() || e.painting.is_some() || !e.scene.is_open() { return }
+    if e.transform.is_some() || e.strokes() || !e.scene.is_open() { return }
     // What carries keys said that they get none by themselves: that was for this step.
     defer e.follows = .All
     if e.keep(name) is .Err(why) { e.say(why, true) } else if std.mem.take(mut e.warns) is .Some(t) { e.say(t, false) }
 }
 /// A command as text, as in `object.move by=1,0,0`. What it says is kept in `said`.
 pub fn Editor.run(mut e: Editor, order: str) -> Result<str, str> {
-    e.paint_end()
+    e.stroke_end()
     // What a panel began is another step, with keys of its own.
     if e.transform.is_none() { e.end_open("Edit") }
     e.warns = .None
     e.follows = .Moving
     for p in MOVES { if order.starts_with(p) { e.follows = .All } }
-    for p in ["key.", "time.", "material.", "select.", "folder.", "edit.", "uv.", "node.", "paint."] { if order.starts_with(p) { e.follows = .Nothing } }
+    for p in ["key.", "time.", "material.", "select.", "folder.", "edit.", "uv.", "node.", "paint.", "sculpt.", "weight."] { if order.starts_with(p) { e.follows = .Nothing } }
     let r = run_order(mut e, order)
     e.follows = .All
     if std.mem.take(mut e.warns) is .Some(t) && r.is_ok() {
@@ -136,7 +151,7 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
     if e.transform.is_some() { return .Err("finish or cancel the move first") }
     e.end_open("Edit")
     if id.starts_with("mesh.") { return on_mesh(mut e, id, COMMANDS[k].label, g) }
-    let whole = id.starts_with("object.") || id.starts_with("select.") || id.starts_with("physics.") || id.starts_with("joint.") || id.starts_with("field.") || id.starts_with("particles.") || id.starts_with("liquid.") || id.starts_with("bone.") || id.starts_with("weight.")
+    let whole = id.starts_with("object.") || id.starts_with("select.") || id.starts_with("physics.") || id.starts_with("joint.") || id.starts_with("field.") || id.starts_with("particles.") || id.starts_with("liquid.") || id.starts_with("bone.")
     if id.starts_with("folder.") || id == "select.folder" {
         if e.is_editing() && id == "select.folder" { return .Err("that is for whole objects: Tab leaves edit mode") }
         let r = folder_order(mut e.scene, id, g)
@@ -148,7 +163,13 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
         if id == "object.duplicate_move" || id == "object.duplicate_linked_move" { return copy_and_move(mut e, id == "object.duplicate_linked_move") }
         if id == "bone.grow_turn" { return grow_and_turn(mut e) }
         let to = e.camera.target
-        let r = if id.starts_with("bone.") || id.starts_with("weight.") { bone_order(mut e.scene, id, g, to) } else if id.starts_with("physics.") { physics(mut e.scene, id, g) } else if id.starts_with("field.") { field_order(mut e.scene, id, g, to) } else if id.starts_with("particles.") { grain_order(mut e.scene, id, g, to) } else if id.starts_with("liquid.") { liquid_order(mut e.scene, id, g, to) } else if id == "joint.add" { add_joints(mut e.scene, g) } else if id == "joint.set" { set_joints(mut e.scene, g) } else { change(mut e.scene, id, g) }
+        let r = if id.starts_with("bone.") { bone_order(mut e.scene, id, g, to) } else if id.starts_with("physics.") { physics(mut e.scene, id, g) } else if id.starts_with("field.") { field_order(mut e.scene, id, g, to) } else if id.starts_with("particles.") { grain_order(mut e.scene, id, g, to) } else if id.starts_with("liquid.") { liquid_order(mut e.scene, id, g, to) } else if id == "joint.add" { add_joints(mut e.scene, g) } else if id == "joint.set" { set_joints(mut e.scene, g) } else { change(mut e.scene, id, g) }
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
+    if id.starts_with("sculpt.") || id.starts_with("weight.") {
+        if e.is_editing() && id != "weight.put" && !id.ends_with(".brush") { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let r = if id.starts_with("sculpt.") { sculpt_order(mut e, id, g) } else { weigh_order(mut e, id, g) }
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
         return r
     }
@@ -206,6 +227,8 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
             .Ok("")
         }
         "tool.paint" => take_brush(mut e)
+        "tool.sculpt" => take_tool(mut e, .Sculpt)
+        "tool.weigh" => take_tool(mut e, .Weigh)
         "time.play" => {
             if !e.scene.plays && !e.scene.has_film() { return .Err("nothing moves yet: I puts a key for what is selected at this frame, and physics.add makes it fall") }
             e.scene.plays = !e.scene.plays

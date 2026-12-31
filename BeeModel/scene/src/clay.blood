@@ -1,0 +1,872 @@
+/// Sculpting: a mesh as clay. A dab of a brush moves the points in a ball around a place on it. The points and the faces are in
+/// small boxes, so that a dab and a look for what is under the pointer take the time of what is near, not of the whole mesh.
+namespace bee_scene
+
+/// What a brush does.
+@derive(Copy, Eq, Show)
+pub enum Act { Draw, Clay, Crease, Inflate, Grab, Hook, Smooth, Flatten, Pinch, Mask }
+pub const ACTS: [str; 10] = ["Draw", "Clay", "Crease", "Inflate", "Grab", "Hook", "Smooth", "Flatten", "Pinch", "Mask"]
+const EVERY_ACT: [Act; 10] = [.Draw, .Clay, .Crease, .Inflate, .Grab, .Hook, .Smooth, .Flatten, .Pinch, .Mask]
+pub fn Act.of(name: str) -> Option<Act> {
+    for i in 0..ACTS.len() { if ACTS[i] == name { return .Some(EVERY_ACT[i]) } }
+    .None
+}
+pub fn Act.name(a: Act) -> str { ACTS[EVERY_ACT.find_index({ b => b == a }) ?? 0] }
+/// It takes hold of what it begins on, rather than going over it.
+pub fn Act.holds(a: Act) -> bool { a == .Grab }
+/// How it gets less towards its edge.
+@derive(Copy, Eq, Show)
+pub enum Fall { Smooth, Ball, Root, Sharp, Linear, Even }
+pub const FALLS: [str; 6] = ["Smooth", "Ball", "Root", "Sharp", "Linear", "Even"]
+const EVERY_FALL: [Fall; 6] = [.Smooth, .Ball, .Root, .Sharp, .Linear, .Even]
+pub fn Fall.of(name: str) -> Option<Fall> {
+    for i in 0..FALLS.len() { if FALLS[i] == name { return .Some(EVERY_FALL[i]) } }
+    .None
+}
+pub fn Fall.name(f: Fall) -> str { FALLS[EVERY_FALL.find_index({ b => b == f }) ?? 0] }
+/// `d`: how far it is from the middle, squared, where the edge is 1.
+@inline
+fn Fall.at(f: Fall, d: f32) -> f32 {
+    if !(d < 1.0) { return 0.0 }
+    let a = 1.0 - d.sqrt()
+    match f { .Smooth => (1.0 - d) * (1.0 - d), .Ball => (1.0 - d).sqrt(), .Root => a.sqrt(), .Sharp => a * a, .Linear => a, .Even => 1.0 }
+}
+/// One touch of the brush. Places are the mesh's own; lengths are those of the scene.
+@derive(Copy)
+pub struct Dab {
+    pub act: Act
+    pub at: Vec3
+    pub radius: f32
+    /// Less than none: the other way around.
+    pub strength: f32
+    pub fall: Fall
+    /// How far the pointer went, for Hook.
+    pub by: Vec3
+    /// Towards who looks: what looks away has no say in which way is up.
+    pub eye: Vec3
+}
+
+/// A box, and what is in it.
+priv struct Nest { all: Vec<u32>, low: Vec3, high: Vec3 }
+priv const NEST_FULL: u64 = 256
+/// More points than this don't come by cutting.
+priv const MOST_CLAY: u64 = 4_000_000
+
+/// What each point is part of.
+priv struct Linked {
+    /// Its faces are from `starts[p]` to `starts[p + 1]` in `faces`.
+    starts: Vec<u32> = [0]
+    faces: Vec<u32> = []
+    /// And its neighbours.
+    firsts: Vec<u32> = [0]
+    near: Vec<u32> = []
+    /// It is on an edge that has one face.
+    rim: Vec<bool> = []
+}
+/// As it was before its faces came and went: what it was of, and its mask.
+priv struct Unloosed { starts: Vec<u32>, corners: Vec<u32>, linked: Linked, mask: Vec<f32> }
+
+/// A mesh that is worked on.
+pub struct Clay {
+    /// Its faces, as a mesh has them.
+    priv starts: Vec<u32>
+    priv corners: Vec<u32>
+    priv linked: Linked
+    priv points: Vec<Vec3>
+    /// Of each point, as long as the faces around it are large.
+    priv normals: Vec<Vec3>
+    priv leaves: Vec<Nest>
+    priv sides: Vec<Nest>
+    /// From 0, which is free, to 1, which nothing moves.
+    priv mask: Vec<f32>
+    priv seen: Vec<u32>
+    priv round: u32 = 0
+    /// While detail comes and goes: `trios` are its triangles then, three corners each, and `links` those around each point.
+    /// One that is gone has the same corner three times.
+    priv loose: bool = false
+    priv trios: Vec<u32> = []
+    priv links: Vec<Vec<u32>> = []
+    /// What each of them is made of, and whether it is flat; or empty.
+    priv makings: Vec<u32> = []
+    /// In which box a point and a face are.
+    priv point_in: Vec<u32> = []
+    priv face_in: Vec<u32> = []
+    /// Somebody has it as a mesh, with these corners and so many points.
+    priv told: bool = false
+    priv told_corners: Vec<u32> = []
+    priv told_points: u64 = 0
+    priv before: Option<Unloosed> = .None
+}
+/// What a stroke that holds has in its hand: a point, how much it goes along, and with which of the mirrors; and where each was.
+pub struct Grip { priv points: Vec<(u32, f32, u8)>, priv was: Vec<(u32, Vec3)> }
+
+@inline
+priv fn lower_of(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) } }
+@inline
+priv fn upper_of(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) } }
+/// Whether a box is within `r` of a place, along the mesh's own axes. `k`: how long each of those is in the scene.
+priv fn nest_reaches(l: Nest, p: Vec3, r: f32, k: f32) -> bool {
+    let d: f32 = 0.0
+    for i in 0..3 {
+        let g = (l.low.get(i) - p.get(i)).max(p.get(i) - l.high.get(i)).max(0.0) * k
+        d += g * g
+    }
+    d <= r * r
+}
+priv fn nest_meets(l: Nest, a: Vec3, b: Vec3) -> bool { l.low.x <= b.x && l.high.x >= a.x && l.low.y <= b.y && l.high.y >= a.y && l.low.z <= b.z && l.high.z >= a.z }
+/// Puts those with the lowest places along an axis before `half`.
+priv fn halve(mut l: Vec<(Vec3, u32)>, from: u64, to: u64, half: u64, axis: u64) {
+    let low = from.to_i64()
+    let high = to.to_i64() - 1
+    let want = half.to_i64()
+    while low < high {
+        // The middle one of three, so that what is in order already takes no longer.
+        let a = l[low.to_u64()].0.get(axis)
+        let b = l[((low + high) / 2).to_u64()].0.get(axis)
+        let c = l[high.to_u64()].0.get(axis)
+        let p = a.min(b).max(a.max(b).min(c))
+        let i = low
+        let j = high
+        while i <= j {
+            while l[i.to_u64()].0.get(axis) < p { i += 1 }
+            while p < l[j.to_u64()].0.get(axis) { j -= 1 }
+            if i <= j {
+                let x = l[i.to_u64()]
+                l[i.to_u64()] = l[j.to_u64()]
+                l[j.to_u64()] = x
+                i += 1
+                j -= 1
+            }
+        }
+        if want <= j { high = j } else if want >= i { low = i } else { return }
+    }
+}
+/// Divides these over boxes of neighbours, by their places.
+priv fn divided_up(mut l: Vec<(Vec3, u32)>) -> Vec<Nest> {
+    let out: Vec<Nest> = []
+    let todo: Vec<(u64, u64)> = [(0, l.len())]
+    while todo.try_pop() is .Some(t) {
+        let (from, to) = t
+        if from == to { continue }
+        let a = l[from].0
+        let b = a
+        for i in from..to {
+            a = lower_of(a, l[i].0)
+            b = upper_of(b, l[i].0)
+        }
+        if to - from <= NEST_FULL {
+            out.push(Nest { all: [l[i].1 for i in from..to], low: a, high: b })
+            continue
+        }
+        let long = b.minus(a)
+        let axis: u64 = if long.x >= long.y && long.x >= long.z { 0 } else if long.y >= long.z { 1 } else { 2 }
+        let half = from + (to - from) / 2
+        halve(mut l, from, to, half, axis)
+        todo.push((half, to))
+        todo.push((from, half))
+    }
+    out
+}
+priv fn linked_of(starts: [u32], corners: [u32], n: u64) -> Linked {
+    let r = Linked { starts: Vec.filled(n + 1, 0), faces: Vec.filled(corners.len(), 0), firsts: Vec.with_capacity(n + 1), near: Vec.with_capacity(corners.len()), rim: Vec.filled(n, false) }
+    for c in corners { r.starts[c.to_u64() + 1] += 1 }
+    for i in 0..n { r.starts[i + 1] += r.starts[i] }
+    let at = r.starts.clone()
+    for k in 0..starts.len() - 1 { for i in starts[k]..starts[k + 1] {
+        let c = corners[i.to_u64()].to_u64()
+        r.faces[at[c].to_u64()] = k.to_u32()
+        at[c] += 1
+    } }
+    r.firsts.push(0)
+    let mine: Vec<(u32, u32)> = []
+    for p in 0..n {
+        mine.clear()
+        for j in r.starts[p]..r.starts[p + 1] {
+            let k = r.faces[j.to_u64()].to_u64()
+            let from = starts[k].to_u64()
+            let many = starts[k + 1].to_u64() - from
+            for i in 0..many { if corners[from + i].to_u64() == p {
+                count_near(mut mine, corners[from + (if i == 0 { many - 1 } else { i - 1 })])
+                count_near(mut mine, corners[from + (if i + 1 == many { 0 } else { i + 1 })])
+            } }
+        }
+        for m in mine {
+            if m.1 == 1 { r.rim[p] = true }
+            r.near.push(m.0)
+        }
+        r.firsts.push(r.near.len().to_u32())
+    }
+    r
+}
+priv fn count_near(mut l: Vec<(u32, u32)>, p: u32) {
+    for i in 0..l.len() { if l[i].0 == p {
+        l[i].1 += 1
+        return
+    } }
+    l.push((p, 1))
+}
+
+pub fn Clay.of(m: Mesh) -> Clay { clay_with(m, linked_of(m.starts, m.corners, m.points.len()), Vec.filled(m.points.len(), 0.0)) }
+priv fn clay_with(m: Mesh, move linked: Linked, move mask: Vec<f32>) -> Clay {
+    let n = m.points.len()
+    let all: Vec<(Vec3, u32)> = [(m.points[i], i.to_u32()) for i in 0..n]
+    let leaves = divided_up(mut all)
+    all = [(m.points[m.corners[m.starts[k].to_u64()].to_u64()], k.to_u32()) for k in 0..m.count()]
+    let sides = divided_up(mut all)
+    let c = Clay { starts: m.starts.clone(), corners: m.corners.clone(), linked, points: m.points.clone(), normals: Vec.filled(n, Vec3.zero()), leaves, sides, mask, seen: Vec.filled(n, 0) }
+    for i in 0..c.sides.len() { bound_side(mut c, i) }
+    for i in 0..n { c.normals[i] = clay_normal(c, i) }
+    c
+}
+/// The same for a mesh that may be another now. What doesn't have to be found out again isn't.
+pub fn Clay.again(move c: Clay, m: Mesh) -> Clay {
+    if c.loose || c.points.len() != m.points.len() || c.corners != m.corners || c.starts != m.starts {
+        // The stroke that changed them was undone: the mask is there again too.
+        let Clay { before, .. } = move c
+        if move before is .Some(b) && b.mask.len() == m.points.len() && b.corners == m.corners && b.starts == m.starts {
+            let Unloosed { linked, mask, .. } = move b
+            return clay_with(m, move linked, move mask)
+        }
+        return Clay.of(m)
+    }
+    if c.points == m.points { return c }
+    let Clay { linked, mask, .. } = move c
+    clay_with(m, move linked, move mask)
+}
+/// Whether it is of this mesh, wherever its points are.
+pub fn Clay.fits(c: Clay, m: Mesh) -> bool {
+    // Its faces are triangles now, but the mesh may not know yet.
+    if c.loose {
+        if c.told { return c.told_points == m.points.len() && c.told_corners == m.corners }
+        if c.before is .Some(b) { return b.mask.len() == m.points.len() && b.corners == m.corners && b.starts == m.starts }
+        return false
+    }
+    c.points.len() == m.points.len() && c.corners == m.corners && c.starts == m.starts
+}
+pub fn Clay.point_at(c: Clay, i: u32) -> Vec3 { c.points[i.to_u64()] }
+pub fn Clay.is_masked(c: Clay) -> bool {
+    for m in c.mask { if m > 0.0 { return true } }
+    false
+}
+@inline
+priv fn clay_face(c: Clay, k: u64) -> [u32] { if c.loose { c.trios[k * 3..k * 3 + 3] } else { c.corners[c.starts[k].to_u64()..c.starts[k + 1].to_u64()] } }
+@inline
+priv fn clay_faces(c: Clay, p: u64) -> [u32] { if c.loose { c.links[p][0..c.links[p].len()] } else { c.linked.faces[c.linked.starts[p].to_u64()..c.linked.starts[p + 1].to_u64()] } }
+/// The neighbours of a point; `true` if it is on a rim.
+priv fn clay_near(c: Clay, p: u64, mut out: Vec<u32>) -> bool {
+    out.clear()
+    if !c.loose {
+        for i in c.linked.firsts[p]..c.linked.firsts[p + 1] { out.push(c.linked.near[i.to_u64()]) }
+        return c.linked.rim[p]
+    }
+    // Each neighbour once for each face with both: once only is a rim.
+    let all: Vec<u32> = []
+    for k in c.links[p] { for i in 0u64..3 { if c.trios[k.to_u64() * 3 + i].to_u64() != p { all.push(c.trios[k.to_u64() * 3 + i]) } } }
+    sort_low(mut all)
+    let rim = false
+    let i: u64 = 0
+    while i < all.len() {
+        let j = i + 1
+        while j < all.len() && all[j] == all[i] { j += 1 }
+        if j == i + 1 { rim = true }
+        out.push(all[i])
+        i = j
+    }
+    rim
+}
+/// A handful, but maybe not.
+priv fn sort_low(mut l: Vec<u32>) {
+    if l.len() > 40 {
+        l.sort()
+        return
+    }
+    for i in 1..l.len() {
+        let v = l[i]
+        let k = i
+        while k > 0 && l[k - 1] > v {
+            l[k] = l[k - 1]
+            k -= 1
+        }
+        l[k] = v
+    }
+}
+/// As long as twice the faces around it are large.
+priv fn clay_normal(c: Clay, p: u64) -> Vec3 {
+    let n = Vec3.zero()
+    for k in clay_faces(c, p) {
+        let f = clay_face(c, k.to_u64())
+        let a = c.points[f[0].to_u64()]
+        for i in 1..f.len() - 1 { n = n.plus(c.points[f[i].to_u64()].minus(a).cross(c.points[f[i + 1].to_u64()].minus(a))) }
+    }
+    n
+}
+priv fn bound_side(mut c: Clay, at: u64) {
+    let a = c.points[clay_face(c, c.sides[at].all[0].to_u64())[0].to_u64()]
+    let b = a
+    for k in c.sides[at].all { for p in clay_face(c, k.to_u64()) {
+        a = lower_of(a, c.points[p.to_u64()])
+        b = upper_of(b, c.points[p.to_u64()])
+    } }
+    c.sides[at].low = a
+    c.sides[at].high = b
+}
+/// Where a ray meets it first, and how far away; both are its own.
+pub fn Clay.meets(c: Clay, from: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+    let any = false
+    let best = std.f32.INFINITY
+    for l in c.sides {
+        let near: f32 = 0.0
+        let far = best
+        for i in 0..3 {
+            let o = from.get(i)
+            let d = dir.get(i)
+            if d == 0.0 {
+                if o < l.low.get(i) || o > l.high.get(i) { far = -1.0 }
+                continue
+            }
+            let a = (l.low.get(i) - o) / d
+            let b = (l.high.get(i) - o) / d
+            near = near.max(a.min(b))
+            far = far.min(a.max(b))
+        }
+        // A little room, for one that is flat.
+        if near > far + far.abs() * 1.0e-5 { continue }
+        for k in l.all {
+            let f = clay_face(c, k.to_u64())
+            let a = c.points[f[0].to_u64()]
+            for i in 1..f.len() - 1 {
+                let e = c.points[f[i].to_u64()].minus(a)
+                let g = c.points[f[i + 1].to_u64()].minus(a)
+                let p = dir.cross(g)
+                let det = e.dot(p)
+                if det == 0.0 { continue }
+                let s = from.minus(a)
+                let u = s.dot(p) / det
+                if !(u >= -1.0e-6 && u <= 1.000001) { continue }
+                let q = s.cross(e)
+                let v = dir.dot(q) / det
+                if !(v >= -1.0e-6 && u + v <= 1.000001) { continue }
+                let t = g.dot(q) / det
+                if t > 0.0 && t < best {
+                    best = t
+                    any = true
+                }
+            }
+        }
+    }
+    if any { .Some((best, from.plus(dir.times(best)))) } else { .None }
+}
+/// Where on it that is, in its own space, for a ray of the scene.
+pub fn Clay.under(c: Clay, to: Mat4, ray: Ray) -> Option<Vec3> {
+    let .Some(back) = to.inverse() else { return .None }
+    if c.meets(back.point(ray.from), back.direction(ray.dir)) is .Some(m) { .Some(m.1) } else { .None }
+}
+
+/// All within the ball, with how much of the dab each gets.
+priv fn reached(c: Clay, to: Mat4, at: Vec3, radius: f32, fall: Fall, masked: bool) -> Vec<(u32, f32)> {
+    let middle = to.point(at)
+    let k = shortest_step(to)
+    let out: Vec<(u32, f32)> = []
+    for l in c.leaves {
+        if !nest_reaches(l, at, radius, k) { continue }
+        for i in l.all {
+            if c.loose && c.links[i.to_u64()].is_empty() { continue }
+            let d = to.point(c.points[i.to_u64()]).minus(middle)
+            let w = fall.at(d.dot(d) / (radius * radius))
+            if masked { w *= 1.0 - c.mask[i.to_u64()] }
+            if w > 0.0 { out.push((i, w)) }
+        }
+    }
+    out
+}
+/// The same for what only touches it. `eye`: towards who looks, in the mesh's own space; what looks away from there isn't touched.
+priv fn touched_by(c: Clay, to: Mat4, at: Vec3, radius: f32, fall: Fall, eye: Vec3) -> Vec<(u32, f32)> {
+    let l = reached(c, to, at, radius, fall, false)
+    if eye == Vec3.zero() { l } else { [p for p in l if clay_normal(c, p.0.to_u64()).dot(eye) >= 0.0] }
+}
+/// What the points became, for all that is around them; gives which they are.
+priv fn clay_moved(mut c: Clay, new: [(u32, Vec3)]) -> Vec<u32> {
+    let a = Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let b = a.times(-1.0)
+    let out: Vec<u32> = Vec.with_capacity(new.len())
+    for n in new {
+        let (i, p) = n
+        let was = c.points[i.to_u64()]
+        if !p.is_finite() || p.x.abs() > 1.0e6 || p.y.abs() > 1.0e6 || p.z.abs() > 1.0e6 { continue }
+        a = lower_of(lower_of(a, was), p)
+        b = upper_of(upper_of(b, was), p)
+        c.points[i.to_u64()] = p
+        out.push(i)
+    }
+    for l in 0..c.leaves.len() { if nest_meets(c.leaves[l], a, b) {
+        let x = c.points[c.leaves[l].all[0].to_u64()]
+        let y = x
+        for i in c.leaves[l].all {
+            x = lower_of(x, c.points[i.to_u64()])
+            y = upper_of(y, c.points[i.to_u64()])
+        }
+        c.leaves[l].low = x
+        c.leaves[l].high = y
+    } }
+    for l in 0..c.sides.len() { if nest_meets(c.sides[l], a, b) { bound_side(mut c, l) } }
+    clay_turned(mut c, out)
+    out
+}
+/// Which way these look, and those beside them, is found out again.
+priv fn clay_turned(mut c: Clay, l: [u32]) {
+    c.round += 1
+    let near: Vec<u32> = Vec.with_capacity(l.len() * 2)
+    for i in l { for j in 0..clay_faces(c, i.to_u64()).len() {
+        let k = clay_faces(c, i.to_u64())[j].to_u64()
+        for z in 0..clay_face(c, k).len() {
+            let p = clay_face(c, k)[z]
+            if c.seen[p.to_u64()] != c.round {
+                c.seen[p.to_u64()] = c.round
+                near.push(p)
+            }
+        }
+    } }
+    for p in near { c.normals[p.to_u64()] = clay_normal(c, p.to_u64()) }
+}
+/// Its mean place and which way it looks, in the scene.
+priv fn lie_of(c: Clay, to: Mat4, back: Mat4, all: [(u32, f32)], eye: Vec3) -> Option<(Vec3, Vec3)> {
+    let sum: f32 = 0.0
+    let at = Vec3.zero()
+    let n = Vec3.zero()
+    let any = Vec3.zero()
+    for h in all {
+        let (i, w) = h
+        let look = looks_across(back, c.normals[i.to_u64()])
+        any = any.plus(look.times(w))
+        if look.dot(eye) <= 0.0 { continue }
+        sum += w
+        at = at.plus(to.point(c.points[i.to_u64()]).times(w))
+        n = n.plus(look.times(w))
+    }
+    if !(sum > 1.0e-12) {
+        for h in all {
+            sum += h.1
+            at = at.plus(to.point(c.points[h.0.to_u64()]).times(h.1))
+        }
+        n = any
+    }
+    if !(sum > 1.0e-12) || !(n.length() > 1.0e-30) { return .None }
+    .Some((at.times(1.0 / sum), n.times(1.0 / n.length())))
+}
+/// Towards the middle of the dab, along the surface. A little: there are many dabs, and more would fold it.
+priv fn pinched(p: Vec3, middle: Vec3, n: Vec3, k: f32) -> Vec3 {
+    let v = middle.minus(p)
+    p.plus(v.minus(n.times(v.dot(n))).times(k))
+}
+/// The mean of what is beside a point, if it has more than one there.
+priv fn beside_mean(c: Clay, k: u64, mut near: Vec<u32>, mut beside: Vec<u32>) -> Option<Vec3> {
+    let sum = Vec3.zero()
+    let many: f32 = 0.0
+    // The rim stays a line of its own.
+    let rim = clay_near(c, k, mut near)
+    for o in near {
+        if rim && !clay_near(c, o.to_u64(), mut beside) { continue }
+        sum = sum.plus(c.points[o.to_u64()])
+        many += 1.0
+    }
+    if many < 2.0 { .None } else { .Some(sum.times(1.0 / many)) }
+}
+/// One touch. `to`: where the mesh is in the scene. Gives which points moved.
+pub fn Clay.dab(mut c: Clay, to: Mat4, d: Dab) -> Vec<u32> {
+    let .Some(back) = to.inverse() else { return [] }
+    if !(d.radius > 0.0) || !d.at.is_finite() || !d.strength.is_finite() { return [] }
+    let all = reached(c, to, d.at, d.radius, d.fall, d.act != .Mask)
+    if all.is_empty() { return [] }
+    if d.act == .Mask {
+        for h in all { c.mask[h.0.to_u64()] = (c.mask[h.0.to_u64()] + h.1 * d.strength).max(0.0).min(1.0) }
+        return []
+    }
+    let .Some(l) = lie_of(c, to, back, all, d.eye) else { return [] }
+    let (mean, n) = l
+    let middle = to.point(d.at)
+    let s = d.strength
+    let step = d.radius * 0.1
+    let new: Vec<(u32, Vec3)> = Vec.with_capacity(all.len())
+    let near: Vec<u32> = []
+    let beside: Vec<u32> = []
+    for h in all {
+        let (i, w) = h
+        let p = to.point(c.points[i.to_u64()])
+        let q = p
+        match d.act {
+            .Draw => { q = p.plus(n.times(step * s * w)) }
+            .Inflate => {
+                let look = looks_across(back, c.normals[i.to_u64()])
+                let l = look.length()
+                if !(l > 1.0e-30) { continue }
+                q = p.plus(look.times(step * s * w / l))
+            }
+            .Crease => { q = pinched(p.minus(n.times(step * s * w)), middle, n, 0.12 * w * w * s.abs().min(1.0)) }
+            .Pinch => { q = pinched(p, middle, n, 0.2 * s.max(-1.0).min(1.0) * w) }
+            .Clay => {
+                // Up to a plane a little above it.
+                let x = p.minus(mean).dot(n) - step * s
+                if (x >= 0.0) == (s >= 0.0) { continue }
+                q = p.minus(n.times(x * w * s.abs().min(1.0)))
+            }
+            .Flatten => { q = p.minus(n.times(p.minus(mean).dot(n) * w * s.max(-1.0).min(1.0))) }
+            .Smooth => {
+                let .Some(m) = beside_mean(c, i.to_u64(), mut near, mut beside) else { continue }
+                q = p.plus(to.point(m).minus(p).times((s.abs() * w).min(1.0)))
+            }
+            .Hook => { q = p.plus(d.by.times(w)) }
+            .Grab => {}
+            .Mask => {}
+        }
+        new.push((i, back.point(q)))
+    }
+    clay_moved(mut c, new)
+}
+/// Takes hold of what is around these places: one for each mirror.
+pub fn Clay.hold(c: Clay, to: Mat4, at: [(Vec3, u8)], radius: f32, fall: Fall) -> Grip {
+    let l: Vec<(u32, f32, u8)> = []
+    for a in at { for h in reached(c, to, a.0, radius, fall, true) { l.push((h.0, h.1, a.1)) } }
+    l.sort_by({ (a: (u32, f32, u8), b: (u32, f32, u8)) -> Ordering => (a.0, a.2).cmp((b.0, b.2)) })
+    let was: Vec<(u32, Vec3)> = []
+    for h in l { if was.is_empty() || was[was.len() - 1].0 != h.0 { was.push((h.0, c.points[h.0.to_u64()])) } }
+    Grip { points: l, was }
+}
+/// They are this far from where they were; `by` is for the first of the mirrors, along the mesh's own axes.
+pub fn Clay.pull(mut c: Clay, h: Grip, by: Vec3) -> Vec<u32> {
+    let new = h.was.clone()
+    let full: Vec<f32> = Vec.filled(new.len(), 0.0)
+    let at: u64 = 0
+    for p in h.points {
+        while new[at].0 != p.0 { at += 1 }
+        full[at] += p.1
+    }
+    at = 0
+    for p in h.points {
+        while new[at].0 != p.0 { at += 1 }
+        // Where several of the mirrors hold the same point they share it, or it would run ahead.
+        new[at].1 = new[at].1.plus(by.mirrored(p.2).times(p.1 / full[at].max(1.0)))
+    }
+    clay_moved(mut c, new)
+}
+/// From here on `refine` can cut and join its faces, which are triangles then. `m`: the mesh that it is of.
+pub fn Clay.loosen(mut c: Clay, m: Mesh) {
+    if c.loose { return }
+    let whole = Mesh { points: c.points.clone(), starts: [0], corners: Vec.with_capacity(m.corners.len() * 2) }
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        let corners = face(m, f)
+        let _ = m.cut(f, mut cut)
+        for t in cut {
+            for k in t { whole.corners.push(corners[k.to_u64()]) }
+            whole.starts.push(whole.corners.len().to_u32())
+        }
+    }
+    let n = c.points.len()
+    let mask = c.mask.clone()
+    let old = std.mem.replace(mut c, clay_with(whole, linked_of(whole.starts, whole.corners, n), move mask))
+    let Clay { starts, corners, linked, mask: held, .. } = move old
+    c.before = .Some(Unloosed { starts, corners, linked, mask: held })
+    c.links = [clay_faces(c, p).to_vec() for p in 0..n]
+    c.trios = std.mem.take(mut c.corners)
+    c.starts = []
+    c.linked = Linked {}
+    c.makings = makings_of(m)
+    c.point_in = Vec.filled(n, 0)
+    c.face_in = Vec.filled(whole.count(), 0)
+    for k in 0..c.leaves.len() { for i in c.leaves[k].all { c.point_in[i.to_u64()] = k.to_u32() } }
+    for k in 0..c.sides.len() { for i in c.sides[k].all { c.face_in[i.to_u64()] = k.to_u32() } }
+    c.loose = true
+    c.told = false
+}
+pub fn Clay.is_loose(c: Clay) -> bool { c.loose }
+/// How long an edge is in the scene.
+priv fn long_in(c: Clay, to: Mat4, a: u32, b: u32) -> f32 { to.direction(c.points[b.to_u64()].minus(c.points[a.to_u64()])).length() }
+/// The edges of the faces within the ball that are longer, or else those that are shorter than this, the worst first.
+priv fn bad_edges(c: Clay, to: Mat4, at: Vec3, radius: f32, long: bool, than: f32) -> Vec<(f32, u32, u32)> {
+    let middle = to.point(at)
+    let k = shortest_step(to)
+    let out: Vec<(f32, u32, u32)> = []
+    for s in c.sides {
+        if !nest_reaches(s, at, radius, k) { continue }
+        for f in s.all {
+            let t = f.to_u64() * 3
+            let e: [u32; 3] = [c.trios[t], c.trios[t + 1], c.trios[t + 2]]
+            if e[0] == e[1] { continue }
+            // Also one that is so large that none of its corners is.
+            let d = nearest_to_middle(to.point(c.points[e[0].to_u64()]).minus(middle), to.point(c.points[e[1].to_u64()]).minus(middle), to.point(c.points[e[2].to_u64()]).minus(middle))
+            if !(d.dot(d) < radius * radius) { continue }
+            for i in 0u64..3 {
+                let p = std.num.min(e[i], e[(i + 1) % 3])
+                let q = std.num.max(e[i], e[(i + 1) % 3])
+                // What is masked stays as it is.
+                if c.mask[p.to_u64()] >= 0.5 && c.mask[q.to_u64()] >= 0.5 { continue }
+                let d = long_in(c, to, p, q)
+                if if long { d > than } else { d < than } { out.push((d, p, q)) }
+            }
+        }
+    }
+    out.sort_by({ (x: (f32, u32, u32), y: (f32, u32, u32)) -> Ordering => if x.0 != y.0 { if (x.0 > y.0) == long { .Less } else { .Greater } } else { (x.1, x.2).cmp((y.1, y.2)) } })
+    out.dedup()
+    out
+}
+/// The faces within the ball get edges of about this long: what is longer is cut, what is much shorter goes. `true` if any was.
+pub fn Clay.refine(mut c: Clay, to: Mat4, at: Vec3, radius: f32, detail: f32) -> bool {
+    if !c.loose || !(detail > 0.0) || !(radius > 0.0) || !at.is_finite() { return false }
+    let touched: Vec<u32> = []
+    // A large face is halved many times until its parts are small.
+    for _ in 0..40 {
+        let l = bad_edges(c, to, at, radius, true, detail)
+        if l.is_empty() || c.points.len() > MOST_CLAY { break }
+        for i in 0..std.num.min(l.len(), 20000) { split_edge(mut c, l[i].1, l[i].2, mut touched) }
+    }
+    // One that was joined with another already isn't there any more.
+    for e in bad_edges(c, to, at, radius, false, detail * 0.4) { if long_in(c, to, e.1, e.2) < detail * 0.4 { join_ends(mut c, e.1, e.2, mut touched) } }
+    if touched.is_empty() { return false }
+    touched.sort()
+    touched.dedup()
+    clay_turned(mut c, touched)
+    divide_full(mut c)
+    c.told = false
+    true
+}
+priv fn has_corner(c: Clay, f: u32, p: u32) -> bool {
+    let t = f.to_u64() * 3
+    c.trios[t] == p || c.trios[t + 1] == p || c.trios[t + 2] == p
+}
+priv fn faces_with(c: Clay, a: u32, b: u32) -> Vec<u32> { [f for f in c.links[a.to_u64()] if has_corner(c, f, b)] }
+/// A point in the middle of an edge, for all of its faces.
+priv fn split_edge(mut c: Clay, a: u32, b: u32, mut touched: Vec<u32>) {
+    let both = faces_with(c, a, b)
+    if both.is_empty() { return }
+    let m = c.points.len().to_u32()
+    let p = c.points[a.to_u64()].plus(c.points[b.to_u64()]).times(0.5)
+    c.points.push(p)
+    c.mask.push((c.mask[a.to_u64()] + c.mask[b.to_u64()]) * 0.5)
+    c.normals.push(Vec3.zero())
+    c.seen.push(0)
+    c.links.push([])
+    // It is between them, but maybe not within the box of either.
+    let home = c.point_in[a.to_u64()].to_u64()
+    c.point_in.push(home.to_u32())
+    c.leaves[home].all.push(m)
+    c.leaves[home].low = lower_of(c.leaves[home].low, p)
+    c.leaves[home].high = upper_of(c.leaves[home].high, p)
+    for f in both {
+        let t = f.to_u64() * 3
+        let e: [u32; 3] = [c.trios[t], c.trios[t + 1], c.trios[t + 2]]
+        let i: u64 = 0
+        while i < 3 && !(e[i] == a && e[(i + 1) % 3] == b || e[i] == b && e[(i + 1) % 3] == a) { i += 1 }
+        if i == 3 { continue }
+        let x = e[i]
+        let y = e[(i + 1) % 3]
+        let z = e[(i + 2) % 3]
+        let g = (c.trios.len() / 3).to_u32()
+        c.trios[t] = x
+        c.trios[t + 1] = m
+        c.trios[t + 2] = z
+        for k in [m, y, z] { c.trios.push(k) }
+        if !c.makings.is_empty() { c.makings.push(c.makings[f.to_u64()]) }
+        let house = c.face_in[f.to_u64()]
+        c.face_in.push(house)
+        c.sides[house.to_u64()].all.push(g)
+        for k in 0..c.links[y.to_u64()].len() { if c.links[y.to_u64()][k] == f { c.links[y.to_u64()][k] = g } }
+        c.links[z.to_u64()].push(g)
+        c.links[m.to_u64()].push(f)
+        c.links[m.to_u64()].push(g)
+        for k in [x, y, z] { touched.push(k) }
+    }
+    touched.push(m)
+}
+/// The corner of a triangle that is neither.
+priv fn third_of(c: Clay, f: u32, a: u32, b: u32) -> u32 {
+    let t = f.to_u64() * 3
+    for i in 0u64..2 { if c.trios[t + i] != a && c.trios[t + i] != b { return c.trios[t + i] } }
+    c.trios[t + 2]
+}
+/// Whether a face would fold if one of its corners went to `p`.
+priv fn would_fold(c: Clay, f: u32, from: u32, p: Vec3) -> bool {
+    let t = f.to_u64() * 3
+    let was: [Vec3; 3] = [c.points[c.trios[t].to_u64()], c.points[c.trios[t + 1].to_u64()], c.points[c.trios[t + 2].to_u64()]]
+    let new = was
+    for i in 0u64..3 { if c.trios[t + i] == from { new[i] = p } }
+    let a = was[1].minus(was[0]).cross(was[2].minus(was[0]))
+    let b = new[1].minus(new[0]).cross(new[2].minus(new[0]))
+    !(a.dot(b) > 0.2 * a.length() * b.length())
+}
+/// Both ends of an edge become one, unless the surface would no longer be one, or fold.
+priv fn join_ends(mut c: Clay, a: u32, b: u32, mut touched: Vec<u32>) {
+    let i = a.to_u64()
+    let j = b.to_u64()
+    if c.mask[i] > 0.0 || c.mask[j] > 0.0 { return }
+    let na: Vec<u32> = []
+    let nb: Vec<u32> = []
+    if clay_near(c, i, mut na) || clay_near(c, j, mut nb) { return }
+    let both = faces_with(c, a, b)
+    let shared: u64 = 0
+    for p in na { if nb.contains(p) { shared += 1 } }
+    if both.len() != 2 || shared != 2 { return }
+    let ends: [u32; 2] = [third_of(c, both[0], a, b), third_of(c, both[1], a, b)]
+    if ends[0] == ends[1] || c.links[ends[0].to_u64()].len() < 4 || c.links[ends[1].to_u64()].len() < 4 || na.len() + nb.len() > 16 { return }
+    let p = c.points[i].plus(c.points[j]).times(0.5)
+    for from in [a, b] { for f in c.links[from.to_u64()] { if !both.contains(f) && would_fold(c, f, from, p) { return } } }
+    for f in both { for k in 0u64..3 { c.trios[f.to_u64() * 3 + k] = a } }
+    for e in ends { c.links[e.to_u64()] = [f for f in c.links[e.to_u64()] if !both.contains(f)] }
+    let more = std.mem.take(mut c.links[j])
+    let mine: Vec<u32> = [f for f in c.links[i] if !both.contains(f)]
+    for f in more {
+        if both.contains(f) { continue }
+        for k in 0u64..3 { if c.trios[f.to_u64() * 3 + k] == b { c.trios[f.to_u64() * 3 + k] = a } }
+        mine.push(f)
+    }
+    c.points[i] = p
+    c.mask[i] = c.mask[i].max(c.mask[j])
+    let home = c.point_in[i].to_u64()
+    c.leaves[home].low = lower_of(c.leaves[home].low, p)
+    c.leaves[home].high = upper_of(c.leaves[home].high, p)
+    for f in mine {
+        let house = c.face_in[f.to_u64()].to_u64()
+        for k in 0u64..3 {
+            let q = c.points[c.trios[f.to_u64() * 3 + k].to_u64()]
+            c.sides[house].low = lower_of(c.sides[house].low, q)
+            c.sides[house].high = upper_of(c.sides[house].high, q)
+        }
+    }
+    c.links[i] = mine
+    touched.push(a)
+    for e in ends { touched.push(e) }
+}
+/// Boxes that got too full become several.
+priv fn divide_full(mut c: Clay) {
+    for i in 0..c.leaves.len() { if c.leaves[i].all.len() > NEST_FULL * 3 {
+        let all: Vec<(Vec3, u32)> = [(c.points[p.to_u64()], p) for p in c.leaves[i].all]
+        let first = true
+        for b in move divided_up(mut all) {
+            let at = if first { i } else { c.leaves.len() }
+            for p in b.all { c.point_in[p.to_u64()] = at.to_u32() }
+            if first { c.leaves[i] = move b } else { c.leaves.push(move b) }
+            first = false
+        }
+    } }
+    for i in 0..c.sides.len() { if c.sides[i].all.len() > NEST_FULL * 3 {
+        // Those that are gone go here, all but one, so that none is empty.
+        let all: Vec<(Vec3, u32)> = []
+        for f in c.sides[i].all { if c.trios[f.to_u64() * 3] != c.trios[f.to_u64() * 3 + 1] { all.push((c.points[c.trios[f.to_u64() * 3].to_u64()], f)) } }
+        if all.is_empty() {
+            let one = c.sides[i].all[0]
+            all.push((c.points[c.trios[one.to_u64() * 3].to_u64()], one))
+        }
+        let first = true
+        for b in move divided_up(mut all) {
+            let at = if first { i } else { c.sides.len() }
+            for f in b.all { c.face_in[f.to_u64()] = at.to_u32() }
+            if first { c.sides[i] = move b } else { c.sides.push(move b) }
+            bound_side(mut c, at)
+            first = false
+        }
+    } }
+}
+/// As a mesh, without what is gone; `None` as long as its faces are those that it had.
+pub fn Clay.mesh(mut c: Clay) -> Option<Mesh> {
+    if !c.loose { return .None }
+    let m = clay_told(c).0
+    c.told = true
+    c.told_corners = m.corners.clone()
+    c.told_points = m.points.len()
+    .Some(m)
+}
+priv fn clay_told(c: Clay) -> (Mesh, Vec<f32>) {
+    let to: Vec<u32> = Vec.filled(c.points.len(), NIL)
+    let m = Mesh { points: Vec.with_capacity(c.points.len()), starts: [0], corners: Vec.with_capacity(c.trios.len()) }
+    let mask: Vec<f32> = Vec.with_capacity(c.points.len())
+    // In the order of the points, so that what is near stays near.
+    for i in 0..to.len() { if !c.links[i].is_empty() {
+        to[i] = m.points.len().to_u32()
+        m.points.push(c.points[i])
+        mask.push(c.mask[i])
+    } }
+    let made: Vec<u32> = []
+    for f in 0..c.trios.len() / 3 {
+        if c.trios[f * 3] == c.trios[f * 3 + 1] { continue }
+        for i in 0u64..3 { m.corners.push(to[c.trios[f * 3 + i].to_u64()]) }
+        m.starts.push(m.corners.len().to_u32())
+        if !c.makings.is_empty() { made.push(c.makings[f]) }
+    }
+    set_makings(mut m, made)
+    (m, mask)
+}
+/// The stroke is over: as it is of this mesh, which `mesh` gave.
+pub fn Clay.firm(move c: Clay, m: Mesh) -> Clay {
+    if !c.loose { return c }
+    if !c.told { return c.again(m) }
+    let mask = clay_told(c).1
+    if mask.len() != m.points.len() { mask = Vec.filled(m.points.len(), 0.0) }
+    let Clay { before, .. } = move c
+    let new = clay_with(m, linked_of(m.starts, m.corners, m.points.len()), move mask)
+    new.before = move before
+    new
+}
+/// What to do with a whole mask: nothing is masked, the other way around, or softer at its edge.
+@derive(Copy, Eq, Show)
+pub enum Masking { Clear, Invert, Soften }
+pub fn Clay.mask_all(mut c: Clay, how: Masking) {
+    match how {
+        .Clear => { for i in 0..c.mask.len() { c.mask[i] = 0.0 } }
+        .Invert => { for i in 0..c.mask.len() { c.mask[i] = 1.0 - c.mask[i] } }
+        .Soften => {
+            let was = c.mask.clone()
+            let near: Vec<u32> = []
+            for p in 0..was.len() {
+                let _ = clay_near(c, p, mut near)
+                if near.is_empty() { continue }
+                let sum: f32 = 0.0
+                for i in near { sum += was[i.to_u64()] }
+                c.mask[p] = (was[p] + sum) / (near.len() + 1).to_f32()
+            }
+        }
+    }
+}
+/// The faces that are more masked than not.
+pub fn Clay.masked(c: Clay) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let n = if c.loose { c.trios.len() / 3 } else { c.starts.len() - 1 }
+    for k in 0..n {
+        let f = clay_face(c, k)
+        if c.loose && f[0] == f[1] { continue }
+        let sum: f32 = 0.0
+        for p in f { sum += c.mask[p.to_u64()] }
+        out.push(sum > 0.5 * f.len().to_f32())
+    }
+    out
+}
+/// How long the shortest step along one of its axes is in the scene; less for one that is slanted.
+priv fn shortest_step(to: Mat4) -> f32 {
+    let a = column(to, 0)
+    let b = column(to, 1)
+    let c = column(to, 2)
+    let la = a.length()
+    let lb = b.length()
+    let lc = c.length()
+    let slant = (a.dot(b).abs() / (la * lb).max(1.0e-30)).max(b.dot(c).abs() / (lb * lc).max(1.0e-30)).max(a.dot(c).abs() / (la * lc).max(1.0e-30))
+    la.min(lb).min(lc) * (1.0 - 2.0 * slant).max(0.0).sqrt()
+}
+/// Which way something looks in the scene, by the way back from there.
+priv fn looks_across(back: Mat4, n: Vec3) -> Vec3 { Vec3.new(column(back, 0).dot(n), column(back, 1).dot(n), column(back, 2).dot(n)) }
+/// `k`: 1 the other side of X, 2 of Y and 4 of Z, or of several.
+pub fn Vec3.mirrored(v: Vec3, k: u8) -> Vec3 { Vec3.new(if k & 1 != 0 { -v.x } else { v.x }, if k & 2 != 0 { -v.y } else { v.y }, if k & 4 != 0 { -v.z } else { v.z }) }
+
+/// Another shape in the place of its own, for all that share it, as sculpting makes it: only what bones pull on goes along.
+pub fn Scene.remould(mut s: Scene, i: u64, move m: Mesh) {
+    pull_as(mut m, s.meshes[s.objects[i].mesh])
+    put_mesh(mut s, i, move m)
+    s.stamp += 1
+    for k in s.sharing(i) {
+        s.objects[k].chosen = .None
+        s.objects[k].picked = []
+    }
+}
+/// How large all of its faces are together.
+pub fn Mesh.surface(m: Mesh) -> f32 {
+    let sum: f32 = 0.0
+    for f in 0..m.count() { sum += twice_area(m, f).length() * 0.5 }
+    sum
+}
