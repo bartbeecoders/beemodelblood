@@ -72,7 +72,8 @@ said="$(do_it small.bee --do "$small; run action.remove who=Mika all=true; run r
 has "The film is ready for YouTube"; has "$HOME/nowhere"
 [[ "$(cat "$d/notes.txt")" == mine ]] || fail "the user's own file"
 [[ ! -e "$d/subtitles.srt" ]] || fail "old subtitles: $(cat "$d/subtitles.srt")"
-[[ -n "$was" && "$(find small.parts -name '*.mp4' -printf '%P %T@\n' | sort | tail -1)" == "$(tail -1 <<<"$was")" ]] || fail "the shot that is as before was made again: $was"
+# Their names say nothing of which shot they are, so one of the two has to be there as it was.
+[[ -n "$was" && "$(comm -12 <(find small.parts -name '*.mp4' -printf '%P %T@\n' | sort) <(echo "$was") | wc -l)" == 1 ]] || fail "the shot that is as before was made again: $was"
 said="$(do_it small.bee --do "$small; run render.package path=$HOME/small.bee; run render.told")"
 has "small.bee"; hasnt "is ready for YouTube"
 [[ -f small.bee ]] || fail "the scene's file"
