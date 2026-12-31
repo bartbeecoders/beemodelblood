@@ -5,8 +5,8 @@ namespace bee_ops
 
 /// What came of it, or would. `said`: what each command had to say. `joined`: it went on with the step before it. `proposed`: nothing
 /// is done yet: `Editor.proposal` has it, for the user to decide on.
-pub struct Done { pub said: Vec<str>, pub added: Vec<u64>, pub changed: Vec<u64>, pub removed: Vec<str>, pub joined: bool = false, pub proposed: bool = false }
-fn Done.is_nothing(d: Done) -> bool { d.added.is_empty() && d.changed.is_empty() && d.removed.is_empty() }
+pub struct Done { pub said: Vec<str>, pub added: Vec<u64>, pub changed: Vec<u64>, pub removed: Vec<str>, pub film: Vec<str> = [], pub joined: bool = false, pub proposed: bool = false }
+fn Done.is_nothing(d: Done) -> bool { d.added.is_empty() && d.changed.is_empty() && d.removed.is_empty() && d.film.is_empty() }
 
 /// What the AI would do to things that aren't its own.
 pub struct Proposal {
@@ -45,6 +45,7 @@ pub struct Agent {
     priv proposal: Option<Proposal> = .None
     priv verdict: Option<(str, Verdict)> = .None
     priv numbers: u64 = 0
+    priv film: OwnFilm = OwnFilm {}
 }
 fn Agent.new() -> Agent { Agent { made: Map.new() } }
 fn Agent.owns(a: Agent, s: bee_scene.Scene, i: u64) -> bool {
@@ -57,6 +58,7 @@ priv fn elsewhere(mut a: Agent) {
     a.step = ""
     a.mine.clear()
     a.made.clear()
+    a.film = OwnFilm {}
     if std.mem.take(mut a.proposal) is .Some(p) { a.verdict = .Some((p.step.clone(), .Fell("the user has another scene open now"))) }
 }
 /// Groups with something in them that isn't its own: to put more in those changes them.
@@ -67,7 +69,7 @@ priv fn groups_of_others(a: Agent, s: bee_scene.Scene) -> Set<str> {
 }
 
 /// Not for an AI: what follows the pointer, goes through the history, works in edit mode, or is a tool in the user's hand.
-const NOT_FOR_AGENTS: [str; 23] = ["mesh.", "edit.", "transform.", "tool.", "time.play", "time.go", "time.step", "time.next", "time.previous", "time.first", "time.last", "key.auto", "key.all_objects", "paint.brush", "paint.swap", "paint.pick", "paint.single", "weight.brush", "weight.bone", "weight.pick", "sculpt.brush", "camera.here", "scene.list"]
+const NOT_FOR_AGENTS: [str; 27] = ["shot.go", "shot.none", "shot.list", "film.play", "mesh.", "edit.", "transform.", "tool.", "time.play", "time.go", "time.step", "time.next", "time.previous", "time.first", "time.last", "key.auto", "key.all_objects", "paint.brush", "paint.swap", "paint.pick", "paint.single", "weight.brush", "weight.bone", "weight.pick", "sculpt.brush", "camera.here", "scene.list"]
 priv fn is_for_agents(c: bee_commands.Command) -> bool { NOT_FOR_AGENTS.find_index({ n => c.id.starts_with(n) }).is_none() && !c.id.ends_with("_move") && c.id != "bone.grow_turn" && c.id != "uv.squares" && c.id != "material.put" && c.id != "material.faces" }
 /// Those that an AI may give. It looks with tools of its own.
 pub fn for_agents() -> Vec<bee_commands.Command> { [c.clone() for c in COMMANDS if is_for_agents(c)] }
@@ -88,7 +90,7 @@ pub fn box_around(s: bee_scene.Scene, i: u64) -> (bee_scene.Vec3, bee_scene.Vec3
 }
 /// What is different, and which of that `after` had no more or had changed.
 priv fn compare(before: bee_scene.Scene, after: bee_scene.Scene, said: Vec<str>) -> (Done, Vec<u64>) {
-    let done = Done { said: said.clone(), added: [], changed: [], removed: [] }
+    let done = Done { said: said.clone(), added: [], changed: [], removed: [], film: film_differs(before.movie, after.movie) }
     let touched: Vec<u64> = []
     for i in 0..after.objects.len() {
         let was = i < before.objects.len() && before.is_there(i)
@@ -185,7 +187,7 @@ pub fn Editor.act(mut e: Editor, name: str, orders: [bee_mcp.Order]) -> Result<D
             let Tried { scene, history, said, eye: seen } = move t
             let (done, touched) = compare(e.scene, scene, said[std.num.min(skip, said.len())..].to_vec())
             let others = groups_of_others(e.agent, e.scene)
-            let asks = waits || touched.any({ i => !e.agent.owns(e.scene, i) })
+            let asks = waits || touched.any({ i => !e.agent.owns(e.scene, i) }) || e.agent.film.asks(e.scene.movie, scene.movie)
             // Something else goes in a group or a folder that has things of the user's.
             for i in done.added.view_of() { if others.contains(scene.objects[i].group) { asks = true } }
             for i in done.changed.view_of() { if others.contains(scene.objects[i].group) && scene.objects[i].group != e.scene.objects[i].group { asks = true } }
@@ -222,6 +224,8 @@ priv fn attempt(e: Editor, orders: [bee_mcp.Order], selected: [u64], active: Opt
     t.auto = e.auto
     t.most = e.most
     t.scene.plays = false
+    // Not only what the user sees of a shot.
+    t.scene.shot = 0
     if edits.is_some() { t.scene.set_editing(.None) }
     if was != selected || had != active {
         t.scene.select_only([i for i in selected if t.scene.is_there(i)])
@@ -244,6 +248,7 @@ priv fn attempt(e: Editor, orders: [bee_mcp.Order], selected: [u64], active: Opt
     if edits is .Some(i) && t.scene.is_there(i) && t.scene.objects[i].visible && t.scene.objects[i].what == .Mesh { t.scene.set_editing(edits) }
     t.end_open("Edit")
     t.scene.plays = e.scene.plays
+    t.scene.shot = e.scene.shot
     let seen = t.eye_now()
     let Editor { scene, history, .. } = move t
     .Ok(Tried { scene, history, said, eye: seen })
@@ -268,6 +273,7 @@ priv fn keep_tried(mut e: Editor, step: str, done: Done, move scene: bee_scene.S
     let one = history.as_one(scene, step)
     if one.is_none() { return false }
     let selects = done.is_nothing()
+    e.agent.film.keeps(e.scene.movie, scene.movie)
     e.scene = scene
     e.history.push(move one)
     if selects && e.history.state() == last { return false }
@@ -455,7 +461,9 @@ pub fn Editor.agent_undo(mut e: Editor) -> Result<str, str> {
     let own = [i for i in 0..e.scene.objects.len() if e.agent.owns(e.scene, i)]
     let edits = e.scene.editing
     for _ in 0..e.history.clicks() { let _ = e.history.undo(mut e.scene) }
+    let after = e.scene.movie.clone()
     let told = e.history.undo(mut e.scene) ?? "nothing"
+    e.agent.film.keeps(after, e.scene.movie)
     // They are its own as they were before that step too.
     for i in own { e.agent.keeps(e.scene, i) }
     // A user in edit mode stays there.

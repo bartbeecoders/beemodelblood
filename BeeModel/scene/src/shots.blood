@@ -1,0 +1,196 @@
+/// The film that a scene makes: who plays in it and where, and its shots in the order in which they are seen. All of it looks at the
+/// one scene and its frames; so what is changed on somebody is changed in every shot.
+namespace bee_scene
+
+/// More than this there can't be: shots, folders that play in it, and letters of a text.
+pub const SHOTS: u64 = 1000
+pub const ROLES: u64 = 500
+pub const TELLS: u64 = 200_000
+/// What a folder is in the film.
+pub const SOMEBODY: u32 = 0
+pub const PLACE: u32 = 1
+/// The last frame that there can be.
+const END_OF_ALL: i32 = 1_000_000
+
+/// What a file may have wrong is put right: roles of folders that aren't there, numbers that are used twice, frames that can't be.
+/// `n`: how many objects there are.
+priv fn movie_of(f: bee_files.File, folders: [bee_files.Folder], n: u64) -> bee_files.Movie {
+    let from: view bee_files.Movie = f.movie
+    let m = bee_files.Movie { title: from.title.clone(), script: from.script.clone() }
+    for r in from.roles {
+        if m.roles.len() >= ROLES || r.kind > PLACE || folders.find_index({ k => k.id == r.folder }).is_none() || m.roles.any({ k => k.folder == r.folder }) { continue }
+        m.roles.push(r.clone())
+    }
+    let last: u32 = 0
+    for s in from.shots { if s.id < std.u32.MAX { last = std.num.max(last, s.id) } }
+    let used: Set<u32> = Set.new()
+    for s in from.shots {
+        if m.shots.len() >= SHOTS { break }
+        let start = std.num.clamp(s.start, 0, END_OF_ALL)
+        let one = bee_files.Shot {
+            id: s.id, name: if s.name.trim().is_empty() { "Shot" } else { s.name.clone() }, camera: if s.camera is .Some(c) && c.to_u64() < n { .Some(c) } else { .None },
+            start, length: std.num.clamp(s.length, 1, END_OF_ALL - start + 1), set: if is_role(m, s.set, PLACE) { s.set } else { 0 }, absent: [a for a in s.absent if is_role(m, a, SOMEBODY)], about: s.about.clone(),
+        }
+        if one.id == 0 || one.id == std.u32.MAX || !used.insert(one.id) {
+            last += 1
+            one.id = last
+            let _ = used.insert(last)
+        }
+        m.shots.push(move one)
+    }
+    m
+}
+priv fn is_role(m: bee_files.Movie, folder: u32, kind: u32) -> bool { m.roles.any({ r => r.folder == folder && r.kind == kind }) }
+/// For a file: `to` says where the things of the objects are there.
+priv fn movie_to(m: bee_files.Movie, to: [Option<u32>]) -> bee_files.Movie {
+    let out = m.clone()
+    for k in 0..out.shots.len() { if out.shots[k].camera is .Some(c) { out.shots[k].camera = thing_of(to, .Some(c.to_u64())) } }
+    out
+}
+
+/// It is going to be changed, as a part of the transaction.
+pub fn Scene.touch_movie(mut s: Scene) {
+    open(mut s)
+    if s.movie_were.is_none() { s.movie_were = .Some(s.movie.clone()) }
+}
+/// Its place among the shots.
+pub fn Scene.shot_at(s: Scene, id: u32) -> Option<u64> { if id == 0 { .None } else { s.movie.shots.find_index({ k => k.id == id }) } }
+pub fn Scene.shot_named(s: Scene, name: str) -> Option<u64> { s.movie.shots.find_index({ k => k.name == name }) }
+/// The one that is looked at.
+pub fn Scene.shot_now(s: Scene) -> Option<u64> { s.shot_at(s.shot) }
+/// The frame after the last one of a shot.
+pub fn shot_end(s: bee_files.Shot) -> i32 { s.start + s.length }
+/// How many frames all shots before this one have; with the number of shots: how long the film is.
+pub fn Scene.film_before(s: Scene, k: u64) -> i64 {
+    let n: i64 = 0
+    for i in 0..std.num.min(k, s.movie.shots.len()) { n += s.movie.shots[i].length.to_i64() }
+    n
+}
+pub fn Scene.film_frames(s: Scene) -> i64 { s.film_before(s.movie.shots.len()) }
+/// Which shot a frame of the film is in, and which frame of the scene it shows. The first one is 0.
+pub fn Scene.film_frame(s: Scene, n: i64) -> Option<(u64, i32)> {
+    if n < 0 { return .None }
+    let left = n
+    for k in 0..s.movie.shots.len() {
+        let long = s.movie.shots[k].length.to_i64()
+        if left < long { return .Some((k, s.movie.shots[k].start + left.to_i32())) }
+        left -= long
+    }
+    .None
+}
+/// The camera of a shot: its own, or else the one that all pictures are made with.
+pub fn Scene.shot_eye(s: Scene, k: u64) -> Option<u64> {
+    if s.movie.shots[k].camera is .Some(c) && s.is_there(c.to_u64()) && s.objects[c.to_u64()].lens().is_some() { return .Some(c.to_u64()) }
+    s.usual_eye()
+}
+/// The frames of the scene reach as far as those of the shots.
+priv fn hold_shots(mut s: Scene) {
+    let to = s.film
+    for k in s.movie.shots {
+        to.first = std.num.min(to.first, k.start)
+        to.last = std.num.max(to.last, shot_end(k) - 1)
+    }
+    let _ = s.set_film(to)
+}
+pub fn is_shot_sound(start: i32, length: i32) -> bool { start >= 0 && length >= 1 && start <= END_OF_ALL && length <= END_OF_ALL - start + 1 }
+/// A new one, before the one at `at`. Its name gets a number if another has it. `None` if there are too many. Its frames have to be sound.
+pub fn Scene.add_shot(mut s: Scene, move new: bee_files.Shot, at: u64) -> Option<u32> {
+    if s.movie.shots.len() >= SHOTS || !is_shot_sound(new.start, new.length) { return .None }
+    let last: u32 = 0
+    for k in s.movie.shots { last = std.num.max(last, k.id) }
+    let id = last + 1
+    new.id = id
+    new.name = free_shot(s, new.name, 0)
+    s.touch_movie()
+    let after: Vec<bee_files.Shot> = []
+    let n = std.num.min(at, s.movie.shots.len())
+    while s.movie.shots.len() > n { if s.movie.shots.try_pop() is .Some(k) { after.push(move k) } }
+    s.movie.shots.push(move new)
+    while after.try_pop() is .Some(k) { s.movie.shots.push(move k) }
+    hold_shots(mut s)
+    .Some(id)
+}
+/// `wanted` if no other shot has it, or else with the first number that is free. "" is for "Shot 1" and so on.
+priv fn free_shot(s: Scene, wanted: str, but: u32) -> str {
+    let name = wanted.trim().clone()
+    let is_free = !name.is_empty() && !s.movie.shots.any({ k => k.id != but && k.name == name })
+    if is_free { return name }
+    let stem = if name.is_empty() { "Shot" } else { name }
+    let k: u64 = if name.is_empty() { 1 } else { 2 }
+    while s.movie.shots.any({ o => o.id != but && o.name == "$stem $k" }) { k += 1 }
+    "$stem $k"
+}
+/// Another one in the place of that one, with its number. `false`: its frames can't be, and nothing changes.
+pub fn Scene.set_shot(mut s: Scene, k: u64, move to: bee_files.Shot) -> bool {
+    if !is_shot_sound(to.start, to.length) { return false }
+    to.id = s.movie.shots[k].id
+    to.name = free_shot(s, to.name, to.id)
+    s.touch_movie()
+    let _ = std.mem.replace(mut s.movie.shots[k], move to)
+    hold_shots(mut s)
+    true
+}
+pub fn Scene.remove_shot(mut s: Scene, k: u64) {
+    s.touch_movie()
+    let _ = try s.movie.shots.remove(k)
+}
+/// It comes before the one that is at `to` now, or to the end.
+pub fn Scene.move_shot(mut s: Scene, k: u64, to: u64) {
+    if to == k || to == k + 1 { return }
+    s.touch_movie()
+    let all: Vec<bee_files.Shot> = []
+    for i in 0..s.movie.shots.len() + 1 {
+        if i == to || (i == s.movie.shots.len() && to > i) { all.push(s.movie.shots[k].clone()) }
+        if i < s.movie.shots.len() && i != k { all.push(s.movie.shots[i].clone()) }
+    }
+    s.movie.shots = all
+}
+
+// ---- who and where
+pub fn Scene.role_of(s: Scene, folder: u32) -> Option<u64> { s.movie.roles.find_index({ r => r.folder == folder }) }
+/// The folders that are somebody, or places, in the order in which they came.
+pub fn Scene.roles(s: Scene, kind: u32) -> Vec<u32> { [r.folder for r in s.movie.roles if r.kind == kind] }
+/// A folder is somebody or a place from now on. Without an `about`, what was told of it stays. `false` if there are too many.
+pub fn Scene.give_role(mut s: Scene, folder: u32, kind: u32, about: Option<str>) -> bool {
+    let k = s.role_of(folder)
+    if k.is_none() && s.movie.roles.len() >= ROLES { return false }
+    s.touch_movie()
+    if k is .Some(i) {
+        if s.movie.roles[i].kind != kind { forget_role(mut s, folder) }
+        s.movie.roles[i].kind = kind
+        if about is .Some(t) { s.movie.roles[i].about = t.clone() }
+        return true
+    }
+    s.movie.roles.push(bee_files.Role { folder, kind, about: if about is .Some(t) { t.clone() } else { "" } })
+    true
+}
+/// No shot says anything of it any more.
+priv fn forget_role(mut s: Scene, folder: u32) {
+    for k in 0..s.movie.shots.len() {
+        if s.movie.shots[k].set == folder { s.movie.shots[k].set = 0 }
+        s.movie.shots[k].absent.retain({ a => a != folder })
+    }
+}
+/// It is a folder like others again.
+pub fn Scene.take_role(mut s: Scene, folder: u32) {
+    let .Some(k) = s.role_of(folder) else { return }
+    s.touch_movie()
+    forget_role(mut s, folder)
+    let _ = try s.movie.roles.remove(k)
+}
+
+// ---- what a shot leaves out
+/// The folders whose objects aren't in the shot that is looked at: other places than its own, and those who are absent.
+pub fn Scene.veil(s: Scene) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    let .Some(k) = s.shot_now() else { return out }
+    let set = s.movie.shots[k].set
+    if set == 0 && s.movie.shots[k].absent.is_empty() { return out }
+    let off: Vec<u32> = s.movie.shots[k].absent.clone()
+    // A place in another one: that is around it, or a part of it.
+    if set != 0 { for p in s.roles(PLACE) { if !folder_within(s.folders, p, set) && !folder_within(s.folders, set, p) { off.push(p) } } }
+    for f in s.folders { if off.any({ o => folder_within(s.folders, f.id, o) }) { let _ = out.insert(f.id) } }
+    out
+}
+/// It is there and shown, also in the shot. `veil`: as `Scene.veil` has it.
+pub fn Object.shows(o: Object, veil: Set<u32>) -> bool { o.is_there() && o.visible && !veil.contains(o.folder) }

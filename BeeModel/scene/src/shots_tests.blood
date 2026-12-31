@@ -1,0 +1,116 @@
+namespace bee_scene
+
+/// Two places and two folk, each a folder with one thing in it, and two cameras.
+priv fn film_stage() -> (Scene, History) {
+    let s = Scene.bare()
+    let h = History.new()
+    for n in ["Kitchen", "Garden", "Bo", "Mia"] {
+        let i = s.add("Cube", "$n's", Vec3.zero())
+        let f = s.add_folder(n, 0, 0) ?? 0
+        s.put_in_folder([i], f)
+        let _ = s.give_role(f, if f < 3 { PLACE } else { SOMEBODY }, .None)
+    }
+    let _ = s.add_camera("Wide", Optics {}, Vec3.zero(), Vec3.zero())
+    let _ = s.add_camera("Close", Optics {}, Vec3.zero(), Vec3.zero())
+    h.push(s.commit("Stage"))
+    (s, h)
+}
+priv fn in_sight(s: Scene) -> Vec<str> { [s.objects[i].name.clone() for i in s.visible() if s.objects[i].what == .Mesh] }
+priv fn shots_in(s: Scene) -> Vec<str> { [k.name.clone() for k in s.movie.shots] }
+priv fn a_shot(name: str, camera: Option<u32>, start: i32, length: i32) -> bee_files.Shot { bee_files.Shot { id: 0, name: name.clone(), camera, start, length } }
+
+test "a shot shows its own place and who is in it" {
+    let (s, h) = film_stage()
+    let _ = s.add_shot(bee_files.Shot { set: 1, absent: [4], ..a_shot("", .Some(5), 1, 10) }, 0)
+    let _ = s.add_shot(a_shot("", .None, 11, 10), 9)
+    h.push(s.commit("Shots"))
+    assert in_sight(s).len() == 4 && s.eye() == .Some(4)
+    s.shot = 1
+    assert in_sight(s) == ["Kitchen's", "Bo's"] && s.eye() == .Some(5)
+    s.shot = 2
+    assert in_sight(s).len() == 4 && s.eye() == .Some(4)
+    // Without its camera it has the usual one.
+    s.shot = 1
+    s.remove([5])
+    assert s.eye() == .Some(4)
+    s.roll_back()
+    // The garden is a part of the kitchen now, and then the other way round.
+    s.touch_folders()
+    s.folders[1].inside = 1
+    assert in_sight(s) == ["Kitchen's", "Garden's", "Bo's"]
+    s.movie.shots[0].set = 2
+    assert in_sight(s) == ["Kitchen's", "Garden's", "Bo's"]
+    s.roll_back()
+    // One that isn't there any more hides nothing.
+    s.shot = 77
+    assert in_sight(s).len() == 4
+}
+
+test "shots can be put in order, and all of it undone" {
+    let (s, h) = film_stage()
+    for n in ["a", "b", "c", "b"] { let _ = s.add_shot(a_shot(n, .None, 1, 24), 99) }
+    h.push(s.commit("Shots"))
+    assert shots_in(s) == ["a", "b", "c", "b 2"] && s.film.last == 250 && s.film_frames() == 96
+    for m in [(0u64, 4u64, "bcb 2a"), (3, 0, "b 2abc"), (1, 3, "acbb 2"), (2, 2, "abcb 2"), (2, 3, "abcb 2"), (2, 1, "acbb 2")] {
+        s.move_shot(m.0, m.1)
+        assert std.text.join(shots_in(s), "") == m.2
+        s.roll_back()
+    }
+    // The scene has the frames that they need.
+    assert s.set_shot(3, a_shot("long", .None, 200, 100)) && s.film.last == 299 && s.movie.shots[3].id == 4
+    assert !s.set_shot(3, a_shot("none", .None, 200, 0)) && !s.set_shot(3, a_shot("late", .None, 999_999, 3))
+    h.push(s.commit("Longer"))
+    s.remove_shot(0)
+    h.push(s.commit("Fewer"))
+    assert shots_in(s) == ["b", "c", "long"]
+    let after = s.movie.clone()
+    let _ = h.undo(mut s)
+    let _ = h.undo(mut s)
+    assert shots_in(s) == ["a", "b", "c", "b 2"] && s.film.last == 250
+    let _ = h.redo(mut s)
+    let _ = h.redo(mut s)
+    assert s.movie == after && s.film.last == 299
+}
+
+test "frames of the film are frames of the scene" {
+    let (s, _h) = film_stage()
+    let _ = s.add_shot(a_shot("a", .None, 10, 5), 0)
+    let _ = s.add_shot(a_shot("b", .None, 3, 2), 1)
+    assert s.film_frame(0) == .Some((0, 10)) && s.film_frame(4) == .Some((0, 14)) && s.film_frame(5) == .Some((1, 3)) && s.film_frame(6) == .Some((1, 4))
+    assert s.film_frame(7).is_none() && s.film_frame(-1).is_none() && s.film_before(1) == 5
+}
+
+test "a folder that goes is in no shot" {
+    let (s, _h) = film_stage()
+    let _ = s.add_shot(bee_files.Shot { set: 2, absent: [3, 4], ..a_shot("", .None, 1, 10) }, 0)
+    s.remove_folder(2)
+    s.remove_folder(3)
+    assert s.movie.shots[0].set == 0 && s.movie.shots[0].absent == [4] && s.roles(PLACE) == [1] && s.roles(SOMEBODY) == [4]
+    // And one that is a place now is no longer somebody who is absent.
+    assert s.give_role(4, PLACE, .Some("dark")) && s.movie.shots[0].absent.is_empty() && s.movie.roles.len() == 2 && s.movie.roles[1].about == "dark"
+}
+
+test "the film comes back from a file, and what is wrong with it is put right" {
+    let (s, _h) = film_stage()
+    let _ = s.add_shot(bee_files.Shot { set: 1, absent: [4], about: "She\nsleeps", ..a_shot("One", .Some(5), 1, 300) }, 0)
+    let _ = s.add_shot(a_shot("Two", .Some(4), 1, 10), 1)
+    s.movie.script = "Once"
+    // Things of the file aren't at the places of the objects.
+    s.remove([0])
+    let _ = s.commit("All")
+    let f = s.to_file(bee_files.File {}, Camera.new())
+    assert f.movie.shots[0].camera == .Some(4)
+    let t = Scene.of(f)
+    assert t.movie.shots[0].camera == .Some(4) && t.movie.shots[0].about == "She\nsleeps" && t.movie.shots[0].set == 1 && t.movie.script == "Once" && t.movie.roles == s.movie.roles
+    f.setup = .None
+    f.movie.shots[1].id = 1
+    f.movie.shots[1].camera = .Some(99)
+    f.movie.shots[1].length = -5
+    f.movie.shots[0].set = 4
+    f.movie.shots[0].absent = [1, 3, 9]
+    f.movie.roles.push(bee_files.Role { folder: 77, kind: 0 })
+    f.movie.roles.push(bee_files.Role { folder: 1, kind: 0 })
+    let w = Scene.of(f)
+    assert w.movie.roles.len() == 4 && w.film.last == 300
+    assert w.movie.shots[1].id == 2 && w.movie.shots[1].camera.is_none() && w.movie.shots[1].length == 1 && w.movie.shots[0].set == 0 && w.movie.shots[0].absent == [3]
+}

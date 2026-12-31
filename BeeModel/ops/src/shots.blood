@@ -1,0 +1,347 @@
+/// The film by commands: who plays in it, where, its shots, and playing it from its first shot to its last.
+namespace bee_ops
+
+/// How long a shot is if nobody says: in seconds.
+const SHOT_LASTS: f32 = 3.0
+priv const NO_SHOTS: str = "there are no shots yet: shot.add makes one"
+priv const FRAMES_ARE: str = "a shot has at least one frame, and its frames go from 0 to 1000000"
+
+/// The shot that is asked for, or the one that is looked at.
+priv fn shot_asked(s: bee_scene.Scene, g: bee_commands.Given) -> Result<u64, str> {
+    if s.movie.shots.is_empty() { return .Err(NO_SHOTS) }
+    if g.text("name") is .Some(n) { return known_shot(s, n) }
+    if s.shot_now() is .Some(k) { .Ok(k) } else { .Err("which shot? Give its name") }
+}
+priv fn known_shot(s: bee_scene.Scene, name: str) -> Result<u64, str> { if s.shot_named(name.trim()) is .Some(k) { .Ok(k) } else { .Err("no shot \"${name.trim()}\"${if s.movie.shots.is_empty() { "" } else { ": there are ${few([k.name.clone() for k in s.movie.shots])}" }}") } }
+/// The folders of these names, with commas between them, that are somebody; or why one isn't.
+priv fn folk_named(s: bee_scene.Scene, names: str) -> Result<Vec<u32>, str> {
+    let out: Vec<u32> = []
+    for part in names.split(",") {
+        let n = part.trim().clone()
+        if n.is_empty() { continue }
+        match role_named(s, n, bee_scene.SOMEBODY) { .Ok(f) => out.push(f), .Err(why) => return .Err(why.clone()) }
+    }
+    .Ok(out)
+}
+priv fn role_named(s: bee_scene.Scene, name: str, kind: u32) -> Result<u32, str> {
+    let what = if kind == bee_scene.PLACE { "set" } else { "character" }
+    if s.folder_named(name.trim()) is .Some(f) && s.role_of(f) is .Some(k) && s.movie.roles[k].kind == kind { return .Ok(f) }
+    let all = [folder_called(s, f) for f in s.roles(kind)]
+    .Err("no $what \"${name.trim()}\": ${if all.is_empty() { "film.cast makes one of a folder, or of what is selected" } else { "there are ${few(all)}" }}")
+}
+/// What a folder is called, or "".
+pub fn folder_called(s: bee_scene.Scene, id: u32) -> str { if s.folder(id) is .Some(k) { s.folders[k].name.clone() } else { "" } }
+
+/// What is said of a shot, on top of what it is already.
+priv fn told_shot(s: bee_scene.Scene, mut to: bee_files.Shot, g: bee_commands.Given) -> Result<(), str> {
+    let rate = s.film.rate
+    if g.number("start") is .Some(v) { to.start = frame_of(v) }
+    if g.number("end") is .Some(v) {
+        if g.number("seconds").is_some() { return .Err("give either end or seconds") }
+        to.length = frame_of(v) - to.start + 1
+    }
+    if g.number("seconds") is .Some(v) { to.length = std.num.max(frame_of(v.max(0.0).min(1.0e6) * rate), if v > 0.0 { 1 } else { 0 }) }
+    if !bee_scene.is_shot_sound(to.start, to.length) { return .Err(FRAMES_ARE) }
+    if g.text("camera") is .Some(n) {
+        if g.flag("here") == .Some(true) { return .Err("give either camera or here") }
+        if n.trim().is_empty() { to.camera = .None } else {
+            let .Some(i) = s.named(n.trim()) else { return .Err("no object \"${n.trim()}\"") }
+            if s.objects[i].lens().is_none() { return .Err("${n.trim()} isn't a camera") }
+            to.camera = .Some(i.to_u32())
+        }
+    }
+    if g.text("set") is .Some(n) { to.set = if n.trim().is_empty() { 0u32 } else { match role_named(s, n, bee_scene.PLACE) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) } } }
+    if g.text("who") is .Some(n) {
+        let here = match folk_named(s, n) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+        to.absent = [f for f in s.roles(bee_scene.SOMEBODY) if !here.contains(f)]
+    }
+    if g.text("about") is .Some(t) {
+        if t.len() > bee_scene.TELLS { return .Err("that is too long") }
+        to.about = t.clone()
+    }
+    .Ok(())
+}
+/// A new camera where one looks from.
+priv fn camera_for_shot(mut e: Editor) -> u32 {
+    let had = e.scene.selected()
+    let active = e.scene.active
+    let i = new_camera(mut e, "Camera")
+    e.scene.select_only(had)
+    e.scene.set_active(active)
+    i.to_u32()
+}
+priv fn shot_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "shot.add" => add_shot_by(mut e, g)
+        "shot.cut" => cut_shot(mut e, g)
+        "shot.go" => {
+            let k: u64 = 0
+            if g.number("by") is .Some(v) {
+                if e.scene.movie.shots.is_empty() { return .Err(NO_SHOTS) }
+                let n = e.scene.movie.shots.len().to_i64()
+                let at = if e.scene.shot_now() is .Some(i) { i.to_i64() } else if v > 0.0 { -1i64 } else { n }
+                k = std.num.clamp(at + frame_of(v).to_i64(), 0, n - 1).to_u64()
+            } else { match shot_asked(e.scene, g) { .Ok(i) => { k = i }, .Err(why) => return .Err(why.clone()) } }
+            e.see_shot(k)
+            .Ok("")
+        }
+        "shot.none" => {
+            e.scene.shot = 0
+            e.reel = false
+            e.leave()
+            .Ok("")
+        }
+        "shot.list" => .Ok(shots_listed(e.scene))
+        _ => {
+            let k = match shot_asked(e.scene, g) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+            if id == "shot.set" { return set_shot_by(mut e, k, g) }
+            if id == "shot.move" { return move_shot_by(mut e, k, g) }
+            // shot.remove: the one after it is looked at then.
+            let name = e.scene.movie.shots[k].name.clone()
+            let was = e.scene.movie.shots[k].id
+            e.scene.remove_shot(k)
+            if e.scene.shot == was {
+                let n = e.scene.movie.shots.len()
+                if n == 0 {
+                    e.scene.shot = 0
+                    e.leave()
+                } else { e.see_shot(std.num.min(k, n - 1)) }
+            }
+            .Ok("$name is gone. Its camera and what is in it stay")
+        }
+    }
+}
+priv fn add_shot_by(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let n = e.scene.movie.shots.len()
+    // It goes on where the one before it ends, seen by the same camera, with the same folk at the same place.
+    let after: Option<u64> = if e.scene.shot_now() is .Some(k) { .Some(k) } else if n > 0 { .Some(n - 1) } else { .None }
+    let at = if after is .Some(k) { k + 1 } else { 0 }
+    if g.text("before") is .Some(b) { at = if b.trim().is_empty() { n } else { match known_shot(e.scene, b) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) } } }
+    let film = e.scene.film
+    let new = bee_files.Shot { id: 0, name: g.text("name") ?? "", start: film.first, length: std.num.max((SHOT_LASTS * film.rate).round().to_i32(), 1) }
+    if after is .Some(k) {
+        let had = e.scene.movie.shots[k].clone()
+        new.start = bee_scene.shot_end(had)
+        new.camera = had.camera
+        new.set = had.set
+        new.absent = had.absent.clone()
+    } else if e.scene.eye() is .Some(c) { new.camera = .Some(c.to_u32()) }
+    if !new.name.is_empty() && !is_name(new.name) { return .Err(NO_NAME) }
+    if g.text("name") is .Some(t) && e.scene.shot_named(t.trim()).is_some() { return .Err("there is a shot ${t.trim()} already") }
+    if told_shot(e.scene, mut new, g) is .Err(why) { return .Err(why.clone()) }
+    if g.flag("here") == .Some(true) || (new.camera.is_none() && e.scene.eye().is_none() && g.text("camera").is_none()) { new.camera = .Some(camera_for_shot(mut e)) }
+    let .Some(id) = e.scene.add_shot(new, at) else { return .Err("there are too many shots") }
+    let k = e.scene.shot_at(id) ?? 0
+    e.see_shot(k)
+    .Ok("Added ${shot_in_short(e.scene, k)}")
+}
+priv fn set_shot_by(mut e: Editor, k: u64, g: bee_commands.Given) -> Result<str, str> {
+    let to = e.scene.movie.shots[k].clone()
+    if g.text("rename") is .Some(t) && t.trim() != to.name {
+        if !is_name(t) { return .Err(NO_NAME) }
+        if e.scene.shot_named(t.trim()).is_some() { return .Err("there is a shot ${t.trim()} already") }
+        to.name = t.trim()
+    }
+    if told_shot(e.scene, mut to, g) is .Err(why) { return .Err(why.clone()) }
+    if g.flag("here") == .Some(true) { to.camera = .Some(camera_for_shot(mut e)) }
+    let sees = to.camera != e.scene.movie.shots[k].camera
+    if !e.scene.set_shot(k, to) { return .Err(FRAMES_ARE) }
+    if e.scene.shot_now() == .Some(k) {
+        if sees { e.look_through() }
+        go_in_shot(mut e, k)
+    }
+    .Ok("")
+}
+priv fn move_shot_by(mut e: Editor, k: u64, g: bee_commands.Given) -> Result<str, str> {
+    let n = e.scene.movie.shots.len()
+    let to = n
+    if g.number("by") is .Some(v) {
+        let by = frame_of(v).to_i64()
+        // Behind the one that is there now, if it goes that way.
+        to = std.num.clamp(k.to_i64() + by + (if by > 0 { 1i64 } else { 0i64 }), 0, n.to_i64()).to_u64()
+    } else if g.text("before") is .Some(b) && !b.trim().is_empty() { to = match known_shot(e.scene, b) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) } }
+    e.scene.move_shot(k, to)
+    .Ok("")
+}
+/// The shot ends before the frame that is shown, and another one goes on from there.
+priv fn cut_shot(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let k = match shot_asked(e.scene, g) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    let had = e.scene.movie.shots[k].clone()
+    let f = if g.number("at") is .Some(v) { frame_of(v) } else { e.scene.frame() }
+    if f <= had.start || f >= bee_scene.shot_end(had) { return .Err("go to a frame in the middle of ${had.name} first: it goes from ${had.start} to ${bee_scene.shot_end(had) - 1}, and is cut before the frame that is shown") }
+    let new = bee_files.Shot { name: "", about: "", start: f, length: bee_scene.shot_end(had) - f, ..had.clone() }
+    if g.text("camera") is .Some(_) {
+        let own = match told_camera(e.scene, g) { .Ok(c) => c, .Err(why) => return .Err(why.clone()) }
+        new.camera = own
+    } else if g.flag("here") == .Some(true) { new.camera = .Some(camera_for_shot(mut e)) }
+    let first = bee_files.Shot { length: f - had.start, ..had }
+    if !e.scene.set_shot(k, first) { return .Err(FRAMES_ARE) }
+    let .Some(id) = e.scene.add_shot(new, k + 1) else { return .Err("there are too many shots") }
+    let at = e.scene.shot_at(id) ?? k
+    e.see_shot(at)
+    .Ok("Cut: ${shot_in_short(e.scene, at)} goes on from here")
+}
+priv fn told_camera(s: bee_scene.Scene, g: bee_commands.Given) -> Result<Option<u32>, str> {
+    let t = bee_files.Shot { id: 0, name: "", start: 0, length: 1 }
+    // Only the camera is asked for.
+    let n = g.text("camera") ?? ""
+    if n.trim().is_empty() { return .Ok(t.camera) }
+    let .Some(i) = s.named(n.trim()) else { return .Err("no object \"${n.trim()}\"") }
+    if s.objects[i].lens().is_none() { return .Err("${n.trim()} isn't a camera") }
+    .Ok(.Some(i.to_u32()))
+}
+
+// ---- looking at shots
+/// Looks at a shot through its camera, at its first frame if another one than one of its own is shown.
+pub fn Editor.see_shot(mut e: Editor, k: u64) {
+    if k >= e.scene.movie.shots.len() { return }
+    e.scene.shot = e.scene.movie.shots[k].id
+    go_in_shot(mut e, k)
+    if e.scene.eye().is_some() { e.look_through() }
+}
+priv fn go_in_shot(mut e: Editor, k: u64) {
+    let start = e.scene.movie.shots[k].start
+    let f = e.scene.frame()
+    e.since = .None
+    if f >= start && f < bee_scene.shot_end(e.scene.movie.shots[k]) { return }
+    let _ = e.scene.show_frame(start, e.most)
+}
+/// The frames that play: those of the shot that is looked at, or all of the scene.
+priv fn playing(s: bee_scene.Scene) -> bee_scene.Span {
+    let .Some(k) = s.shot_now() else { return s.film }
+    let shot: view bee_files.Shot = s.movie.shots[k]
+    bee_scene.Span { first: shot.start, last: bee_scene.shot_end(shot) - 1, ..s.film }
+}
+/// Which frame of the film is shown, from 0, if a shot is looked at.
+pub fn Editor.film_now(e: Editor) -> Option<i64> {
+    let .Some(k) = e.scene.shot_now() else { return .None }
+    let shot: view bee_files.Shot = e.scene.movie.shots[k]
+    .Some(e.scene.film_before(k) + std.num.clamp(e.scene.frame() - shot.start, 0, shot.length - 1).to_i64())
+}
+/// Shows a frame of the film, from 0: the shot that has it, and what is seen of that.
+pub fn Editor.go_film(mut e: Editor, n: i64) {
+    let last = e.scene.film_frames() - 1
+    if last < 0 { return }
+    let .Some(to) = e.scene.film_frame(std.num.clamp(n, 0, last)) else { return }
+    let id = e.scene.movie.shots[to.0].id
+    let other = e.scene.shot != id
+    e.scene.shot = id
+    e.scene.plays = false
+    e.since = .None
+    let _ = e.scene.show_frame(to.1, e.most)
+    if other && e.scene.eye().is_some() { e.look_through() }
+}
+/// All shots, one after the other, from the one that is looked at on; or it stops.
+priv fn play_film(mut e: Editor) -> Result<str, str> {
+    if e.scene.plays && e.reel {
+        e.scene.plays = false
+        e.reel = false
+        return .Ok("")
+    }
+    if e.scene.movie.shots.is_empty() { return .Err(NO_SHOTS) }
+    let last = e.scene.film_frames() - 1
+    // From its end it begins again.
+    let k = if e.film_now() is .Some(n) && n < last { e.scene.shot_now() ?? 0 } else { 0u64 }
+    if k == 0 && e.film_now() == .Some(last) {
+        let start = e.scene.movie.shots[0].start
+        let _ = e.scene.show_frame(start, 0)
+    }
+    e.see_shot(k)
+    e.scene.plays = true
+    e.reel = true
+    .Ok("")
+}
+/// The next shot of the film plays, or the first one again. `late`: by how many seconds.
+priv fn next_shot(mut e: Editor, now: f64, late: f64) {
+    let n = e.scene.movie.shots.len()
+    let k = (e.scene.shot_now() ?? 0) + 1
+    if k >= n { k = 0 }
+    e.scene.shot = e.scene.movie.shots[k].id
+    let start = e.scene.movie.shots[k].start
+    let _ = e.scene.show_frame(start, 0)
+    e.follow()
+    // What was lost by being late isn't lost for the film, if the shot is longer than that.
+    let long = e.scene.movie.shots[k].length.to_f64() / e.scene.film.rate.to_f64()
+    e.since = .Some(now - (if late < long { late } else { 0.0 }))
+}
+
+// ---- the film itself
+priv fn movie_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "film.set" => {
+            for n in ["title", "script"] { if g.text(n) is .Some(t) && t.len() > bee_scene.TELLS { return .Err("the $n is too long") } }
+            e.scene.touch_movie()
+            if g.text("title") is .Some(t) { e.scene.movie.title = on_a_line(t, 200) }
+            if g.text("script") is .Some(t) { e.scene.movie.script = t.clone() }
+            .Ok("")
+        }
+        "film.cast" => cast(mut e.scene, g)
+        "film.uncast" => {
+            let name = g.text("name") ?? ""
+            let f = match known_folder(e.scene, name) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+            if e.scene.role_of(f).is_none() { return .Err("${name.trim()} doesn't play in the film") }
+            e.scene.take_role(f)
+            .Ok("${name.trim()} is a folder like others again")
+        }
+        _ => play_film(mut e)
+    }
+}
+/// A folder is somebody or a place. One that isn't there yet is made of what is selected, with all that hangs on that, and its bones.
+priv fn cast(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let name = (g.text("name") ?? "").trim().clone()
+    if !is_name(name) { return .Err(NO_NAME) }
+    let kind = if g.text("kind") == .Some("Set") { bee_scene.PLACE } else { bee_scene.SOMEBODY }
+    let what = if kind == bee_scene.PLACE { "a set" } else { "a character" }
+    if g.text("about") is .Some(t) && t.len() > bee_scene.TELLS { return .Err("that is too long") }
+    let folder = s.folder_named(name)
+    let of: u64 = 0
+    if folder.is_none() {
+        let all = s.selected()
+        if all.is_empty() { return .Err("select what $name is made of first, or name a folder that is there") }
+        for i in s.selected() { for p in s.objects[i].pullers { if p is .Some(b) && s.is_there(b) {
+            let above = s.above(b)
+            all.push(if above.is_empty() { b } else { above[above.len() - 1] })
+        } } }
+        all = s.with_children(all)
+        all.sort()
+        all.dedup()
+        folder = s.add_folder(name, 0, if kind == bee_scene.PLACE { 4 } else { 2 })
+        if folder is .Some(f) { s.put_in_folder(all, f) }
+        of = all.len()
+    }
+    let .Some(f) = folder else { return .Err(FULL) }
+    if !s.give_role(f, kind, if g.text("about") is .Some(t) { .Some(t) } else { .None }) { return .Err("so many can't play in a film") }
+    .Ok("$name is $what of the film${if of > 0 { ", made of ${many(of)}" } else { "" }}")
+}
+
+// ---- as text
+/// A shot in a few words: what it is called, and for how long.
+pub fn shot_in_short(s: bee_scene.Scene, k: u64) -> str { "${s.movie.shots[k].name}, ${in_short(s.movie.shots[k].length.to_f32() / s.film.rate)} s" }
+/// The names of those who are in a shot.
+pub fn folk_in(s: bee_scene.Scene, k: u64) -> Vec<str> { [folder_called(s, f) for f in s.roles(bee_scene.SOMEBODY) if !s.movie.shots[k].absent.contains(f)] }
+/// A line for each shot, as arguments of shot.set.
+pub fn shots_listed(s: bee_scene.Scene) -> str {
+    let out: Vec<str> = []
+    for k in 0..s.movie.shots.len() {
+        let shot: view bee_files.Shot = s.movie.shots[k]
+        let line = "${bee_commands.quoted(shot.name)} start=${shot.start} end=${bee_scene.shot_end(shot) - 1} seconds=${in_short(shot.length.to_f32() / s.film.rate)} camera=${named_or(s, s.shot_eye(k), "none")}"
+        if shot.set != 0 { line.push(" set=${bee_commands.quoted(folder_called(s, shot.set))}") }
+        if !s.roles(bee_scene.SOMEBODY).is_empty() { line.push(" who=${bee_commands.quoted(std.text.join(folk_in(s, k), ", "))}") }
+        if !shot.about.is_empty() { line.push(" about=${bee_commands.quoted(shot.about)}") }
+        out.push(line)
+    }
+    std.text.join(out, "\n")
+}
+priv fn role_told(s: bee_scene.Scene, r: bee_files.Role) -> bee_mcp.Json {
+    let m: Vec<(str, bee_mcp.Json)> = [("folder", text_json(folder_called(s, r.folder))), ("is", text_json(if r.kind == bee_scene.PLACE { "set" } else { "character" })), ("objects", .Number(s.in_folder(r.folder).len().to_f64()))]
+    if !r.about.is_empty() { m.push(("about", text_json(r.about))) }
+    .Map(m)
+}
+/// For an AI: the film in a line, or all of it.
+priv fn movie_told(s: bee_scene.Scene, all: bool) -> Option<bee_mcp.Json> {
+    let m: view bee_files.Movie = s.movie
+    if m.title.is_empty() && m.script.is_empty() && m.roles.is_empty() && m.shots.is_empty() { return if all { .Some(text_json("there is none yet: film.set, film.cast and shot.add make one")) } else { .None } }
+    let long = in_short(s.film_frames().to_f32() / s.film.rate)
+    if !all { return .Some(text_json("${if m.title.is_empty() { "a film" } else { bee_commands.quoted(m.title) }} of $long s in ${m.shots.len()} shots, with ${s.roles(bee_scene.SOMEBODY).len()} characters and ${s.roles(bee_scene.PLACE).len()} sets: ask with \"film\" true for all of it")) }
+    .Some(bee_mcp.Json.map([("title", text_json(m.title)), ("script", text_json(shorter(m.script, 20_000))), ("seconds", text_json(long)), ("roles", .List([role_told(s, r) for r in m.roles])), ("shots", .List([text_json(l) for l in shots_listed(s).split("\n") if !l.is_empty()]))]))
+}

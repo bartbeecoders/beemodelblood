@@ -1,0 +1,125 @@
+namespace bee_ops
+
+/// Two sets, two characters, two cameras.
+priv fn film_editor() -> Editor {
+    let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+    e.look_by(1, 900.0, 600.0)
+    for n in ["Kitchen", "Garden", "Bo", "Mia"] {
+        assert e.run("object.add kind=Cube name=\"Box of $n\"").is_ok()
+        assert e.run("film.cast name=$n${if n == "Kitchen" || n == "Garden" { " kind=Set" } else { "" }}").is_ok()
+    }
+    assert e.run("object.add kind=Camera name=Wide at=0,-9,2 turn=80,0,0").is_ok() && e.run("object.add kind=Camera name=Close at=0,-3,2 turn=80,0,0").is_ok()
+    assert e.run("select.none").is_ok()
+    e
+}
+priv fn refused(mut e: Editor, order: str, why: str) -> bool {
+    let state = e.history.state()
+    let shot = e.scene.shot
+    e.run(order) is .Err(t) && t.contains(why) && e.history.state() == state && !e.scene.is_open() && e.scene.shot == shot
+}
+priv fn shows(e: Editor) -> str { std.text.join([e.scene.objects[i].name.replace("Box of ", "") for i in e.scene.visible() if e.scene.objects[i].what == .Mesh], " ") }
+
+test "shots are made one after the other" {
+    let e = film_editor()
+    assert e.run("shot.add set=Kitchen who=Bo camera=Wide") is .Ok(t) && t == "Added Shot 1, 3 s"
+    assert shows(e) == "Kitchen Bo" && e.inside == e.scene.named("Wide")
+    // It goes on from there, as it was.
+    assert e.run("shot.add name=Near camera=Close seconds=0.5").is_ok() && shows(e) == "Kitchen Bo" && e.scene.frame() == 73 && e.inside == e.scene.named("Close")
+    assert e.run("shot.add name=Out set=Garden who=\"Mia, Bo\" start=10 end=20 about=\"They \\\"run\\\"\"").is_ok() && shows(e) == "Garden Bo Mia"
+    assert shots_listed(e.scene) == "\"Shot 1\" start=1 end=72 seconds=3 camera=\"Wide\" set=\"Kitchen\" who=\"Bo\"\n\"Near\" start=73 end=84 seconds=0.5 camera=\"Close\" set=\"Kitchen\" who=\"Bo\"\n\"Out\" start=10 end=20 seconds=0.4583 camera=\"Close\" set=\"Garden\" who=\"Bo, Mia\" about=\"They \\\"run\\\"\""
+    assert e.run("shot.set set=\"\" who=\"\"").is_ok() && shows(e) == "Kitchen Garden"
+    assert e.run("shot.move by=-1").is_ok() && e.run("shot.go name=Near").is_ok() && e.run("shot.go by=5").is_ok() && e.scene.shot_now() == .Some(2)
+    assert e.run("shot.move name=Near before=\"Shot 1\"").is_ok() && [s.name.clone() for s in e.scene.movie.shots] == ["Near", "Shot 1", "Out"]
+    // What one sees now is what a new camera shows, and nothing else is selected.
+    let _ = e.run("shot.none")
+    assert shows(e) == "Kitchen Garden Bo Mia" && e.inside.is_none()
+    let _ = e.run("view.top")
+    let was = e.camera.eye()
+    assert e.run("shot.add before=\"\" here=true").is_ok() && e.scene.selected().is_empty() && e.camera.eye().minus(was).length() < 1.0e-2 && e.scene.shot_now() == .Some(3)
+    assert e.scene.eye() == e.scene.named("Camera")
+    let n = e.history.done.len()
+    assert e.run("edit.undo").is_ok() && e.scene.named("Camera").is_none() && e.scene.movie.shots.len() == 3 && e.scene.shot_now().is_none() && e.history.done.len() == n - 1
+}
+test "what a shot can't be is refused" {
+    let e = film_editor()
+    assert refused(mut e, "shot.set seconds=1", "no shots") && refused(mut e, "film.play", "no shots") && refused(mut e, "shot.go by=1", "no shots")
+    assert e.run("shot.add name=One").is_ok() && e.run("shot.none").is_ok()
+    for bad in [("shot.add name=One", "already"), ("shot.add camera=Bo", "no object"), ("shot.add camera=\"Box of Bo\"", "isn't a camera"), ("shot.add set=Bo", "no set \"Bo\": there are Kitchen, Garden"), ("shot.add who=\"Bo,Kitchen\"", "no character"),
+        ("shot.add seconds=0", "at least one"), ("shot.add start=10 end=9", "at least one"), ("shot.add start=-1", "at least one"), ("shot.add end=9 seconds=1", "either"), ("shot.set seconds=1", "which shot"), ("shot.go name=Two", "no shot"),
+        ("shot.cut name=One", "middle"), ("time.set end=10", "the shot One needs"), ("film.cast name=New", "select"), ("film.uncast name=Nobody", "no folder")] { assert refused(mut e, bad.0, bad.1) }
+    // The scene gets the frames that a shot needs.
+    assert e.run("shot.set name=One end=400").is_ok() && e.scene.film.last == 400
+}
+test "a shot is cut where the film stands" {
+    let e = film_editor()
+    assert e.run("shot.add name=One camera=Wide set=Kitchen about=Talk").is_ok() && e.run("time.go to=25").is_ok()
+    assert e.run("shot.cut camera=Close").is_ok() && e.inside == e.scene.named("Close") && e.scene.frame() == 25 && e.film_now() == .Some(24)
+    assert shots_listed(e.scene).replace(" who=\"Bo, Mia\"", "") == "\"One\" start=1 end=24 seconds=1 camera=\"Wide\" set=\"Kitchen\" about=\"Talk\"\n\"Shot 1\" start=25 end=72 seconds=2 camera=\"Close\" set=\"Kitchen\""
+    // The one that is gone leaves the one after it.
+    let _ = e.run("shot.go name=One")
+    assert e.run("shot.remove").is_ok() && e.scene.shot_now() == .Some(0) && e.inside == e.scene.named("Close")
+    assert e.run("shot.remove").is_ok() && e.scene.shot_now().is_none() && e.inside.is_none()
+}
+test "the film plays shot after shot" {
+    let e = film_editor()
+    assert e.run("shot.add name=A camera=Wide seconds=1").is_ok() && e.run("shot.add name=B camera=Close start=5 seconds=0.5").is_ok()
+    // From its end it begins again.
+    assert e.run("time.last").is_ok() && e.scene.frame() == 16 && e.run("film.play").is_ok() && e.scene.plays && e.reel && e.film_now() == .Some(0)
+    let _ = e.play(100.0)
+    assert e.play(100.5) && e.film_now() == .Some(12) && e.inside == e.scene.named("Wide")
+    // The cut comes in time, and the camera is the other one.
+    let _ = e.play(101.0)
+    assert e.scene.shot_now() == .Some(1) && e.inside == e.scene.named("Close") && e.scene.frame() == 5
+    let _ = e.play(101.25)
+    assert e.scene.frame() == 11 && e.film_now() == .Some(30)
+    let _ = e.play(101.5)
+    assert e.scene.shot_now() == .Some(0) && e.scene.frame() == 1
+    assert e.run("film.play").is_ok() && !e.scene.plays && !e.reel
+    // One alone goes round.
+    assert e.run("shot.go name=B").is_ok() && e.run("time.play").is_ok()
+    let _ = e.play(200.0)
+    let _ = e.play(200.25)
+    assert e.scene.frame() == 11
+    let _ = e.play(200.5)
+    assert e.scene.frame() == 5 && e.scene.shot_now() == .Some(1)
+    e.go_film(3)
+    assert !e.scene.plays && e.scene.shot_now() == .Some(0) && e.scene.frame() == 4 && e.inside == e.scene.named("Wide")
+}
+test "somebody is made of what is selected and all that belongs to it" {
+    let e = film_editor()
+    for o in ["object.add kind=Cube name=Body", "object.add kind=Cube name=Hat", "object.parent to=Body", "select.object name=Body", "film.cast name=Zed about=Tall"] { assert e.run(o).is_ok() }
+    let f = e.scene.folder_named("Zed") ?? 0
+    assert e.scene.in_folder(f).len() == 2 && e.scene.role_of(f) == .Some(4) && e.scene.movie.roles[4].about == "Tall"
+    // A folder without anything in it stays as long as it has a role.
+    assert e.run("folder.new name=Later empty=true").is_ok() && e.run("film.cast name=Later kind=Set").is_ok() && e.run("folder.tidy").is_ok() && e.scene.folder_named("Later").is_some()
+    assert e.run("film.uncast name=Later").is_ok() && e.run("folder.tidy").is_ok() && e.scene.folder_named("Later").is_none()
+    assert e.run("folder.remove name=Zed").is_ok() && e.scene.movie.roles.len() == 4
+    let _ = e.run("edit.undo")
+    assert e.scene.movie.roles.len() == 5
+}
+test "an AI makes a film, and asks before it changes the user's" {
+    let e = film_editor()
+    assert e.run("shot.add name=Mine set=Kitchen").is_ok()
+    let state = e.history.state()
+    assert does(mut e, "Film", [ask_for("", "film.set title=Night script=\"Once\nupon\""), ask_for("", "shot.add name=Its set=Garden seconds=1")]) && e.history.state() != state
+    // The user goes on looking at the same shot.
+    assert e.scene.shot_now() == .Some(0) && shows(e) == "Kitchen Bo Mia" && e.scene.movie.shots.len() == 2
+    assert does(mut e, "Film", one("", "shot.set name=Its seconds=2")) && does(mut e, "Film", one("", "film.set script=Twice"))
+    let .Ok(d) = e.act("Film 2", one("", "shot.set name=Mine seconds=2")) else { assert false; return }
+    assert d.proposed && d.film == ["changes the shot Mine"] && e.scene.movie.shots[0].length == 72
+    assert e.proposal_told() is .Some(t) && t == "AI: changes the shot Mine   (Film 2)"
+    assert e.accept().is_ok() && e.scene.movie.shots[0].length == 48
+    assert asks_first(mut e, "Film 3", one("", "shot.remove name=Mine")) && e.reject().is_ok()
+    assert asks_first(mut e, "Film 3", one("", "shot.move name=Its before=Mine")) == false
+    // What the user changes is the user's.
+    assert e.run("shot.set name=Its about=Mine").is_ok() && asks_first(mut e, "Film 4", one("", "shot.set name=Its seconds=3")) && e.reject().is_ok()
+    assert e.run("film.set script=Thrice").is_ok() && asks_first(mut e, "Film 4", one("", "film.set script=No"))
+    assert e.act("Film 4", one("", "shot.go name=Its")).is_err()
+}
+test "an AI can read the film" {
+    let e = film_editor()
+    assert e.looked(as_asked("{\"names\": [\"Bo\"]}")) is .Ok(t) && t.contains("2 characters and 2 sets")
+    assert e.run("shot.add name=One set=Kitchen who=Mia about=Hello").is_ok() && e.run("film.set title=Night script=\"Line one\"").is_ok()
+    let .Ok(t) = e.looked(as_asked("{\"names\": [\"Bo\"], \"film\": true}")) else { assert false; return }
+    for w in ["\"title\":\"Night\"", "Line one", "about=\\\"Hello\\\"", "\"folder\":\"Garden\"", "the shot One"] { assert t.contains(w) }
+}
