@@ -6,6 +6,7 @@
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh moving             a scene of things that move by keys, with the Timeline below it: Space plays it
+#   ./run.sh nodes              a scene of materials that are made of nodes: bricks, wood, marble, rust
 #   ./run.sh crates             a sample with pictures on materials: try Shading, Rendered
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
 #   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
@@ -68,7 +69,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | moving) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | moving | nodes) build_model; exec build/beemodel "$what" "$@" ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;

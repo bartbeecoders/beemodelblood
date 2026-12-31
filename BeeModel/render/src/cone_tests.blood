@@ -1,0 +1,97 @@
+/// How much of a pattern is worked out, by how wide a ray is there.
+namespace bee_render
+
+priv fn staged(s: Set, turn: [f32; 3], n: bee_scene.NodeNet) -> Option<Stage> needs { std.tasks.Tasks } {
+    let f = s.f.clone()
+    f.things[0].turn = turn
+    f.wears = [[0, 0, 0]]
+    f.nets = [n.words([])]
+    let ended: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    Stage.of(bee_scene.Scene.of(f), s.view_, Halt.of(ended, 1))
+}
+/// The red of what is seen there; -1 for nothing.
+priv fn red_from(g: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, c: Cone) -> f32 {
+    let dice = Dice.new(0, 0, 0)
+    let room = Room.new()
+    let .Some(h) = g.look_for(from, dir, CAMERA, c, mut dice, mut room) else { return -1.0 }
+    if h.feel is .Some(f) { f.color.x } else { -1.0 }
+}
+/// From ten metres above it, straight down.
+priv fn red_below(g: Stage, wide: f32, spread: f32) -> f32 { red_from(g, vec(3.1, 2.3, 10.0), vec(0.0, 0.0, -1.0), Cone { wide, spread, one: 0.0, flat: false }) }
+/// Two low layers that are as fine as the first.
+priv fn layered(k: bee_scene.NodeKind) -> Option<(bee_scene.NodeNet, u32)> {
+    let n = bee_scene.NodeNet.new()
+    let .Ok(i) = n.add(k) else { return .None }
+    n.nodes[1].ins[3].value = [0.1; 3]
+    n.nodes[1].ins[4].value = [1.0; 3]
+    .Some((n, i))
+}
+priv fn near(a: f32, b: f32, e: f32) -> bool { (a - b).abs() < e }
+
+test "noise far away loses its low layers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // A floor of a hundred metres with five cells of noise along it: twenty metres each.
+        let s = set(8, 8, 1)
+        let _ = put(mut s, plane(100.0), [0.0; 3], 1.0)
+        let .Some((n, noise)) = layered(.Noise) else { assert false; return }
+        assert n.link(noise, 0, 0, 0).is_ok()
+        let .Some(g) = staged(s, [0.0; 3], n) else { assert false; return }
+        let all = red_below(g, 0.0, 0.0)
+        let high = red_below(g, 1.0e6, 0.0)
+        assert (all - high).abs() > 1.0e-4 && (high - 0.5).abs() > 0.01
+        // A metre of it is all of it still; forty metres are two cells, and only the first layer, however the ray got that wide.
+        assert red_below(g, 1.0, 0.0) == all && red_below(g, 0.0, 0.1) == all && red_below(g, 0.5, 0.05) == all
+        assert red_below(g, 40.1, 0.0) == high && red_below(g, 0.0, 4.01) == high && red_below(g, 20.0, 2.01) == high
+        assert red_below(g, 39.0, 0.0) != high && red_below(g, 0.0, 3.9) != high && red_below(g, 20.0, 1.9) != high
+        // On the way there nothing jumps.
+        let last = all
+        for k in 1..83u32 {
+            let now = red_below(g, k.to_f32() * 0.5, 0.0)
+            assert (now - last).abs() < 0.002
+            last = now
+        }
+        assert last == high
+        // Turned, it is as fine along itself as it was, and what is through it still doesn't count.
+        let .Some(t) = staged(s, [50.0, 0.0, 0.0], n) else { assert false; return }
+        let a: f32 = 50.0 * PI / 180.0
+        let from = vec(3.1, 2.3 * a.cos() - 10.0 * a.sin(), 2.3 * a.sin() + 10.0 * a.cos())
+        let down = vec(0.0, a.sin(), -a.cos())
+        let seen: Vec<f32> = []
+        for w in [0.0f32, 1.0, 39.0, 40.1, 1.0e6] { seen.push(red_from(t, from, down, Cone { wide: w, spread: 0.0, one: 0.0, flat: true })) }
+        assert seen[1] == seen[0] && seen[2] != seen[4] && seen[3] == seen[4]
+    }
+}
+test "under a bump the camera's own ray sees all layers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = set(8, 8, 1)
+        let _ = put(mut s, plane(100.0), [0.0; 3], 1.0)
+        let .Some((n, noise)) = layered(.Noise) else { assert false; return }
+        let bump: u32 = 2
+        assert n.add(.Bump).is_ok()
+        assert n.link(noise, 0, bump, 2).is_ok()
+        assert n.link(bump, 0, 0, 3).is_ok()
+        assert n.link(noise, 0, 0, 0).is_ok()
+        let .Some(g) = staged(s, [0.0; 3], n) else { assert false; return }
+        let from = vec(3.1, 2.3, 10.0)
+        let down = vec(0.0, 0.0, -1.0)
+        let all = red_from(g, from, down, Cone { wide: 0.0, spread: 0.0, one: 0.0, flat: false })
+        assert red_from(g, from, down, Cone.of(50.0, false)) == all && red_from(g, from, down, Cone.of(500.0, true)) == all
+        assert red_from(g, from, down, Cone.of(0.01, false).on(40000.0, 1.0 / PI)) != all
+    }
+}
+test "how wide a ray gets" {
+    // A camera's ray is a pixel wide and no more; what a matt surface sends on is wider by a quarter for each metre after
+    // that, and what a mirror sends on by next to nothing. Of that only the last counts as scattered.
+    let c = Cone.of(0.01, false)
+    assert c.wide == 0.0 && c.spread == 0.01 && near(c.at(5.0).0, 0.05, 1.0e-6) && c.at(5.0).1 == 0.0 && c.at(700.0).1 == 0.0
+    let matt = c.on(5.0, 1.0 / PI)
+    assert near(matt.wide, 0.05, 1.0e-6) && near(matt.spread, 0.26, 1.0e-6)
+    assert near(matt.at(2.0).0, 0.57, 1.0e-5) && matt.at(2.0).1 > 0.5 && matt.at(2.0).1 < 0.55
+    // A mirror first: what comes after it is still as good as a pixel wide, and no more blurred than that.
+    let mirror = c.on(5.0, 1.0e6).at(2.0)
+    assert near(mirror.0, 0.07, 0.001) && mirror.1 > 0.0 && mirror.1 < 0.002
+    let flat = Cone.of(0.01, true)
+    assert flat.wide == 0.01 && flat.spread == 0.0 && flat.at(9.0).0 == 0.01 && flat.at(9.0).1 == 0.0 && flat.on(5.0, 1.0e9).wide == 0.01
+    let after = flat.on(5.0, 1.0 / PI).at(2.0)
+    assert near(after.0, 0.51, 1.0e-6) && near(after.1, 0.5, 1.0e-6)
+}
