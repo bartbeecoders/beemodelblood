@@ -1,0 +1,226 @@
+/// Materials: what objects are made of. Those of one name change together, in every slot of every object that has it; there
+/// is one as long as something is made of it. An object has a slot for each of its materials, and its mesh says which slot
+/// each face is of.
+namespace bee_scene
+
+/// The most slots of an object.
+pub const SLOTS: u64 = 1000
+/// Values of a surface by the names that commands have for them, from where, and to where.
+pub const PAINTS: [(str, f32, f32); 8] = [("metallic", 0.0, 1.0), ("roughness", 0.0, 1.0), ("strength", 0.0, 1.0e6), ("glass", 0.0, 1.0), ("ior", 1.0, 4.0), ("coat", 0.0, 1.0), ("coat_roughness", 0.0, 1.0), ("alpha", 0.0, 1.0)]
+
+/// In the order of `PAINTS`.
+pub fn Look.values(l: Look) -> [f32; 8] { [l.metallic, l.roughness, l.strength, l.glass, l.ior, l.coat, l.coat_roughness, l.alpha] }
+pub fn Look.with_values(l: Look, v: [f32; 8]) -> Look { Look { metallic: v[0], roughness: v[1], strength: v[2], glass: v[3], ior: v[4], coat: v[5], coat_roughness: v[6], alpha: v[7], ..l } }
+pub fn Look.is_sound(l: Look) -> bool {
+    for c in [l.color, l.glow] { for x in c { if !(x >= 0.0 && x <= 1.0) { return false } } }
+    let v = l.values()
+    for i in 0..PAINTS.len() { if !(v[i] >= PAINTS[i].1 && v[i] <= PAINTS[i].2) { return false } }
+    if l.cover is .Some(c) { c.is_sound() } else { true }
+}
+
+/// The name of the material in a slot; "" if it shares none.
+pub fn Object.material(o: Object, slot: u64) -> str { if slot < o.called.len() { o.called[slot].clone() } else { "" } }
+/// Which slots are of this material.
+pub fn Object.slots_of(o: Object, name: str) -> Vec<u64> { [k for k in 0..o.looks.len() if !name.is_empty() && k < o.called.len() && o.called[k] == name] }
+/// On which slot of this one the faces of another go when that cuts it or joins it, as in Blender: on the one with the same
+/// material, or else with the same number, or else on the first.
+fn Object.slots_for(o: Object, other: Object) -> Vec<u16> {
+    let n = o.looks.len()
+    let out: Vec<u16> = []
+    for k in 0..other.looks.len() {
+        let name = other.material(k)
+        let same = o.slots_of(name)
+        out.push(if k < n && (name.is_empty() || same.contains(k)) { k.to_u16() } else if !same.is_empty() { same[0].to_u16() } else if k < n { k.to_u16() } else { 0 })
+    }
+    out
+}
+/// Something is cut with another object, whose faces go to a slot by the names of materials.
+priv fn cuts(s: Scene) -> bool {
+    for o in s.objects { if !o.gone { for m in o.modifiers { if m.object.is_some() { return true } } } }
+    false
+}
+/// Every slot has a name, if only "".
+priv fn name_slots(mut o: Object) { while o.called.len() < o.looks.len() { o.called.push("") } }
+
+/// The names of all materials, in order.
+pub fn Scene.materials(s: Scene) -> Vec<str> {
+    let had: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for o in s.objects { if o.is_there() && o.what == .Mesh { for n in o.called { if !n.is_empty() && had.insert(n.clone()) { out.push(n.clone()) } } } }
+    out.sort_by({ (a: str, b: str) -> Ordering => a.cmp(b) })
+    out
+}
+/// All that has something of it.
+pub fn Scene.made_of(s: Scene, name: str) -> Vec<u64> { [i for i in 0..s.objects.len() if !s.objects[i].gone && s.objects[i].what != .Other && !s.objects[i].slots_of(name).is_empty()] }
+/// What a material is, from any slot that has it.
+pub fn Scene.material(s: Scene, name: str) -> Option<Look> {
+    for i in s.made_of(name) { return .Some(s.objects[i].looks[s.objects[i].slots_of(name)[0]]) }
+    .None
+}
+/// A slot that is there gets another material, or with "" one of its own. Nothing else changes.
+pub fn Scene.put_material(mut s: Scene, i: u64, slot: u64, l: Look, name: str) {
+    if s.objects[i].looks[slot] == l && s.objects[i].material(slot) == name { return }
+    if s.objects[i].material(slot) != name && cuts(s) { s.touch_shape(i) } else { s.touch(i) }
+    name_slots(mut s.objects[i])
+    s.objects[i].looks[slot] = l
+    s.objects[i].called[slot] = name.clone()
+}
+/// A slot looks like this now, and so does all that is of the same material.
+pub fn Scene.paint(mut s: Scene, i: u64, slot: u64, l: Look) {
+    let name = s.objects[i].material(slot)
+    s.put_material(i, slot, l, name)
+    if name.is_empty() { return }
+    for k in s.made_of(name) { for j in s.objects[k].slots_of(name) { s.put_material(k, j, l, name) } }
+}
+/// One slot more, at the end.
+pub fn Scene.add_slot(mut s: Scene, i: u64, l: Look, name: str) {
+    if cuts(s) { s.touch_shape(i) } else { s.touch(i) }
+    name_slots(mut s.objects[i])
+    s.objects[i].looks.push(l)
+    s.objects[i].called.push(name.clone())
+}
+/// Takes a slot away, if there are others. Its faces go to the one before it, and those behind it move up; so it is for all
+/// that share the mesh. Which objects have lost one.
+pub fn Scene.remove_slot(mut s: Scene, i: u64, slot: u64) -> Vec<u64> {
+    let with: Vec<u64> = [i]
+    let k = s.objects[i].mesh
+    if !s.meshes[k].slots.is_empty() {
+        for j in s.sharing(i) { if j != i && s.objects[j].looks.len() > std.num.max(slot, 1) { with.push(j) } }
+        let new: Vec<u16> = [if v.to_u64() > slot || (v.to_u64() == slot && slot > 0) { v - 1 } else { v } for v in s.meshes[k].slots]
+        s.put_slots(i, new)
+    }
+    for j in with {
+        if cuts(s) { s.touch_shape(j) } else { s.touch(j) }
+        name_slots(mut s.objects[j])
+        let _ = s.objects[j].looks.try_remove(slot)
+        let _ = s.objects[j].called.try_remove(slot)
+    }
+    with
+}
+/// Which slot each face of an object's own mesh is of: as many as there are faces. All that share the mesh change.
+pub fn Scene.put_slots(mut s: Scene, i: u64, move slots: Vec<u16>) {
+    let from = s.objects[i].mesh
+    let rich = s.rich.contains(from)
+    let m = s.meshes[from].clone()
+    let any = false
+    for v in slots { if v > 0 { any = true } }
+    m.slots = if any { slots } else { [] }
+    put_mesh(mut s, i, move m)
+    // Its faces are the same ones, so what the file has with them stays.
+    if rich { keep_rich(mut s, s.objects[i].mesh) }
+}
+/// Which slot of an object a face of its own mesh is of.
+pub fn Scene.slot_at(s: Scene, i: u64, face: u64) -> u64 { std.num.min(slot_of(s.meshes[s.objects[i].mesh], face).to_u64(), s.objects[i].looks.len() - 1) }
+/// How many of the faces that it shows each slot has.
+pub fn Scene.slot_faces(s: Scene, i: u64) -> Vec<u64> {
+    let n = s.objects[i].looks.len()
+    let out: Vec<u64> = Vec.filled(n, 0)
+    let m: view Mesh = s.meshes[s.objects[i].shown]
+    if m.slots.is_empty() { out[0] = m.count() } else { for v in m.slots { out[std.num.min(v.to_u64(), n - 1)] += 1 } }
+    out
+}
+
+/// Puts a picture in a slot, or with `None` takes it off. White is under a new one, so that its colours are as they are; what
+/// was there comes back with taking it off. `picture`: its place among the scene's, from `keep_picture`.
+pub fn Scene.put_picture(mut s: Scene, i: u64, slot: u64, picture: Option<u64>) {
+    let l = s.objects[i].looks[slot]
+    l.odd = .None
+    let white: [f32; 3] = [1.0, 1.0, 1.0]
+    if picture is .Some(p) {
+        if l.cover is .Some(c) { l.cover = .Some(Cover { picture: p, ..c }) } else {
+            l.cover = .Some(Cover { picture: p, wrap: if s.meshes[s.objects[i].mesh].is_mapped() { .Map } else { .Box }, under: .Some(l.color) })
+            l.color = white
+        }
+    } else {
+        if l.cover is .Some(c) && c.under is .Some(was) && l.color == white { l.color = was }
+        l.cover = .None
+    }
+    s.paint(i, slot, l)
+}
+/// The pictures that something shows.
+pub fn Scene.pictures_used(s: Scene) -> Vec<u64> {
+    let used: Vec<bool> = Vec.filled(s.pictures.len(), false)
+    for o in s.objects { if !o.gone { for l in o.looks { if l.cover is .Some(c) { used[c.picture] = true } } } }
+    [i for i in 0..used.len() if used[i]]
+}
+/// Puts one among the scene's, unless it is there, and says where.
+pub fn Scene.keep_picture(mut s: Scene, move p: Picture) -> u64 { take_picture(mut s, move p) }
+
+// ---- in files
+/// Which net of nodes the slots of things have: by the thing and the slot.
+priv fn worn_in(f: bee_files.File) -> Map<(u32, u32), u32> {
+    let out: Map<(u32, u32), u32> = Map.new()
+    for w in f.wears { out.insert((w[0], w[1]), w[2]) }
+    out
+}
+/// Where among the scene's each picture of its file is, by its number there, from 1.
+priv fn pictures_in(s: Scene) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for i in 0..s.pictures.len() { if s.pictures[i].origin is .Some(k) { out.insert(k.to_u64() + 1, i) } }
+    out
+}
+/// Takes over the pictures that lie on something in the file.
+priv fn load_pictures(mut s: Scene, f: bee_files.File) {
+    let tried: Set<u64> = Set.new()
+    for t in f.things {
+        if t.paint is .Some(p) { load_picture(mut s, f, p.values, mut tried) }
+        for m in t.more { if m.values.len() > 5 { load_picture(mut s, f, m.values[5..], mut tried) } }
+    }
+}
+/// `v`: as `cover_of` has it. One that can't be read is left out.
+priv fn load_picture(mut s: Scene, f: bee_files.File, v: [f32], mut tried: Set<u64>) {
+    if v.len() < 13 { return }
+    let n = v[9].to_u64()
+    if n < 1 || n > f.pictures.len() || !tried.insert(n) { return }
+    // Its file isn't kept a second time.
+    if Picture.of(f.pictures[n - 1].name, f.pictures[n - 1].data.clone()) is .Ok(p) { s.pictures.push(Picture { origin: .Some((n - 1).to_u32()), data: [], ..p }) }
+}
+/// What the thing at that place is made of, and what its materials are called: one for each slot.
+priv fn made_in(t: bee_files.Thing, at: u64, pictures: Map<u64, u64>, worn: Map<(u32, u32), u32>) -> (Vec<Look>, Vec<str>) {
+    let first = Look { color: t.color, metallic: t.surface[0], roughness: t.surface[1] }
+    let called = ""
+    if t.paint is .Some(p) {
+        first = painted(first, p.values, pictures)
+        called = p.name.clone()
+    }
+    let looks: Vec<Look> = [first]
+    let names: Vec<str> = [called]
+    for m in t.more {
+        let v = m.values
+        looks.push(if v.len() < 5 { looks[0] } else { painted(Look { color: [v[0], v[1], v[2]], metallic: v[3], roughness: v[4] }, v.slice(5, v.len()), pictures) })
+        names.push(m.name.clone())
+    }
+    for k in 0..looks.len() { looks[k].net = worn.lookup((at.to_u32(), k.to_u32())) }
+    (looks, names)
+}
+/// `v`: the glow (3), how strong, glass, ior, coat, that one's roughness, alpha; and then what lies on it.
+priv fn painted(l: Look, v: [f32], pictures: Map<u64, u64>) -> Look {
+    if v.len() < 9 { return l }
+    let out = Look { glow: [v[0], v[1], v[2]], strength: v[3], glass: v[4], ior: v[5], coat: v[6], coat_roughness: v[7], alpha: v[8], ..l }
+    if v.len() < 13 { return out }
+    out.cover = cover_of(v, pictures)
+    if out.cover.is_none() { out.odd = .Some([v[9], v[10], v[11], v[12]]) }
+    out
+}
+/// Writes what an object is made of into its thing. `pictures`: see `keep_pictures`.
+priv fn put_looks(o: Object, pictures: [u32], mut t: bee_files.Thing) {
+    t.paint = .None
+    t.more = []
+    for i in 0..o.looks.len() {
+        let l = o.looks[i]
+        let called = o.material(i)
+        // The glow, how strong, glass, how it bends light, a coat and how rough that is, and how much is seen of it.
+        let rest: Vec<f32> = [l.glow[0], l.glow[1], l.glow[2], l.strength, l.glass, l.ior, l.coat, l.coat_roughness, l.alpha]
+        if l.cover is .Some(c) { for x in [pictures[c.picture].to_f32(), c.wrap.number().to_f32(), c.size, c.turn] { rest.push(x) } }
+        else if l.odd is .Some(v) { for x in v { rest.push(x) } }
+        if i == 0 {
+            t.color = l.color
+            t.surface = [l.metallic, l.roughness]
+            if !called.is_empty() || l != (Look { color: l.color, metallic: l.metallic, roughness: l.roughness, net: l.net }) { t.paint = .Some(bee_files.Paint { name: called, values: rest }) }
+            continue
+        }
+        let v: Vec<f32> = [l.color[0], l.color[1], l.color[2], l.metallic, l.roughness]
+        for x in rest { v.push(x) }
+        t.more.push(bee_files.Paint { name: called, values: v })
+    }
+}

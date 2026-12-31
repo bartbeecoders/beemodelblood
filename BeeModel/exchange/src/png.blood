@@ -1,0 +1,183 @@
+/// PNG.
+namespace bee_exchange
+
+priv fn long_at(d: [u8], at: u64) -> u32 { d[at].to_u32() << 24 | d[at + 1].to_u32() << 16 | d[at + 2].to_u32() << 8 | d[at + 3].to_u32() }
+priv fn short_at(d: [u8], at: u64) -> u32 { d[at].to_u32() << 8 | d[at + 1].to_u32() }
+
+/// What a PNG says of itself before its pixels.
+priv struct Sheet {
+    w: u32 = 0
+    h: u32 = 0
+    /// Bits of a number; and 0 grey, 2 colours, 3 numbers of a list of colours, 4 and 6 the first two with how opaque.
+    depth: u8 = 0
+    kind: u8 = 0
+    /// In seven rounds, each finer.
+    woven: bool = false
+    colors: Vec<u8> = []
+    clear: Vec<u8> = []
+    packed: Vec<u8> = []
+}
+/// `Err` with why it isn't read, `None` for one that is damaged.
+priv fn sheet_of(d: [u8]) -> Option<Result<Sheet, str>> {
+    let s = Sheet {}
+    let sums: Vec<u32> = Vec.with_capacity(256)
+    for i in 0u32..256 {
+        let c = i
+        for _ in 0..8 { c = c >> 1 ^ (if c & 1 == 1 { 0xedb8_8320u32 } else { 0u32 }) }
+        sums.push(c)
+    }
+    let at: u64 = 0
+    let ended = false
+    while !ended {
+        if at + 8 > d.len() { return .None }
+        let n = long_at(d, at).to_u64()
+        if n > d.len() || at + 8 + n > d.len() { return .None }
+        let name = d[at + 4..at + 8]
+        let body = d[at + 8..at + 8 + n]
+        if same(name, "IHDR") {
+            if n < 13 || body[10] != 0 || body[11] != 0 || body[12] > 1 { return .None }
+            s.w = long_at(body, 0)
+            s.h = long_at(body, 4)
+            s.depth = body[8]
+            s.kind = body[9]
+            s.woven = body[12] == 1
+        } else if same(name, "PLTE") { s.colors = body.to_vec() }
+        else if same(name, "tRNS") { s.clear = body.to_vec() }
+        else if same(name, "IDAT") { for b in body { s.packed.push(b) } }
+        else if same(name, "IEND") {
+            ended = true
+            continue
+        }
+        // One that starts with a capital can't be done without.
+        else if name[0] & 32 == 0 { return .Some(.Err("it has something that isn't read")) }
+        if at + 12 + n > d.len() { return .None }
+        // Of the name and what is in it. In what can be done without it doesn't matter.
+        if name[0] & 32 == 0 {
+            let c = 0xffff_ffffu32
+            for b in d[at + 4..at + 8 + n] { c = c >> 8 ^ sums[((c ^ b.to_u32()) & 255).to_u64()] }
+            if c ^ 0xffff_ffff != long_at(d, at + 8 + n) { return .None }
+        }
+        at += 12 + n
+    }
+    .Some(.Ok(s))
+}
+priv fn numbers_each(kind: u8) -> u64 { match kind { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => 0 } }
+priv fn is_known(kind: u8, depth: u8) -> bool {
+    match depth {
+        8 => numbers_each(kind) > 0
+        16 => numbers_each(kind) > 0 && kind != 3
+        1 | 2 | 4 => kind == 0 || kind == 3
+        _ => false
+    }
+}
+/// How many of `all` there are from `from` on, in such steps.
+priv fn part_from(all: u64, from: u64, step: u64) -> u64 { if all > from { (all - from + step - 1) / step } else { 0 } }
+
+/// After its first eight bytes.
+priv fn read_png(d: [u8]) -> Result<Image, str> {
+    let .Some(got) = sheet_of(d) else { return is_cut() }
+    let s = match move got { .Ok(s) => s, .Err(w) => return .Err(w) }
+    if s.w == 0 || s.h == 0 || !is_known(s.kind, s.depth) { return is_cut() }
+    if !fits(s.w, s.h) { return .Err("it is too large") }
+    let wide = s.w.to_u64()
+    let high = s.h.to_u64()
+    let bits = numbers_each(s.kind) * s.depth.to_u64()
+    // Where each round starts, and its steps: x, y, dx, dy.
+    let rounds: Vec<[u64; 4]> = if s.woven { [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] } else { [[0, 0, 1, 1]] }
+    let want: u64 = 0
+    for r in rounds {
+        let a = part_from(wide, r[0], r[2])
+        if a > 0 { want += ((a * bits + 7) / 8 + 1) * part_from(high, r[1], r[3]) }
+    }
+    // Two bytes before it say how it was packed. So little can't be so many pixels: who says so wants all the memory.
+    if s.packed.len() < 3 || want / 1100 > s.packed.len() { return is_cut() }
+    let raw: Vec<u8> = []
+    match try std.compress.deflate.inflate_prefix_into(s.packed[2..], std.compress.deflate.Options { max_out: want, size_hint: want }, 32768, mut raw) {
+        .Ok(_) => {}
+        .Err(_) => return is_cut()
+    }
+    if raw.len() < want { return is_cut() }
+    let dots: Vec<u8> = Vec.filled(wide * high * 4, 0)
+    let step = std.num.max(bits / 8, 1)
+    let at: u64 = 0
+    for r in rounds {
+        let a = part_from(wide, r[0], r[2])
+        if a == 0 { continue }
+        let n = (a * bits + 7) / 8
+        for j in 0..part_from(high, r[1], r[3]) {
+            // Each row says how it differs from what is left of it and above.
+            if !smooth_row(mut raw, at + 1, n, j > 0, step, raw[at]) { return is_cut() }
+            put_row(s, raw[at + 1..at + 1 + n], a, (j * r[3] + r[1]) * wide + r[0], r[2], mut dots)
+            at += n + 1
+        }
+    }
+    .Ok(Image { w: s.w, h: s.h, dots })
+}
+/// The row of `n` bytes at `at`; the one before it, if there is one, ends a byte earlier.
+priv fn smooth_row(mut raw: Vec<u8>, at: u64, n: u64, below: bool, step: u64, how: u8) -> bool {
+    if how > 4 { return false }
+    if how == 0 { return true }
+    let up = if below { at - 1 - n } else { 0u64 }
+    for i in 0..n {
+        let l = if i >= step { raw[at + i - step].to_u32() } else { 0u32 }
+        let u = if below { raw[up + i].to_u32() } else { 0u32 }
+        let add = match how {
+            1 => l
+            2 => u
+            3 => (l + u) / 2
+            _ => {
+                let c = if below && i >= step { raw[up + i - step].to_u32() } else { 0u32 }
+                let p = std.num.max(u, c) - std.num.min(u, c)
+                let q = std.num.max(l, c) - std.num.min(l, c)
+                let r = std.num.max(l + u, 2 * c) - std.num.min(l + u, 2 * c)
+                if p <= q && p <= r { l } else if q <= r { u } else { c }
+            }
+        }
+        raw[at + i] = ((raw[at + i].to_u32() + add) & 255).to_u8()
+    }
+    true
+}
+/// The `k`th number of a row, as it is.
+priv fn number_in(row: [u8], k: u64, depth: u8) -> u32 {
+    if depth == 8 { return row[k].to_u32() }
+    if depth == 16 { return short_at(row, k * 2) }
+    let bit = k * depth.to_u64()
+    row[bit / 8].to_u32() >> (8 - depth.to_u32() - (bit & 7).to_u32()) & ((1u32 << depth.to_u32()) - 1)
+}
+priv fn as_byte(v: u32, depth: u8) -> u8 { (match depth { 16 => v >> 8, 8 => v, 4 => v * 17, 2 => v * 85, _ => v * 255 }).to_u8() }
+/// `count` pixels: the first goes to `first`, and each `step` further.
+priv fn put_row(s: Sheet, row: [u8], count: u64, first: u64, step: u64, mut dots: Vec<u8>) {
+    let depth = s.depth
+    let to = first * 4
+    for i in 0..count {
+        let d: [u8; 4] = [0, 0, 0, 255]
+        match s.kind {
+            3 => {
+                let v = number_in(row, i, depth).to_u64()
+                if v * 3 + 2 < s.colors.len() { for k in 0..3 { d[k] = s.colors[v * 3 + k] } }
+                if v < s.clear.len() { d[3] = s.clear[v] }
+            }
+            2 | 6 => {
+                let each: u64 = if s.kind == 2 { 3 } else { 4 }
+                for k in 0..each { d[k] = as_byte(number_in(row, i * each + k, depth), depth) }
+                // One colour may stand for nothing.
+                if s.kind == 2 && s.clear.len() >= 6 {
+                    let gone = true
+                    for k in 0..3 { if number_in(row, i * 3 + k, depth) != short_at(s.clear, k * 2) { gone = false } }
+                    if gone { d[3] = 0 }
+                }
+            }
+            4 => {
+                let v = as_byte(number_in(row, i * 2, depth), depth)
+                d = [v, v, v, as_byte(number_in(row, i * 2 + 1, depth), depth)]
+            }
+            _ => {
+                let n = number_in(row, i, depth)
+                let v = as_byte(n, depth)
+                d = [v, v, v, if s.clear.len() >= 2 && n == short_at(s.clear, 0) { 0 } else { 255 }]
+            }
+        }
+        for k in 0..4 { dots[to + k] = d[k] }
+        to += step * 4
+    }
+}

@@ -63,3 +63,42 @@ has 'menu "Joint" Rope'; has 'menu "Holds" Weight'
 # The bar at the top has the name of the file.
 cmp -i $((30 * 1280 * 3 + 17)) "$tmp/apart.ppm" "$tmp/again.ppm" || fail "from the file it falls differently"
 echo "ok: pieces and joints are saved, and fall the same"
+
+# A crate with pictures looks the same when it is cut into pieces; with a joint beside it, all of that comes back after a crash.
+view() { python3 -I - "$tmp/$1" "$tmp/$2" "$3" <<'P'
+import sys
+def view(p):
+    d = open(p, 'rb').read(); w, h = 1280, 1200; d = d[-w * h * 3:]
+    return [d[(y * w + x) * 3:(y * w + x) * 3 + 3] for y in range(60, h - 30) for x in range(100, 1020)]
+a, b = view(sys.argv[1]), view(sys.argv[2]); off = sum(1 for p, q in zip(a, b) if max(abs(i - j) for i, j in zip(p, q)) > 3)
+wood = sum(1 for p in a if p[0] > p[2] + 40 and p[0] > 80)
+assert wood > 3000 and (off < 200 if sys.argv[3] == "same" else off > 2000), (wood, off)
+P
+}
+crates="$PWD/BeeModel/exchange/samples/crates.obj"
+said="$(do_it "$crates" --size 1280x1200 --do "run view.all; run select.none; shot whole.ppm; run select.object name=Floor; run physics.add kind=Passive; run select.object name=Crate; run object.move by=0,0,2; run physics.shatter count=15; run object.add kind=Cube name=Weight at=3,0,3; run physics.add; run joint.add kind=Rope; key ctrl+s; type ~/crates; key Enter; title")"
+has "crates.bee"
+said="$(do_it "$crates" --size 1280x1200 --do "run view.all; run select.object name=Crate; run physics.shatter count=15; run select.none; shot cut.ppm")"
+view whole.ppm cut.ppm same || fail "the pictures aren't where they were on the pieces"
+export BEE_COPIES="$tmp/copies"
+sum="$(md5sum "$tmp/crates.bee")"
+look="run view.all; run select.object name=Crate; run time.go to=1; run select.none; shot %s1.ppm; run time.go to=60; shot %s60.ppm; run view.shading kind=Rendered; shot %sr.ppm; run view.shading kind=Material; run select.object name=Crate; dump; run scene.list"
+# The first copy is made at the first change, and the next one half a minute later.
+change="run object.add kind=Torus at=-3,0,1"
+before="$(do_it "$tmp/crates.bee" --size 1280x1200 --do "$change; ${look//%s/was}")"
+rm -f "$tmp"/copies/*
+(cd "$tmp" && exec "$model" crates.bee --size 1280x1200 --do "$change; bench 100000") >/dev/null 2>&1 & pid=$!
+for _ in $(seq 200); do ls "$tmp"/copies/*.copy >/dev/null 2>&1 && break; sleep 0.05; done
+kill -9 $pid 2>/dev/null || fail "it ended before it was killed"
+wait $pid 2>/dev/null || true
+[[ "$sum" == "$(md5sum "$tmp/crates.bee")" ]] || fail "the crash changed the user's file"
+said="$(do_it --size 1280x1200 --do "click Bring back crates.bee; ${look//%s/now}; title")"
+unset BEE_COPIES
+has "* Untitled - BeeModel"; [[ -n "$(line "Rope Weight" 1)" ]] || fail "the joint isn't back: $said"
+said="${said//(out of view) /}"; before="${before//(out of view) /}"  # The panel is longer than the window.
+[[ "$(grep -E '^("|fact "Parts")' <<<"$said" | grep -v 'title')" == "$(grep -E '^("|fact "Parts")' <<<"$before")" ]] || fail "not all is back: $before --- $said"
+[[ "$(grep '^fact "Parts"' <<<"$said")" =~ ,\ [1-9][0-9]*\ loose ]] || fail "the crate doesn't break: $said"
+for k in 1 60 r; do view was$k.ppm now$k.ppm same || fail "it looks different after a crash (now$k.ppm)"; done
+view now1.ppm now60.ppm other || fail "nothing falls after a crash"
+echo "ok: pictures stay on the pieces, and all comes back after a crash"
+if [[ -n "${1:-}" ]]; then cp "$tmp"/*.ppm "$1/"; fi

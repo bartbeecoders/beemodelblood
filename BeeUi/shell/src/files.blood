@@ -1,5 +1,5 @@
 /// The care for a document in files: opening and saving, and the questions before anything is lost. Disks are read and
-/// written on other threads (`disk.blood`).
+/// written on other threads (`disk.blood`). What isn't saved is copied by itself, for after a crash (`copies.blood`).
 namespace bee_shell
 
 /// How an app calls its things.
@@ -23,8 +23,12 @@ pub struct Lost { pub old: bool, pub what: Vec<str> }
 pub trait Document {
     /// Tells its states apart: another number after each change.
     fn state(d: Self) -> u64;
-    /// The document as a new file.
-    fn write(mut d: Self) -> Vec<u8>;
+    /// The document as a new file. `of`: it is to be a copy of that one's unsaved changes, for after a crash; "" if not.
+    fn write(mut d: Self, of: str) -> Vec<u8>;
+    /// What `of` was, from the first bytes of such a file.
+    fn copy_of(d: Self, head: [u8]) -> Option<str>;
+    /// `false` while something is being changed, as by a drag: then no copy is made.
+    fn settled(_d: Self) -> bool { true }
     /// A file becomes the document; or why it can't, and then the document is as it was.
     fn put(mut d: Self, data: [u8]) -> Result<Lost, str>;
     /// A new one, as at the start.
@@ -35,12 +39,14 @@ pub trait Document {
 
 /// What waits for the answer to a question, or for a save.
 @derive(Eq)
-priv enum Then { None, New, Open(Option<str>), Quit }
+priv enum Then { None, New, Open(Option<str>), Recover, Quit }
 priv enum Work {
     None,
     /// `state`: that of the document when it began.
     Opening { id: u64, path: str, state: u64 },
     Saving { id: u64, path: str, state: u64 },
+    /// A copy that a crash left is read.
+    Rescuing { id: u64, crash: Crash, state: u64 },
     /// The app's own: `doing` says what.
     Other { id: u64, doing: str },
 }
@@ -57,6 +63,8 @@ pub struct Files {
     priv home: str
     /// It holds what we can't keep: it has to be saved as another.
     priv guarded: bool = false
+    /// Which file a document without one was, if it was brought back: its name and folder are offered.
+    priv was: str = ""
     priv lost: str = ""
     priv old: bool = false
     /// The person has to be told that.
@@ -76,6 +84,7 @@ pub struct Files {
     priv asks_changed: bool = false
     priv last: u64 = 0
     priv wants: Vec<Ask> = []
+    priv copies: Copies = Copies {}
 }
 
 /// After so many seconds, whoever waits for a disk may stop waiting.
@@ -111,7 +120,7 @@ pub fn Files.title<D: Document>(f: Files, d: D) -> str { "${if f.unsaved(d) { "*
 /// Its name, and what is being done with it.
 pub fn Files.label<D: Document>(f: Files, d: D) -> str {
     let doing = doing_of(f)
-    "${own_name(f)}${if f.unsaved(d) { " *" } else { "" }}${if doing.is_empty() { "" } else { "    $doing…" }}"
+    "${own_name(f)}${if f.unsaved(d) { " *" } else { "" }}${if doing.is_empty() { "" } else { "    $doing…" }}${if is_bare(f, d) { "    (no copy for a crash)" } else { "" }}"
 }
 /// As in "Saving x.bee"; "" for nothing.
 priv fn doing_of(f: Files) -> str {
@@ -119,6 +128,7 @@ priv fn doing_of(f: Files) -> str {
         .None => "",
         .Opening { path, .. } => "Opening ${name_of(path)}",
         .Saving { path, .. } => "Saving ${name_of(path)}",
+        .Rescuing { .. } => "Bringing it back",
         .Other { doing, .. } => doing.clone(),
     }
 }
@@ -151,7 +161,9 @@ priv fn became<D: Document>(mut f: Files, d: D, path: Option<str>, stamp: Option
     f.path = path.clone()
     f.stamp = stamp
     f.guarded = guarded
+    f.was = ""
     f.saved = d.state()
+    copies_anew(mut f)
     f.then = .None
     f.after = .None
 }
@@ -186,7 +198,7 @@ priv fn browse(mut f: Files, mut u: bee_ui.Ui, saving: bool, name: str) {
     f.other = false
     f.browser.open(mut u, Asks { verb: if saving { "Save" } else { "Open" }, what: f.called.what.clone(), ends: [f.called.end.clone()], saving }, f.home, usual_folder(f), name, f.recent)
 }
-priv fn usual_folder(f: Files) -> str { if f.path is .Some(p) { folder_of(p) } else if !f.recent.is_empty() { folder_of(f.recent[0]) } else if f.home.is_empty() { "/" } else { f.home.clone() } }
+priv fn usual_folder(f: Files) -> str { if f.path is .Some(p) { folder_of(p) } else if !f.was.is_empty() { folder_of(f.was) } else if !f.recent.is_empty() { folder_of(f.recent[0]) } else if f.home.is_empty() { "/" } else { f.home.clone() } }
 
 // ---- what the app does with other files
 /// Asks for a file for something of the app's own: then `page` gives it. `folder`: where to begin, if not as for the app's files.
@@ -243,6 +255,7 @@ priv fn choose_name<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
             name = "${name[..stem]} new${f.called.end}"
         }
     }
+    if f.path.is_none() && !f.was.is_empty() { name = name_of(f.was) }
     browse(mut f, mut u, true, name)
 }
 /// `only`: not if the file there is another one.
@@ -251,7 +264,7 @@ priv fn start_save<D: Document>(mut f: Files, u: bee_ui.Ui, mut d: D, path: str,
     f.work = .Saving { id: f.last, path: path.clone(), state: d.state() }
     f.began = u.now
     let never: Option<str> = if f.guarded { f.path.clone() } else { .None }
-    f.wants.push(Ask.Write { id: f.last, what: Write { path: path.clone(), data: d.write(), only, never, rules: f.called.rules.clone() } })
+    f.wants.push(Ask.Write { id: f.last, what: Write { path: path.clone(), data: d.write(""), only, never, rules: f.called.rules.clone() } })
 }
 /// Someone wants to end the app: then `quit` is `true`, now or after a question or a save.
 pub fn Files.leave<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
@@ -269,6 +282,7 @@ priv fn go_on<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, then: Then)
         .None => {}
         .Quit => f.quit = true
         .New => if is_free(mut f, mut u, mut d) { begin_anew(mut f, mut d) }
+        .Recover => if is_free(mut f, mut u, mut d) { begin_recover(mut f, mut d) }
         .Open(p) => if is_free(mut f, mut u, mut d) { begin_open(mut f, mut u, mut d, p) }
     }
 }
@@ -277,6 +291,13 @@ priv fn go_on<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, then: Then)
 pub fn Files.hear<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, move t: Told) {
     match move t {
         .Read { id, got } => {
+            if f.work.clone() is .Rescuing { id: mine, crash, state } {
+                if id != mine { return }
+                f.work = .None
+                rescued(mut f, mut d, crash, state, got)
+                u.again = true
+                return
+            }
             let .Opening { id: mine, path, state } = f.work.clone() else { return }
             if id != mine { return }
             f.work = .None
@@ -302,8 +323,13 @@ pub fn Files.hear<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, move t:
             written(mut f, mut u, mut d, path, state, how)
             f.chosen = false
         }
+        .Sheltered { nook, crashes, now, .. } => sheltered(mut f, mut d, nook, crashes, now)
+        .Copied { why, .. } => copied(mut f, mut d, why)
+        .Cleared { .. } => f.copies.chore = .None
         other => f.browser.hear(other)
     }
+    // At the end nothing else asks for the next thing.
+    if f.copies.ends { let _ = care(mut f, mut d, u.now, true) }
     u.again = true
 }
 priv fn opened<D: Document>(mut f: Files, mut d: D, path: str, stamp: Stamp, lost: Lost) {
@@ -333,6 +359,7 @@ priv fn written<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, path: str
             f.stamp = stamp
             f.saved = state
             f.guarded = false
+            f.was = ""
             let n = name_of(path)
             d.say(if kept { "Saved $n" } else { "Saved $n. The one before it couldn't be kept as ${n}1" }, false)
             let after = std.mem.replace(mut f.after, .None)
@@ -405,6 +432,8 @@ pub fn Files.questions<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
         let stop = u.item("Stop waiting", "")
         u.end_menu()
         if stop && !doing.is_empty() {
+            // A copy that isn't read any more can still be offered.
+            if f.work.clone() is .Rescuing { crash, .. } { f.copies.crashes.push(crash) }
             f.wants.push(Ask.Drop { id: f.last })
             f.work = .None
             f.after = .None
@@ -419,4 +448,6 @@ pub fn Files.questions<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
         let _ = u.item("Go on", "Enter")
         u.end_menu()
     }
+    ask_of_copies(mut f, mut u, mut d)
+    if care(mut f, mut d, u.now, !u.holds()) is .Some(s) { u.wake_in(s) }
 }

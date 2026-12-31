@@ -5,6 +5,7 @@
 #   ./run.sh FILE.bee           the same with a file; an .obj, .stl or .step file is imported
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
+#   ./run.sh crates             a sample with pictures on materials: try Shading, Rendered
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
 #   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
 #   ./run.sh widgets            the widgets of the interface, in a window
@@ -14,6 +15,7 @@
 #   ./run.sh window             test the window itself, without a screen (tools/test_window.sh)
 #   ./run.sh saving             test opening and saving in BeeModel, without a window (tools/test_saving.sh)
 #   ./run.sh editing            test selecting, moving, edit mode and undo in BeeModel, without a window (tools/test_editing.sh)
+#   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh importing          test importing OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
@@ -62,11 +64,13 @@ case "$what" in
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
     falling | breaking) build_model; exec build/beemodel "$what" "$@" ;;
+    crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
     window) build; build_model; tools/test_window.sh ;;
     saving) build_model; tools/test_saving.sh ;;
     editing) build_model; tools/test_editing.sh ;;
+    materials) build_model; tools/test_materials.sh ;;
     importing) build_model; tools/test_importing.sh ;;
     together) build_model; tools/test_together.sh ;;
     files) exec tools/test_files.sh "$@" ;;

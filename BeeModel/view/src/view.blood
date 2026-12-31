@@ -2,7 +2,7 @@
 /// keeps no pointer that it is given.
 namespace bee_view
 
-/// The C functions that this package uses. Their contracts are in `c/view.c`.
+/// The C functions that this package uses. Their contracts are in `c/view.c`, `c/pictures.c` and `c/trace.c`.
 extern service Shim {
     fn open() -> i32 = "bee_view_open"
     fn mesh(slot: u32, vertices: [u32], triangles: [u32], lines: [u32], map: [f32]) -> i32 = "bee_view_mesh"
@@ -11,6 +11,13 @@ extern service Shim {
     fn scene(objects: [f32], runs: [u32], balls: [f32], nets: [u32]) -> i32 = "bee_view_scene"
     fn camera(camera: [f32], line: f32) -> i32 = "bee_view_camera"
     fn edit(how: [f32], points: [u32], lines: [u32], tints: [u32], dots: [u32]) -> i32 = "bee_view_edit"
+    fn picture(slot: u32, w: u32, h: u32, rgba: [u8]) -> i32 = "bee_view_picture"
+    fn picture_drop(slot: u32) -> () = "bee_view_picture_drop"
+    fn trace_can() -> i32 = "bee_trace_can"
+    fn trace_scene(which: u32, things: [u32], matters: [f32], lamps: [f32], numbers: [f32], nets: [u32], how: [f32]) -> i32 = "bee_trace_scene"
+    fn trace_views(views: [f32], bath: [f32], denoise: u32) -> i32 = "bee_trace_views"
+    fn trace_state(mut out: [u32]) -> () = "bee_trace_state"
+    fn trace_owes() -> u32 = "bee_trace_owes"
 }
 
 /// A view: its camera, and where it is in the window, in pixels.
@@ -24,6 +31,34 @@ priv struct Loaded { mesh: u64, smooth: bool, part: u16, slot: u32, fits: bool }
 @derive(Copy)
 priv struct Drawn { slot: u32, how: u32, object: u64, look: u64 }
 
+/// A picture of the scene that the GPU has, or had no room for: its place in the list of those is its slot there.
+@derive(Copy)
+priv struct Pictured { picture: u64, fits: bool, seen: bool }
+/// As many as the shader can choose from, and pixels on a side: larger ones are sent smaller.
+const PICTURES: u64 = 256
+const SIDE: u32 = 4096
+
+/// How the GPU follows light through the scene, for views that are `Rendered`: a little in each frame.
+pub struct Traced {
+    /// This GPU can.
+    pub can: bool = false
+    /// A view shows it now.
+    pub on: bool = false
+    /// It has more to do, so another frame should follow.
+    pub more: bool = false
+    /// How many rays each pixel has at least, and how many it will get.
+    pub rays: u32 = 0
+    pub of: u32 = 0
+    /// There was no room for it, so the view is as `Material`.
+    pub crowded: bool = false
+    /// The scene had no light, so it got some.
+    pub lit: bool = false
+    priv desk: bee_render.Desk
+    /// What the GPU has.
+    priv plan: Option<bee_render.Plan> = .None
+    priv tone: Option<bee_scene.Tone> = .None
+}
+
 pub struct View {
     priv loaded: Vec<Loaded>
     /// Those that have been cut in pieces.
@@ -35,13 +70,21 @@ pub struct View {
     priv sent: bool
     /// Pieces that the GPU had no room for.
     pub left_out: u64
+    priv pictures: Vec<Option<Pictured>>
+    /// How often one isn't shown: there are too many, or there was no room.
+    pub bare: u64
+    pub traced: Traced
     /// What is drawn over the mesh in edit mode: its place, whether all of it shows, and how wide lines are.
     priv edit: Option<([f32; 16], bool, f32)>
 }
 
-pub fn View.new() -> View { View { loaded: [], known: Set.new(), next: 0, free: [], sent: false, left_out: 0, edit: .None } }
+pub fn View.new() -> View { View { loaded: [], known: Set.new(), next: 0, free: [], sent: false, left_out: 0, pictures: [], bare: 0, traced: Traced { desk: bee_render.Desk.new() }, edit: .None } }
 /// `false` if the GPU can't. A window must be open.
-pub fn View.open(mut _v: View) -> bool needs { Shim } { Shim.open() != 0 }
+pub fn View.open(mut v: View) -> bool needs { Shim } {
+    if Shim.open() == 0 { return false }
+    v.traced.can = Shim.trace_can() != 0
+    true
+}
 /// Something else is chosen, shown or hidden.
 pub fn View.changed(mut v: View) { v.sent = false }
 /// A mesh is another one than it was.
@@ -57,6 +100,8 @@ pub fn View.renew(mut v: View, mesh: u64) needs { Shim } {
         if !l.fits { v.left_out -= 1 }
     }
     v.loaded = kept
+    v.traced.desk.renew(mesh)
+    v.traced.plan = .None
     let _ = v.known.remove((mesh, false))
     let _ = v.known.remove((mesh, true))
     v.sent = false
@@ -64,6 +109,11 @@ pub fn View.renew(mut v: View, mesh: u64) needs { Shim } {
 /// It is another scene.
 pub fn View.forget(mut v: View) needs { Shim } {
     for l in v.loaded { Shim.drop(l.slot) }
+    for i in 0..v.pictures.len() { if v.pictures[i].is_some() { Shim.picture_drop(i.to_u32()) } }
+    v.pictures.clear()
+    v.bare = 0
+    v.traced.desk.forget()
+    v.traced.plan = .None
     v.loaded.clear()
     v.known.clear()
     v.next = 0
@@ -75,11 +125,64 @@ pub fn View.forget(mut v: View) needs { Shim } {
 /// What the next frame shows. `scale`: how many pixels wide a thin line is.
 pub fn View.show(mut v: View, s: bee_scene.Scene, views: [Shown], grid: bool, scale: f32) needs { Shim } {
     let cameras: Vec<f32> = []
-    for one in views { if one.w >= 1.0 && one.h >= 1.0 { push_camera(one, scale, mut cameras) } }
+    for one in views { if one.w >= 1.0 && one.h >= 1.0 { push_camera(one, v.traced.can, scale, mut cameras) } }
     let _ = Shim.camera(cameras, scale.max(1.0))
     Shim.grid(if grid { 1 } else { 0 })
-    if v.sent { return }
-    v.sent = send(mut v, s)
+    let same = v.sent
+    if !same { v.sent = send(mut v, s) }
+    trace(mut v, s, views, same)
+}
+/// Views in which light is followed. `same`: nothing changed since the last frame.
+priv fn trace(mut v: View, s: bee_scene.Scene, views: [Shown], same: bool) needs { Shim } {
+    let mine: Vec<Shown> = [one for one in views if one.w >= 1.0 && one.h >= 1.0 && one.shading == .Rendered]
+    if mine.is_empty() || !v.traced.can {
+        if v.traced.on { let _ = Shim.trace_views([], [], 0) }
+        v.traced.on = false
+        // What it had goes some frames later, if there are any.
+        v.traced.more = v.traced.can && Shim.trace_owes() != 0
+        return
+    }
+    v.traced.on = true
+    if !same || v.traced.plan.is_none() {
+        let p = bee_render.Plan.of(s, bee_scene.Camera.new(), mut v.traced.desk)
+        // It begins anew with each scene, so one that shows the same isn't sent.
+        if v.traced.plan is .Some(had) && had == p {} else {
+            let fits = trace_plan(mut v, s, p)
+            v.traced.of = p.samples
+            v.traced.lit = p.lit
+            v.traced.plan = if fits { .Some(move p) } else { .None }
+        }
+    }
+    let numbers: Vec<f32> = []
+    if v.traced.plan is .Some(p) { for one in mine { for f in p.seen(one.camera, one.w.floor(), one.h.floor()) { numbers.push(f) } } }
+    let film: Vec<f32> = if v.traced.tone is .Some(t) && t == s.setup.tone { [] } else { bee_render.Bath.of(s.setup.tone).numbers() }
+    v.traced.tone = if Shim.trace_views(numbers, film, if s.setup.denoise { 1 } else { 0 }) != 0 { .Some(s.setup.tone.clone()) } else { .None }
+    let now: [u32; 4] = [0; 4]
+    Shim.trace_state(mut now)
+    v.traced.more = now[0] != 0 || Shim.trace_owes() != 0
+    v.traced.rays = std.num.min(now[1], v.traced.of)
+    v.traced.crowded = now[3] != 0 || v.traced.plan.is_none()
+}
+/// `false` if there is no room.
+priv fn trace_plan(mut v: View, s: bee_scene.Scene, p: bee_render.Plan) -> bool needs { Shim } {
+    let things: Vec<u32> = Vec.with_capacity(p.things.len() * bee_render.THING)
+    for t in p.things {
+        let bare = v.bare
+        let picture = if t.picture is .Some(k) { pictured(mut v, s, k) } else { 0u32 }
+        v.bare = bare
+        for l in v.loaded {
+            if l.mesh != t.mesh || l.smooth != t.smooth || !l.fits { continue }
+            if t.part is .Some(k) && k != l.part { continue }
+            let first = things.len()
+            for w in t.numbers { things.push(w) }
+            things[first + 24] = l.slot
+            things[first + 36] = if picture > 0 { things[first + 36] | picture } else { 0 }
+        }
+    }
+    // The sky, a photograph all around that isn't there yet (its turn as sine and cosine, its strength and its mean), and
+    // whether light can pass something.
+    let how: [f32; 10] = [p.plain[0], p.plain[1], p.plain[2], 0.0, 1.0, 1.0, 0.0, if p.thin { 1.0 } else { 0.0 }, p.bounces.to_f32(), p.samples.to_f32()]
+    Shim.trace_scene(0, things, p.matters, p.lamps, p.numbers, [0u32], how) != 0
 }
 /// Draws the edges, vertices and what is chosen over the mesh in edit mode, from the next frame on; nothing without it.
 /// `t`: its edges. `through`: also what is hidden. Call it before `show`.
@@ -137,14 +240,14 @@ priv fn push_point(p: bee_scene.Vec3, on: bool, mut out: Vec<u32>) {
     out.push(if on { 1 } else { 0 })
 }
 /// 44 floats, as `common.glsl` reads them.
-priv fn push_camera(s: Shown, scale: f32, mut out: Vec<f32>) {
+priv fn push_camera(s: Shown, traces: bool, scale: f32, mut out: Vec<f32>) {
     let c = s.camera
     let vp = c.view_projection(s.w / s.h)
     let back = c.axes().back
     let eye = if c.flat { back } else { c.eye() }
     // The grid is on the ground; or upright, seen straight on without perspective.
     let plane: f32 = if c.flat && back.x.abs() > 0.9999 { 0.0 } else if c.flat && back.y.abs() > 0.9999 { 1.0 } else { 2.0 }
-    let how: f32 = match s.shading { .Wireframe => -scale.max(1.0), .Solid => 1.0, .Material => 2.0 }
+    let how: f32 = match s.shading { .Wireframe => -scale.max(1.0), .Solid => 1.0, .Material => 2.0, .Rendered => if traces { 3.0 } else { 2.0 } }
     for f in vp.m { out.push(f) }
     for f in (vp.inverse() ?? bee_scene.Mat4.identity()).m { out.push(f) }
     let rest: [f32; 12] = [s.x, s.y, s.w, s.h, if c.flat { 1.0 } else { 0.0 }, c.depth_scale(), c.distance, plane, eye.x, eye.y, eye.z, how]
@@ -156,10 +259,48 @@ priv fn load(mut v: View, s: bee_scene.Scene, mesh: u64, smooth: bool) needs { S
     for p in s.meshes[mesh].pieces(smooth) {
         let slot = v.free.pop() ?? v.next
         if slot == v.next { v.next += 1 }
-        let fits = Shim.mesh(slot, p.vertices, p.triangles, p.lines, []) != 0
+        let fits = Shim.mesh(slot, p.vertices, p.triangles, p.lines, p.map) != 0
         if !fits { v.left_out += 1 }
         v.loaded.push(Loaded { mesh, smooth, part: p.slot, slot, fits })
     }
+}
+/// Which one it is for the shader, from 1; or 0 if it can't be shown.
+priv fn pictured(mut v: View, s: bee_scene.Scene, k: u64) -> u32 needs { Shim } {
+    let free = v.pictures.len()
+    for i in 0..v.pictures.len() {
+        let .Some(p) = v.pictures[i] else {
+            free = std.num.min(free, i)
+            continue
+        }
+        if p.picture != k { continue }
+        v.pictures[i] = .Some(Pictured { seen: true, ..p })
+        if !p.fits { v.bare += 1 }
+        return if p.fits { i.to_u32() + 1 } else { 0 }
+    }
+    if free >= PICTURES {
+        v.bare += 1
+        return 0
+    }
+    let of: view bee_exchange.Image = s.pictures[k].image
+    let n = (std.num.max(of.w, of.h) + SIDE - 1) / SIDE
+    let fits = if n < 2 { Shim.picture(free.to_u32(), of.w, of.h, of.dots) != 0 } else {
+        let small = s.pictures[k].shrunk(n)
+        Shim.picture(free.to_u32(), small.w, small.h, small.dots) != 0
+    }
+    if free == v.pictures.len() { v.pictures.push(.None) }
+    v.pictures[free] = .Some(Pictured { picture: k, fits, seen: true })
+    if !fits { v.bare += 1 }
+    if fits { free.to_u32() + 1 } else { 0 }
+}
+/// Which picture lies there and how, how often it fits into a metre across and up, and its turn: as `cover.x` to `cover.w` in
+/// the shaders.
+priv fn covered(mut v: View, s: bee_scene.Scene, o: bee_scene.Object, l: bee_scene.Look) -> [f32; 4] needs { Shim } {
+    let .Some(c) = l.cover else { return [0.0; 4] }
+    let i = pictured(mut v, s, c.picture)
+    if i == 0 { return [0.0; 4] }
+    c = c.on(s.meshes[o.shown])
+    let k = c.steps(s.pictures[c.picture])
+    [std.f32.from_bits(i | c.wrap.number() << 16), k[2], k[3], c.turn * bee_scene.RAD]
 }
 priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     let list: Vec<Drawn> = []
@@ -178,12 +319,15 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     }
     // Those with one mesh follow each other, and are drawn as one.
     list.sort_by({ (a: Drawn, b: Drawn) -> Ordering => (a.slot.to_u64() * 4 + a.how.to_u64()).cmp(b.slot.to_u64() * 4 + b.how.to_u64()) })
+    v.bare = 0
+    for i in 0..v.pictures.len() { if v.pictures[i] is .Some(p) { v.pictures[i] = .Some(Pictured { seen: false, ..p }) } }
     let objects: Vec<f32> = Vec.with_capacity(list.len() * 28)
     let runs: Vec<u32> = []
     let balls: Vec<f32> = []
     for i in 0..list.len() {
         let d = list[i]
-        push_object(s.objects[d.object], d, s.active == .Some(d.object), mut objects)
+        let cover = covered(mut v, s, s.objects[d.object], s.objects[d.object].looks[d.look])
+        push_object(s.objects[d.object], d, s.active == .Some(d.object), cover, mut objects)
         if i > 0 && list[i - 1].slot == d.slot && list[i - 1].how == d.how {
             let n = runs.len()
             runs[n - 2] += 1
@@ -193,11 +337,15 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         let (c, r) = s.meshes[s.objects[d.object].shown].bounds()
         for f in [c.x, c.y, c.z, r] { balls.push(f) }
     }
+    for i in 0..v.pictures.len() { if v.pictures[i] is .Some(p) && !p.seen {
+        Shim.picture_drop(i.to_u32())
+        v.pictures[i] = .None
+    } }
     // One word, so that there is something to read: no net of nodes is sent yet.
     Shim.scene(objects, runs, balls, [0u32]) != 0
 }
 /// 28 floats, as `common.glsl` reads them.
-priv fn push_object(o: bee_scene.Object, d: Drawn, active: bool, mut out: Vec<f32>) {
+priv fn push_object(o: bee_scene.Object, d: Drawn, active: bool, cover: [f32; 4], mut out: Vec<f32>) {
     let m = o.place.m
     let l = o.looks[d.look]
     // With which object it is, for the line around all of its parts; and that line's colour.
@@ -207,7 +355,7 @@ priv fn push_object(o: bee_scene.Object, d: Drawn, active: bool, mut out: Vec<f3
         m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14],
         l.color[0], l.color[1], l.color[2], state,
         l.metallic, l.roughness, std.f32.from_bits(glow(l)), l.glass + (1.0 - l.glass) * (1.0 - l.alpha),
-        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        cover[0], cover[1], cover[2], cover[3], 0.0, 0.0, 0.0, 0.0,
     ]
     for f in all { out.push(f) }
 }

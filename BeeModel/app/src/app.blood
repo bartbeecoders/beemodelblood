@@ -31,6 +31,8 @@ struct Model {
     wheel: f32 = 0.0
     /// Into how many pieces something is broken next.
     pieces: i32 = 30
+    /// Which of its materials the panel shows.
+    slot: Slot = Slot {}
     /// Broken objects whose pieces are in the list too.
     unfolded: Set<u64> = Set.new()
 }
@@ -89,7 +91,7 @@ fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim, bee_window.Shim }
     m.view.show(m.doc.ed.scene, views, m.doc.ed.grid, scale)
 }
 
-const COMMANDS: [(str, str); 6] = [("New", "Ctrl+N"), ("Open…", "Ctrl+O"), ("Save", "Ctrl+S"), ("Save as…", "Ctrl+Shift+S"), ("Import…", ""), ("Quit", "Ctrl+Q")]
+const COMMANDS: [(str, str); 7] = [("New", "Ctrl+N"), ("Open…", "Ctrl+O"), ("Save", "Ctrl+S"), ("Save as…", "Ctrl+Shift+S"), ("Import…", ""), ("Recover…", ""), ("Quit", "Ctrl+Q")]
 priv fn command(mut m: Model, mut u: bee_ui.Ui, name: str) {
     m.end_all()
     match name {
@@ -98,6 +100,7 @@ priv fn command(mut m: Model, mut u: bee_ui.Ui, name: str) {
         "Save" => m.files.save(mut u, mut m.doc)
         "Save as…" => m.files.save_as(mut u, mut m.doc)
         "Import…" => ask_import(mut m, mut u)
+        "Recover…" => m.files.recover(mut u, mut m.doc)
         _ => m.files.leave(mut u, mut m.doc)
     }
 }
@@ -188,13 +191,18 @@ priv fn of_object(mut m: Model, mut u: bee_ui.Ui) {
 }
 priv fn side(mut m: Model, mut u: bee_ui.Ui, s: bee_shell.Stats) {
     if u.section("Shading") {
-        u.split(3)
+        u.split(2)
         if u.tab("Wire", m.doc.ed.shading == .Wireframe) { m.doc.ed.shading = .Wireframe }
         if u.tab("Solid", m.doc.ed.shading == .Solid) { m.doc.ed.shading = .Solid }
+        u.split(2)
         if u.tab("Material", m.doc.ed.shading == .Material) { m.doc.ed.shading = .Material }
+        u.tip("What things are made of, in the light of a studio")
+        if u.tab("Rendered", m.doc.ed.shading == .Rendered) { m.doc.ed.shading = .Rendered }
+        u.tip(if m.view.traced.can { "In the light of the scene itself" } else { "This graphics card can't follow light, so it looks as Material does; F12 makes a picture on the processor" })
     }
     if u.section("Objects") { objects(mut m, mut u) }
     if u.section("Object") { object(mut m, mut u) }
+    if u.section("Materials") { materials(mut m, mut u) }
     if u.section("Modifiers") { modifiers(mut m, mut u) }
     if u.section("Physics") { physics(mut m, mut u) }
     if u.section("Preferences") { u.preferences() }
@@ -224,12 +232,18 @@ priv fn over(m: Model, mut u: bee_ui.Ui) {
         let c = m.doc.ed.chosen()
         name = "$name    Edit mode: ${m.doc.ed.scene.objects[i].name}, ${c.on.len()} of ${m.doc.ed.how_many_there()} ${bee_ops.level_name(c.level).lower()}"
     } else if m.doc.ed.scene.plays || m.doc.ed.scene.frame() != m.doc.ed.scene.film.first { name = "$name      Frame ${m.doc.ed.scene.frame()} of ${m.doc.ed.scene.film.last}      Space: ${if m.doc.ed.scene.plays { "stop" } else { "play" }}" }
+    if m.doc.ed.shading == .Rendered && !m.blind {
+        let t: view bee_view.Traced = m.view.traced
+        name = "$name    ${if !t.can { "As Material: this graphics card can't follow light" } else if t.crowded { "As Material: there is no room on the graphics card to follow light" } else { "${t.rays} of ${t.of} rays${if t.lit { "    No lights in the scene: it is lit as in a studio" } else { "" }}" }}"
+    }
     u.text_fit(bee_ui.Rect.new(r.x + 12.0, r.y + 6.0, w, 18.0), name, u.theme.text)
     let y = r.y + 22.0
     if m.blind {
         u.text_fit(bee_ui.Rect.new(r.x + 12.0, y, w, 18.0), "This graphics card can't draw the 3D view", u.theme.text)
     } else if m.view.left_out > 0 {
         u.text_fit(bee_ui.Rect.new(r.x + 12.0, y, w, 18.0), "Not all is shown: there is no room on the graphics card", u.theme.text)
+    } else if m.view.bare > 0 {
+        u.text_fit(bee_ui.Rect.new(r.x + 12.0, y, w, 18.0), "Not all pictures are shown: there is no room on the graphics card", u.theme.text)
     }
     if m.doc.ed.transform is .Some(t) {
         let help = match t.way {
@@ -369,13 +383,13 @@ impl bee_shell.App for Model {
             _ => {}
         }
     }
-    fn busy(m: Self) -> bool { m.doc.ed.scene.plays }
+    fn busy(m: Self) -> bool { m.doc.ed.scene.plays || m.view.traced.more }
     fn done(m: Self) -> bool { m.files.quit }
     fn title(m: Self) -> str { m.files.title(m.doc) }
     fn grabs(m: Self) -> bool { m.doc.ed.transform.is_some() }
     fn command(mut m: Self, text: str, mut u: bee_ui.Ui) -> Result<str, str> {
         let (id, rest) = bee_commands.parted(text)
-        if id == IMPORT.id { order_import(mut m, mut u, rest) } else { m.run(u, text) }
+        if id == IMPORT.id { order_import(mut m, mut u, rest) } else if id == PICTURE.id { order_picture(mut m, mut u, rest) } else { m.run(u, text) }
     }
     fn close(mut m: Self, mut u: bee_ui.Ui) -> bool {
         m.end_all()
@@ -386,7 +400,12 @@ impl bee_shell.App for Model {
     fn prefer(mut m: Self, line: str) -> bool { m.trade.read(line) || m.files.read(line) }
     fn wants(mut m: Self) -> Vec<bee_shell.Ask> { m.files.take_wants() }
     fn hear(mut m: Self, move t: bee_shell.Told, mut u: bee_ui.Ui) { if t is .Other { .. } { hear_import(mut m, mut u) } else { m.files.hear(mut u, mut m.doc, move t) } }
-    fn holds(m: Self) -> bool { m.files.is_saving() }
+    fn holds(m: Self) -> bool { m.files.holds() }
+    fn start(mut m: Self, copies: Option<str>) { m.files.start(copies) }
+    fn end(mut m: Self) {
+        m.end_all()
+        m.files.end(mut m.doc)
+    }
     fn works(m: Self) -> bool { m.render.waits() }
     fn layout(_m: Self) -> str { "" }
     fn restore(mut _m: Self, _text: str) {}

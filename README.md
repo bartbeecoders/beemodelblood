@@ -36,8 +36,14 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 
 `BeeModel/scene` has the meshes, places and cameras, `BeeModel/view` gives them to the GPU, and `BeeModel/app` is the window.
 The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag with the middle button to turn, with Shift to pan and with
-Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines. Not yet: pictures and nodes on them, sketches,
-animation by keys, light from the lights, and the view that follows rays.
+Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines. Not yet: nodes on materials, sketches,
+and animation by keys.
+
+`./run.sh crates` opens a sample with pictures on its materials, which is an OBJ file with its pictures in `BeeModel/exchange/samples`.
+
+Shading, at the top of the panel at the side, has Wire, Solid, Material and Rendered. Rendered shows the scene in its own light: lamps, things that glow, the
+sky, shadows, mirrors and glass. It gets finer while nothing changes, as fine as the panel says for F12. The graphics card has to know Vulkan's ray
+queries (`VK_KHR_ray_query`); with another one it looks as Material does, and the view says so.
 
 ## Selecting, moving and undo
 
@@ -58,8 +64,23 @@ G, R and S work on what is selected. E extrudes, I insets, Ctrl+B bevels and Ctr
 cuts and a second click ends the slide. F fills, J connects, Shift+D duplicates, P separates, X and M have menus to delete, dissolve and merge. The Mesh menu, which is
 under the right button too, has the rest: sharp edges, creases, flat and smooth faces, and which way faces look.
 
-Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand. Places
-in a picture, seams and bone weights that came with a file stay when points move; an edit that makes other faces drops them, and says so.
+Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand. Seams and
+bone weights that came with a file stay when points move; an edit that makes other faces drops them, and says so. Places in a picture go on over
+new faces, and through the modifiers; only Decimate and Remesh make a mesh without them, as in beemodelrt.
+
+## Materials
+
+Materials, in the panel at the side, has what the active object is made of: its colour, metallic, roughness, glass, coat, opacity and glow. "Made of" gives it a
+material that others have too, or a new one with a name. All that is made of one material changes together, and one that nothing is made of any more is gone.
+
+Picture puts a PNG or JPEG on it, by which its colour is multiplied, with holes where it is clear. It lies as a box, flat, around a ball, or by the mesh's own
+map if that came with a file; its size and turn are below. The picture becomes a part of the scene and its file.
+
+An object can have several materials, each in a slot. In edit mode, select faces and click "New material for these faces", or put them on a slot that is there.
+A Boolean gives the faces that it cuts the slot with the same material as the other object, or else the one with the same number.
+
+In scripts: `run object.set color=1,0,0 roughness=0.2`, `run material.assign name=Oak`, `run file.texture path=wood.png`, and `run material.list`, which prints them.
+`BeeModel/scene/src/paint.blood` has how they are shared. `./run.sh materials` tests all this. Not yet: nodes, which stay in the file, making a map (UV) here, and painting on a mesh.
 
 ## Modifiers
 
@@ -81,7 +102,7 @@ you watch; Escape or F12 goes back to the model, and F11 shows the last one agai
 how many rays each point gets, taking noise out, brightness, colours and the light all around: they belong to the scene, so undo and Save cover
 them. Save there writes a PNG. `./run.sh render` starts with a scene that has lights, glass and metal.
 
-`BeeModel/render` follows the rays, on all cores and without the graphics card. Not yet: a photograph as the light all around, pictures and nodes on
+`BeeModel/render` follows the rays, on all cores and without the graphics card. Not yet: a photograph as the light all around, nodes on
 materials, and films. A light or a camera can't be added here yet, but one that came with a file is used.
 `./run.sh rendering` makes the same pictures here and in beemodelrt and compares them, which needs `rustc` and a checkout of beemodelrt beside
 this one; `./run.sh rendering quick` tests the rest.
@@ -112,15 +133,21 @@ New, Open, Save and Save as are in the File menu, with Ctrl+N, O, S and Shift+S.
 type, below the folder too, and takes a path such as `~/Models`; a star keeps a folder among the favourites. A save writes a new file and
 then puts it in the place of the old one, which stays beside it with a 1 after its name (`x.bee1`). What this version doesn't show, such as
 lights and animation, stays in the file. It asks before changes are lost, and doesn't write over a file that isn't a BeeModel
-scene, that the old BeeModel made, or that another program has changed meanwhile. Not yet: autosave, and a copy that brings work back after a crash.
+scene, that the old BeeModel made, or that another program has changed meanwhile.
+
+What isn't saved is copied by itself: at the first change, and then every 30 seconds while there are more (up to a minute for a large scene). The copies are
+in `~/.local/state/beemodel-blood/copies`, where only you can read them. Your own files and their `.bee1` are never written by that, which is
+where this differs from beemodelrt: its autosave also writes to the file itself. After a crash, a kill or the end of the session the next start offers the copy; it comes back as a
+scene without a file, so Save asks where to, with the old name filled in. File, Recover… asks again. A copy goes once its work is saved, or given up.
 
 `BeeUi/shell` has all this for any app: `Files` with a `Document`. Disks are read and written on other threads (`src/disk.blood`), so
-a slow one doesn't stop the window. `./run.sh saving` tests it.
+a slow one doesn't stop the window. The copies are in `src/copies.blood`: each window holds a lock, which the kernel lets go of however
+it ends. Scripts leave none, unless `BEE_COPIES` names a folder. `./run.sh saving` tests it.
 
 ## Importing
 
 File, Import… adds the objects of an OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
-faces, colours from the OBJ's .mtl file, and where each corner is in a picture, which this version keeps but doesn't show. At the bottom
+faces, and the colours and pictures (PNG and JPEG) that the OBJ's .mtl file names, if they are beside it. The pictures become part of the scene, and of the file when it is saved. At the bottom
 of the page one chooses which axis is up and a scale, as one unit is a metre here. What isn't taken over is listed.
 
 STEP files (.step, .stp) have solids with exact curves and surfaces. They become meshes, in the size that the file says, with the

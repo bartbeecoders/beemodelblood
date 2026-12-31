@@ -10,6 +10,8 @@ struct Body {
     /// Of smooth ones: a direction for each point or corner, and which of them each triangle has.
     looks: Vec<bee_scene.Vec3>
     round: Vec<[u32; 3]>
+    /// Where the corners of each triangle lie in a picture, if the mesh says so.
+    map: Vec<[[f32; 2]; 3]>
 }
 struct Item {
     body: u64
@@ -20,22 +22,12 @@ struct Item {
     lamp: u64
     /// The rays that it is there for.
     rays: u32
+    cover: Option<bee_scene.Cover>
+    /// Of the cover, and how long a metre of the object's own is along each of its axes.
+    steps: [f32; 4]
+    size: bee_scene.Vec3
 }
-const NO_LAMP: u64 = 0xffffffff
 const NO_ITEM: u32 = 0xffffffff
-/// Of something with more triangles the light is only found by chance.
-const GLOWING: u64 = 400_000
-
-/// Rays from the camera; those that a matt surface sends on; those that look whether light gets there; what is thrown back
-/// as by a mirror; and what goes through glass.
-const CAMERA: u32 = 1
-const MATT: u32 = 2
-const SHADOW: u32 = 4
-const MIRROR: u32 = 8
-const THROUGH: u32 = 16
-/// All that go on from a surface.
-const ANY: u32 = 26
-
 /// Where the picture is seen from.
 @derive(Copy)
 pub struct Lookout {
@@ -60,6 +52,8 @@ pub struct Stage {
     /// Something lets light pass.
     thin: bool
     lamps: Vec<Lit>
+    /// Those of the scene that something here shows.
+    pictures: Vec<Option<bee_scene.Picture>>
     sky: bee_scene.Vec3
     pub look: Lookout
     /// There was no light in the scene, so it got some.
@@ -76,6 +70,9 @@ struct Spot {
     /// Where light is asked from: a little off a smooth thing with few faces, whose own edges would throw steps of shadow.
     round: bee_scene.Vec3
     matter: u64
+    /// How opaque it is here, and the colour of a picture on it, by which its own is multiplied.
+    alpha: f32
+    tint: bee_scene.Vec3
     lamp: u64
     /// The ray comes from the side where its faces look.
     out: bool
@@ -124,7 +121,8 @@ fn Body.of(m: bee_scene.Mesh, smooth: bool, part: Option<u16>, stop: Halt) -> Bo
         ], id })
     } }
     tree.order = []
-    let body = Body { tree: move tree, packs, looks: [], round: [] }
+    let body = Body { tree: move tree, packs, looks: [], round: [], map: [] }
+    if m.is_mapped() { for t in tris { body.map.push([m.map_at(t.1[0].to_u64()), m.map_at(t.1[1].to_u64()), m.map_at(t.1[2].to_u64())]) } }
     if smooth {
         // At a sharp edge the directions of one point aren't the same: then there is one for each corner.
         let (looks, corners) = m.smooth_looks()
@@ -132,29 +130,6 @@ fn Body.of(m: bee_scene.Mesh, smooth: bool, part: Option<u16>, stop: Halt) -> Bo
         for t in tris { body.round.push(if corners { t.1 } else { t.0 }) }
     }
     body
-}
-
-/// Next to nothing is thick enough for a ray, so what is squashed flat is still seen.
-priv fn thickened(v: bee_scene.Vec3) -> bee_scene.Vec3 {
-    let least = v.x.abs().max(v.y.abs()).max(v.z.abs()).max(1.0e-6) * 1.0e-6
-    vec(if v.x.abs() < least { least } else { v.x }, if v.y.abs() < least { least } else { v.y }, if v.z.abs() < least { least } else { v.z })
-}
-priv fn matter_of(l: bee_scene.Look) -> Matter {
-    // So that there aren't too many tables. Without a bend it is no more than coloured air.
-    let ior = ((l.ior * 100.0).round() / 100.0).max(1.001)
-    Matter { base: bee_scene.lights(l.color), metallic: l.metallic, roughness: l.roughness, ior, glass: l.glass, coat: l.coat, coat_roughness: l.coat_roughness, alpha: l.alpha, glow: bee_scene.lights(l.glow).times(l.strength) }
-}
-/// What of a mesh glows, in the world.
-priv fn glowing_of(m: bee_scene.Mesh, part: Option<u16>, to: bee_scene.Mat4) -> Vec<[bee_scene.Vec3; 3]> {
-    let p = m.places()
-    let out: Vec<[bee_scene.Vec3; 3]> = []
-    for t in m.triangles(part) {
-        let a = p[t.0[0].to_u64()]
-        let e = to.direction(p[t.0[1].to_u64()].minus(a))
-        let g = to.direction(p[t.0[2].to_u64()].minus(a))
-        if e.cross(g).length() > 0.0 { out.push([to.point(a), e, g]) }
-    }
-    out
 }
 
 /// Through a camera of the scene.
@@ -189,50 +164,17 @@ pub fn Lookout.of(view: bee_scene.Camera, aspect: f32, all: Bounds) -> Lookout {
 
 /// `view`: how to look if there is no camera. `None` if it was stopped.
 pub fn Stage.of(s: bee_scene.Scene, view: bee_scene.Camera, stop: Halt) -> Option<Stage> needs { std.tasks.Tasks } {
-    let items: Vec<Item> = []
-    let matters: Vec<Matter> = []
-    let lamps: Vec<Lit> = []
-    // No lamp, not even one that is turned down to nothing.
-    let dark = true
-    for i in s.visible() {
-        let o = s.objects[i]
-        if o.absent { continue }
-        if o.light() is .Some(l) {
-            dark = false
-            if Lit.of(l, s.stand(i), bee_scene.lights(o.looks[0].color)) is .Some(k) { lamps.push(k) }
-        }
-    }
+    let props = Props.of(s)
     // Those that share a mesh share all of this too.
     let need: Vec<(u64, bool, Option<u16>)> = []
-    for i in s.pictured() {
-        let o = s.objects[i]
-        // One that its parents make slanted stays that, unless it is flat.
-        let stand = s.stand(i)
-        let size = thickened(stand.scale)
-        let to = if size == stand.scale && o.place.volume() != 0.0 { o.place } else { bee_scene.Mat4.placed(stand.at, stand.turn, size) }
-        let .Some(back) = to.inverse() else { continue }
-        let rays = (if o.unseen { 0u32 } else { CAMERA }) | (if o.shadowless { 0u32 } else { SHADOW }) | (if o.kept_from & 1 != 0 { 0u32 } else { MATT }) | (if o.kept_from & 2 != 0 { 0u32 } else { MIRROR }) | (if o.kept_from & 4 != 0 { 0u32 } else { THROUGH })
-        for p in s.parts(i) {
-            let m = matter_of(o.looks[p.1])
-            let matter = matters.len()
-            for k in 0..matters.len() { if matters[k] == m { matter = k } }
-            if matter == matters.len() { matters.push(m) }
-            let body = need.len()
-            for k in 0..need.len() { if need[k] == (o.shown, o.smooth, p.0) { body = k } }
-            if body == need.len() { need.push((o.shown, o.smooth, p.0)) }
-            let lamp = NO_LAMP
-            if bright(m.glow) > 0.0 {
-                // What no ray finds lights nothing, but it is a light: the scene gets no other.
-                if rays & ANY == 0 { dark = false } else if s.meshes[o.shown].point_count() <= GLOWING {
-                    let tris = glowing_of(s.meshes[o.shown], p.0, to)
-                    if tris.len() <= GLOWING && Lit.glowing(move tris, m.glow.times(m.alpha), rays & ANY) is .Some(l) {
-                        lamp = lamps.len()
-                        lamps.push(l)
-                    }
-                }
-            }
-            items.push(Item { body, to, back, matter, lamp, rays })
-        }
+    let items: Vec<Item> = []
+    let used: Vec<bool> = Vec.filled(s.pictures.len(), false)
+    for p in props.items {
+        let key = (p.mesh, p.smooth, p.part)
+        let body = need.find_index({ q => q == key }) ?? need.len()
+        if body == need.len() { need.push(key) }
+        if p.cover is .Some(c) { used[c.picture] = true }
+        items.push(Item { body, to: p.to, back: p.back, matter: p.matter, lamp: p.lamp, rays: p.rays, cover: p.cover, steps: p.steps, size: p.size })
     }
     let bodies = std.tasks.par_map_dynamic(need, 1, { n => Body.of(s.meshes[n.0], n.1, n.2, stop) })
     if stop.is_over() { return .None }
@@ -249,32 +191,14 @@ pub fn Stage.of(s: bee_scene.Scene, view: bee_scene.Camera, stop: Halt) -> Optio
     let aspect = s.setup.aspect()
     let look = Lookout.of(view, aspect, top.all)
     if s.eye() is .Some(c) && s.objects[c].lens() is .Some(l) { look = Lookout.through(s.stand(c), l, aspect) }
-    // Without any light the scene gets some: who chose a sky wants that to be the light.
-    let usual = bee_scene.Setup {}
-    let lit = dark && lamps.is_empty() && s.setup.sky == usual.sky && s.setup.strength == usual.strength
-    if lit { studio(look.back, top.all, mut lamps) }
-    let iors: Vec<f32> = [1.5]
-    let thin = false
-    for m in matters {
-        if !iors.contains(m.ior) { iors.push(m.ior) }
-        if m.alpha < 1.0 { thin = true }
-    }
+    let lit = props.light(s.setup, look.back, top.all)
     if stop.is_over() { return .None }
-    .Some(Stage { bodies, items, top, tables: Tables.new(iors), thin, matters, lamps, sky: bee_scene.lights(s.setup.sky).times(s.setup.strength), look, lit, triangles })
-}
-/// Three soft lights around what is seen, as in a photographer's studio.
-priv fn studio(back: bee_scene.Vec3, all: Bounds, mut out: Vec<Lit>) {
-    if !(all.low.x <= all.high.x) { return }
-    let middle = all.low.plus(all.high).times(0.5)
-    let r = (all.high.minus(all.low).length() * 0.5).max(1.0e-3)
-    let level = vec(back.x, back.y, 0.0)
-    let to = if level.length() > 0.1 { level.unit() } else { vec(0.0, -1.0, 0.0) }
-    let side = vec(-to.y, to.x, 0.0)
-    for l in [[-0.9f32, 0.9, 1.2, 1.2, 190.0], [1.3, 0.5, 0.5, 1.6, 60.0], [0.3, -1.3, 1.1, 1.0, 110.0]] {
-        let way = side.times(l[0]).plus(to.times(l[1])).plus(vec(0.0, 0.0, l[2])).unit()
-        let one = bee_scene.Light { lamp: .Area, size: l[3] * r, height: l[3] * r, power: l[4] * r * r }
-        if Lit.of(one, bee_scene.Stand { at: middle.plus(way.times(r * 3.0)), turn: bee_scene.turned_from(way), scale: grey(1.0) }, grey(1.0)) is .Some(k) { out.push(k) }
-    }
+    let tables = Tables.new(props.iors())
+    let thin = props.thin(s)
+    // The scene goes on being changed, so what is on something is copied.
+    let pictures: Vec<Option<bee_scene.Picture>> = [if used[i] { .Some(s.pictures[i].clone()) } else { .None } for i in 0..used.len()]
+    let Props { matters, lamps, .. } = move props
+    .Some(Stage { bodies, items, top, tables, thin, matters, lamps, pictures, sky: bee_scene.lights(s.setup.sky).times(s.setup.strength), look, lit, triangles })
 }
 
 /// What a ray met: how far, which item, which pack and place in it, and where on the triangle.
@@ -414,10 +338,25 @@ priv fn Stage.meet(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32
         looks = looks.plus(dir.times(c - 0.01)).unit()
         if looks.dot(flat) <= 0.0 { looks = flat }
     }
+    let alpha = s.matters[item.matter].alpha
+    let tint = grey(1.0)
+    if item.cover is .Some(c) && s.pictures[c.picture] is .Some(p) {
+        let (u, v) = if c.wrap == .Map && !body.map.is_empty() {
+            let t = body.map[pack.id[i].to_u64()]
+            let w = 1.0 - best.u - best.v
+            (t[0][0] * w + t[1][0] * best.u + t[2][0] * best.v, t[0][1] * w + t[1][1] * best.u + t[2][1] * best.v)
+        } else {
+            let n = e.cross(g)
+            c.place(vec(local.x * item.size.x, local.y * item.size.y, local.z * item.size.z), vec(n.x / item.size.x, n.y / item.size.y, n.z / item.size.z), item.steps)
+        }
+        let (light, shut) = p.between(u, v)
+        alpha *= shut
+        tint = vec(light.x.min(1.0), light.y.min(1.0), light.z.min(1.0))
+    }
     // What a step in the object's space is here, for one that is far from its own middle.
     let m = item.to.m
     let big = most_of(vec(m[0], m[1], m[2])).max(most_of(vec(m[4], m[5], m[6]))).max(most_of(vec(m[8], m[9], m[10])))
-    .Some(Spot { at, flat, looks, round: at.plus(off), matter: item.matter, lamp: item.lamp, out, curved: out && smooth, far: best.far, slack: (most_of(at) + (most_of(a) + most_of(e) + most_of(g)) * big) * 1.0e-6 + 1.0e-9 })
+    .Some(Spot { at, flat, looks, round: at.plus(off), matter: item.matter, alpha, tint, lamp: item.lamp, out, curved: out && smooth, far: best.far, slack: (most_of(at) + (most_of(a) + most_of(e) + most_of(g)) * big) * 1.0e-6 + 1.0e-9 })
 }
 @inline priv fn lifted(off: bee_scene.Vec3, at: bee_scene.Vec3, p: bee_scene.Vec3, n: bee_scene.Vec3, w: f32) -> bee_scene.Vec3 {
     let d = at.minus(p).dot(n)
@@ -429,7 +368,7 @@ fn Stage.look_for(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, rays: u32
     let gone: f32 = 0.0
     for _ in 0..64u32 {
         let .Some(k) = s.meet(at, dir, std.f32.INFINITY, rays, mut room) else { return .None }
-        let a = s.matters[k.matter].alpha
+        let a = k.alpha
         if a >= 1.0 || dice.one() < a {
             k.far += gone
             return .Some(k)
@@ -448,7 +387,7 @@ fn Stage.passes(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32, m
     let k: f32 = 1.0
     for _ in 0..64u32 {
         let .Some(h) = s.meet(at, dir, left, SHADOW, mut room) else { return k }
-        k *= 1.0 - s.matters[h.matter].alpha
+        k *= 1.0 - h.alpha
         if k <= 0.0 { return 0.0 }
         let next = h.at.minus(h.flat.times(h.slack * 4.0))
         left -= next.minus(at).length()

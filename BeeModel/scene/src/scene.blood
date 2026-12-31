@@ -16,6 +16,11 @@ pub struct Look {
     pub ior: f32 = 1.5
     pub coat: f32 = 0.0
     pub coat_roughness: f32 = 0.03
+    pub cover: Option<Cover> = .None
+    /// What the file says of a picture on it that can't be shown, as numbers; and which of the file's nets of nodes it is.
+    /// Neither is shown yet: they go along with it, and back into the file.
+    pub odd: Option<[f32; 4]> = .None
+    pub net: Option<u32> = .None
 }
 
 /// `Mesh`: it has a shape. `Other`: a light, a camera and the like, shown by a few lines. `Broken`: the file has it at no
@@ -70,7 +75,7 @@ pub struct Object {
     pub links: Vec<Option<u64>> = []
     /// One for each slot, and at least one.
     pub looks: Vec<Look>
-    /// What the materials of one that was imported are called: one for each slot, or empty.
+    /// What its materials are called: one for each slot, or empty. "" is one that it shares with nothing: see `paint.blood`.
     pub called: Vec<str> = []
     // What follows from the rest.
     /// The place among the meshes of what its modifiers make of its own: the same one without any.
@@ -87,6 +92,8 @@ pub fn Object.own(o: Object) -> Stand { Stand { at: o.at, turn: o.turn, scale: o
 pub struct Scene {
     pub meshes: Vec<Mesh>
     pub objects: Vec<Object>
+    /// Those that lie on surfaces.
+    pub pictures: Vec<Picture> = []
     /// The one whose values the panels show. It can be active without being selected, as in Blender.
     pub active: Option<u64>
     /// The one whose mesh is edited. It is there, shown, and has a mesh.
@@ -114,8 +121,6 @@ pub struct Scene {
     priv shares: u64 = 0
     /// Shapes to add, by name, with their places among the meshes.
     priv primitives: Vec<(str, u64)> = []
-    /// Of meshes that were imported, by their places: where each corner is in a picture. A save keeps that.
-    priv maps: Map<u64, Vec<[f32; 2]>> = Map.new()
     /// The open transaction: see `change.blood`.
     priv open: Option<Open> = .None
     /// Whose place or shape has to be worked out again; and what waits for that until a drag ends.
@@ -229,7 +234,7 @@ priv fn other_of(s: Scene, i: u64, m: Modifier) -> Option<Other> {
     let .Some(k) = m.object else { return .None }
     if !m.on || k >= s.objects.len() || !s.objects[k].is_there() || s.objects[k].what != .Mesh || s.needs(k, i) { return .None }
     let .Some(to) = s.objects[i].place.to_other(s.objects[k].place) else { return .None }
-    .Some(Other { mesh: s.meshes[s.objects[k].shown].clone(), to, off: off_by(s, i, k) })
+    .Some(Other { mesh: s.meshes[s.objects[k].shown].clone(), to, off: off_by(s, i, k), slots: s.objects[i].slots_for(s.objects[k]) })
 }
 priv fn longest(m: Mat4) -> f32 { m.direction(Vec3.axis(0)).length().max(m.direction(Vec3.axis(1)).length()).max(m.direction(Vec3.axis(2)).length()) }
 /// Each of its axes is along one of the scene's.
@@ -366,7 +371,11 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
     let none = s.meshes.len()
     s.meshes.push(Mesh.empty())
     s.kept = s.meshes.len()
-    for i in 0..f.shapes.len() { if !f.shapes[i].map.is_empty() || !f.shapes[i].seams.is_empty() || !f.shapes[i].leans.is_empty() || !f.shapes[i].pulls.is_empty() { let _ = s.rich.insert(i) } }
+    for i in 0..f.shapes.len() { if !f.shapes[i].seams.is_empty() || !f.shapes[i].leans.is_empty() || !f.shapes[i].pulls.is_empty() { let _ = s.rich.insert(i) } }
+    load_pictures(mut s, f)
+    let pictures = pictures_in(s)
+    let worn = worn_in(f)
+    let bare: u64 = 0
     let unable: Vec<u64> = Vec.filled(KINDS.len() + 1, 0)
     for i in 0..f.things.len() {
         let t = f.things[i]
@@ -376,18 +385,14 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             let m = t.modifiers[k]
             if known_of(t, k) is .Some(got) { modifiers.push(got) } else if m.on { unable[std.num.min(m.kind.to_u64(), KINDS.len())] += 1 }
         }
-        let first = Look { color: t.color, metallic: t.surface[0], roughness: t.surface[1] }
-        let looks: Vec<Look> = [if t.paint is .Some(p) { painted(first, p.values) } else { first }]
-        for m in t.more {
-            let v = m.values
-            if v.len() < 5 { looks.push(looks[0]) } else { looks.push(painted(Look { color: [v[0], v[1], v[2]], metallic: v[3], roughness: v[4] }, v.slice(5, v.len()))) }
-        }
+        let (looks, called) = made_in(t, i, pictures, worn)
+        for l in looks { if l.odd.is_some() { bare += 1 } }
         let group = ""
         if t.group is .Some(g) && g.to_u64() < f.groups.len() { group = f.groups[g.to_u64()].clone() }
         s.objects.push(Object {
             name: t.name.clone(), what: if t.lamp.is_some() { .Other } else { .Mesh }, origin: .Some(i), lamp: t.lamp.clone(), mesh, share: mesh, shown: mesh,
             at: Vec3.of(t.at), turn: Vec3.of(t.turn), scale: Vec3.of(t.scale), hung: if t.parent is .Some(p) { .Some(Hung { to: p.thing.to_u64(), fix: Mat4.of_rows(p.fix) }) } else { .None },
-            selected: t.selected, locked: t.locked, visible: t.visible, smooth: t.smooth, group, modifiers, rigid: Rigid.of(t.rigid), joint: if t.joint is .Some(j) { j.values.clone() } else { [] }, links: links_of(t), looks, place: Mat4.identity(),
+            selected: t.selected, locked: t.locked, visible: t.visible, smooth: t.smooth, group, modifiers, rigid: Rigid.of(t.rigid), joint: if t.joint is .Some(j) { j.values.clone() } else { [] }, links: links_of(t), looks, called, place: Mat4.identity(),
             absent: t.absent, unseen: t.unseen, shadowless: t.shadowless, kept_from: t.kept_from.to_u32(),
         })
     }
@@ -411,7 +416,8 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
     let fields: u64 = 0
     for t in f.things { if !t.field.is_empty() { fields += 1 } }
     tell(mut s, fields, "fields of wind or force")
-    tell(mut s, f.pictures.len(), "pictures")
+    tell(mut s, bare, "pictures on things (they are no PNG or JPEG, or damaged)")
+    if s.setup.around > 0 { s.missing.push("a photograph all around") }
     tell(mut s, f.nets.len(), "node materials")
     tell(mut s, f.tracks.len(), "animated values")
     for l in odd { s.missing.push(l.clone()) }
@@ -424,11 +430,6 @@ priv fn links_of(t: bee_files.Thing) -> Vec<Option<u64>> {
     out
 }
 priv fn tell(mut s: Scene, n: u64, what: str) { if n > 0 { s.missing.push("$n $what") } }
-/// `v`: the glow (3), how strong, glass, ior, coat, that one's roughness, alpha.
-priv fn painted(l: Look, v: [f32]) -> Look {
-    if v.len() < 9 { return l }
-    Look { glow: [v[0], v[1], v[2]], strength: v[3], glass: v[4], ior: v[5], coat: v[6], coat_roughness: v[7], alpha: v[8], ..l }
-}
 /// A ball around these objects, or around all that are visible.
 pub fn Scene.ball(s: Scene, only: Option<[u64]>) -> (Vec3, f32) {
     let all: Vec<u64> = if only is .Some(l) { s.with_shards(l) } else { s.visible() }

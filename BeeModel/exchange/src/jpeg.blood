@@ -1,0 +1,438 @@
+/// JPEG: all at once, or finer and finer (progressive); grey or in colour.
+namespace bee_exchange
+
+const ZIG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// Bits from the highest down. At a mark, or the end, only zeros come.
+priv struct Drops { at: u64, have: u32 = 0, n: u32 = 0 }
+priv fn fill_up(mut b: Drops, d: [u8]) {
+    while b.n <= 24 {
+        let v: u32 = 0
+        if b.at < d.len() {
+            v = d[b.at].to_u32()
+            if v != 255 { b.at += 1 } else if b.at + 1 < d.len() && d[b.at + 1] == 0 { b.at += 2 } else { v = 0 }
+        }
+        b.have = b.have | v << (24 - b.n)
+        b.n += 8
+    }
+}
+priv fn let_go(mut b: Drops, k: u32) {
+    b.have = if k >= 32 { 0 } else { b.have << k }
+    b.n = if b.n > k { b.n - k } else { 0 }
+}
+/// Up to 16 of them.
+priv fn draw(mut b: Drops, d: [u8], k: u32) -> u32 {
+    if k == 0 { return 0 }
+    fill_up(mut b, d)
+    let v = b.have >> (32 - k)
+    let_go(mut b, k)
+    v
+}
+/// A number of so many bits, of which the first says whether it is below 0.
+priv fn draw_signed(mut b: Drops, d: [u8], k: u32) -> i32 {
+    if k == 0 || k > 16 { return 0 }
+    let v = draw(mut b, d, k).to_i32()
+    if v < 1i32 << (k - 1).to_i32() { v - (1i32 << k.to_i32()) + 1 } else { v }
+}
+/// To the next restart mark, if one is there.
+priv fn begin_again(mut b: Drops, d: [u8]) {
+    b.have = 0
+    b.n = 0
+    if b.at + 1 < d.len() && d[b.at] == 255 && d[b.at + 1] >= 0xd0 && d[b.at + 1] <= 0xd7 { b.at += 2 }
+}
+
+/// `fast`: by the next 9 bits, how long the code is (from bit 8) and its symbol.
+priv struct Codes { fast: Vec<u16>, counts: [u8; 16], symbols: Vec<u8> }
+priv fn codes_of(counts: [u8; 16], symbols: [u8]) -> Codes {
+    let fast: Vec<u16> = Vec.filled(512, 0)
+    let code: u64 = 0
+    let at: u64 = 0
+    for i in 0u32..9 {
+        let l = i + 1
+        for _ in 0..counts[i.to_u64()] {
+            let room = 9 - l
+            let from = code << room
+            for k in 0..1u64 << room { if from + k < 512 { fast[from + k] = (l << 8 | symbols[at].to_u32()).to_u16() } }
+            code += 1
+            at += 1
+        }
+        code *= 2
+    }
+    Codes { fast, counts, symbols: symbols.to_vec() }
+}
+/// 256 for a code that there isn't.
+priv fn draw_code(c: Codes, mut b: Drops, d: [u8]) -> u32 {
+    fill_up(mut b, d)
+    let f = c.fast[(b.have >> 23).to_u64()].to_u32()
+    if f != 0 {
+        let_go(mut b, f >> 8)
+        return f & 255
+    }
+    let code: u64 = 0
+    let first: u64 = 0
+    let place: u64 = 0
+    for i in 0u32..16 {
+        code = code * 2 | (b.have >> (31 - i) & 1).to_u64()
+        let n = c.counts[i.to_u64()].to_u64()
+        if code >= first && code - first < n {
+            let_go(mut b, i + 1)
+            return c.symbols[place + code - first].to_u32()
+        }
+        place += n
+        first = (first + n) * 2
+    }
+    256
+}
+
+/// One of its colours. `wide`, `high`: in blocks, with those that only fill up; `own`: those that a scan of it alone has.
+priv struct Layer {
+    id: u8
+    h: u64
+    v: u64
+    table: u64
+    wide: u64 = 0
+    high: u64 = 0
+    own: (u64, u64)
+    /// In pixels, without what only fills up.
+    real: (u64, u64)
+    blocks: Vec<i16> = []
+    last: i32 = 0
+    dc: u64 = 0
+    ac: u64 = 4
+}
+@derive(Copy)
+priv struct Pass { fine: bool, from: u64, to: u64, again: bool, low: u32 }
+
+/// What was read of it so far.
+priv struct Developed {
+    w: u64 = 0
+    h: u64 = 0
+    fine: bool = false
+    /// After how many groups of blocks a restart mark comes, if any.
+    every: u64 = 0
+    most_h: u64 = 1
+    most_v: u64 = 1
+    tables: Vec<Vec<u16>>
+    codes: Vec<Codes>
+    layers: Vec<Layer> = []
+    /// What Adobe's programs say of its colours; or 255.
+    adobe: u8 = 255
+    seen: bool = false
+}
+/// How a mark was read: on, or nothing more can be; or it isn't for this version.
+@derive(Copy)
+priv enum Went { On, Cut, Precise, Printed, Large, Rare }
+
+/// All of it, also its first two bytes.
+priv fn read_jpeg(d: [u8]) -> Result<Image, str> {
+    let none: [u8; 16] = [0; 16]
+    let p = Developed { tables: [Vec.filled(64, 1) for _ in 0..4], codes: [codes_of(none, []) for _ in 0..8] }
+    let at: u64 = 2
+    while at < d.len() {
+        // The next mark.
+        if at + 1 >= d.len() || d[at] != 255 || d[at + 1] == 0 || d[at + 1] == 255 {
+            at += 1
+            continue
+        }
+        let m = d[at + 1]
+        at += 2
+        if m == 0xd9 { break }
+        if m == 1 || (m >= 0xd0 && m <= 0xd8) { continue }
+        if at + 2 > d.len() { return is_cut() }
+        let n = short_at(d, at).to_u64()
+        if n < 2 || at + n > d.len() { return is_cut() }
+        match read_mark(mut p, d, m, d[at + 2..at + n], mut at, n) {
+            .On => {}
+            .Cut => return is_cut()
+            .Precise => return .Err("it has more than 8 bits for a colour")
+            .Printed => return .Err("its colours are for a printer (CMYK)")
+            .Large => return .Err("it is too large")
+            .Rare => return .Err("it is of a rare kind that isn't read")
+        }
+    }
+    if !p.seen { return is_cut() }
+    .Ok(printed(p))
+}
+priv fn read_mark(mut p: Developed, d: [u8], m: u8, b: [u8], mut at: u64, n: u64) -> Went {
+    at += n
+    match m {
+        0xdb => read_tables(mut p, b)
+        0xc4 => read_codes(mut p, b)
+        0xc0 | 0xc1 | 0xc2 => read_frame(mut p, b, m == 0xc2, d.len())
+        0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf => .Rare
+        0xdd => {
+            if b.len() >= 2 { p.every = short_at(b, 0).to_u64() }
+            .On
+        }
+        0xee => {
+            if b.len() >= 12 && same(b[..5], "Adobe") { p.adobe = b[11] }
+            .On
+        }
+        0xda => read_scan(mut p, d, b, mut at)
+        _ => .On
+    }
+}
+priv fn read_tables(mut p: Developed, b: [u8]) -> Went {
+    let i: u64 = 0
+    while i < b.len() {
+        let k = b[i]
+        let each: u64 = if k >= 16 { 2 } else { 1 }
+        i += 1
+        if k & 15 > 3 || i + 64 * each > b.len() { return .Cut }
+        for z in 0..64 {
+            p.tables[(k & 15).to_u64()][ZIG[z].to_u64()] = if each == 2 { short_at(b, i).to_u16() } else { b[i].to_u16() }
+            i += each
+        }
+    }
+    .On
+}
+priv fn read_codes(mut p: Developed, b: [u8]) -> Went {
+    let i: u64 = 0
+    while i < b.len() {
+        if i + 17 > b.len() { return .Cut }
+        let counts: [u8; 16] = [0; 16]
+        let n: u64 = 0
+        for k in 0..16 {
+            counts[k] = b[i + 1 + k]
+            n += counts[k].to_u64()
+        }
+        if i + 17 + n > b.len() { return .Cut }
+        p.codes[((b[i] & 3) | (b[i] & 16) / 4).to_u64()] = codes_of(counts, b[i + 17..i + 17 + n])
+        i += 17 + n
+    }
+    .On
+}
+priv fn up_by(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+priv fn read_frame(mut p: Developed, b: [u8], fine: bool, size: u64) -> Went {
+    if !p.layers.is_empty() || b.is_empty() { return .Cut }
+    if b[0] != 8 { return .Precise }
+    if b.len() < 6 { return .Cut }
+    p.fine = fine
+    p.h = short_at(b, 1).to_u64()
+    p.w = short_at(b, 3).to_u64()
+    let n = b[5].to_u64()
+    if n == 4 { return .Printed }
+    if (n != 1 && n != 3) || p.w == 0 || p.h == 0 || b.len() < 6 + n * 3 { return .Cut }
+    if !fits(p.w.to_u32(), p.h.to_u32()) { return .Large }
+    // So little can't be so many pixels: who says so wants all the memory.
+    if p.w * p.h / 4096 > size { return .Cut }
+    for i in 0..n {
+        let hv = b[7 + i * 3].to_u64()
+        let x: u64 = if n == 1 { 1 } else { hv / 16 }
+        let y: u64 = if n == 1 { 1 } else { hv & 15 }
+        let t = b[8 + i * 3].to_u64()
+        if x < 1 || x > 4 || y < 1 || y > 4 || t > 3 { return .Cut }
+        p.most_h = std.num.max(p.most_h, x)
+        p.most_v = std.num.max(p.most_v, y)
+        p.layers.push(Layer { id: b[6 + i * 3], h: x, v: y, table: t, own: (0, 0), real: (0, 0) })
+    }
+    let mw = up_by(p.w, p.most_h * 8)
+    let mh = up_by(p.h, p.most_v * 8)
+    for i in 0..n {
+        let h = p.layers[i].h
+        let v = p.layers[i].v
+        let real = (up_by(p.w * h, p.most_h), up_by(p.h * v, p.most_v))
+        p.layers[i].wide = mw * h
+        p.layers[i].high = mh * v
+        p.layers[i].real = real
+        p.layers[i].own = (up_by(real.0, 8), up_by(real.1, 8))
+        p.layers[i].blocks = Vec.filled(mw * h * mh * v * 64, 0)
+    }
+    .On
+}
+priv fn read_scan(mut p: Developed, d: [u8], b: [u8], mut at: u64) -> Went {
+    if p.layers.is_empty() || b.is_empty() { return .Cut }
+    let n = b[0].to_u64()
+    if b.len() < 4 + n * 2 { return .Cut }
+    let these: Vec<u64> = []
+    for k in 0..n {
+        let id = b[1 + k * 2]
+        let t = b[2 + k * 2]
+        let .Some(i) = p.layers.find_index({ l => l.id == id }) else { return .Cut }
+        if these.contains(i) { return .Cut }
+        p.layers[i].dc = (t / 16 & 3).to_u64()
+        p.layers[i].ac = ((t & 3) | 4).to_u64()
+        p.layers[i].last = 0
+        these.push(i)
+    }
+    let bits = b[3 + n * 2]
+    let pass = if p.fine { Pass { fine: true, from: b[1 + n * 2].to_u64(), to: b[2 + n * 2].to_u64(), again: bits >= 16, low: (bits & 15).to_u32() } } else { Pass { fine: false, from: 0, to: 63, again: false, low: 0 } }
+    if pass.to > 63 || pass.from > pass.to || these.is_empty() || (p.fine && pass.from == 0 && pass.to != 0) || (p.fine && pass.from > 0 && these.len() != 1) { return .Cut }
+    let r = Drops { at }
+    let good = scan(mut p, mut r, d, these, pass)
+    at = r.at
+    p.seen = true
+    if good { .On } else { .Cut }
+}
+priv fn scan(mut p: Developed, mut r: Drops, d: [u8], these: [u64], pass: Pass) -> bool {
+    let alone = these.len() == 1
+    // Which blocks belong together, and how many such there are.
+    let first = these[0]
+    let across = if alone { p.layers[first].own.0 } else { p.layers[first].wide / p.layers[first].h }
+    let down = if alone { p.layers[first].own.1 } else { p.layers[first].high / p.layers[first].v }
+    let skip: u32 = 0
+    let until = p.every
+    for y in 0..down { for x in 0..across {
+        if p.every > 0 {
+            if until == 0 {
+                begin_again(mut r, d)
+                skip = 0
+                until = p.every
+                for i in these { p.layers[i].last = 0 }
+            }
+            until -= 1
+        }
+        // Whatever comes after the end is grey.
+        if r.at > d.len() { return true }
+        for i in these {
+            let nh: u64 = if alone { 1 } else { p.layers[i].h }
+            let nv: u64 = if alone { 1 } else { p.layers[i].v }
+            for v in 0..nv { for u in 0..nh {
+                let to = ((y * nv + v) * p.layers[i].wide + x * nh + u) * 64
+                if !block(mut r, d, mut p.layers[i], to, p.codes, mut skip, pass) { return false }
+            } }
+        }
+    } }
+    true
+}
+priv fn low_half(v: i32) -> i16 { (v & 0xffff).to_u16().to_i16() }
+priv fn block(mut r: Drops, d: [u8], mut l: Layer, at: u64, codes: [Codes], mut skip: u32, p: Pass) -> bool {
+    let one = 1i32 << p.low.to_i32()
+    if p.from == 0 {
+        if p.again {
+            if draw(mut r, d, 1) == 1 { l.blocks[at] = l.blocks[at] | low_half(one) }
+        } else {
+            let k = draw_code(codes[l.dc], mut r, d)
+            if k > 255 { return false }
+            // Damaged ones may go on and on: that wraps, as the numbers do that are kept of it.
+            l.last = low_half(l.last + draw_signed(mut r, d, k)).to_i32()
+            l.blocks[at] = low_half((l.last & 0xffff) << p.low.to_i32())
+        }
+        if p.fine { return true }
+    }
+    let ac: view Codes = codes[l.ac]
+    let k = std.num.max(p.from, 1)
+    if !p.again {
+        if skip > 0 {
+            skip -= 1
+            return true
+        }
+        while k <= p.to {
+            let s = draw_code(ac, mut r, d)
+            if s > 255 { return false }
+            let run = s / 16
+            let size = s & 15
+            if size == 0 {
+                if run == 15 {
+                    k += 16
+                    continue
+                }
+                if p.fine { skip = (1u32 << run) + draw(mut r, d, run) - 1 }
+                break
+            }
+            k += run.to_u64()
+            let v = draw_signed(mut r, d, size)
+            if k < 64 { l.blocks[at + ZIG[k].to_u64()] = low_half((v & 0xffff) << p.low.to_i32()) }
+            k += 1
+        }
+        return true
+    }
+    // One bit more for what is there already, and new ones between them.
+    if skip == 0 {
+        while k <= p.to {
+            let s = draw_code(ac, mut r, d)
+            if s > 255 { return false }
+            let run = s / 16
+            let new: i32 = 0
+            if s & 15 == 0 {
+                if run < 15 {
+                    skip = (1u32 << run) + draw(mut r, d, run)
+                    break
+                }
+            } else { new = if draw(mut r, d, 1) == 1 { one } else { -one } }
+            while k <= p.to {
+                let c = at + ZIG[k].to_u64()
+                k += 1
+                if l.blocks[c] != 0 { sharpen(mut r, d, mut l.blocks, c, one) } else if run == 0 {
+                    if new != 0 { l.blocks[c] = low_half(new) }
+                    break
+                } else { run -= 1 }
+            }
+        }
+    }
+    if skip > 0 {
+        while k <= p.to {
+            let c = at + ZIG[k].to_u64()
+            if l.blocks[c] != 0 { sharpen(mut r, d, mut l.blocks, c, one) }
+            k += 1
+        }
+        skip -= 1
+    }
+    true
+}
+priv fn sharpen(mut r: Drops, d: [u8], mut b: Vec<i16>, c: u64, one: i32) {
+    let v = b[c].to_i32()
+    if draw(mut r, d, 1) == 1 && v & one == 0 { b[c] = std.num.clamp(if v > 0 { v + one } else { v - one }, -32768, 32767).to_i16() }
+}
+
+/// Back from waves to pixels.
+priv fn plane(l: Layer, table: [u16]) -> Vec<u8> {
+    let wide = l.wide * 8
+    let out: Vec<u8> = Vec.filled(wide * l.high * 8, 128)
+    // How much wave `u` is at place `x`.
+    let wave: [[f32; 8]; 8] = [[0.0; 8]; 8]
+    for x in 0..8 { for u in 0..8 { wave[x][u] = ((2.0 * x.to_f32() + 1.0) * u.to_f32() * 0.19634954).cos() * (if u == 0 { 0.35355339f32 } else { 0.5f32 }) } }
+    for i in 0..l.blocks.len() / 64 {
+        let half: [[f32; 8]; 8] = [[0.0; 8]; 8]
+        let b = i * 64
+        for j in 0..8 { for u in 0..8 {
+            if l.blocks[b + j * 8 + u] == 0 { continue }
+            let c = l.blocks[b + j * 8 + u].to_f32() * table[j * 8 + u].to_f32()
+            for x in 0..8 { half[j][x] += c * wave[x][u] }
+        } }
+        let first = i / l.wide * 8 * wide + i % l.wide * 8
+        for y in 0..8 {
+            let line: [f32; 8] = [128.5; 8]
+            for j in 0..8 { for x in 0..8 { line[x] += half[j][x] * wave[y][j] } }
+            for x in 0..8 { out[first + y * wide + x] = line[x].to_u8() }
+        }
+    }
+    out
+}
+/// One that has fewer pixels is drawn out between them.
+priv fn dot_of(p: Developed, l: Layer, of: [u8], x: u64, y: u64) -> f32 {
+    let wide = l.wide * 8
+    if l.h == p.most_h && l.v == p.most_v { return of[y * wide + x].to_f32() }
+    let u = ((x.to_f32() + 0.5) * l.h.to_f32() / p.most_h.to_f32() - 0.5).max(0.0)
+    let v = ((y.to_f32() + 0.5) * l.v.to_f32() / p.most_v.to_f32() - 0.5).max(0.0)
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let a = u - i.to_f32()
+    let b = v - j.to_f32()
+    let i2 = std.num.min(i + 1, l.real.0 - 1)
+    let j2 = std.num.min(j + 1, l.real.1 - 1)
+    (of[j * wide + i].to_f32() * (1.0 - a) + of[j * wide + i2].to_f32() * a) * (1.0 - b) + (of[j2 * wide + i].to_f32() * (1.0 - a) + of[j2 * wide + i2].to_f32() * a) * b
+}
+priv fn near_byte(v: f32) -> u8 { (v + 0.5).to_u8() }
+priv fn printed(p: Developed) -> Image {
+    let flat: Vec<Vec<u8>> = []
+    for l in p.layers { flat.push(plane(l, p.tables[l.table])) }
+    let some = p.layers.len() == 3
+    let bent = some && (if p.adobe != 255 { p.adobe != 0 } else { !(p.layers[0].id == 'R' && p.layers[1].id == 'G') })
+    let dots: Vec<u8> = Vec.with_capacity(p.w * p.h * 4)
+    for y in 0..p.h { for x in 0..p.w {
+        let a = dot_of(p, p.layers[0], flat[0], x, y)
+        let rgb: [f32; 3] = [a, a, a]
+        if some {
+            let b = dot_of(p, p.layers[1], flat[1], x, y)
+            let c = dot_of(p, p.layers[2], flat[2], x, y)
+            rgb = if bent { [a + 1.402 * (c - 128.0), a - 0.344136 * (b - 128.0) - 0.714136 * (c - 128.0), a + 1.772 * (b - 128.0)] } else { [a, b, c] }
+        }
+        for v in rgb { dots.push(near_byte(v)) }
+        dots.push(255)
+    } }
+    Image { w: p.w.to_u32(), h: p.h.to_u32(), dots }
+}

@@ -1,0 +1,180 @@
+/// Where pictures lie on a mesh by its own map (UV): a place in the picture for each corner of each face. This keeps them where
+/// they were when faces are cut, moved, copied or made anew.
+namespace bee_scene
+
+/// The plane of a face, with its map going on over it: a step along `a` and `b` is one along `da` and `db` there.
+@derive(Copy)
+priv struct Sheet { at: Vec3, a: Vec3, b: Vec3, uv: [f32; 2], da: [f32; 2], db: [f32; 2] }
+priv fn sheet_of(m: Mesh, f: u64) -> Sheet {
+    let c = face(m, f)
+    let from = m.starts[f].to_u64()
+    let o = m.points[c[0].to_u64()]
+    // Of all its corners those that span the most.
+    let best: (f32, u64) = (0.0, 1)
+    for i in 1..c.len() - 1 {
+        let n = m.points[c[i].to_u64()].minus(o).cross(m.points[c[i + 1].to_u64()].minus(o)).length()
+        if n > best.0 { best = (n, i) }
+    }
+    let i = best.1
+    let a = m.points[c[i].to_u64()].minus(o)
+    let b = m.points[c[i + 1].to_u64()].minus(o)
+    let uv = m.map[from]
+    let x = m.map[from + i]
+    let y = m.map[from + i + 1]
+    // What to multiply a step with to get how much of each edge it is.
+    let aa = a.dot(a)
+    let ab = a.dot(b)
+    let bb = b.dot(b)
+    let d = aa * bb - ab * ab
+    let none = Sheet { at: o, a: Vec3.zero(), b: Vec3.zero(), uv, da: [0.0, 0.0], db: [0.0, 0.0] }
+    if !(d > 0.0) || !d.is_finite() { return none }
+    let u = a.times(bb / d).minus(b.times(ab / d))
+    let v = b.times(aa / d).minus(a.times(ab / d))
+    if !(u.length().is_finite() && v.length().is_finite()) { return none }
+    Sheet { at: o, a: u, b: v, uv, da: [x[0] - uv[0], x[1] - uv[1]], db: [y[0] - uv[0], y[1] - uv[1]] }
+}
+priv fn place_on(k: Sheet, p: Vec3) -> [f32; 2] {
+    let d = p.minus(k.at)
+    let s = d.dot(k.a)
+    let t = d.dot(k.b)
+    [k.uv[0] + s * k.da[0] + t * k.db[0], k.uv[1] + s * k.da[1] + t * k.db[1]]
+}
+/// The same place always has the same one.
+priv fn spot_key(p: Vec3) -> (u32, u32, u32) { ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()) }
+priv fn step_of(v: f32, times: f32, more: f32) -> i64 { (v * times + more).floor().to_i64() }
+/// In which plane something is: that is where its parts are too.
+priv fn plane_key(n: Vec3, p: Vec3, more: f32) -> (i64, i64, i64, i64) { (step_of(n.x, 512.0, more), step_of(n.y, 512.0, more), step_of(n.z, 512.0, more), step_of(n.dot(p), 2048.0, more)) }
+priv fn middle_at(m: Mesh, f: u64) -> Vec3 {
+    let c = face(m, f)
+    let s = Vec3.zero()
+    for i in c { s = s.plus(m.points[i.to_u64()]) }
+    s.times(1.0 / c.len().to_f32())
+}
+
+/// For each new face the old one that it is a part of, or lies beside: `NIL` if there is none. And which faces and corners of
+/// the old mesh are at each place.
+priv struct Origins { from: Vec<u32>, at: Map<(u32, u32, u32), Vec<(u32, u32)>> }
+priv fn origins(old: Mesh, new: Mesh) -> Origins {
+    let n = old.count()
+    let k = new.count()
+    let from: Vec<u32> = Vec.filled(k, NIL)
+    let at: Map<(u32, u32, u32), Vec<(u32, u32)>> = Map.new()
+    if n == 0 || k == 0 { return Origins { from, at } }
+    for f in 0..n { for c in old.starts[f]..old.starts[f + 1] {
+        let p = spot_key(old.points[old.corners[c.to_u64()].to_u64()])
+        if (if at.get_view(p) is .Some(l) { l.len() } else { 0 }) < 32 { at.push_entry(p, (f.to_u32(), c)) }
+    } }
+    let normals: Vec<Vec3> = [old.normal(f) for f in 0..n]
+    let planes: Map<(i64, i64, i64, i64), Vec<u32>> = Map.new()
+    for f in 0..n { for more in [0.0f32, 0.5] {
+        let p = plane_key(normals[f], old.points[face(old, f)[0].to_u64()], more)
+        if (if planes.get_view(p) is .Some(l) { l.len() } else { 0 }) < 4096 { planes.push_entry(p, f.to_u32()) }
+    } }
+    for f in 0..k {
+        let c = face(new, f)
+        let look = new.normal(f)
+        // How many corners it has in common with each.
+        let votes: Vec<(u32, u32)> = []
+        for i in c { if at.get_view(spot_key(new.points[i.to_u64()])) is .Some(l) { for g in l {
+            if votes.find_index({ v => v.0 == g.0 }) is .Some(j) { votes[j].1 += 1 } else { votes.push((g.0, 1)) }
+        } } }
+        let best: (u32, u32) = (NIL, 2)
+        let any: (u32, u32) = (NIL, 2)
+        for v in votes { if v.1 >= 2 {
+            if v.1 >= any.1 { any = v }
+            if v.1 >= best.1 && normals[v.0.to_u64()].dot(look) > 0.999 { best = v }
+        } }
+        if best.0 != NIL {
+            from[f] = best.0
+            continue
+        }
+        let here = middle_at(new, f)
+        let near: (f32, u32) = (std.f32.INFINITY, NIL)
+        for more in [0.0f32, 0.5] { if planes.get_view(plane_key(look, new.points[c[0].to_u64()], more)) is .Some(l) { for g in l {
+            let d = middle_at(old, g.to_u64()).minus(here).length()
+            if d < near.0 { near = (d, g) }
+        } } }
+        if near.1 != NIL { from[f] = near.1 }
+        // In its place, but smaller or beside where it was; and those are followed by their backs if it has become thicker.
+        else if f < n && face(old, f).len() == c.len() && normals[f].dot(look) > 0.999 { from[f] = f.to_u32() }
+        else if f >= n && f < 2 * n && face(old, f - n).len() == c.len() && normals[f - n].dot(look) < -0.999 { from[f] = (f - n).to_u32() }
+        else { from[f] = any.0 }
+    }
+    reach_out(new, mut from)
+    Origins { from, at }
+}
+/// What is left goes on from its neighbours.
+priv fn reach_out(m: Mesh, mut from: Vec<u32>) {
+    let of: Vec<u32> = Vec.filled(m.points.len(), NIL)
+    let left: Vec<u64> = []
+    for f in 0..m.count() {
+        if from[f] == NIL { left.push(f) } else { for c in face(m, f) { if of[c.to_u64()] == NIL { of[c.to_u64()] = from[f] } } }
+    }
+    for _ in 0..64 {
+        if left.is_empty() { return }
+        let next: Vec<u64> = []
+        let found: Vec<u64> = []
+        for f in left {
+            for c in face(m, f) { if of[c.to_u64()] != NIL {
+                from[f] = of[c.to_u64()]
+                break
+            } }
+            if from[f] == NIL { next.push(f) } else { found.push(f) }
+        }
+        for f in found { for c in face(m, f) { if of[c.to_u64()] == NIL { of[c.to_u64()] = from[f] } } }
+        if found.is_empty() { return }
+        left = move next
+    }
+}
+/// Gives `new`, which was made of `old`, a map if that has one and it has none yet: each face goes on with that of the face that
+/// it comes from.
+priv fn lay_as(mut new: Mesh, old: Mesh) {
+    if old.map.is_empty() || (!new.map.is_empty() && new.map.len() == new.corners.len()) { return }
+    if new.corners == old.corners && new.starts == old.starts {
+        new.map = old.map.clone()
+        return
+    }
+    if old.count() == 0 {
+        new.map = []
+        return
+    }
+    let o = origins(old, new)
+    let sheets: Map<u32, Sheet> = Map.new()
+    let out: Vec<[f32; 2]> = Vec.with_capacity(new.corners.len())
+    for f in 0..new.count() {
+        let g = o.from[f]
+        for c in face(new, f) {
+            let p = new.points[c.to_u64()]
+            if g == NIL {
+                out.push([p.x, p.y])
+                continue
+            }
+            let own = NIL
+            if o.at.get_view(spot_key(p)) is .Some(l) { for k in l { if k.0 == g {
+                own = k.1
+                break
+            } } }
+            if own != NIL {
+                out.push(old.map[own.to_u64()])
+                continue
+            }
+            let s = sheets.lookup(g) ?? sheet_of(old, g.to_u64())
+            sheets.insert(g, s)
+            out.push(place_on(s, p))
+        }
+    }
+    set_map(mut new, move out)
+}
+/// For copies of all its faces, one after another, in the order in which they are; `back`: every second one the other way round.
+priv fn lay_again(mut new: Mesh, old: Mesh, back: bool) {
+    let n = old.count()
+    if old.map.is_empty() || n == 0 || new.count() % n != 0 { return }
+    let out: Vec<[f32; 2]> = Vec.with_capacity(new.corners.len())
+    for f in 0..new.count() {
+        let from = old.starts[f % n].to_u64()
+        let to = old.starts[f % n + 1].to_u64()
+        if face(new, f).len() != to - from { return }
+        for i in from..to { out.push(old.map[if back && f / n % 2 == 1 { to - 1 - (i - from) } else { i }]) }
+    }
+    set_map(mut new, move out)
+}
