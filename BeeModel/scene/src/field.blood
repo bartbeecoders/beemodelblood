@@ -1,0 +1,157 @@
+/// What pushes without touching: wind, a whirl, or a force that pulls or pushes from afar. It is an object of its own, an
+/// empty: where that is it comes from, and along Z of it wind blows and a whirl stands. All that falls or bends feels it.
+namespace bee_scene
+
+pub const FIELDS: [str; 3] = ["Wind", "Whirl", "Force"]
+pub const WIND: u64 = 0
+pub const WHIRL: u64 = 1
+pub const FORCE: u64 = 2
+/// The most that a strength can be, either way.
+pub const STRONG: f32 = 1000.0
+@derive(Copy, Eq, Show)
+pub struct Field {
+    /// Its place among `FIELDS`.
+    pub kind: u64 = 0
+    /// Of air: metres a second. Of a force: metres a second squared, a metre away; less than 0 pulls.
+    pub strength: f32 = 5.0
+    /// How uneven a wind is, 0 to 1, and how large one gust is, in metres.
+    pub gusts: f32 = 0.0
+    pub grain: f32 = 2.0
+    /// So far it is felt, in metres; 0: everywhere.
+    pub reach: f32 = 0.0
+    /// How wide a stream of wind is, from its middle; 0: everywhere.
+    pub width: f32 = 0.0
+    /// Of a whirl: how fast the air goes to the middle, and up.
+    pub inward: f32 = 0.0
+    pub lift: f32 = 0.0
+    /// How a force gets less with how far it is: 0 not at all, 1 half as much twice as far, 2 a quarter.
+    pub falls: f32 = 0.0
+}
+/// As one of that kind usually is.
+pub fn Field.new(kind: u64) -> Field {
+    match kind {
+        WHIRL => Field { kind, strength: 8.0, inward: 4.0, lift: 3.0, reach: 5.0 }
+        FORCE => Field { kind, strength: -10.0, falls: 1.0 }
+        _ => Field { kind, gusts: 0.3 }
+    }
+}
+/// Another kind of the same: it begins as usual.
+pub fn Field.as_a(f: Field, kind: u64) -> Field { if kind == f.kind { f } else { Field.new(kind) } }
+pub fn Field.is_sound(f: Field) -> bool {
+    f.kind < FIELDS.len() && f.strength.abs() <= STRONG && f.inward.abs() <= STRONG && f.lift.abs() <= STRONG && is_from(f.gusts, 0.0, 1.0) && is_from(f.grain, 0.01, 1.0e4) &&
+    is_from(f.reach, 0.0, 1.0e4) && is_from(f.width, 0.0, 1.0e4) && is_from(f.falls, 0.0, 10.0)
+}
+/// As a file has it.
+pub fn Field.values(f: Field) -> Vec<f32> { [f.kind.to_f32(), f.strength, f.gusts, f.grain, f.reach, f.width, f.inward, f.lift, f.falls] }
+pub fn Field.of(v: [f32]) -> Option<Field> {
+    if v.len() < 9 { return .None }
+    let kind: u64 = 0
+    while kind < FIELDS.len() && v[0] != kind.to_f32() { kind += 1 }
+    let f = Field { kind, strength: v[1], gusts: v[2], grain: v[3], reach: v[4], width: v[5], inward: v[6], lift: v[7], falls: v[8] }
+    if f.is_sound() { .Some(f) } else { .None }
+}
+/// Its field as it is at a frame: its strength may have keys.
+priv fn field_at(o: Object, f: i32) -> Option<Field> {
+    let .Some(w) = o.field else { return .None }
+    if o.motion.of(STRENGTH) is .Some(k) && !o.motion.tracks[k].keys.is_empty() { w.strength = o.motion.tracks[k].at(f.to_f32()).max(-STRONG).min(STRONG) }
+    .Some(w)
+}
+pub fn Scene.fields(s: Scene) -> Vec<u64> { [i for i in 0..s.objects.len() if s.is_there(i) && s.objects[i].field.is_some()] }
+/// What it blows with from now on, or whether it does.
+pub fn Scene.set_field(mut s: Scene, i: u64, f: Option<Field>) {
+    s.touch_place(i)
+    s.objects[i].field = f
+}
+/// A new one, selected alone. `size`: how large it is drawn.
+pub fn Scene.add_field(mut s: Scene, name: str, f: Field, at: Vec3, turn: Vec3, size: f32) -> u64 {
+    let names = Names.of(s)
+    let mesh = new_place_in(mut s)
+    s.shares += 1
+    let i = put_in(mut s, Object { name: names.take(name), what: .Other, lamp: .Some(bee_files.Lamp { kind: 17, values: [size] }), field: .Some(f), mesh, share: s.shares, shown: mesh, at, turn, looks: [Look { color: [1.0, 1.0, 1.0] }], place: Mat4.identity() })
+    s.select_only([i])
+    i
+}
+/// The same field as the solver takes it. `not`: what it is on, which doesn't feel it.
+priv fn blows(w: Field, at: Mat4, not: Option<u64>) -> bee_physics.Field {
+    bee_physics.Field { kind: if w.kind == WIND { .Wind } else if w.kind == WHIRL { .Whirl } else { .Force }, at: to_v3(origin_of(at)), way: to_v3(at.direction(Vec3.axis(2))).unit(), strength: w.strength, gusts: w.gusts, grain: w.grain, reach: w.reach, width: w.width, inward: w.inward, lift: w.lift, falls: w.falls, not }
+}
+
+/// Lines in the space of a field: where it is, and its axes.
+priv struct Drawn { at: Vec3, x: Vec3, y: Vec3, z: Vec3, out: Vec<(Vec3, Vec3, bool)> = [] }
+priv fn Drawn.spot(d: Drawn, a: f32, b: f32, c: f32) -> Vec3 { d.at.plus(d.x.times(a)).plus(d.y.times(b)).plus(d.z.times(c)) }
+priv fn Drawn.line(mut d: Drawn, a: [f32; 3], b: [f32; 3], mine: bool) { d.out.push((d.spot(a[0], a[1], a[2]), d.spot(b[0], b[1], b[2]), mine)) }
+/// `way`: 0 about Z, 1 about Y, 2 about X.
+priv fn Drawn.circle(mut d: Drawn, r: f32, up: f32, way: u64, mine: bool) {
+    let was = ring_spot(0, r, up, way)
+    for i in 1..33 {
+        let p = ring_spot(i, r, up, way)
+        d.line(was, p, mine)
+        was = p
+    }
+}
+priv fn ring_spot(i: u64, r: f32, up: f32, way: u64) -> [f32; 3] {
+    let (b, a) = (i.to_f32() * 0.19634954).sin_cos()
+    if way == 0 { [a * r, b * r, up] } else if way == 1 { [a * r, 0.0, b * r] } else { [0.0, a * r, b * r] }
+}
+/// The lines of a field, and whether each is part of it; the others say how far it reaches.
+pub fn Scene.field_lines(s: Scene, i: u64, size: f32) -> Vec<(Vec3, Vec3, bool)> {
+    let .Some(w) = s.objects[i].field else { return [] }
+    let place = s.objects[i].place
+    let m = turn_only(place)
+    let x = column(m, 0)
+    let z = column(m, 2)
+    // As it blows, also if it is mirrored.
+    if z.dot(place.direction(Vec3.axis(2))) < 0.0 { z = z.times(-1.0) }
+    let d = Drawn { at: origin_of(place), x, y: z.cross(x), z }
+    if w.kind == WIND { wind_lines(mut d, w, size) } else if w.kind == WHIRL { whirl_lines(mut d, w, size) } else { force_lines(mut d, w, size) }
+    d.out
+}
+priv fn wind_lines(mut d: Drawn, w: Field, s: f32) {
+    let to: f32 = if w.strength < 0.0 { -1.0 } else { 1.0 }
+    d.circle(s * 0.6, 0.0, 0, true)
+    for q in [(0.0f32, 0.0f32), (0.6, 0.0), (-0.6, 0.0), (0.0, 0.6), (0.0, -0.6)] {
+        let a = q.0 * s
+        let b = q.1 * s
+        let end = 2.0 * s * to
+        d.line([a, b, 0.0], [a, b, end], true)
+        for k in [-0.15f32, 0.15] { d.line([a, b, end], [a + k * s, b, end - 0.3 * s * to], true) }
+    }
+    if w.width > 0.0 {
+        let far = to * (if w.reach > 0.0 { w.reach } else { 4.0 * s.max(w.width) })
+        d.circle(w.width, 0.0, 0, false)
+        d.circle(w.width, far, 0, false)
+        for q in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] { d.line([q.0 * w.width, q.1 * w.width, 0.0], [q.0 * w.width, q.1 * w.width, far], false) }
+    } else if w.reach > 0.0 { for k in 0..3 { d.circle(w.reach, 0.0, k, false) } }
+}
+priv fn whirl_lines(mut d: Drawn, w: Field, s: f32) {
+    let round: f32 = if w.strength < 0.0 { -1.0 } else { 1.0 }
+    let was: [f32; 3] = [s * 0.25, 0.0, 0.0]
+    for i in 1..49 {
+        let t = i.to_f32() / 48.0
+        let (b, a) = (t * 18.849556 * round).sin_cos()
+        let r = s * (0.25 + 0.75 * t)
+        let p: [f32; 3] = [a * r, b * r, 2.0 * s * t]
+        d.line(was, p, true)
+        was = p
+    }
+    d.line([0.0; 3], [0.0, 0.0, 2.2 * s], true)
+    if w.reach > 0.0 {
+        d.circle(w.reach, 0.0, 0, false)
+        d.circle(w.reach, 2.0 * s, 0, false)
+    }
+}
+priv fn on_axis(axis: u64, far: f32, off: f32) -> [f32; 3] {
+    let v: [f32; 3] = [0.0; 3]
+    v[axis] = far
+    v[if axis == 0 { 2 } else { 0 }] = off
+    v
+}
+priv fn force_lines(mut d: Drawn, w: Field, s: f32) {
+    for k in 0..3 { d.circle(s * 0.4, 0.0, k, true) }
+    for axis in 0..3 { for way in [1.0f32, -1.0] {
+        d.line(on_axis(axis, way * 0.5 * s, 0.0), on_axis(axis, way * 1.3 * s, 0.0), true)
+        let (tip, back): (f32, f32) = if w.strength < 0.0 { (0.5, 0.75) } else { (1.3, 1.05) }
+        for k in [-0.12f32, 0.12] { d.line(on_axis(axis, way * tip * s, 0.0), on_axis(axis, way * back * s, k * s), true) }
+    } }
+    if w.reach > 0.0 { for k in 0..3 { d.circle(w.reach, 0.0, k, false) } }
+}

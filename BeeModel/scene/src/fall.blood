@@ -92,6 +92,10 @@ struct Run {
     hangs: Vec<u64> = []
     /// Where each that falls is, frame by frame.
     frames: Vec<Vec<Lying>> = []
+    /// And all that bends, sprays or pours. Its first moment isn't there before the world has warmed up.
+    reel: Reel = Reel {}
+    /// All that it goes by: a change of anything else changes nothing here.
+    part: Set<u64> = Set.new()
 }
 struct Falls {
     run: Option<Run> = .None
@@ -101,6 +105,12 @@ struct Falls {
     shown: Vec<u64> = []
     /// Meshes that were cut into pieces, by what they are and how many pieces there may be.
     cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>> = Map.new()
+    /// The shapes that those had at the first frame that bend, or spray; and how they are bent, and what came out of them.
+    firsts: Map<u64, Mesh> = Map.new()
+    folds: Map<u64, Fold> = Map.new()
+    clouds: Map<u64, Cloud> = Map.new()
+    /// The frame for which that is so.
+    shaped: Option<u64> = .None
 }
 /// Where all of them are takes no more room than this many numbers: about 280 frames of 50,000 objects.
 const MOST_PLACES: u64 = 14_000_000
@@ -236,7 +246,7 @@ priv fn dented(mut cuts: Map<(u64, u64), Vec<Vec<bee_physics.V3>>>, mesh: Mesh, 
 }
 
 // ---- who takes part
-priv fn rigid_of(s: Scene, i: u64) -> Option<Rigid> { if s.is_there(i) && s.objects[i].what == .Mesh { s.objects[i].rigid } else { .None } }
+priv fn rigid_of(s: Scene, i: u64) -> Option<Rigid> { if s.is_there(i) && s.objects[i].what == .Mesh && s.objects[i].rigid.is_some() && s.objects[i].bender().is_none() { s.objects[i].rigid } else { .None } }
 priv fn falls_itself(s: Scene, i: u64) -> bool { if rigid_of(s, i) is .Some(r) { r.falls } else { false } }
 /// What is let go later is a thing of its own, as a crate that hangs on a hand; and so is all that hangs on that.
 priv fn is_late(s: Scene, i: u64) -> bool { if rigid_of(s, i) is .Some(r) { r.falls && r.until > s.film.first.to_f32() } else { false } }
@@ -255,7 +265,7 @@ priv fn root_of(s: Scene, i: u64) -> u64 { s.part_of(i) ?? i }
 /// Its parts that count: itself first.
 priv fn parts_of(s: Scene, i: u64) -> Vec<u64> {
     let out: Vec<u64> = [i]
-    for k in s.with_children([i]) { if k != i && s.is_there(k) && s.objects[k].what == .Mesh && s.part_of(k) == .Some(i) && (s.objects[k].visible || s.objects[k].rigid.is_some()) { out.push(k) } }
+    for k in s.with_children([i]) { if k != i && s.is_there(k) && s.objects[k].what == .Mesh && s.objects[k].bender().is_none() && s.part_of(k) == .Some(i) && (s.objects[k].visible || s.objects[k].rigid.is_some()) { out.push(k) } }
     out
 }
 /// What its shape is taken for as a part.
@@ -264,7 +274,7 @@ priv fn own_shape(s: Scene, i: u64) -> u64 { if rigid_of(s, i) is .Some(r) && r.
 pub fn Scene.rigids(s: Scene) -> Vec<u64> { [i for i in 0..s.objects.len() if rigid_of(s, i).is_some() && s.part_of(i).is_none()] }
 /// Something falls when it plays, or comes apart.
 pub fn Scene.has_falls(s: Scene) -> bool {
-    for i in 0..s.objects.len() { if falls_itself(s, i) || s.is_brittle(i) { return true } }
+    for i in 0..s.objects.len() { if falls_itself(s, i) || s.is_brittle(i) || (!s.objects[i].modifiers.is_empty() && (s.bends(i) || s.sprays(i))) { return true } }
     false
 }
 /// It has parts that come loose.
@@ -284,7 +294,9 @@ pub fn Scene.with_shards(s: Scene, ids: [u64]) -> Vec<u64> {
     out
 }
 /// Those that are one with it, itself too if it has faces.
-pub fn Scene.shards(s: Scene, i: u64) -> Vec<u64> { [k for k in parts_of(s, i) if s.meshes[s.objects[k].shown].count() > 0] }
+pub fn Scene.shards(s: Scene, i: u64) -> Vec<u64> { [k for k in parts_of(s, i) if solid_faces(s, k) > 0] }
+/// How many faces it has, without what comes out of it.
+priv fn solid_faces(s: Scene, i: u64) -> u64 { s.meshes[if s.objects[i].sprayer().is_some() { s.objects[i].mesh } else { s.objects[i].shown }].count() }
 /// How many of its parts have come loose by now.
 pub fn Scene.loose(s: Scene, i: u64) -> u64 {
     if !is_apart_by_now(s, i) { return 0 }
@@ -314,7 +326,7 @@ pub fn Scene.left_out(s: Scene, i: u64) -> Option<str> {
     let .Some(r) = rigid_of(s, i) else { return .None }
     let faces: u64 = 0
     let parts: Vec<u64> = if r.shape == CHILDREN { parts_of(s, i) } else { [i] }
-    for k in parts { faces += s.meshes[s.objects[k].shown].count() }
+    for k in parts { faces += solid_faces(s, k) }
     if faces == 0 { return .Some("it has no faces") }
     if s.objects[i].scale == Vec3.zero() { return .Some("its size is 0") }
     if !r.falls && s.part_of(i).is_none() { for k in s.above(i) { if falls_itself(s, k) { return .Some("it hangs on something that falls, and goes along with that") } } }
@@ -347,15 +359,20 @@ priv fn joint_kind(v: [f32]) -> Option<bee_physics.Hold> {
 }
 
 // ---- the beginning
+/// The form of an object as it is at the first frame: without what comes out of it.
+priv fn form_first(mut s: Scene, i: u64, m: Mat4, shape: u64, most: u64) -> Option<bee_physics.Form> {
+    if s.falls.firsts.get_view(i) is .Some(mesh) { return form_in(mut s.falls.cuts, mesh, m, shape, most) }
+    form_in(mut s.falls.cuts, s.meshes[s.objects[i].shown], m, shape, most)
+}
 /// Its own shape, and for one with children all that hangs on it.
 priv fn whole_form(mut s: Scene, i: u64, r: Rigid, m: Mat4) -> Option<bee_physics.Form> {
-    if r.shape != CHILDREN { return form_of(mut s.falls.cuts, s.meshes[s.objects[i].shown], m, r.shape, r.falls) }
+    if r.shape != CHILDREN { return form_first(mut s, i, m, r.shape, if !r.falls { 0 } else if r.shape == MESH { FINE } else { ROUGH }) }
     let l: Vec<bee_physics.Form> = []
     for k in parts_of(s, i) {
         let p = place_at(s, k, s.film.first)
         let by = to_v3(origin_of(p).minus(origin_of(m)))
         let shape = own_shape(s, k)
-        let .Some(f) = form_of(mut s.falls.cuts, s.meshes[s.objects[k].shown], p, shape, true) else { continue }
+        let .Some(f) = form_first(mut s, k, p, shape, if shape == MESH { FINE } else { ROUGH }) else { continue }
         if f is .Many(all) { for one in all { put_form(mut l, one, by) } } else { put_form(mut l, f, by) }
     }
     if l.is_empty() { .None } else { .Some(.Many(l)) }
@@ -381,7 +398,7 @@ priv fn put_body(mut s: Scene, mut run: Run, i: u64, mut bodies: Map<u64, u64>) 
         for k in parts_of(s, i) {
             let p = place_at(s, k, s.film.first)
             let shape = own_shape(s, k)
-            let .Some(f) = form_of(mut s.falls.cuts, s.meshes[s.objects[k].shown], p, shape, false) else { continue }
+            let .Some(f) = form_first(mut s, k, p, shape, 0) else { continue }
             let n = run.world.add(thing_as(r, p, f))
             if s.is_led(k) { run.led.push(Faller { i: k, n, from: p }) }
             if !bodies.contains(i) { bodies.insert(i, n) }
@@ -407,7 +424,7 @@ priv fn put_brittle(mut s: Scene, mut run: Run, i: u64, r: Rigid, m: Mat4, mut b
     for k in s.shards(i) {
         let p = place_at(s, k, s.film.first)
         let shape = own_shape(s, k)
-        let .Some(f) = form_in(mut s.falls.cuts, s.meshes[s.objects[k].shown], p, shape, if shape == MESH { FINE } else { SHARD }) else { continue }
+        let .Some(f) = form_first(mut s, k, p, shape, if shape == MESH { FINE } else { SHARD }) else { continue }
         from.push((k, p))
         pieces.push((to_v3(origin_of(p)), if f is .Many(all) { all.clone() } else { [f] }))
     }
@@ -429,6 +446,11 @@ priv fn begin(mut s: Scene) -> Run {
     let g = s.film.gravity
     let run = Run { world: bee_physics.World.new(to_v3(g)) }
     let bodies: Map<u64, u64> = Map.new()
+    s.falls.firsts.clear()
+    for i in 0..s.objects.len() { if s.is_there(i) && s.objects[i].sprayer().is_some() {
+        let first = first_mesh(s, i)
+        s.falls.firsts.insert(i, first)
+    } }
     for i in s.rigids() { put_body(mut s, mut run, i, mut bodies) }
     // On something that falls it goes along with that, until it is let go.
     for f in run.falling.clone() {
@@ -444,10 +466,136 @@ priv fn begin(mut s: Scene) -> Run {
         if rides { run.led.push(f) }
     }
     for i in 0..s.objects.len() { if s.is_there(i) && !s.objects[i].joint.is_empty() && s.idle(i).is_none() { put_joint(s, mut run, i, bodies) } }
+    let hands: Map<u64, u64> = Map.new()
+    for i in 0..s.objects.len() { if s.bends(i) && put_bent(mut s, mut run, i, bodies, mut hands) is .Err(why) { run.reel.trouble.push((i, why)) } }
     run.world.anchor()
     for i in 0..s.objects.len() { if s.is_there(i) { for a in s.above(i) { if bodies.contains(a) { run.hangs.push(i); break } } } }
     run.frames.push(lying_now(run))
+    let first = blowing(s, run, s.film.first)
+    run.world.blow(first)
+    put_sprays(s, mut run, bodies)
+    run.part = parts_in(s)
     run
+}
+/// Something that physics goes by.
+priv fn counts(o: Object) -> bool { !o.gone && (o.rigid.is_some() || !o.joint.is_empty() || o.field.is_some() || o.bender().is_some() || o.sprayer().is_some()) }
+/// All that physics goes by in this scene: what takes part, what that hangs on and what hangs on it, and what the modifiers
+/// of all those need.
+priv fn parts_in(s: Scene) -> Set<u64> {
+    let l: Vec<u64> = [i for i in 0..s.objects.len() if counts(s.objects[i])]
+    for i in s.with_children(l) { l.push(i) }
+    let had: Set<u64> = Set.new()
+    while l.try_pop() is .Some(i) {
+        if i >= s.objects.len() || !had.insert(i) { continue }
+        for k in s.above(i) { l.push(k) }
+        for m in s.objects[i].modifiers { if m.object is .Some(k) { l.push(k) } }
+        for k in s.objects[i].links { if k is .Some(k) { l.push(k) } }
+    }
+    had
+}
+/// What is changed there changes nothing of how things fall, and nothing of it is worked out by another.
+priv fn all_the_same(s: Scene, moved: [u64], remade: Vec<u64>) -> bool {
+    let .Some(r) = s.falls.run else { return false }
+    if s.falls.now == 0 && s.falls.shaped.is_none() { return false }
+    let l = moved.to_vec()
+    l.append_copy(remade)
+    for i in s.with_children(l) { if r.part.contains(i) || counts(s.objects[i]) { return false } }
+    true
+}
+/// How one that sprays lies at a frame: in the world, or seen from the middle of what falls and takes it along.
+priv fn lies_now(s: Scene, run: Run, i: u64, on: Option<(u64, u64)>, f: i32) -> Option<Mat4> {
+    let own = place_at(s, i, f)
+    let .Some(o) = on else { return .Some(own) }
+    let .Some(k) = run.falling.find_index({ l => l.n == o.1 }) else { return .None }
+    let m = run.falling[k].from
+    for a in 12..15 { m.m[a] = 0.0 }
+    if o.0 == i { return .Some(m) }
+    if place_at(s, o.0, f).inverse() is .Some(back) { .Some(m.times(back).times(own)) } else { .None }
+}
+/// Seen from the world, what was seen from the middle of something that falls.
+priv fn stands_now(w: bee_physics.World, on: Option<(u64, u64)>, l: Mat4) -> Mat4 {
+    let .Some(o) = on else { return l }
+    let (p, q) = w.place(o.1)
+    gone_with(l, p.plus(q.matrix().of(to_v3(origin_of(l)))), q)
+}
+/// What takes one along that sprays: itself, or what it hangs on, if that falls.
+priv fn taken_along(s: Scene, run: Run, i: u64) -> Option<(u64, u64)> {
+    let l: Vec<u64> = [i]
+    l.append_copy(s.above(i))
+    for k in l {
+        let root = root_of(s, k)
+        for f in run.falling { if f.i == root { return .Some((root, f.n)) } }
+    }
+    .None
+}
+/// All that sprays or pours, once all else is there.
+priv fn put_sprays(s: Scene, mut run: Run, bodies: Map<u64, u64>) {
+    let seas: Vec<u64> = []
+    for i in 0..s.objects.len() {
+        if !s.sprays(i) { continue }
+        let .Some(k) = s.objects[i].sprayer() else { continue }
+        let m = s.objects[i].modifiers[k]
+        let on = taken_along(s, run, i)
+        let .Some(lies) = lies_now(s, run, i, on, s.film.first) else { continue }
+        let .Some(mesh) = s.falls.firsts.get_view(i) else { continue }
+        if m.is_liquid() {
+            match s.sea_of(i) {
+                .Err(why) => run.reel.trouble.push((i, why))
+                .Ok(sea) => {
+                    let part = seas.find_index({ x => x == sea }) ?? seas.len()
+                    if part == seas.len() { seas.push(sea) }
+                    let thick: f32 = if s.objects[sea].liquid() is .Some(k) { s.objects[sea].modifiers[k].values[2] } else { 0.0 }
+                    let stands = stands_now(run.world, on, lies)
+                    match pour(s, mut run.world, mesh, m, part, thick, stands) {
+                        .Ok(n) => run.reel.pours.push(Pourer { i, n, on, part, own: sea == i })
+                        .Err(why) => run.reel.trouble.push((i, why))
+                    }
+                }
+            }
+            continue
+        }
+        let own: Option<u64> = .None
+        let l: Vec<u64> = [i]
+        l.append_copy(s.above(i))
+        for a in l { if own.is_none() { own = bodies.lookup(root_of(s, a)) } }
+        match spray(s, mut run.world, mesh, m, if on is .Some(o) { .Some(o.1) } else { .None }, own, lies) {
+            .Ok(n) => run.reel.sprays.push(Sprayer { i, n, on })
+            .Err(why) => run.reel.trouble.push((i, why))
+        }
+    }
+    run.reel.seas = seas.len()
+    // If the one that the others are part of can't take part, the surface is seen with the first that does.
+    for part in 0..seas.len() {
+        let has = false
+        for p in run.reel.pours { if p.part == part && p.own { has = true } }
+        if !has { if run.reel.pours.find_index({ p => p.part == part }) is .Some(k) { run.reel.pours[k].own = true } }
+    }
+    if run.reel.pours.is_empty() { return }
+    let full = run.world.fill()
+    for k in 0..std.num.min(full.len(), run.reel.pours.len()) { if full[k].wrong is .Some(why) { run.reel.trouble.push((run.reel.pours[k].i, why.clone())) } }
+}
+/// All that blows and pulls, as it is at a frame. What hangs on something that falls is where that has got to, and that feels
+/// nothing of it.
+priv fn blowing(s: Scene, run: Run, f: i32) -> Vec<bee_physics.Field> {
+    let out: Vec<bee_physics.Field> = []
+    for i in s.fields() {
+        let .Some(w) = field_at(s.objects[i], f) else { continue }
+        let place = place_at(s, i, f)
+        let not: Option<u64> = .None
+        if s.above(i).len() > 0 { for a in s.above(i) {
+            let root = root_of(s, a)
+            let .Some(k) = run.falling.find_index({ l => l.i == root }) else { continue }
+            let l = run.falling[k]
+            not = .Some(l.n)
+            if until_of(run, l.n) < f && place_at(s, root, f).inverse() is .Some(back) {
+                let (p, q) = run.world.place(l.n)
+                place = gone_with(l.from, p, q).times(back).times(place)
+            }
+            break
+        } }
+        out.push(blows(w, place, not))
+    }
+    out
 }
 priv fn put_joint(s: Scene, mut run: Run, i: u64, bodies: Map<u64, u64>) {
     let v = s.objects[i].joint
@@ -511,10 +659,33 @@ priv fn along(s: Scene, run: Run, one: Faller, f: i32) -> Option<Mat4> {
     }
     .None
 }
+/// What goes with it into the next frame besides what falls: what blows, what pours and sprays, and hands that change their size.
+priv fn aim_all(s: Scene, mut run: Run, f: i32) {
+    let air = blowing(s, run, f)
+    run.world.blow(air)
+    for p in run.reel.pours { if lies_now(s, run, p.i, p.on, f) is .Some(l) {
+        let (m, at) = parts_of_place(stands_now(run.world, p.on, l))
+        run.world.aim_tap(p.n, m, at)
+    } }
+    for p in run.reel.sprays { if lies_now(s, run, p.i, p.on, f) is .Some(l) {
+        let (m, at) = parts_of_place(l)
+        run.world.aim(p.n, m, at)
+    } }
+    // What it holds goes along with its size too: so a curtain is drawn.
+    if run.reel.bent.is_empty() { return }
+    for l in run.led {
+        let now = place_at(s, l.i, f)
+        let .Some(back) = l.from.inverse() else { continue }
+        let q = twist(l.from, now).matrix()
+        let grown = bee_physics.M3 { x: q.back(to_v3(now.direction(back.direction(Vec3.axis(0))))), y: q.back(to_v3(now.direction(back.direction(Vec3.axis(1))))), z: q.back(to_v3(now.direction(back.direction(Vec3.axis(2))))) }
+        run.world.grow(l.n, grown)
+    }
+}
 /// Lets it fall for one frame more.
-priv fn go_on(s: Scene, mut run: Run) {
+priv fn go_on(s: Scene, mut run: Run, work: (mut bee_physics.World, f32, [bee_physics.Led]) -> bool) {
     let f = s.film.first + run.frames.len().to_i32()
     let step = 1.0 / s.film.rate
+    aim_all(s, mut run, f)
     let led: Vec<bee_physics.Led> = []
     for l in run.led {
         let until = until_of(run, l.n)
@@ -531,7 +702,7 @@ priv fn go_on(s: Scene, mut run: Run) {
     }
     for l in run.late { if f - 1 == l.1 { run.world.free(l.0) } }
     for b in run.brittle { if b.burst > 0.0 && ((f.to_f32() > b.burst && (f - 1).to_f32() <= b.burst) || (f - 1 == s.film.first && b.burst <= s.film.first.to_f32())) { run.world.burst(b.n) } }
-    run.world.go(step, led)
+    let _ = work(mut run.world, step, led)
     for k in 0..run.brittle.len() {
         if run.brittle[k].since.is_some() { continue }
         let any = false
@@ -539,6 +710,7 @@ priv fn go_on(s: Scene, mut run: Run) {
         if any { run.brittle[k].since = .Some(run.frames.len()) }
     }
     run.frames.push(lying_now(run))
+    if !run.reel.is_empty() { run.reel.keep(mut run.world) }
     for t in run.ties { if run.world.is_broken(t.tie) && !run.broke.contains((t.i, f)) {
         let had = false
         for b in run.broke { if b.0 == t.i { had = true } }
@@ -549,49 +721,141 @@ priv fn go_on(s: Scene, mut run: Run) {
 fn Scene.fall_anew(mut s: Scene) {
     s.plays = false
     s.falls.run = .None
-    s.hold_still()
+    s.falls.now = 0
+    put_back(mut s)
 }
 /// Everything is where it is without falling, until `show_frame` or `catch_up` is asked.
 pub fn Scene.hold_still(mut s: Scene) {
     s.falls.now = 0
     put_back(mut s)
+    let flat = unfold_all(mut s)
+    if !flat.is_empty() { bring_along(mut s, [], flat, true) }
+}
+/// Nothing is bent any more, and nothing came out of anything. Gives those whose shape follows from that.
+priv fn unfold_all(mut s: Scene) -> Vec<u64> {
+    s.falls.shaped = .None
+    let out: Vec<u64> = []
+    for i in s.falls.folds.keys_view() { out.push(i) }
+    for i in s.falls.clouds.keys_view() { out.push(i) }
+    s.falls.folds.clear()
+    s.falls.clouds.clear()
+    out
 }
 priv fn put_back(mut s: Scene) { for i in std.mem.take(mut s.falls.shown) { s.objects[i].place = place_now(s, i) } }
 /// The frame at which what falls is shown: that gets behind the one that is shown when it takes long to find out.
 pub fn Scene.fallen_to(s: Scene) -> i32 { s.film.first + s.falls.now.to_i32() }
 /// What falls isn't shown yet where it is at this frame, and `catch_up` can bring it nearer.
 pub fn Scene.is_behind(s: Scene) -> bool {
-    if s.is_open() || s.editing.is_some() || s.fallen_to() >= std.num.min(s.now, s.film.last) || !s.has_falls() { return false }
+    if s.is_open() || s.editing.is_some() { return false }
+    let first = s.fallen_to() >= std.num.min(s.now, s.film.last)
+    if first && !(s.falls.now == 0 && s.falls.shaped.is_none() && sprays_early(s)) { return false }
+    if !s.has_falls() { return false }
+    if first { return true }
     if s.falls.run is .Some(r) { !has_no_room(r) || s.falls.now + 1 < r.frames.len() } else { true }
 }
-priv fn has_no_room(r: Run) -> bool { r.frames.len() * r.falling.len() * 7 >= MOST_PLACES }
+priv fn has_no_room(r: Run) -> bool { r.frames.len() * r.falling.len() * 7 >= MOST_PLACES || r.reel.size >= FOLDED }
 /// Shows this frame: what has keys at once, and what falls as far as it gets in about so many nanoseconds. `true` if that is
 /// there. It falls for one frame at least.
-pub fn Scene.show_frame(mut s: Scene, frame: i32, most: u64) -> bool {
+pub fn Scene.show_frame(mut s: Scene, frame: i32, most: u64) -> bool { s.show_frame_by(frame, most, { mut w, seconds, led => step_alone(mut w, seconds, led) }) }
+/// The same, with `work` as the one that does it: so that it can be done by many threads. It lets a world go on for so many
+/// seconds, or, if that is 0, does some of what comes before the first frame, and says whether that is done.
+pub fn Scene.show_frame_by(mut s: Scene, frame: i32, most: u64, work: (mut bee_physics.World, f32, [bee_physics.Led]) -> bool) -> bool {
     if s.is_open() { return true }
     s.now = std.num.clamp(frame, s.film.first, s.film.last)
     pose(mut s)
-    s.catch_up(most)
+    s.catch_up_by(most, work)
+}
+fn step_alone(mut w: bee_physics.World, seconds: f32, led: [bee_physics.Led]) -> bool {
+    if seconds == 0.0 { return w.warm_up(1) }
+    w.go(seconds, led)
+    true
+}
+/// The same with all the threads that there are.
+pub fn step_together(mut w: bee_physics.World, seconds: f32, led: [bee_physics.Led]) -> bool needs { std.tasks.Tasks } {
+    if seconds == 0.0 { return w.warm_up_by_many(1) }
+    w.go_by_many(seconds, led)
+    true
 }
 /// What falls goes on to the frame that is shown, for about so many nanoseconds. `true` if it is there.
-pub fn Scene.catch_up(mut s: Scene, most: u64) -> bool {
+pub fn Scene.catch_up(mut s: Scene, most: u64) -> bool { s.catch_up_by(most, { mut w, seconds, led => step_alone(mut w, seconds, led) }) }
+pub fn Scene.catch_up_by(mut s: Scene, most: u64, work: (mut bee_physics.World, f32, [bee_physics.Led]) -> bool) -> bool {
     if s.is_open() { return true }
     let want = (std.num.clamp(s.now, s.film.first, s.film.last) - s.film.first).to_u64()
-    if want == 0 || s.editing.is_some() || !s.has_falls() {
+    if s.editing.is_some() || !s.has_falls() || (want == 0 && !sprays_early(s)) {
         s.hold_still()
         return true
     }
     let from = std.perf.now_ns()
     let run = if std.mem.take(mut s.falls.run) is .Some(r) { move r } else { begin(mut s) }
+    // What sprays before the film begins does that first.
+    while run.reel.moments.is_empty() && !run.reel.is_empty() {
+        if work(mut run.world, 0.0, []) { run.reel.keep(mut run.world) } else if std.perf.now_ns() - from > most {
+            s.falls.now = 0
+            s.falls.run = .Some(run)
+            return false
+        }
+    }
     while run.frames.len() <= want && !has_no_room(run) {
-        go_on(s, mut run)
+        go_on(s, mut run, work)
         if std.perf.now_ns() - from > most { break }
     }
     let there = run.frames.len() > want
     s.falls.now = std.num.min(want, run.frames.len() - 1)
     show_run(mut s, run)
+    show_reel(mut s, run)
     s.falls.run = .Some(run)
     there
+}
+/// All that bends, sprays or pours as it is at the frame that is shown of what falls.
+priv fn show_reel(mut s: Scene, run: Run) {
+    let at = s.falls.now
+    if run.reel.is_empty() || s.falls.shaped == .Some(at) { return }
+    s.falls.shaped = .Some(at)
+    let due: Vec<u64> = []
+    for k in 0..run.reel.bent.len() {
+        let i = run.reel.bent[k].i
+        let surface = run.reel.moments[at].bent[k]
+        let place = s.objects[i].place
+        if at == 0 {
+            if s.falls.folds.remove(i).is_some() { due.push(i) }
+            continue
+        }
+        // What lies still stays as it was.
+        if s.falls.folds.get_view(i) is .Some(f) && f.surface == surface && f.place == place { continue }
+        let .Some(back) = place.inverse() else { continue }
+        let points: Vec<Vec3> = [back.point(Vec3.new(p.x, p.y, p.z)) for p in run.reel.surfaces[surface]]
+        s.falls.folds.insert(i, Fold { surface, place, points })
+        due.push(i)
+    }
+    let rate = s.film.rate
+    let time = at.to_f32()
+    let (a, b) = run.reel.near(at, false)
+    // Between two frames each goes on from the nearer one: they needn't have the same points.
+    let near = if b > a && time - a.to_f32() > (b - a).to_f32() * 0.5 { b } else { a }
+    for p in run.reel.pours {
+        let sea: Option<Sea> = .None
+        if p.own && run.reel.moments[near].skins is .Some(l) { sea = .Some(Sea { skin: run.reel.skins[l[p.part].0].clone(), by: (time - near.to_f32()) / rate, drops: l[p.part].1 }) }
+        // One that can't take part is seen as it is.
+        if has_trouble(run.reel, p) { continue }
+        s.falls.clouds.insert(p.i, Cloud { place: s.objects[p.i].place, sea })
+        due.push(p.i)
+    }
+    let (c, d) = run.reel.near(at, true)
+    let part: f32 = if d > c { (time - c.to_f32()) / (d - c).to_f32() } else { 0.0 }
+    for k in 0..run.reel.sprays.len() {
+        let p = run.reel.sprays[k]
+        let next = if part > 0.0 { run.reel.grains_at(d, k) } else { [] }
+        let motes = motes_at(run.world.source(p.n), run.reel.grains_at(c, k), next, part, time / rate, std.num.max(d - c, 1).to_f32() / rate)
+        s.falls.clouds.insert(p.i, Cloud { place: s.objects[p.i].place, motes })
+        due.push(p.i)
+    }
+    if !due.is_empty() { bring_along(mut s, [], due, true) }
+}
+/// It couldn't be filled, and nothing else is of the same liquid.
+priv fn has_trouble(r: Reel, p: Pourer) -> bool {
+    if r.trouble.find_index({ t => t.0 == p.i }).is_none() { return false }
+    for o in r.pours { if o.i != p.i && o.part == p.part && r.trouble.find_index({ t => t.0 == o.i }).is_none() { return false } }
+    true
 }
 priv fn show_run(mut s: Scene, run: Run) {
     put_back(mut s)

@@ -1,0 +1,150 @@
+/// What physics has made of all that bends, sprays or pours, frame by frame. What stays as it was is kept once.
+namespace bee_scene
+
+/// One that bends, and its number in the world.
+@derive(Copy) struct Bent { i: u64, sheet: u64 }
+/// One that sprays: its number in the world, and what it goes along with if that falls: which object, and its number.
+@derive(Copy) struct Sprayer { i: u64, n: u64, on: Option<(u64, u64)> }
+/// One that is liquid; which surface it has, and whether that is seen with it.
+@derive(Copy) struct Pourer { i: u64, n: u64, on: Option<(u64, u64)>, part: u64, own: bool }
+/// How all of that was at a frame, by places in the `Reel`: of each that bends its surface, of each that sprays its grains in
+/// blocks, and of each liquid its skin and how many drops it has. The last two can be left out to make room, and then the
+/// frames around it say how it was.
+struct Moment { bent: Vec<u64>, grains: Option<Vec<Vec<u64>>>, skins: Option<Vec<(u64, u64)>> }
+struct Reel {
+    bent: Vec<Bent> = []
+    sprays: Vec<Sprayer> = []
+    pours: Vec<Pourer> = []
+    /// How many surfaces the liquids have together.
+    seas: u64 = 0
+    /// Those that should take part but can't, and why.
+    trouble: Vec<(u64, str)> = []
+    moments: Vec<Moment> = []
+    surfaces: Vec<Vec<bee_physics.V3>> = []
+    /// Grains whose numbers are in one run of 256.
+    blocks: Vec<Vec<bee_physics.Grain>> = []
+    skins: Vec<bee_physics.Skin> = []
+    /// The state of the liquid whose skins were taken last.
+    turn: u64 = 0
+    /// About how many bytes surfaces, grains and skins take.
+    size: u64 = 0
+    flown: u64 = 0
+    wet: u64 = 0
+}
+const RUN_OF: u32 = 256
+/// More bytes of grains or skins than this, and only every second frame of them is kept.
+const FLOWN: u64 = 800_000_000
+/// More bytes of surfaces than this aren't kept.
+const FOLDED: u64 = 1_600_000_000
+
+fn Reel.is_empty(r: Reel) -> bool { r.bent.is_empty() && r.sprays.is_empty() && r.pours.is_empty() }
+priv fn size_of_skin(s: bee_physics.Skin) -> u64 { s.points.len() * 24 + s.faces.len() * 16 }
+priv fn is_grain(a: bee_physics.Grain, b: bee_physics.Grain) -> bool { a.n == b.n && a.at == b.at && a.v == b.v && a.turned == b.turned && a.on == b.on }
+/// These grains, in blocks; those of `old` that are the same are taken from there.
+fn Reel.put_grains(mut r: Reel, l: [bee_physics.Grain], old: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < l.len() {
+        let n = l[i].n / RUN_OF
+        let end = i
+        while end < l.len() && l[end].n / RUN_OF == n { end += 1 }
+        while k < old.len() && r.blocks[old[k]][0].n / RUN_OF < n { k += 1 }
+        let same = false
+        if k < old.len() && r.blocks[old[k]][0].n / RUN_OF == n && r.blocks[old[k]].len() == end - i {
+            same = true
+            for j in i..end { if !is_grain(r.blocks[old[k]][j - i], l[j]) { same = false; break } }
+        }
+        if same { out.push(old[k]) } else {
+            out.push(r.blocks.len())
+            r.blocks.push(l[i..end].to_vec())
+            r.flown += 56 + (end - i) * 44
+        }
+        i = end
+    }
+    out
+}
+/// Remembers how all of it is now.
+fn Reel.keep(mut r: Reel, mut w: bee_physics.World) {
+    let last = r.moments.len()
+    let bent: Vec<u64> = []
+    for k in 0..r.bent.len() {
+        let b = r.bent[k].sheet
+        if last > 0 && w.lies_still(b) {
+            let old = r.moments[last - 1].bent[k]
+            let now = w.surface(b)
+            if r.surfaces[old] == now { bent.push(old); continue }
+        }
+        bent.push(r.surfaces.len())
+        let now = w.surface(b)
+        r.size += now.len() * 12
+        r.surfaces.push(now)
+    }
+    let grains: Vec<Vec<u64>> = []
+    for k in 0..r.sprays.len() {
+        let old: Vec<u64> = []
+        if last > 0 && r.moments[last - 1].grains is .Some(g) { old = g[k].clone() }
+        let now = w.grains(r.sprays[k].n)
+        grains.push(r.put_grains(now, old))
+    }
+    let skins: Vec<(u64, u64)> = []
+    if r.seas > 0 {
+        let turn = w.skin_turn()
+        let same = false
+        if last > 0 && turn == r.turn && r.moments[last - 1].skins is .Some(l) {
+            same = true
+            for k in 0..l.len() { skins.push((l[k].0, w.drops(k))) }
+        }
+        if !same { for k in 0..r.seas {
+            let s = w.take_skin(k)
+            r.wet += size_of_skin(s)
+            skins.push((r.skins.len(), w.drops(k)))
+            r.skins.push(move s)
+        } }
+        r.turn = turn
+    }
+    r.moments.push(Moment { bent, grains: .Some(grains), skins: .Some(skins) })
+    if r.flown > FLOWN { r.thin_out() }
+    if r.wet > FLOWN { r.dry_out() }
+}
+/// Every second frame of the grains goes, but not the last: for what still falls there is no end then.
+fn Reel.thin_out(mut r: Reel) {
+    let nth: u64 = 0
+    let used: Vec<bool> = Vec.filled(r.blocks.len(), false)
+    for i in 0..r.moments.len() {
+        if r.moments[i].grains.is_none() { continue }
+        if nth % 2 == 1 && i + 1 < r.moments.len() { r.moments[i].grains = .None }
+        nth += 1
+        if r.moments[i].grains is .Some(g) { for l in g { for b in l { used[b] = true } } }
+    }
+    r.flown = 0
+    for b in 0..used.len() { if used[b] { r.flown += 56 + r.blocks[b].len() * 44 } else { r.blocks[b] = [] } }
+}
+/// The same for skins.
+fn Reel.dry_out(mut r: Reel) {
+    let nth: u64 = 0
+    let used: Vec<bool> = Vec.filled(r.skins.len(), false)
+    for i in 0..r.moments.len() {
+        if r.moments[i].skins.is_none() { continue }
+        if nth % 2 == 1 && i + 1 < r.moments.len() { r.moments[i].skins = .None }
+        nth += 1
+        if r.moments[i].skins is .Some(l) { for s in l { used[s.0] = true } }
+    }
+    r.wet = 0
+    for k in 0..used.len() { if used[k] { r.wet += size_of_skin(r.skins[k]) } else { r.skins[k] = bee_physics.Skin {} } }
+}
+/// The frame itself, or those before and after it that say how it was. `grains`: or else skins.
+fn Reel.near(r: Reel, i: u64, grains: bool) -> (u64, u64) {
+    let a = i
+    while a > 0 && !r.has_at(a, grains) { a -= 1 }
+    if a == i { return (a, a) }
+    let b = i + 1
+    while b < r.moments.len() && !r.has_at(b, grains) { b += 1 }
+    if b < r.moments.len() { (a, b) } else { (a, a) }
+}
+fn Reel.has_at(r: Reel, i: u64, grains: bool) -> bool { if grains { r.moments[i].grains.is_some() } else { r.moments[i].skins.is_some() } }
+fn Reel.grains_at(r: Reel, i: u64, k: u64) -> Vec<bee_physics.Grain> {
+    let out: Vec<bee_physics.Grain> = []
+    if r.moments[i].grains is .Some(g) { for b in g[k] { out.append_copy(r.blocks[b]) } }
+    out
+}
