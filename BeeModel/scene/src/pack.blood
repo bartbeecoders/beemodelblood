@@ -1,0 +1,216 @@
+/// Puts the islands of a map beside each other in the picture, as large as they can be.
+namespace bee_scene
+
+/// `wide`: how wide the picture is for its height. `gap`: between two islands, as a part of its height. `even`: all as large as
+/// they are on the mesh, for each other. `turn`: they may be turned.
+@derive(Eq, Copy)
+pub struct Packing { pub wide: f32 = 1.0, pub gap: f32 = 0.005, pub even: bool = true, pub turn: bool = true }
+
+/// An island: its corners, and the box around it.
+priv struct Bale { corners: Vec<u32> = [], low: [f64; 2] = [0.0; 2], size: [f64; 2] = [0.0; 2] }
+priv struct Bounds { low: [f64; 2], high: [f64; 2] }
+priv fn box_area(b: Bounds) -> f64 { (b.high[0] - b.low[0]) * (b.high[1] - b.low[1]) }
+
+/// The hull of some points, counterclockwise.
+priv fn hull_of(move p: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    p.sort_unstable_by({ (a: [f64; 2], b: [f64; 2]) -> Ordering => if a[0] != b[0] { order2(a[0], b[0]) } else { order2(a[1], b[1]) } })
+    p.dedup_by({ (a: [f64; 2], b: [f64; 2]) -> bool => a[0] == b[0] && a[1] == b[1] })
+    if p.len() < 3 { return p }
+    let out: Vec<[f64; 2]> = []
+    for back in [false, true] {
+        let from = out.len()
+        for i in 0..p.len() {
+            let q = if back { p[p.len() - 1 - i] } else { p[i] }
+            while out.len() >= from + 2 && turn_at(out[out.len() - 2], out[out.len() - 1], q) <= 0.0 { let _ = out.try_pop() }
+            out.push(q)
+        }
+        let _ = out.try_pop()
+    }
+    out
+}
+priv fn order2(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+priv fn turn_at(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 { (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) }
+priv fn bounds_turned(p: [[f64; 2]], c: f64, s: f64) -> Bounds {
+    let b = Bounds { low: [std.f64.INFINITY; 2], high: [-std.f64.INFINITY; 2] }
+    for q in p {
+        let r: [f64; 2] = [c * q[0] - s * q[1], s * q[0] + c * q[1]]
+        for i in 0..2 {
+            b.low[i] = b.low[i].min(r[i])
+            b.high[i] = b.high[i].max(r[i])
+        }
+    }
+    b
+}
+
+/// The lowest place for one of this size, and then the leftmost. `sky`: the heights that are taken so far, from left to right:
+/// where each begins, and how high it is.
+priv fn spot_under(mut sky: Vec<(f64, f64)>, wide: f64, w: f64, h: f64) -> [f64; 2] {
+    let best: (f64, u64) = (std.f64.INFINITY, 0)
+    for i in 0..sky.len() {
+        let x = sky[i].0
+        if i > 0 && x + w > wide * 1.0000001 { break }
+        let y: f64 = 0.0
+        for k in i..sky.len() {
+            if sky[k].0 >= x + w - 1.0e-12 || y >= best.0 { break }
+            y = y.max(sky[k].1)
+        }
+        if y < best.0 { best = (y, i) }
+    }
+    let (y, i) = best
+    let x = sky[i].0
+    // What it covers is as high as it now, and what it covers in part begins at its right.
+    let end = i
+    let last: f64 = 0.0
+    while end < sky.len() && sky[end].0 < x + w - 1.0e-12 {
+        last = sky[end].1
+        end += 1
+    }
+    let parts = end == sky.len() || sky[end].0 > x + w + 1.0e-12
+    let left = sky.slice(end, sky.len())
+    sky.truncate(i)
+    sky.push((x, y + h))
+    if parts { sky.push((x + w, last)) }
+    sky.append_copy(left)
+    [x, y]
+}
+/// Where each goes in a strip that wide, how far to the right that reaches, and how high.
+priv struct Strip { at: Vec<[f64; 2]>, right: f64 = 0.0, high: f64 = 0.0 }
+priv fn strip_of(sizes: [[f64; 2]], order: [u64], wide: f64, gap: f64) -> Strip {
+    let sky: Vec<(f64, f64)> = [(0.0, 0.0)]
+    let out = Strip { at: Vec.filled(sizes.len(), [0.0, 0.0]) }
+    for i in order {
+        let w = sizes[i][0] + gap
+        let h = sizes[i][1] + gap
+        let p = spot_under(mut sky, wide, w, h)
+        out.at[i] = p
+        out.right = out.right.max(p[0] + w)
+        out.high = out.high.max(p[1] + h)
+    }
+    out
+}
+
+/// How large an island is on the mesh and in its map: its area, and how long the edges of its faces are.
+@derive(Copy)
+priv struct Extent { there: f64 = 0.0, here: f64 = 0.0, long: f64 = 0.0, line: f64 = 0.0 }
+priv fn add_extent(mut e: Extent, m: Mesh, f: u64, map: [[f32; 2]], long: Vec3) {
+    let from = m.starts[f].to_u64()
+    let to = m.starts[f + 1].to_u64()
+    for k in from..to {
+        let l = if k + 1 < to { k + 1 } else { from }
+        e.long += corner_there(m, k.to_u32(), long).minus(corner_there(m, l.to_u32(), long)).length().to_f64()
+        let u = map[k][0].to_f64() - map[l][0].to_f64()
+        let v = map[k][1].to_f64() - map[l][1].to_f64()
+        e.line += (u * u + v * v).sqrt()
+    }
+    e.there += twice_there(m, f, long).length().to_f64()
+    let a: f64 = 0.0
+    let u: [f64; 2] = [map[from][0].to_f64(), map[from][1].to_f64()]
+    for k in from + 2..to { a += (map[k - 1][0].to_f64() - u[0]) * (map[k][1].to_f64() - u[1]) - (map[k][0].to_f64() - u[0]) * (map[k - 1][1].to_f64() - u[1]) }
+    e.here += a.abs()
+}
+/// Turned so that the box around it is as small as can be, if that is worth it.
+priv fn turn_bale(mut p: Bale, mut places: Vec<[f64; 2]>, turns: bool) {
+    let edge = hull_of([places[c.to_u64()] for c in p.corners])
+    let best = bounds_turned(edge, 1.0, 0.0)
+    let turn: (f64, f64) = (1.0, 0.0)
+    if turns {
+        let least = box_area(best) * 0.98
+        for k in 0..edge.len() {
+            let a = edge[k]
+            let b = edge[(k + 1) % edge.len()]
+            let x = b[0] - a[0]
+            let y = b[1] - a[1]
+            let l = (x * x + y * y).sqrt()
+            if !(l > 0.0) { continue }
+            // As little as makes this edge level or upright.
+            let c = x / l
+            let s = -y / l
+            for _ in 0..3 { if c < s.abs() - 1.0e-9 || c < 0.0 {
+                let was = c
+                c = -s
+                s = was
+            } }
+            let now = bounds_turned(edge, c, s)
+            if box_area(now) < least {
+                least = box_area(now)
+                best = now
+                turn = (c, s)
+            }
+        }
+    }
+    for c in p.corners {
+        let q = places[c.to_u64()]
+        places[c.to_u64()] = [turn.0 * q[0] - turn.1 * q[1], turn.1 * q[0] + turn.0 * q[1]]
+    }
+    p.low = best.low
+    p.size = [best.high[0] - best.low[0], best.high[1] - best.low[1]]
+}
+
+/// The islands of these faces go beside each other from the lower left corner of the picture, and fill it as far as they can.
+/// `map`: a step to the right is as long as one up in it, before; after, it is a map of that picture. `island`: which one each
+/// face is of; those of `NIL` stay as they are.
+pub fn pack_map(m: Mesh, mut map: Vec<[f32; 2]>, island: [u32], islands: u64, long: Vec3, how: Packing) {
+    let wide: f64 = if how.wide.is_finite() && how.wide > 0.0 { how.wide.max(0.01).min(100.0).to_f64() } else { 1.0 }
+    let all: Vec<Bale> = Vec.with_capacity(islands)
+    for _ in 0..islands { all.push(Bale {}) }
+    let extents: Vec<Extent> = Vec.filled(islands, Extent {})
+    for f in 0..m.count() {
+        let i = island[f].to_u64()
+        if i >= islands { continue }
+        for c in m.starts[f]..m.starts[f + 1] { all[i].corners.push(c) }
+        add_extent(mut extents[i], m, f, map, long)
+    }
+    let places: Vec<[f64; 2]> = Vec.with_capacity(map.len())
+    for u in map { places.push([u[0].to_f64(), u[1].to_f64()]) }
+    for i in 0..islands {
+        if all[i].corners.is_empty() { continue }
+        let e = extents[i]
+        // One that is folded flat has hardly any area there: its edges say how large it may become.
+        let k = if how.even && e.there > 0.0 && e.here > 0.0 { (e.there / e.here).sqrt().min(2.0 * e.long / e.line) } else { 1.0 }
+        for c in all[i].corners { places[c.to_u64()] = [places[c.to_u64()][0] * k, places[c.to_u64()][1] * k] }
+        turn_bale(mut all[i], mut places, how.turn)
+    }
+    let sizes: Vec<[f64; 2]> = [p.size for p in all]
+    let order: Vec<u64> = [i for i in 0..islands if !all[i].corners.is_empty()]
+    // The highest first.
+    order.sort_by({ (a: u64, b: u64) -> Ordering => if sizes[a][1] != sizes[b][1] { order2(sizes[b][1], sizes[a][1]) } else if sizes[a][0] != sizes[b][0] { order2(sizes[b][0], sizes[a][0]) } else { a.cmp(b) } })
+    let total: f64 = 0.0
+    let most: [f64; 2] = [0.0, 0.0]
+    for s in sizes {
+        total += s[0] * s[1]
+        most = [most[0].max(s[0]), most[1].max(s[1])]
+    }
+    // With no area at all there is still a longest line.
+    let side = (total / wide).sqrt().max(most[0] / wide).max(most[1])
+    if order.is_empty() || !(side > 0.0) || !side.is_finite() {
+        for p in all { for c in p.corners { map[c.to_u64()] = [0.5, 0.5] } }
+        return
+    }
+    let tries: u64 = if order.len() > 20000 { 3 } else if order.len() > 2000 { 8 } else { 40 }
+    // With very many the gaps alone would fill the picture.
+    let part = how.gap.max(0.0).min(0.2).to_f64().min(0.3 / order.len().to_f64().sqrt())
+    let found = Strip { at: [] }
+    let between: f64 = 0.0
+    // How wide the gap is depends on how large all of it becomes.
+    for round in 0..3 {
+        between = part * side
+        let best = std.f64.INFINITY
+        for k in 0..tries {
+            let w = (total.sqrt() * wide.sqrt() * (0.85 + 0.9 * k.to_f64() / tries.to_f64())).max(most[0]) + between
+            let new = strip_of(sizes, order, w, between)
+            let s = (new.right / wide).max(new.high)
+            if s < best - 1.0e-9 || best == std.f64.INFINITY {
+                best = s
+                found = move new
+            }
+        }
+        side = best
+        if round > 0 && part == 0.0 { break }
+    }
+    for i in 0..islands { for c in all[i].corners {
+        let q = places[c.to_u64()]
+        let x = (q[0] - all[i].low[0] + found.at[i][0] + between * 0.5) / side
+        let y = (q[1] - all[i].low[1] + found.at[i][1] + between * 0.5) / side
+        map[c.to_u64()] = [(x / wide).max(0.0).min(1.0).to_f32(), y.max(0.0).min(1.0).to_f32()]
+    } }
+}

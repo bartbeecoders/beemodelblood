@@ -1,0 +1,288 @@
+/// Lays out what folds over itself otherwise. It begins with a layout in which no triangle can lie on its back: the longest border on
+/// a circle, and every other point in the middle of those around it (Tutte, 1963). From there each step makes it better and stops
+/// before a triangle would turn over, as its energy then is without end (symmetric Dirichlet; steps by L-BFGS with the
+/// equations of the whole island as a first guess, after Zhu and others, 2018).
+namespace bee_scene
+
+/// A triangle on its own plane: its corners' numbers, and their places there, of which the first is the origin and the second to
+/// the right of it, so far.
+@derive(Copy)
+priv struct Tri { id: [u32; 3], wide: f64, x: f64, y: f64, double: f64 }
+priv fn tri_at(t: Tri, k: u64) -> [f64; 2] { if k == 0 { [0.0, 0.0] } else if k == 1 { [t.wide, 0.0] } else { [t.x, t.y] } }
+@inline
+priv fn spot_in(x: [f64], i: u32) -> [f64; 2] { [x[i.to_u64() * 2], x[i.to_u64() * 2 + 1]] }
+priv fn double_of(x: [f64], id: [u32; 3]) -> f64 {
+    let a = spot_in(x, id[0])
+    let b = spot_in(x, id[1])
+    let c = spot_in(x, id[2])
+    (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+}
+/// Some of it lies on its back.
+priv fn folds(tri: [Tri], x: [f64]) -> bool {
+    for t in tri { if !(double_of(x, t.id) > 0.0) { return true } }
+    false
+}
+
+/// The borders of these triangles, each as its points in a row. `None` if they don't hang together as a surface.
+priv fn borders_of(all: [[u32; 3]]) -> Option<Vec<Vec<u32>>> {
+    let way: Set<u64> = Set.new()
+    for t in all { for k in 0..3 { if !way.insert(t[k].to_u64() << 32 | t[(k + 1) % 3].to_u64()) { return .None } } }
+    let next: Map<u32, u32> = Map.new()
+    let first: Vec<u32> = []
+    for t in all { for k in 0..3 {
+        let a = t[k]
+        let b = t[(k + 1) % 3]
+        if way.contains(b.to_u64() << 32 | a.to_u64()) { continue }
+        if next.contains(a) { return .None }
+        next.insert(a, b)
+        first.push(a)
+    } }
+    let out: Vec<Vec<u32>> = []
+    for a in first {
+        let l: Vec<u32> = []
+        let at = a
+        while next.remove(at) is .Some(b) {
+            l.push(at)
+            at = b
+        }
+        if l.is_empty() { continue }
+        if at != a { return .None }
+        out.push(move l)
+    }
+    .Some(out)
+}
+priv fn round_length(places: [Vec3], l: [u32]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..l.len() { s += places[l[i].to_u64()].minus(places[l[(i + 1) % l.len()].to_u64()]).length().to_f64() }
+    s
+}
+/// A layout without folds, about as large as `area`; `None` if there is none, as for what has a handle.
+priv fn rounded(all: [[u32; 3]], borders: [Vec<u32>], places: [Vec3], area: f64) -> Option<Vec<f64>> {
+    let n = places.len()
+    let outer: (f64, u64) = (-1.0, 0)
+    for i in 0..borders.len() {
+        let l = round_length(places, borders[i])
+        if l > outer.0 { outer = (l, i) }
+    }
+    if outer.0 < 0.0 || borders[outer.1].len() < 3 { return .None }
+    // Each hole is filled with a point in its middle.
+    let points = places.to_vec()
+    let pairs: Vec<u64> = Vec.with_capacity(all.len() * 6)
+    for t in all { for k in 0..3 { both_ways(mut pairs, t[k], t[(k + 1) % 3]) } }
+    let faces = all.len()
+    for h in 0..borders.len() {
+        if h == outer.1 { continue }
+        let i = points.len().to_u32()
+        let sum = Vec3.zero()
+        for p in borders[h] {
+            sum = sum.plus(places[p.to_u64()])
+            both_ways(mut pairs, i, p)
+        }
+        points.push(sum.times(1.0 / borders[h].len().to_f32()))
+        faces += borders[h].len()
+    }
+    std.slice.sort_u64(mut pairs)
+    let count = points.len()
+    let l = Rows { starts: [0], to: Vec.with_capacity(pairs.len() / 2), by: [], diagonal: Vec.filled(count, 0.0) }
+    let used: u64 = 0
+    let at: u64 = 0
+    for i in 0..count {
+        let from = l.to.len()
+        while at < pairs.len() && (pairs[at] >> 32) == i {
+            if at == 0 || pairs[at] != pairs[at - 1] { l.to.push((pairs[at] & 0xffff_ffff).to_u32()) }
+            at += 1
+        }
+        if l.to.len() > from { used += 1 }
+        l.diagonal[i] = (l.to.len() - from).to_f64()
+        l.starts.push(l.to.len().to_u32())
+    }
+    // That of a disk, by Euler.
+    if used.to_i64() - (l.to.len() / 2).to_i64() + faces.to_i64() != 1 { return .None }
+    l.by = Vec.filled(l.to.len(), 1.0)
+    let held: Vec<bool> = Vec.filled(count, false)
+    let x: Vec<f64> = Vec.filled(count * 2, 0.0)
+    on_circle(borders[outer.1], places, outer.0.max(1.0e-300), mut x, mut held)
+    let r: Vec<f64> = Vec.filled(count * 2, 0.0)
+    for i in 0..count { if !held[i] { for k in l.starts[i]..l.starts[i + 1] {
+        let j = l.to[k.to_u64()].to_u64()
+        if held[j] {
+            r[i * 2] += x[j * 2]
+            r[i * 2 + 1] += x[j * 2 + 1]
+        }
+    } } }
+    let f = factor_of(l, points, held)
+    let y: Vec<f64> = Vec.filled(count * 2, 0.0)
+    solved(f, r, mut y)
+    let k = (area / 3.14159).sqrt()
+    let out: Vec<f64> = Vec.with_capacity(n * 2)
+    for i in 0..n { for a in 0..2 { out.push((if held[i] { x[i * 2 + a] } else { y[i * 2 + a] }) * k) } }
+    .Some(out)
+}
+priv fn both_ways(mut pairs: Vec<u64>, a: u32, b: u32) {
+    pairs.push(a.to_u64() << 32 | b.to_u64())
+    pairs.push(b.to_u64() << 32 | a.to_u64())
+}
+priv fn on_circle(rim: [u32], places: [Vec3], whole: f64, mut x: Vec<f64>, mut held: Vec<bool>) {
+    let at: f64 = 0.0
+    // A little of each step is the same for all: no two of them in one place.
+    for i in 0..rim.len() {
+        let p = rim[i].to_u64()
+        let (s, c) = (std.f64.TAU * at).sin_cos()
+        x[p * 2] = c
+        x[p * 2 + 1] = s
+        held[p] = true
+        let step = places[p].minus(places[rim[(i + 1) % rim.len()].to_u64()]).length().to_f64()
+        at += 0.9 * step / whole + 0.1 / rim.len().to_f64()
+    }
+}
+
+/// What is made as small as can be. Even: angles and sizes. Angles: those, and of all that have them right the one with the best
+/// sizes.
+@derive(Eq, Copy)
+priv enum Aim { Even, Angles }
+priv const SIZES: f64 = 0.03
+/// How far a layout is from the mesh, for all of its surface together: 4 for each part of it that is right. Without end if it folds.
+/// `slope`: how that changes with each number, if it isn't empty.
+priv fn energy(tri: [Tri], x: [f64], aim: Aim, mut slope: Vec<f64>) -> f64 {
+    let wanted = !slope.is_empty()
+    for i in 0..slope.len() { slope[i] = 0.0 }
+    let sum: f64 = 0.0
+    for t in tri {
+        let a = spot_in(x, t.id[0])
+        let b = spot_in(x, t.id[1])
+        let c = spot_in(x, t.id[2])
+        let w = t.wide
+        let u = t.x
+        let h = t.y
+        let j0 = (b[0] - a[0]) / w
+        let j1 = (b[1] - a[1]) / w
+        let k0 = (c[0] - a[0] - j0 * u) / h
+        let k1 = (c[1] - a[1] - j1 * u) / h
+        let d = j0 * k1 - j1 * k0
+        if !(d > 0.0) { return std.f64.INFINITY }
+        let s = j0 * j0 + j1 * j1 + k0 * k0 + k1 * k1
+        let half = t.double * 0.5
+        // By how much both change: with the four of them, and with the area.
+        let even = aim == .Even
+        let e = if even { s + s / (d * d) } else { s / d + SIZES * (d + 1.0 / d) }
+        sum += e * half
+        if !wanted { continue }
+        let by = if even { 2.0 + 2.0 / (d * d) } else { 2.0 / d }
+        let turn = if even { -2.0 * s / (d * d * d) } else { -s / (d * d) + SIZES * (1.0 - 1.0 / (d * d)) }
+        let p: [f64; 2] = [half * (by * j0 + turn * k1), half * (by * j1 - turn * k0)]
+        let q: [f64; 2] = [half * (by * k0 - turn * j1), half * (by * k1 + turn * j0)]
+        for i in 0..2 {
+            let gc = q[i] / h
+            let gb = (p[i] - q[i] * u / h) / w
+            slope[t.id[2].to_u64() * 2 + i] += gc
+            slope[t.id[1].to_u64() * 2 + i] += gb
+            slope[t.id[0].to_u64() * 2 + i] -= gb + gc
+        }
+    }
+    sum
+}
+priv fn dot_of(a: [f64], b: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..a.len() { s += a[i] * b[i] }
+    s
+}
+priv fn add_times(mut a: Vec<f64>, k: f64, b: [f64]) { for i in 0..b.len() { a[i] += k * b[i] } }
+priv fn hold(mut g: Vec<f64>, held: u64) {
+    g[held * 2] = 0.0
+    g[held * 2 + 1] = 0.0
+}
+/// A step that was taken: how far, how the slope changed, and one through how much of both there is.
+priv struct Walk { s: Vec<f64>, y: Vec<f64>, r: f64 }
+/// How far it can go before the first triangle would turn over, at most 1: or most of the way there.
+priv fn step_before(tri: [Tri], x: [f64], p: [f64]) -> f64 {
+    let step: f64 = 1.0
+    for t in tri {
+        let o = spot_in(x, t.id[0])
+        let e = spot_in(x, t.id[1])
+        let f = spot_in(x, t.id[2])
+        let po = spot_in(p, t.id[0])
+        let pe = spot_in(p, t.id[1])
+        let pf = spot_in(p, t.id[2])
+        let e1: [f64; 2] = [e[0] - o[0], e[1] - o[1]]
+        let e2: [f64; 2] = [f[0] - o[0], f[1] - o[1]]
+        let d1: [f64; 2] = [pe[0] - po[0], pe[1] - po[1]]
+        let d2: [f64; 2] = [pf[0] - po[0], pf[1] - po[1]]
+        let a = across2(d1, d2)
+        let b = -(across2(e1, d2) + across2(d1, e2))
+        let c = across2(e1, e2)
+        let under = b * b - 4.0 * a * c
+        if under < 0.0 { continue }
+        // The nearer one of both, without taking away what is nearly the same.
+        let root = 2.0 * c / (-b + under.sqrt())
+        if root > 0.0 && root * 0.8 < step { step = root * 0.8 }
+    }
+    step
+}
+priv fn across2(a: [f64; 2], b: [f64; 2]) -> f64 { a[0] * b[1] - a[1] * b[0] }
+/// Better and better, from one that has no folds. `first`: the equations of the island, without `held`.
+priv fn improve(tri: [Tri], first: Factor, held: u64, mut x: Vec<f64>, aim: Aim, most: u64) {
+    let n = x.len()
+    let none: Vec<f64> = []
+    let g: Vec<f64> = Vec.filled(n, 0.0)
+    let e = energy(tri, x, aim, mut g)
+    if !e.is_finite() { return }
+    hold(mut g, held)
+    let last: Vec<Walk> = []
+    let p: Vec<f64> = Vec.filled(n, 0.0)
+    let to: Vec<f64> = Vec.filled(n, 0.0)
+    let new: Vec<f64> = Vec.filled(n, 0.0)
+    let idle: u64 = 0
+    for _ in 0..most {
+        let q = g.clone()
+        let by: Vec<f64> = Vec.filled(last.len(), 0.0)
+        for back in 0..last.len() {
+            let k = last.len() - 1 - back
+            by[k] = last[k].r * dot_of(last[k].s, q)
+            add_times(mut q, -by[k], last[k].y)
+        }
+        solved(first, q, mut p)
+        hold(mut p, held)
+        for k in 0..last.len() {
+            let b = last[k].r * dot_of(last[k].y, p)
+            add_times(mut p, by[k] - b, last[k].s)
+        }
+        let down = dot_of(g, p)
+        if !(down > 0.0) {
+            if last.is_empty() { return }
+            last.clear()
+            continue
+        }
+        let step = step_before(tri, x, p)
+        let better = std.f64.INFINITY
+        for _ in 0..24 {
+            for i in 0..n { to[i] = x[i] - step * p[i] }
+            better = energy(tri, to, aim, mut none)
+            if better <= e - 1.0e-4 * step * down { break }
+            better = std.f64.INFINITY
+            step *= 0.5
+        }
+        if !better.is_finite() {
+            if last.is_empty() { return }
+            last.clear()
+            continue
+        }
+        let _ = energy(tri, to, aim, mut new)
+        hold(mut new, held)
+        let s: Vec<f64> = Vec.with_capacity(n)
+        let y: Vec<f64> = Vec.with_capacity(n)
+        for i in 0..n {
+            s.push(to[i] - x[i])
+            y.push(new[i] - g[i])
+        }
+        down = dot_of(s, y)
+        if down > 0.0 {
+            if last.len() == 8 { let _ = last.try_remove(0) }
+            last.push(Walk { s, y, r: 1.0 / down })
+        }
+        std.mem.swap(mut x, mut to)
+        std.mem.swap(mut g, mut new)
+        idle = if e - better < 2.0e-5 * better { idle + 1 } else { 0 }
+        e = better
+        if idle >= 3 { return }
+    }
+}

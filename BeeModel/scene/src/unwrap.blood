@@ -1,0 +1,397 @@
+/// Lays a mesh flat: along its seams with as little stretch as can be, in patches that look the same way, or from a simple shape
+/// around it. What comes out are islands: faces that hang together, in metres, one beside another only after `pack`.
+namespace bee_scene
+
+@derive(Eq, Copy)
+pub enum How {
+    /// Along the seams: every angle as it is on the mesh, though parts may become larger or smaller.
+    Angles
+    /// Along the seams: angles and sizes both as near as can be.
+    Even
+    /// In patches of faces that look no more than so many degrees another way. Seams cut too.
+    Smart(f32)
+}
+/// What a picture can be put on it from. Axis: 0 X, 1 Y, 2 Z.
+@derive(Eq, Copy)
+pub enum Form { Box, Cylinder(u64), Ball(u64) }
+
+/// Faces laid flat: a place for each corner, those of other faces are as they were; and the number of the island of each face, or
+/// `NIL`. `closed`: how many had no seam to open them at, and were laid in patches. `tubes`: how many were cut from one end to the
+/// other.
+pub struct Laid { pub map: Vec<[f32; 2]>, pub island: Vec<u32>, pub islands: u64 = 0, pub closed: u64 = 0, pub tubes: u64 = 0 }
+priv fn unlaid(m: Mesh) -> Laid { Laid { map: if m.map.is_empty() { Vec.filled(m.corners.len(), [0.0, 0.0]) } else { m.map.clone() }, island: Vec.filled(m.count(), NIL) } }
+
+/// The mesh as it is worked on: its edges, which of its faces, how long a step along each of its axes is, and which faces are
+/// the other way round.
+priv struct Sewing { faces: Vec<bool>, long: Vec3, cut: Vec<bool>, turned: Vec<bool> }
+
+/// The faces that hang together across edges that aren't cut, and which corners are one place then.
+priv fn joined_at(t: Topo, on: [bool], cut: [bool]) -> (Vec<u32>, Vec<u32>) {
+    let faces = sets(on.len())
+    let corners = sets(t.of.len())
+    for e in 0..t.edges.len() {
+        if cut[e] { continue }
+        let u = uses_of(t, e)
+        if u.len() != 2 { continue }
+        let a = u[0]
+        let b = u[1]
+        let f = t.face[a.to_u64()]
+        let g = t.face[b.to_u64()]
+        if f == g || !on[f.to_u64()] || !on[g.to_u64()] { continue }
+        join_sets(mut faces, f, g)
+        join_corners(mut corners, t, a, b)
+    }
+    (faces, corners)
+}
+/// The ends of an edge that both corners begin.
+priv fn join_corners(mut corners: Vec<u32>, t: Topo, a: u32, b: u32) {
+    if ends_of(t, a).0 == ends_of(t, b).0 {
+        join_sets(mut corners, a, b)
+        join_sets(mut corners, next_of(t, a), next_of(t, b))
+    } else {
+        join_sets(mut corners, a, next_of(t, b))
+        join_sets(mut corners, next_of(t, a), b)
+    }
+}
+/// The islands in the order of their first faces: which one each face is of, and the faces of each.
+priv fn numbered(mut faces: Vec<u32>, on: [bool]) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let of: Vec<u32> = Vec.filled(on.len(), NIL)
+    let all: Vec<Vec<u32>> = []
+    for f in 0..on.len() {
+        if !on[f] { continue }
+        let r = set_of(mut faces, f.to_u32()).to_u64()
+        // The first face of a set is the one that it is named after.
+        if of[r] == NIL {
+            of[r] = all.len().to_u32()
+            all.push([])
+        }
+        of[f] = of[r]
+        all[of[r].to_u64()].push(f.to_u32())
+    }
+    (of, all)
+}
+priv fn stretched(p: Vec3, k: Vec3) -> Vec3 { Vec3.new(p.x * k.x, p.y * k.y, p.z * k.z) }
+/// Which way a face looks when the mesh is stretched like that, as long as twice its area.
+priv fn twice_there(m: Mesh, f: u64, long: Vec3) -> Vec3 {
+    let c = face(m, f)
+    let first = stretched(m.points[c[0].to_u64()], long)
+    let n = Vec3.zero()
+    for i in 2..c.len() { n = n.plus(stretched(m.points[c[i - 1].to_u64()], long).minus(first).cross(stretched(m.points[c[i].to_u64()], long).minus(first))) }
+    n
+}
+priv fn area_there(m: Mesh, f: u64, long: Vec3) -> f32 { twice_there(m, f, long).length() * 0.5 }
+priv fn corner_there(m: Mesh, c: u32, long: Vec3) -> Vec3 { stretched(m.points[m.corners[c.to_u64()].to_u64()], long) }
+/// To the right and up on a plane that looks that way: up is up, unless it looks up or down itself.
+priv fn plane_of(n: Vec3) -> (Vec3, Vec3) {
+    if n.length() < 0.5 { return (Vec3.axis(0), Vec3.axis(1)) }
+    let right = if n.z.abs() > 0.999 { Vec3.axis(0).minus(n.times(n.x)).unit() } else { Vec3.axis(2).cross(n).unit() }
+    (right, n.cross(right))
+}
+
+/// These faces of a mesh laid flat. `long`: how long a step along each of its axes is.
+pub fn unwrap(m: Mesh, t: Topo, on: [bool], long: Vec3, how: How) -> Laid {
+    let out = unlaid(m)
+    let seams = m.seam_edges(t)
+    if how is .Smart(most) {
+        patches(m, t, on, seams, long, most, mut out)
+        return out
+    }
+    let turned = sides(t, on, mut seams)
+    let s = Sewing { faces: on.to_vec(), long, cut: seams, turned }
+    let (faces, _) = joined_at(t, on, s.cut)
+    // One that has no border can't be laid flat.
+    let open: Vec<Vec<u32>> = []
+    let shut: Vec<Vec<u32>> = []
+    let (_, all) = numbered(mut faces, on)
+    for l in move all { if has_border(t, s, l) { open.push(move l) } else { shut.push(move l) } }
+    let even = how == .Even
+    let done = lay(m, t, s, open, even)
+    out.tubes = open_tubes(m, t, mut s, mut done, even)
+    let left: Vec<Island> = []
+    for d in move done { if d.whole { left.push(move d) } else { shut.push(d.faces.clone()) } }
+    if !shut.is_empty() {
+        out.closed = shut.len()
+        // Cut open around patches that look about the same way.
+        let apart: Vec<bool> = Vec.filled(m.count(), false)
+        for l in shut { for f in l { apart[f.to_u64()] = true } }
+        let cut = unlaid(m)
+        patches(m, t, apart, s.cut, long, 66.0, mut cut)
+        for e in 0..t.edges.len() {
+            let u = uses_of(t, e)
+            if u.len() != 2 { continue }
+            let f = t.face[u[0].to_u64()].to_u64()
+            let g = t.face[u[1].to_u64()].to_u64()
+            if apart[f] && apart[g] && cut.island[f] != cut.island[g] { s.cut[e] = true }
+        }
+        let (parts, _) = joined_at(t, apart, s.cut)
+        let (_, pieces) = numbered(mut parts, apart)
+        s.faces = move apart
+        let more = lay(m, t, s, pieces, even)
+        for d in move more { left.push(move d) }
+    }
+    // In the order of their first faces, whichever way they were laid.
+    left.sort_by({ (a: Island, b: Island) -> Ordering => a.faces[0].cmp(b.faces[0]) })
+    for d in left {
+        for p in d.places { out.map[p.0.to_u64()] = p.1 }
+        for f in d.faces { out.island[f.to_u64()] = out.islands.to_u32() }
+        out.islands += 1
+    }
+    out
+}
+priv fn has_border(t: Topo, s: Sewing, l: [u32]) -> bool {
+    for f in l { for c in t.starts[f.to_u64()]..t.starts[f.to_u64() + 1] {
+        let e = t.of[c.to_u64()].to_u64()
+        let u = uses_of(t, e)
+        if s.cut[e] || u.len() != 2 { return true }
+        let a = t.face[u[0].to_u64()]
+        let b = t.face[u[1].to_u64()]
+        if a == b || !s.faces[a.to_u64()] || !s.faces[b.to_u64()] { return true }
+    } }
+    false
+}
+/// Tubes are also cut from one end to the other, if that takes away half of what they stretch. How many were.
+priv fn open_tubes(m: Mesh, t: Topo, mut s: Sewing, mut done: Vec<Island>, even: bool) -> u64 {
+    let tubes: Vec<u64> = [i for i in 0..done.len() if !done[i].path.is_empty()]
+    if tubes.is_empty() { return 0 }
+    let was = s.cut.clone()
+    let parts: Vec<Vec<u32>> = []
+    for i in tubes {
+        for e in done[i].path { s.cut[e.to_u64()] = true }
+        parts.push(done[i].faces.clone())
+    }
+    let n: u64 = 0
+    let k: u64 = 0
+    let again = lay(m, t, s, parts, even)
+    for new in move again {
+        let i = tubes[k]
+        k += 1
+        if new.whole && (!done[i].whole || new.off < done[i].off * 0.5) {
+            done[i] = move new
+            n += 1
+        }
+    }
+    s.cut = was
+    n
+}
+/// Which faces are the other way round than those that they hang on to. Where that can't be, as in a Moebius strip, it is cut.
+priv fn sides(t: Topo, on: [bool], mut cut: Vec<bool>) -> Vec<bool> {
+    let n = on.len()
+    let had: Vec<bool> = Vec.filled(n, false)
+    let side: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u64> = []
+    let at: u64 = 0
+    for first in 0..n {
+        if !on[first] || had[first] { continue }
+        had[first] = true
+        queue.push(first)
+        while at < queue.len() {
+            let f = queue[at]
+            at += 1
+            for c in t.starts[f]..t.starts[f + 1] {
+                let e = t.of[c.to_u64()].to_u64()
+                if cut[e] { continue }
+                let u = uses_of(t, e)
+                if u.len() != 2 { continue }
+                let g = t.face[(if u[0] == c { u[1] } else { u[0] }).to_u64()].to_u64()
+                if g == f || !on[g] { continue }
+                let its = side[f] != (ends_of(t, u[0]).0 == ends_of(t, u[1]).0)
+                if !had[g] {
+                    had[g] = true
+                    side[g] = its
+                    queue.push(g)
+                } else if side[g] != its { cut[e] = true }
+            }
+        }
+    }
+    side
+}
+/// An island laid flat: the places of its corners. `whole`: nothing of it is folded; `off`: how much it stretches; `path`: along
+/// these edges it could be cut.
+priv struct Island { faces: Vec<u32>, places: Vec<(u32, [f32; 2])>, whole: bool = true, off: f64 = 0.0, path: Vec<u32> = [] }
+priv fn lay(m: Mesh, t: Topo, s: Sewing, islands: [Vec<u32>], even: bool) -> Vec<Island> {
+    let (_, corners) = joined_at(t, s.faces, s.cut)
+    let vertex: Vec<u32> = Vec.with_capacity(m.corners.len())
+    for c in 0..m.corners.len() { vertex.push(set_of(mut corners, c.to_u32())) }
+    let known: Vec<u32> = Vec.filled(m.corners.len(), NIL)
+    let out: Vec<Island> = Vec.with_capacity(islands.len())
+    for l in islands { out.push(laid_flat(m, t, s, l, vertex, mut known, even)) }
+    out
+}
+
+/// Faces that look about the same way, seen from there. The largest one that is left begins the next patch.
+priv fn patches(m: Mesh, t: Topo, on: [bool], seams: [bool], long: Vec3, most: f32, mut out: Laid) {
+    let n = m.count()
+    let normals: Vec<Vec3> = Vec.with_capacity(n)
+    let areas: Vec<f32> = Vec.with_capacity(n)
+    // The largest first, and of two the one that comes first.
+    let order: Vec<u64> = []
+    for f in 0..n {
+        let v = if on[f] { twice_there(m, f, long) } else { Vec3.zero() }
+        normals.push(if on[f] { v.unit() } else { v })
+        areas.push(v.length() * 0.5)
+        if on[f] { order.push((ordered(areas[f]) ^ 0xffff_ffff).to_u64() << 32 | f) }
+    }
+    std.slice.sort_u64(mut order)
+    let least = cos_of(most.max(1.0).min(89.0))
+    let had: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u64> = []
+    for k in order {
+        let seed = k & 0xffff_ffff
+        if had[seed] { continue }
+        had[seed] = true
+        let look = normals[seed]
+        queue.clear()
+        queue.push(seed)
+        let at: u64 = 0
+        let sum = Vec3.zero()
+        while at < queue.len() {
+            let f = queue[at]
+            at += 1
+            sum = sum.plus(normals[f].times(areas[f]))
+            for c in t.starts[f]..t.starts[f + 1] {
+                if seams[t.of[c.to_u64()].to_u64()] { continue }
+                let .Some(d) = across_of(t, c) else { continue }
+                let g = t.face[d.to_u64()].to_u64()
+                // One without an area goes along with any.
+                if had[g] || !on[g] || (normals[g].dot(look) < least && areas[g] > 0.0) { continue }
+                had[g] = true
+                queue.push(g)
+            }
+        }
+        // Seen from the middle of all its directions, unless one of them would be hidden from there.
+        let from = sum.unit()
+        if !(sum.length() > 0.0) { from = look }
+        for f in queue { if areas[f] > 0.0 && normals[f].dot(from) <= 0.2 {
+            from = look
+            break
+        } }
+        let (right, up) = plane_of(from)
+        for f in queue {
+            out.island[f] = out.islands.to_u32()
+            for c in t.starts[f]..t.starts[f + 1] {
+                let p = corner_there(m, c, long)
+                out.map[c.to_u64()] = [p.dot(right), p.dot(up)]
+            }
+        }
+        out.islands += 1
+    }
+}
+/// Worked out in 64 bits, as it is the same everywhere then.
+priv fn cos_of(degrees: f32) -> f32 { (degrees * RAD).to_f64().cos().to_f32() }
+
+/// From a box, a cylinder or a ball around these faces. A ball fills the picture, as a map of the world does; the others are in metres.
+pub fn project(m: Mesh, t: Topo, on: [bool], long: Vec3, from: Form) -> Laid {
+    let out = unlaid(m)
+    let low = Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let high = low.times(-1.0)
+    for f in 0..m.count() { if on[f] { for c in t.starts[f]..t.starts[f + 1] {
+        let p = corner_there(m, c, long)
+        low = Vec3.new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+        high = Vec3.new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+    } } }
+    if !low.is_finite() || !high.is_finite() { return out }
+    let r = Rolled { middle: low.plus(high).times(0.5), long, axis: 2, ball: false, far: 1.0 }
+    // Which side of the shape each face is on.
+    let side: Vec<u8> = Vec.filled(m.count(), 0)
+    match from {
+        .Box => for f in 0..m.count() { if on[f] { side[f] = boxed(m, t, f, long, mut out.map) } }
+        .Ball(a) => {
+            r.axis = a
+            r.ball = true
+        }
+        .Cylinder(a) => {
+            r.axis = a
+            let sum: f64 = 0.0
+            let n: f64 = 0.0
+            for f in 0..m.count() {
+                if !on[f] { continue }
+                let k = twice_there(m, f, long).unit().get(a)
+                side[f] = if k > 0.7072 { 1 } else if k < -0.7072 { 2 } else { 0 }
+                if side[f] == 0 { for c in t.starts[f]..t.starts[f + 1] {
+                    let p = upright_in(r, m, c)
+                    sum += (p.x * p.x + p.y * p.y).sqrt().to_f64()
+                    n += 1.0
+                } }
+            }
+            if n > 0.0 { r.far = (sum / n).to_f32() }
+        }
+    }
+    if from != .Box { for f in 0..m.count() { if on[f] { rolled(r, m, t, f, side[f], mut out.map) } } }
+    // Together is what lies together, on the same side.
+    let faces = sets(m.count())
+    for e in 0..t.edges.len() {
+        let u = uses_of(t, e)
+        if u.len() != 2 { continue }
+        let f = t.face[u[0].to_u64()]
+        let g = t.face[u[1].to_u64()]
+        if on[f.to_u64()] && on[g.to_u64()] && side[f.to_u64()] == side[g.to_u64()] && lie_together(t, out.map, u[0], u[1]) { join_sets(mut faces, f, g) }
+    }
+    let (of, all) = numbered(mut faces, on)
+    out.island = move of
+    out.islands = all.len()
+    out
+}
+priv fn boxed(m: Mesh, t: Topo, f: u64, long: Vec3, mut map: Vec<[f32; 2]>) -> u8 {
+    let n = twice_there(m, f, long).unit()
+    let x = n.x.abs()
+    let y = n.y.abs()
+    let z = n.z.abs()
+    let side: u8 = if z >= x && z >= y { if n.z < 0.0 { 1 } else { 0 } } else if x >= y { if n.x < 0.0 { 3 } else { 2 } } else if n.y > 0.0 { 5 } else { 4 }
+    for c in t.starts[f]..t.starts[f + 1] {
+        let p = corner_there(m, c, long)
+        map[c.to_u64()] = match side { 0 => [p.x, p.y], 1 => [p.x, -p.y], 2 => [p.y, p.z], 3 => [-p.y, p.z], 4 => [p.x, p.z], _ => [-p.x, p.z] }
+    }
+    side
+}
+/// A cylinder or a ball. `far`: how far from its axis a cylinder is.
+priv struct Rolled { middle: Vec3, long: Vec3, axis: u64, ball: bool, far: f32 }
+/// Its axis is Z there.
+priv fn upright_in(r: Rolled, m: Mesh, c: u32) -> Vec3 {
+    let p = corner_there(m, c, r.long).minus(r.middle)
+    match r.axis { 0 => Vec3.new(p.y, p.z, p.x), 1 => Vec3.new(p.z, p.x, p.y), _ => p }
+}
+priv fn rolled(r: Rolled, m: Mesh, t: Topo, f: u64, side: u8, mut map: Vec<[f32; 2]>) {
+    let first = t.starts[f]
+    let end = t.starts[f + 1]
+    if side > 0 {
+        for c in first..end {
+            let p = upright_in(r, m, c)
+            map[c.to_u64()] = [p.x, if side == 1 { p.y } else { -p.y }]
+        }
+        return
+    }
+    let one: Option<f32> = .None
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    // What is on the axis itself has no angle: it takes that of the others.
+    let poles: Vec<u32> = []
+    for c in first..end {
+        let p = upright_in(r, m, c)
+        let v = if r.ball { p.unit().z.max(-1.0).min(1.0).to_f64().asin().to_f32() / std.f32.PI + 0.5 } else { p.z }
+        map[c.to_u64()] = [0.0, v]
+        if p.x * p.x + p.y * p.y <= 1.0e-10 * (p.dot(p) + 1.0e-12) {
+            poles.push(c)
+            continue
+        }
+        let u = std.f64.atan2(p.y.to_f64(), p.x.to_f64()).to_f32() / (2.0 * std.f32.PI)
+        if one is .Some(o) { u -= (u - o).round() } else { one = .Some(u) }
+        sum += u
+        n += 1.0
+        map[c.to_u64()][0] = u
+    }
+    let usual: f32 = if n > 0.0 { sum / n } else { 0.0 }
+    for c in poles { map[c.to_u64()][0] = usual }
+    // All of it at one side of the cut, whichever corner came first.
+    let shift: f32 = if usual > 0.5 { -1.0 } else if usual < -0.5 { 1.0 } else { 0.0 }
+    for c in first..end {
+        let k = map[c.to_u64()][0] + shift
+        map[c.to_u64()][0] = if r.ball { k + 0.5 } else { k * 2.0 * std.f32.PI * r.far }
+    }
+}
+/// Two faces lie against each other along the edge that both have, at these corners.
+priv fn lie_together(t: Topo, map: [[f32; 2]], a: u32, b: u32) -> bool {
+    let a2 = next_of(t, a)
+    let b2 = next_of(t, b)
+    if ends_of(t, a).0 == ends_of(t, b).0 { same_spot(map, a, b) && same_spot(map, a2, b2) } else { same_spot(map, a, b2) && same_spot(map, a2, b) }
+}
+priv fn same_spot(map: [[f32; 2]], c: u32, d: u32) -> bool { map[c.to_u64()][0] == map[d.to_u64()][0] && map[c.to_u64()][1] == map[d.to_u64()][1] }

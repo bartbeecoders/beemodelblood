@@ -1,0 +1,475 @@
+/// One island of a mesh laid flat, by least squares: each angle as it is, or angles and sizes both.
+namespace bee_scene
+
+
+/// What an island is made of: its triangles, also those without an area in `all`, and how it lies.
+priv struct Sheeting { tri: Vec<Tri>, all: Vec<[u32; 3]>, flat: bool, look: Vec3, normal: Vec3 }
+priv fn sheeting_of(m: Mesh, t: Topo, s: Sewing, faces: [u32], number: [u32], places: [Vec3]) -> Sheeting {
+    let out = Sheeting { tri: [], all: [], flat: true, look: Vec3.zero(), normal: Vec3.zero() }
+    // As most of it lies.
+    let most: f32 = 0.0
+    let other: f32 = 0.0
+    for f in faces {
+        let a = area_there(m, f.to_u64(), s.long)
+        if s.turned[f.to_u64()] { other += a } else { most += a }
+    }
+    let cut: Vec<[u32; 3]> = []
+    let from: u64 = 0
+    for f in faces {
+        let back = s.turned[f.to_u64()] != (other > most)
+        let twice = twice_there(m, f.to_u64(), s.long)
+        let n = twice.unit()
+        if back { n = n.times(-1.0) }
+        if out.look == Vec3.zero() { out.look = n }
+        if n.length() > 0.5 && n.dot(out.look) < 0.999999 { out.flat = false }
+        out.normal = out.normal.plus(n.times(twice.length() * 0.5))
+        let _ = m.cut(f.to_u64(), mut cut)
+        for k in cut {
+            let id: [u32; 3] = [number[from + k[0].to_u64()], number[from + (if back { k[2] } else { k[1] }).to_u64()], number[from + (if back { k[1] } else { k[2] }).to_u64()]]
+            out.all.push(id)
+            if tri_of(id, places) is .Some(one) { out.tri.push(one) }
+        }
+        from += (t.starts[f.to_u64() + 1] - t.starts[f.to_u64()]).to_u64()
+    }
+    out
+}
+/// `None` for one that is a line: that says nothing about any angle.
+priv fn tri_of(id: [u32; 3], places: [Vec3]) -> Option<Tri> {
+    let a = wide3(places[id[0].to_u64()])
+    let b = wide3(places[id[1].to_u64()])
+    let c = wide3(places[id[2].to_u64()])
+    let d: [f64; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let e: [f64; 3] = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    let wide = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+    let x: [f64; 3] = [d[1] * e[2] - d[2] * e[1], d[2] * e[0] - d[0] * e[2], d[0] * e[1] - d[1] * e[0]]
+    let double = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt()
+    let most = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt().max(wide)
+    if !(double > 1.0e-9 * most * most) { return .None }
+    .Some(Tri { id, wide, x: (d[0] * e[0] + d[1] * e[1] + d[2] * e[2]) / wide, y: double / wide, double })
+}
+priv fn is_sound_at(x: [f64]) -> bool {
+    for v in x { if !(v.is_finite() && v.abs() < 1.0e9) { return false } }
+    true
+}
+
+/// `vertex`: the corner that stands for all that are one place. `known`: `NIL` for each, before and after.
+priv fn laid_flat(m: Mesh, t: Topo, s: Sewing, faces: [u32], vertex: [u32], mut known: Vec<u32>, even: bool) -> Island {
+    let places: Vec<Vec3> = []
+    let corners: Vec<u32> = []
+    let number: Vec<u32> = []
+    for f in faces { for c in t.starts[f.to_u64()]..t.starts[f.to_u64() + 1] {
+        let r = vertex[c.to_u64()].to_u64()
+        if known[r] == NIL {
+            known[r] = places.len().to_u32()
+            places.push(corner_there(m, c, s.long))
+        }
+        corners.push(c)
+        number.push(known[r])
+    } }
+    for c in corners { known[vertex[c.to_u64()].to_u64()] = NIL }
+    // From its own first point: far from the origin the differences would be lost.
+    let first = places[0]
+    for i in 0..places.len() { places[i] = places[i].minus(first) }
+    let k = sheeting_of(m, t, s, faces, number, places)
+    let (right, up) = plane_of(if k.flat { k.look } else { k.normal.unit() })
+    let x: Vec<f64> = Vec.with_capacity(places.len() * 2)
+    for p in places {
+        x.push(p.dot(right).to_f64())
+        x.push(p.dot(up).to_f64())
+    }
+    let out = Island { faces: faces.to_vec(), places: Vec.with_capacity(corners.len()) }
+    // What is flat already is seen as it is.
+    if !k.flat && k.tri.len() > 1 {
+        if net_of(k.tri, places) is .Some(net) { spread_out(t, net, k, places, number, even, mut x, mut out) }
+        set_upright(places, mut x)
+    }
+    for i in 0..corners.len() {
+        let at = number[i].to_u64() * 2
+        out.places.push((corners[i], [x[at].to_f32(), x[at + 1].to_f32()]))
+    }
+    out
+}
+priv fn spread_out(t: Topo, net: Net, k: Sheeting, places: [Vec3], number: [u32], even: bool, mut x: Vec<f64>, mut out: Island) {
+    let y = angles_of(net)
+    if is_sound_at(y) { x = move y }
+    // Many ways have nearly the right angles. Near the one with the right sizes is the best of those.
+    let was = x.clone()
+    find_sizes(net, k.tri, mut x)
+    if !is_sound_at(x) { x = move was }
+    let area: f64 = 0.0
+    for t in k.tri { area += t.double * 0.5 }
+    let steps: u64 = if places.len() > 50_000 { 120 } else { 400 }
+    let none: Vec<f64> = []
+    let whole = !folds(k.tri, x)
+    if !whole { if borders_of(k.all) is .Some(b) { if rounded(k.all, b, places, area) is .Some(first) { if is_sound_at(first) && !folds(k.tri, first) {
+        let y = first.clone()
+        improve(k.tri, net.factor, net.a, mut y, .Even, steps)
+        if is_sound_at(y) {
+            x = move y
+            whole = true
+        }
+    } } } }
+    out.whole = whole
+    out.off = if whole { energy(k.tri, x, .Even, mut none) / area - 4.0 } else { std.f64.INFINITY }
+    if out.off > 0.3 { if borders_of(k.all) is .Some(b) { if b.len() > 1 { out.path = ways_between(t, out.faces, number, places, b) } } }
+    // From sizes that are right, to the right angles with as little change of those as can be.
+    if !even && whole {
+        let y = x.clone()
+        improve(k.tri, net.factor, net.a, mut y, .Angles, steps)
+        if is_sound_at(y) { x = move y }
+    }
+}
+
+/// What is nearest comes first: how far it is, and what it is.
+priv struct Queue { heap: std.BinaryHeap<u64> }
+priv fn put_near(mut q: Queue, far: f32, i: u32) { q.heap.push((far.to_bits().to_u64() << 32 | i.to_u64()) ^ 0xffff_ffff_ffff_ffff) }
+priv fn next_near(mut q: Queue) -> Option<(f32, u32)> {
+    let .Some(k) = q.heap.pop() else { return .None }
+    let v = k ^ 0xffff_ffff_ffff_ffff
+    .Some((std.f32.from_bits((v >> 32).to_u32()), (v & 0xffff_ffff).to_u32()))
+}
+/// The shortest way along edges of the mesh from one border to the next, until all of them are one. `number`: of each corner of the
+/// faces, one after another.
+priv fn ways_between(t: Topo, faces: [u32], number: [u32], places: [Vec3], borders: [Vec<u32>]) -> Vec<u32> {
+    let near: Vec<Vec<(u32, u32)>> = Vec.filled(places.len(), [])
+    let at: u64 = 0
+    for f in faces {
+        let first = t.starts[f.to_u64()].to_u64()
+        let n = t.starts[f.to_u64() + 1].to_u64() - first
+        for k in 0..n {
+            let a = number[at + k]
+            let b = number[at + (k + 1) % n]
+            near[a.to_u64()].push((b, t.of[first + k]))
+            near[b.to_u64()].push((a, t.of[first + k]))
+        }
+        at += n
+    }
+    let which: Vec<u32> = Vec.filled(places.len(), NIL)
+    for i in 0..borders.len() { for p in borders[i] { which[p.to_u64()] = i.to_u32() } }
+    let had: Vec<bool> = Vec.filled(borders.len(), false)
+    had[0] = true
+    let from = borders[0].clone()
+    let out: Vec<u32> = []
+    // Each takes a look at all of it: for a sieve that would take too long.
+    for _ in 1..std.num.min(borders.len(), 12) {
+        let d: Vec<f32> = Vec.filled(places.len(), std.f32.INFINITY)
+        let back: Vec<(u32, u32)> = Vec.filled(places.len(), (NIL, NIL))
+        let q = Queue { heap: std.BinaryHeap.new() }
+        for p in from {
+            d[p.to_u64()] = 0.0
+            put_near(mut q, 0.0, p)
+        }
+        let end = NIL
+        while next_near(mut q) is .Some(top) {
+            let (k, i) = top
+            let here = i.to_u64()
+            if k > d[here] { continue }
+            if which[here] != NIL && !had[which[here].to_u64()] {
+                end = i
+                break
+            }
+            for w in near[here] {
+                let l = k + places[here].minus(places[w.0.to_u64()]).length()
+                if l < d[w.0.to_u64()] {
+                    d[w.0.to_u64()] = l
+                    back[w.0.to_u64()] = (i, w.1)
+                    put_near(mut q, l, w.0)
+                }
+            }
+        }
+        if end == NIL { break }
+        let b = which[end.to_u64()].to_u64()
+        had[b] = true
+        from.append_copy(borders[b])
+        let p = end
+        while back[p.to_u64()].0 != NIL {
+            out.push(back[p.to_u64()].1)
+            p = back[p.to_u64()].0
+            from.push(p)
+        }
+    }
+    out
+}
+
+/// How far it is along the edges from one point to each.
+priv fn way_from(near: Rows, places: [Vec3], from: u32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(places.len(), std.f32.INFINITY)
+    let q = Queue { heap: std.BinaryHeap.new() }
+    out[from.to_u64()] = 0.0
+    put_near(mut q, 0.0, from)
+    while next_near(mut q) is .Some(top) {
+        let (d, i) = top
+        if d > out[i.to_u64()] { continue }
+        for k in near.starts[i.to_u64()]..near.starts[i.to_u64() + 1] {
+            let j = near.to[k.to_u64()]
+            let e = d + places[i.to_u64()].minus(places[j.to_u64()]).length()
+            if e < out[j.to_u64()] {
+                out[j.to_u64()] = e
+                put_near(mut q, e, j)
+            }
+        }
+    }
+    out
+}
+/// How much the edge between two corners of a triangle counts: by the angle across from it.
+priv fn cot(t: Tri, a: u64, b: u64) -> f64 {
+    let p = tri_at(t, a)
+    let q = tri_at(t, b)
+    let c = tri_at(t, 3 - a - b)
+    ((p[0] - c[0]) * (q[0] - c[0]) + (p[1] - c[1]) * (q[1] - c[1])) / t.double
+}
+/// A matrix with a number for each two corners of each triangle, both ways: how much they count, or which way round they are.
+priv fn rows_for(tri: [Tri], n: u64, turns: bool) -> Rows {
+    let starts: Vec<u32> = Vec.filled(n + 1, 0)
+    for t in tri { for i in t.id { starts[i.to_u64() + 1] += 2 } }
+    for i in 0..n { starts[i + 1] += starts[i] }
+    let list: Vec<(u32, f64)> = Vec.filled(starts[n].to_u64(), (0, 0.0))
+    let next = starts.clone()
+    for t in tri { for a in 0..3 { for b in 0..3 { if a != b {
+        let k = t.id[a].to_u64()
+        list[next[k].to_u64()] = (t.id[b], if turns { if (a + 1) % 3 == b { 1.0 } else { -1.0 } } else { cot(t, a, b) })
+        next[k] += 1
+    } } } }
+    // The same two only once.
+    let out = Rows { starts: [0], to: Vec.with_capacity(list.len() / 2 + n), by: Vec.with_capacity(list.len() / 2 + n), diagonal: Vec.filled(n, 0.0) }
+    for i in 0..n {
+        let low = starts[i].to_u64()
+        let high = starts[i + 1].to_u64()
+        for k in low + 1..std.num.max(high, low + 1) {
+            let v = list[k]
+            let at = k
+            while at > low && list[at - 1].0 > v.0 {
+                list[at] = list[at - 1]
+                at -= 1
+            }
+            list[at] = v
+        }
+        for k in low..high { if k > low && list[k].0 == list[k - 1].0 { out.by[out.by.len() - 1] += list[k].1 } else {
+            out.to.push(list[k].0)
+            out.by.push(list[k].1)
+        } }
+        out.starts.push(out.to.len().to_u32())
+    }
+    out
+}
+
+/// An island as equations: what holds each two places at their distance. `a`, `b`: two points far apart.
+priv struct Net { n: u64, l: Rows, turn: Rows, a: u64, b: u64, start: Vec<f64>, factor: Factor }
+priv fn farthest(d: [f32], usual: u64) -> (f32, u64) {
+    let best: (f32, u64) = (0.0, usual)
+    for i in 0..d.len() { if d[i].is_finite() && d[i] > best.0 { best = (d[i], i) } }
+    best
+}
+priv fn net_of(tri: [Tri], places: [Vec3]) -> Option<Net> {
+    let n = places.len()
+    let l = rows_for(tri, n, false)
+    for i in 0..n {
+        let s: f64 = 0.0
+        for k in l.starts[i]..l.starts[i + 1] { s += l.by[k.to_u64()] }
+        l.diagonal[i] = s
+    }
+    let from: u64 = 0
+    while from < n && l.starts[from] == l.starts[from + 1] { from += 1 }
+    if from == n { return .None }
+    let a = farthest(way_from(l, places, from.to_u32()), from).1
+    let da = way_from(l, places, a.to_u32())
+    let (long, b) = farthest(da, from)
+    if !(long > 0.0) || a == b { return .None }
+    let db = way_from(l, places, b.to_u32())
+    let start: Vec<f64> = Vec.filled(n * 2, 0.0)
+    let d = long.to_f64()
+    for i in 0..n { if da[i].is_finite() && db[i].is_finite() {
+        let p = da[i].to_f64()
+        let q = db[i].to_f64()
+        start[i * 2] = (p * p + d * d - q * q) / (2.0 * d)
+    } }
+    start[a * 2] = 0.0
+    start[b * 2] = d
+    let held: Vec<bool> = Vec.filled(n, false)
+    held[a] = true
+    let factor = factor_of(l, places, held)
+    let turn = rows_for(tri, n, true)
+    .Some(Net { n, l, turn, a, b, start, factor })
+}
+/// Every angle as it is, as far as that can be (least squares conformal maps, by Levy and others, 2002). Two points are held.
+priv fn angles_of(net: Net) -> Vec<f64> {
+    let x = net.start.clone()
+    let held: Vec<bool> = Vec.filled(net.n, false)
+    held[net.a] = true
+    held[net.b] = true
+    let none: Vec<f64> = Vec.filled(net.n * 2, 0.0)
+    let _ = find(net, true, held, none, mut x, 1.0e-9, 30)
+    x
+}
+/// Angles and sizes both, as near as can be (as rigid as possible, by Liu and others, 2008): turns each triangle as it lies now,
+/// and then puts the places where these fit together best; and again.
+priv fn find_sizes(net: Net, tri: [Tri], mut x: Vec<f64>) {
+    let n = net.n
+    // As large as it is, to begin with.
+    let now: f64 = 0.0
+    let want: f64 = 0.0
+    for t in tri {
+        now += double_of(x, t.id).abs()
+        want += t.double
+    }
+    if now > 0.0 {
+        let k = (want / now).sqrt()
+        if k.is_finite() { for i in 0..x.len() { x[i] *= k } }
+    }
+    let held: Vec<bool> = Vec.filled(n, false)
+    held[net.a] = true
+    let w: Vec<[f64; 3]> = Vec.with_capacity(tri.len())
+    for t in tri { w.push([cot(t, 0, 1), cot(t, 1, 2), cot(t, 2, 0)]) }
+    let right: Vec<f64> = Vec.filled(n * 2, 0.0)
+    for _ in 0..30 {
+        for i in 0..right.len() { right[i] = 0.0 }
+        for i in 0..tri.len() { turn_one(tri[i], w[i], x, mut right) }
+        if find(net, false, held, right, mut x, 1.0e-9, 1) < 3.0e-7 { return }
+    }
+}
+/// The turn that brings the edges of a triangle nearest to where they are, and where its corners want to go by that.
+priv fn turn_one(t: Tri, w: [f64; 3], x: [f64], mut right: Vec<f64>) {
+    let c: f64 = 0.0
+    let s: f64 = 0.0
+    let p: [[f64; 2]; 3] = [[-t.wide, 0.0], [t.wide - t.x, -t.y], [t.x, t.y]]
+    for k in 0..3 {
+        let i = t.id[k].to_u64() * 2
+        let j = t.id[(k + 1) % 3].to_u64() * 2
+        let u = x[i] - x[j]
+        let v = x[i + 1] - x[j + 1]
+        c += w[k] * (p[k][0] * u + p[k][1] * v)
+        s += w[k] * (p[k][0] * v - p[k][1] * u)
+    }
+    let r = (c * c + s * s).sqrt()
+    if r > 0.0 {
+        c /= r
+        s /= r
+    } else {
+        c = 1.0
+        s = 0.0
+    }
+    for k in 0..3 {
+        let i = t.id[k].to_u64() * 2
+        let j = t.id[(k + 1) % 3].to_u64() * 2
+        let u = w[k] * (c * p[k][0] - s * p[k][1])
+        let v = w[k] * (s * p[k][0] + c * p[k][1])
+        right[i] += u
+        right[i + 1] += v
+        right[j] -= u
+        right[j + 1] -= v
+    }
+}
+/// L times x for both numbers of each place; `turn`: and with what the one does to the other.
+priv fn apply_net(net: Net, turn: bool, held: [bool], x: [f64], mut out: Vec<f64>) {
+    let l = net.l
+    let t = net.turn
+    for i in 0..net.n {
+        if held[i] {
+            out[i * 2] = 0.0
+            out[i * 2 + 1] = 0.0
+            continue
+        }
+        let a = l.diagonal[i] * x[i * 2]
+        let b = l.diagonal[i] * x[i * 2 + 1]
+        for k in l.starts[i].to_u64()..l.starts[i + 1].to_u64() {
+            let j = l.to[k].to_u64() * 2
+            a -= l.by[k] * x[j]
+            b -= l.by[k] * x[j + 1]
+        }
+        // Only at the border: within, they cancel out.
+        if turn { for k in t.starts[i].to_u64()..t.starts[i + 1].to_u64() { if t.by[k] != 0.0 {
+            let j = t.to[k].to_u64() * 2
+            a -= t.by[k] * x[j + 1]
+            b += t.by[k] * x[j]
+        } } }
+        out[i * 2] = a
+        out[i * 2 + 1] = b
+    }
+}
+priv fn nearly(net: Net, held: [bool], r: [f64], mut z: Vec<f64>) {
+    solved(net.factor, r, mut z)
+    for i in 0..net.n { if held[i] { hold(mut z, i) } }
+}
+/// Finds x, but for what is held, with L x = right (conjugate gradients, from what the halves of L alone give). Gives how far off it
+/// was at the start, as a part of all.
+priv fn find(net: Net, turn: bool, held: [bool], right: [f64], mut x: Vec<f64>, fine: f64, most: u64) -> f64 {
+    let n = net.n
+    let r: Vec<f64> = Vec.filled(n * 2, 0.0)
+    let q: Vec<f64> = Vec.filled(n * 2, 0.0)
+    let z: Vec<f64> = Vec.filled(n * 2, 0.0)
+    apply_net(net, turn, held, x, mut r)
+    for i in 0..n { if !held[i] {
+        r[i * 2] = right[i * 2] - r[i * 2]
+        r[i * 2 + 1] = right[i * 2 + 1] - r[i * 2 + 1]
+    } }
+    // About how much there is in all: its energy, from its middle.
+    let size: f64 = 0.0
+    for i in 0..n { for k in net.l.starts[i].to_u64()..net.l.starts[i + 1].to_u64() {
+        let j = net.l.to[k].to_u64()
+        let u = x[i * 2] - x[j * 2]
+        let v = x[i * 2 + 1] - x[j * 2 + 1]
+        size += 0.5 * net.l.by[k].abs() * (u * u + v * v)
+    } }
+    nearly(net, held, r, mut z)
+    let p = z.clone()
+    let rz = dot_of(r, z)
+    let first = rz
+    let stop = size.max(1.0e-300) * fine
+    for _ in 0..most {
+        if !(rz > stop) { break }
+        apply_net(net, turn, held, p, mut q)
+        let pq = dot_of(p, q)
+        if !(pq > 0.0) { break }
+        let a = rz / pq
+        add_times(mut x, a, p)
+        add_times(mut r, -a, q)
+        nearly(net, held, r, mut z)
+        let new = dot_of(r, z)
+        let b = new / rz
+        rz = new
+        for i in 0..n * 2 { p[i] = z[i] + b * p[i] }
+    }
+    if size > 0.0 { first / size } else { 0.0 }
+}
+/// Turned so that what is up on the mesh is up in the picture; or what is behind, if it lies.
+priv fn set_upright(places: [Vec3], mut x: Vec<f64>) {
+    let n = places.len().to_f64()
+    let middle: [f64; 2] = [0.0, 0.0]
+    let mean: [f64; 3] = [0.0; 3]
+    for i in 0..places.len() {
+        middle[0] += x[i * 2] / n
+        middle[1] += x[i * 2 + 1] / n
+        for a in 0..3 { mean[a] += places[i].get(a).to_f64() / n }
+    }
+    let spread: [f64; 3] = [0.0; 3]
+    let way: [[f64; 2]; 3] = [[0.0; 2]; 3]
+    let flat: f64 = 0.0
+    for i in 0..places.len() {
+        let u = x[i * 2] - middle[0]
+        let v = x[i * 2 + 1] - middle[1]
+        flat += u * u + v * v
+        for a in 0..3 {
+            let d = places[i].get(a).to_f64() - mean[a]
+            spread[a] += d * d
+            way[a][0] += d * u
+            way[a][1] += d * v
+        }
+    }
+    for axis in [2u64, 1, 0] {
+        let w = way[axis]
+        let long = (w[0] * w[0] + w[1] * w[1]).sqrt()
+        if !(long > 0.3 * (spread[axis] * flat).sqrt()) || long == 0.0 { continue }
+        let a = w[0] / long
+        let b = w[1] / long
+        // (a, b) goes to up; or to the right, for X.
+        let c = if axis > 0 { b } else { a }
+        let s = if axis > 0 { a } else { -b }
+        for i in 0..places.len() {
+            let u = x[i * 2]
+            let v = x[i * 2 + 1]
+            x[i * 2] = c * u - s * v
+            x[i * 2 + 1] = s * u + c * v
+        }
+        return
+    }
+}
