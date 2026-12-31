@@ -1,0 +1,123 @@
+/// Folders, in which the objects of a scene are sorted. They change nothing about how it looks.
+namespace bee_scene
+
+/// The colours that a folder can have, and how the screen shows them. The first is none.
+pub const COLORS: [str; 9] = ["Grey", "Red", "Orange", "Yellow", "Green", "Teal", "Blue", "Purple", "Pink"]
+pub const SHOWN_AS: [u32; 9] = [0x9a9a9a, 0xe5484d, 0xf97316, 0xeab308, 0x22a55b, 0x14b8a6, 0x3b82f6, 0x8b5cf6, 0xec4899]
+/// More than this there can't be.
+pub const FOLDERS: u64 = 10_000
+
+/// Whether `a` is `b`, or in it at any depth. 0 is no folder: everything is in that.
+pub fn folder_within(all: [bee_files.Folder], a: u32, b: u32) -> bool {
+    let at = a
+    for _ in 0..all.len() + 1 {
+        if at == b { return true }
+        if at == 0 { return false }
+        let .Some(k) = all.find_index({ f => f.id == at }) else { return false }
+        at = all[k].inside
+    }
+    false
+}
+/// What a file may have wrong is put right: numbers that are used twice, folders in themselves or in none that is there.
+priv fn mended(from: [bee_files.Folder]) -> Vec<bee_files.Folder> {
+    let out: Vec<bee_files.Folder> = []
+    let ids: Map<u32, u64> = Map.new()
+    for f in from {
+        if out.len() >= FOLDERS { break }
+        if f.id == 0 || ids.contains(f.id) { continue }
+        ids.insert(f.id, out.len())
+        out.push(bee_files.Folder { id: f.id, inside: f.inside, color: if f.color.to_u64() < COLORS.len() { f.color } else { 0 }, name: if f.name.trim().is_empty() { "Folder" } else { f.name.clone() } })
+    }
+    // Which are known to end at the top.
+    let good: Vec<bool> = Vec.filled(out.len(), false)
+    for i in 0..out.len() {
+        let way: Vec<u64> = []
+        let at = i
+        loop {
+            if good[at] { break }
+            way.push(at)
+            let up = out[at].inside
+            if up == 0 { break }
+            let .Some(k) = ids.lookup(up) else {
+                out[at].inside = 0
+                break
+            }
+            if way.contains(k) {
+                // Round and round.
+                out[i].inside = 0
+                break
+            }
+            at = k
+        }
+        // What was on the way of a circle is looked at again when it is its turn.
+        if out[i].inside == 0 { good[i] = true } else { for k in way { good[k] = true } }
+    }
+    out
+}
+
+pub fn Scene.folder(s: Scene, id: u32) -> Option<u64> { if id == 0 { .None } else { s.folders.find_index({ f => f.id == id }) } }
+pub fn Scene.folder_named(s: Scene, name: str) -> Option<u32> { if s.folders.find_index({ f => f.name == name }) is .Some(k) { .Some(s.folders[k].id) } else { .None } }
+/// The one that an object is in, or 0.
+pub fn Scene.folder_of(s: Scene, i: u64) -> u32 { if s.folder(s.objects[i].folder).is_some() { s.objects[i].folder } else { 0 } }
+/// All that is in a folder, and in those that are in it.
+pub fn Scene.in_folder(s: Scene, id: u32) -> Vec<u64> {
+    let these: Set<u32> = Set.new()
+    for f in s.folders { if folder_within(s.folders, f.id, id) { let _ = these.insert(f.id) } }
+    [i for i in 0..s.objects.len() if s.objects[i].is_there() && these.contains(s.objects[i].folder)]
+}
+/// They are going to be changed, as a part of the transaction.
+pub fn Scene.touch_folders(mut s: Scene) {
+    open(mut s)
+    if s.folders_were.is_none() { s.folders_were = .Some(s.folders.clone()) }
+}
+/// A new one, whose name no other has: it gets a number if need be. `None` if there are too many.
+pub fn Scene.add_folder(mut s: Scene, wanted: str, inside: u32, color: u32) -> Option<u32> {
+    if s.folders.len() >= FOLDERS { return .None }
+    let last: u32 = 0
+    for f in s.folders { last = std.num.max(last, f.id) }
+    let id = last + 1
+    if last == std.u32.MAX {
+        // Numbers were left out.
+        id = 1
+        while s.folder(id).is_some() { id += 1 }
+    }
+    let names = Names { taken: Set.new(), next: Map.new() }
+    for f in s.folders { let _ = names.taken.insert(f.name.clone()) }
+    let name = names.take(if wanted.trim().is_empty() { "Folder" } else { wanted.trim() })
+    s.touch_folders()
+    s.folders.push(bee_files.Folder { id, inside: if s.folder(inside).is_some() { inside } else { 0 }, color, name })
+    .Some(id)
+}
+pub fn Scene.put_in_folder(mut s: Scene, ids: [u64], folder: u32) {
+    for i in ids {
+        if s.objects[i].folder == folder { continue }
+        s.touch(i)
+        s.objects[i].folder = folder
+    }
+}
+/// The same, with what hangs on them in the folder where they are now.
+pub fn Scene.nest_in_folder(mut s: Scene, ids: [u64], folder: u32) {
+    let had = marked(s, ids)
+    let all = ids.to_vec()
+    for k in s.with_children(ids) {
+        if had[k] { continue }
+        // As far as every one between is in it too.
+        for p in s.above(k) {
+            if s.objects[p].folder != s.objects[k].folder { break }
+            if had[p] {
+                all.push(k)
+                break
+            }
+        }
+    }
+    s.put_in_folder(all, folder)
+}
+/// It goes, and what is in it moves up into the one around it.
+pub fn Scene.remove_folder(mut s: Scene, id: u32) {
+    let .Some(k) = s.folder(id) else { return }
+    let up = s.folders[k].inside
+    s.put_in_folder([i for i in 0..s.objects.len() if !s.objects[i].gone && s.objects[i].folder == id], up)
+    s.touch_folders()
+    let _ = try s.folders.remove(k)
+    for i in 0..s.folders.len() { if s.folders[i].inside == id { s.folders[i].inside = up } }
+}
