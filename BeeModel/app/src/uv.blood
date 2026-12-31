@@ -1,0 +1,547 @@
+/// The UV editor: the faces of the active object laid flat over its picture, to choose from and to move.
+namespace beemodel
+
+/// So many shapes are drawn at most of each kind; beyond that only where islands end.
+const DRAWN: u64 = 40000
+/// The largest picture that is shown with all its pixels, on a side.
+const LARGE: u32 = 4096
+/// How good a map with more faces is isn't worked out while one looks at it.
+const MEASURED: u64 = 120000
+
+/// What an editor looks at: the middle, counted in heights of the picture; how many points that height is long; and how wide the
+/// picture is for its height.
+@derive(Copy, Eq)
+struct Gaze { x: f32, y: f32, zoom: f32, wide: f32 }
+/// What a button that is down does there. `Move`: what is selected follows the pointer until it is let go.
+@derive(Copy, Eq)
+enum Haul { None, Pan, Press { x: f32, y: f32, mods: i32 }, Box { x: f32, y: f32, mods: i32 }, Move }
+/// All that what is worked out of a map hangs on: which document, its last step, its last change of a mesh, and the object.
+@derive(Copy, Eq)
+struct Sample { nth: u64, step: u64, turns: u64, id: u64 }
+/// All that a drawing hangs on besides.
+@derive(Copy, Eq)
+struct Cast { of: Sample, by: Gaze, r: bee_ui.Rect, scale: f32, level: bee_scene.Pick, stretch: bool, shows: bool }
+
+struct Unfolded {
+    gazes: Map<u32, Gaze> = Map.new()
+    /// What a click takes.
+    level: bee_scene.Pick = .Island
+    /// Faces are coloured by how far they are from their shape on the mesh.
+    stretch: bool = false
+    pull: Haul = .None
+    /// The area in which that is, and where that was in the window.
+    on: u32 = 0
+    at: bee_ui.Rect = bee_ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    /// The picture that it shows, as its place among those of a document; and the one that the GPU has, if there was room.
+    wants: Option<(u64, u64)> = .None
+    sent: Option<((u64, u64), bool)> = .None
+    strained: Option<(Sample, Vec<f32>)> = .None
+    told: Option<(Sample, str)> = .None
+    /// What each editor drew last: with a large mesh that takes long, and mostly it is the same again.
+    drawn: Map<u32, (Cast, Vec<f32>)> = Map.new()
+    /// The menu that a command wants to open.
+    asks: str = ""
+}
+/// Something of a map follows the pointer.
+fn moves_map(m: Model) -> bool { if m.doc.ed.transform is .Some(t) { t.is_flat() } else { false } }
+
+/// All of a picture in `r`, with some room around it.
+priv fn all_of_it(r: bee_ui.Rect, wide: f32) -> Gaze { Gaze { x: wide * 0.5, y: 0.5, zoom: ((r.w - 40.0) / wide.max(0.01)).min(r.h - 56.0).max(20.0), wide } }
+/// Where a place of the map is in the window, and the other way round.
+priv fn Gaze.point(g: Gaze, r: bee_ui.Rect, u: [f32; 2]) -> (f32, f32) { (r.x + r.w * 0.5 + (u[0] * g.wide - g.x) * g.zoom, r.y + r.h * 0.5 - (u[1] - g.y) * g.zoom) }
+priv fn Gaze.place(g: Gaze, r: bee_ui.Rect, x: f32, y: f32) -> [f32; 2] { [((x - r.x - r.w * 0.5) / g.zoom + g.x) / g.wide, (r.y + r.h * 0.5 - y) / g.zoom + g.y] }
+priv fn gaze_of(mut m: Model, area: u32, r: bee_ui.Rect, wide: f32) -> Gaze {
+    // A picture of another shape shows whole.
+    if m.uv.gazes.lookup(area) is .Some(g) && g.wide == wide { return g }
+    let g = all_of_it(r, wide)
+    m.uv.gazes.insert(area, g)
+    g
+}
+/// From blue, as it should be, over green and yellow to red.
+priv fn heat(k: f32) -> bee_ui.Color {
+    let all: [u32; 4] = [0x2456d8, 0x1fb36b, 0xe8d13a, 0xe03a2a]
+    let at = k.max(0.0).min(0.9999) * 3.0
+    let i = at.to_u64()
+    bee_ui.Color.hex(all[i]).mix(bee_ui.Color.hex(all[i + 1]), at - at.floor())
+}
+priv fn is_seen(r: bee_ui.Rect, l: [(f32, f32)]) -> bool {
+    let low = l[0]
+    let high = l[0]
+    for q in l {
+        low = (low.0.min(q.0), low.1.min(q.1))
+        high = (high.0.max(q.0), high.1.max(q.1))
+    }
+    low.0 < r.x + r.w && high.0 > r.x && low.1 < r.y + r.h && high.1 > r.y
+}
+
+// ---- its picture
+/// As a screen shows it, RGB: where it is clear one sees squares.
+priv fn rgb_of(dots: [u8], w: u32) -> Vec<u8> {
+    let n = dots.len() / 4
+    let out: Vec<u8> = Vec.with_capacity(n * 3)
+    let wide = w.to_u64()
+    for i in 0..n {
+        let a = dots[i * 4 + 3].to_u32()
+        if a == 255 {
+            for k in 0..3 { out.push(dots[i * 4 + k]) }
+            continue
+        }
+        let ground: u32 = if (i % wide / 8 + i / wide / 8) % 2 == 0 { 92 } else { 70 }
+        for k in 0..3 { out.push(((dots[i * 4 + k].to_u32() * a + ground * (255 - a)) / 255).to_u8()) }
+    }
+    out
+}
+/// Gives the GPU the picture that the editor shows, if it hasn't got it. `false` if there is no room.
+fn send_picture(mut m: Model) -> bool needs { bee_window.Shim } {
+    let .Some(key) = m.uv.wants else { return true }
+    if m.uv.sent is .Some(s) && s.0 == key { return true }
+    if key.0 != m.doc.nth || key.1 >= m.doc.ed.scene.pictures.len() { return true }
+    let p: view bee_scene.Picture = m.doc.ed.scene.pictures[key.1]
+    let n = (std.num.max(p.image.w, p.image.h) + LARGE - 1) / LARGE
+    let fits = if n < 2 { bee_window.image(1, rgb_of(p.image.dots, p.image.w), p.image.w, p.image.h) == .Yes } else {
+        let small = p.shrunk(n)
+        bee_window.image(1, rgb_of(small.dots, small.w), small.w, small.h) == .Yes
+    }
+    m.uv.sent = .Some((key, fits))
+    fits
+}
+
+fn uv_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    let r = inner(a)
+    u.draw.push_clip(r)
+    u.draw.rect(r, 0.0, bee_ui.Color.hex(0x2a2a2a))
+    let why = ""
+    let target: Option<bee_ops.Target> = match m.doc.ed.map_target() { .Ok(t) => .Some(t.clone()), .Err(w) => {
+        why = w.clone()
+        .None
+    } }
+    let g = gaze_of(mut m, a.id, r, if target is .Some(t) { t.wide } else { 1.0 })
+    let p = g.point(r, [0.0, 1.0])
+    let q = g.point(r, [1.0, 0.0])
+    let square = bee_ui.Rect.new(p.0, p.1, q.0 - p.0, q.1 - p.1)
+    u.draw.rect(square, 0.0, bee_ui.Color.hex(0x353535))
+    m.uv.wants = .None
+    if target is .Some(t) && m.doc.ed.picture_on(t.id, t.on) is .Some(k) { m.uv.wants = .Some((m.doc.nth, k)) }
+    let shows = if m.uv.wants is .Some(key) { !(m.uv.sent == .Some((key, false))) } else { false }
+    if shows { u.draw.image(1, square) } else {
+        for i in 1..8 {
+            let k = i.to_f32() / 8.0
+            let c = bee_ui.Color.hex(if i == 4 { 0x4c4c4c } else { 0x404040 })
+            u.draw.rect(bee_ui.Rect.new(p.0 + square.w * k, p.1, 0.5, square.h), 0.0, c)
+            u.draw.rect(bee_ui.Rect.new(p.0, p.1 + square.h * k, square.w, 0.5), 0.0, c)
+        }
+    }
+    u.draw.border(square, 0.0, 1.0, bee_ui.Color.hex(0x6a6a6a))
+    place_for(mut u, "Map", r)
+    place_for(mut u, "Picture", square)
+    if target is .Some(t) {
+        if m.doc.ed.look_up(t) { draw_map(mut m, mut u, a.id, r, g, t, shows) } else { bare_map(mut m, mut u, r, a.id) }
+    } else { u.text_middle(r, "${why[..1].upper()}${why[1..]}", u.theme.dim) }
+    if m.uv.on == a.id {
+        if m.uv.pull is .Box { x, y, .. } { draw_box(m, mut u, x, y) }
+        if m.doc.ed.transform is .Some(t) && t.is_flat() { time_help(mut u, r, "${t.says()}      Click or Enter: keep    Right click or Esc: cancel    X Y: lock    0-9: exact    Ctrl: snap    Shift: slow") }
+    }
+    u.draw.pop_clip()
+}
+/// There is no map yet: what makes one.
+priv fn bare_map(mut m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, area: u32) {
+    let y = r.y + r.h * 0.5
+    u.text_middle(bee_ui.Rect.new(r.x, y - 40.0, r.w, 20.0), "It isn't laid flat yet", u.theme.text)
+    if r.w < 270.0 || r.h < 120.0 { return }
+    let ways: [(str, str, str); 3] = [("Unwrap", "Cut open along its seams, or in patches where it has none", "uv.unwrap"), ("In patches", "Faces that look about the same way lie together", "uv.smart"), ("As a box", "From its six sides", "uv.project from=Box")]
+    for i in 0..3 {
+        let b = bee_ui.Rect.new(r.x + r.w * 0.5 - 123.0 + i.to_f32() * 84.0, y - 10.0, 78.0, 22.0)
+        u.cover(b)
+        if u.button_in(b, "${ways[i].0}##uv$area") {
+            let _ = m.run(u, ways[i].2)
+            u.again = true
+        }
+        u.tip(ways[i].1)
+    }
+}
+/// What stays the same as long as this does. `None` while a step isn't done.
+priv fn sample_of(m: Model, id: u64) -> Option<Sample> { if m.doc.ed.scene.is_open() { .None } else { .Some(Sample { nth: m.doc.nth, step: m.doc.ed.history.now(), turns: m.doc.ed.scene.turns(), id }) } }
+
+const LIT: u32 = 0xff9d2e
+priv fn draw_map(mut m: Model, mut u: bee_ui.Ui, area: u32, r: bee_ui.Rect, g: Gaze, t: bee_ops.Target, shows: bool) {
+    let of = sample_of(m, t.id)
+    let k = m.doc.ed.scene.objects[t.id].mesh
+    let n: u64 = 0
+    for f in t.on { if f { n += 1 } }
+    if of is .Some(now) {
+        // That takes a moment, so not while it changes.
+        if m.uv.stretch && !(if m.uv.strained is .Some(s) { s.0 == now } else { false }) { m.uv.strained = .Some((now, m.doc.ed.scene.meshes[k].strain(t.on, t.long, t.wide))) }
+        if n <= MEASURED && !(if m.uv.told is .Some(s) { s.0 == now } else { false }) { m.uv.told = if m.doc.ed.scene.meshes[k].measure(m.doc.ed.net, t.on, t.long, t.wide) is .Some(q) { .Some((now, bee_ops.map_says(q))) } else { .None } }
+    }
+    let cast: Option<Cast> = if of is .Some(now) { .Some(Cast { of: now, by: g, r, scale: u.draw.scale, level: m.uv.level, stretch: m.uv.stretch, shows }) } else { .None }
+    let same = false
+    if cast is .Some(c) && m.uv.drawn.get_view(area) is .Some(d) && d.0 == c {
+        u.draw.data.append_copy(d.1)
+        same = true
+    }
+    if !same {
+        let from = u.draw.data.len()
+        draw_faces(m, mut u, r, g, t, shows)
+        draw_lines(m, mut u, r, g, t, shows)
+        if cast is .Some(c) { m.uv.drawn.insert(area, (c, u.draw.data.slice(from, u.draw.data.len()))) } else { let _ = m.uv.drawn.remove(area) }
+    }
+    let islands = if m.doc.ed.chart is .Some(c) { c.of.islands } else { 0 }
+    let text = if n <= MEASURED && m.uv.told is .Some(s) { s.1.clone() } else { "$n faces in $islands islands" }
+    if !t.all { text = "$n selected ${if n == 1 { "face" } else { "faces" }}: $text" }
+    if m.uv.on == area && moves_map(m) { return }
+    let b = bee_ui.Rect.new(r.x + 6.0, r.y + r.h - 23.0, (u.text_width(text) + 14.0).min(r.w - 12.0), 18.0)
+    u.draw.rect(b, 4.0, bee_ui.Color.hex(0x1b1b1b).fade(0.8))
+    u.text_fit(bee_ui.Rect.new(b.x + 7.0, b.y, b.w - 14.0, b.h), text, u.theme.text)
+}
+priv fn is_on(l: view Vec<bool>, c: u32) -> bool { c.to_u64() < l.len() && l[c.to_u64()] }
+/// The faces that are selected as a whole; or all of them, by how far they are off.
+priv fn draw_faces(m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, g: Gaze, t: bee_ops.Target, shows: bool) {
+    let mesh: view bee_scene.Mesh = m.doc.ed.scene.meshes[m.doc.ed.scene.objects[t.id].mesh]
+    let picked: view Vec<bool> = m.doc.ed.scene.objects[t.id].picked
+    let off: Vec<f32> = if m.uv.stretch && m.uv.strained is .Some(s) && s.0.id == t.id { s.1.clone() } else { [] }
+    let cut: Vec<[u32; 3]> = []
+    let corners: Vec<(f32, f32)> = []
+    let drawn: u64 = 0
+    for f in 0..t.on.len() {
+        if !t.on[f] || drawn > DRAWN { continue }
+        let from = mesh.first_corner(f)
+        let end = mesh.first_corner(f + 1)
+        let full = true
+        for c in from..end { if !is_on(picked, c) { full = false } }
+        let tint = if off.len() == t.on.len() { heat(off[f]).fade(if shows { 0.7 } else { 0.85 }) } else if full { bee_ui.Color.hex(LIT).fade(0.28) } else if shows { continue } else { bee_ui.Color.hex(0x9aa3ad).fade(0.16) }
+        corners.clear()
+        for c in from..end { corners.push(g.point(r, mesh.map_at(c.to_u64()))) }
+        if !is_seen(r, corners) { continue }
+        let _ = mesh.cut(f, mut cut)
+        for k in cut {
+            let a = corners[k[0].to_u64()]
+            let b = corners[k[1].to_u64()]
+            let c = corners[k[2].to_u64()]
+            u.draw.triangle(a.0, a.1, b.0, b.1, c.0, c.1, tint)
+            drawn += 1
+        }
+    }
+}
+priv fn draw_lines(m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, g: Gaze, t: bee_ops.Target, shows: bool) {
+    let .Some(chart) = m.doc.ed.chart else { return }
+    let mesh: view bee_scene.Mesh = m.doc.ed.scene.meshes[m.doc.ed.scene.objects[t.id].mesh]
+    let picked: view Vec<bool> = m.doc.ed.scene.objects[t.id].picked
+    // From where to where, whether an island ends there, and whether it is selected.
+    let shown: Vec<((f32, f32), (f32, f32), bool, bool)> = []
+    for l in chart.of.lines {
+        let a = g.point(r, mesh.map_at(l.from.to_u64()))
+        let b = g.point(r, mesh.map_at(l.to.to_u64()))
+        if is_seen(r, [a, b]) { shown.push((a, b, l.ends, is_on(picked, l.from) && is_on(picked, l.to))) }
+    }
+    let all = shown.len() <= DRAWN
+    // Under them something dark, so that they are seen on any picture.
+    if shows && shown.len() < DRAWN / 4 { for l in shown { u.draw.line(l.0.0, l.0.1, l.1.0, l.1.1, if l.2 { 3.4 } else { 2.2 }, bee_ui.Color.hex(0).fade(if l.2 { 0.55 } else { 0.3 })) } }
+    let lit = bee_ui.Color.hex(LIT)
+    for last in [false, true] {
+        let n: u64 = 0
+        for l in shown {
+            if (!all && !l.2) || n > DRAWN * 2 || l.3 != last { continue }
+            n += 1
+            u.draw.line(l.0.0, l.0.1, l.1.0, l.1.1, if l.2 { 1.5 } else { 1.0 }, if last { lit } else if l.2 { bee_ui.Color.hex(0xf2f2f2) } else { bee_ui.Color.hex(0xd0d0d0).fade(0.6) })
+        }
+    }
+    if m.uv.level == .Face || m.uv.level == .Island { return }
+    let near: Vec<(f32, f32, bool)> = []
+    for c in chart.of.places {
+        let p = g.point(r, mesh.map_at(c.to_u64()))
+        if r.has(p.0, p.1) { near.push((p.0, p.1, is_on(picked, c))) }
+    }
+    // Too many to tell apart: only what is selected.
+    let few = near.len() < DRAWN / 4 && m.uv.level == .Place
+    for last in [false, true] { for i in 0..std.num.min(near.len(), DRAWN) {
+        let p = near[i]
+        if p.2 != last || (!last && !few) { continue }
+        let size: f32 = (if near.len() > 800 { 2.0f32 } else { 4.0f32 }) + (if last { 1.0f32 } else { 0.0f32 })
+        u.draw.rect(bee_ui.Rect.new(p.0 - size * 0.5 - 1.0, p.1 - size * 0.5 - 1.0, size + 2.0, size + 2.0), 0.0, bee_ui.Color.hex(0x101010))
+        u.draw.rect(bee_ui.Rect.new(p.0 - size * 0.5, p.1 - size * 0.5, size, size), 0.0, if last { lit } else { bee_ui.Color.hex(0xe8e8e8) })
+    } }
+}
+/// What was kept of areas that are gone.
+fn forget_maps(mut m: Model) {
+    let left = m.desk.areas.with_kind(UV)
+    for id in m.uv.gazes.keys() { if !left.contains(id) {
+        let _ = m.uv.gazes.remove(id)
+        let _ = m.uv.drawn.remove(id)
+    } }
+}
+
+// ---- its header and menus
+priv const LEVELS: [bee_scene.Pick; 4] = [.Place, .Line, .Face, .Island]
+fn uv_head(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    u.space(6.0)
+    if u.menu_button("Select##uv menu") {
+        let any = is_mapped_here(mut m)
+        for l in [("All", "uv.select how=All"), ("None", "uv.select how=None"), ("Invert", "uv.select how=Invert"), ("Linked", "uv.select how=Linked")] { uv_entry(mut m, mut u, l.0, l.1, any) }
+        u.end_menu()
+    }
+    if u.menu_button("UV") {
+        m.desk.here = a.id
+        uv_items(mut m, mut u)
+        u.end_menu()
+    }
+    u.space(6.0)
+    let icons: [bee_ui.Icon; 4] = [.Vertex, .Edge, .Plane, .Group]
+    for k in 0..4 {
+        let name = LEVELS[k].name()
+        if u.switch("$name##uv", icons[k], m.uv.level == LEVELS[k]) { let _ = m.run(u, "app.uv_level kind=$name") }
+        u.tip("Clicks select ${name.lower()}: ${k + 1}")
+    }
+    u.space(6.0)
+    if u.switch("Stretch", .Overlays, m.uv.stretch) { m.uv.stretch = !m.uv.stretch }
+    u.tip("How far each face is from its shape and size on the mesh: blue is right, red is far off")
+    if u.switch("Test squares", .Grid, false) { let _ = m.run(u, "uv.squares") }
+    u.tip("Puts a picture of coloured squares on what is selected, or takes it off: they should look square on the mesh")
+    u.space(6.0)
+    let tools: [(str, bee_ui.Icon, bee_ops.Tool, str); 4] = [("Select", .Select, .Select, "tool.select"), ("Move", .Move, .Do(.Move), "tool.move"), ("Rotate", .Rotate, .Do(.Rotate), "tool.rotate"), ("Scale", .Scale, .Do(.Scale), "tool.scale")]
+    for t in tools {
+        if u.switch("${t.0}##uv", t.1, m.doc.ed.tool == t.2) { let _ = m.run(u, t.3) }
+        u.tip("What a drag does: ${t.0.lower()}")
+    }
+}
+priv fn is_mapped_here(mut m: Model) -> bool { if m.doc.ed.map_target() is .Ok(t) { m.doc.ed.look_up(t) } else { false } }
+priv fn uv_entry(mut m: Model, mut u: bee_ui.Ui, label: str, order: str, on: bool) {
+    let key = bee_commands.key_for(UV_KEYS, order)
+    if key.is_empty() { key = bee_ops.hint(order) }
+    if u.item_if(label, key, on, false) { let _ = m.run(u, order) }
+    let (id, _) = bee_commands.parted(order)
+    if bee_ops.COMMANDS.find_index({ c => c.id == id }) is .Some(k) && !bee_ops.COMMANDS[k].about.is_empty() && !id.starts_with("uv.select") { u.tip(bee_ops.COMMANDS[k].about) }
+}
+/// What lays a mesh flat, and its seams.
+fn unwrap_items(mut m: Model, mut u: bee_ui.Ui) {
+    let any = !m.doc.ed.scene.selected().is_empty() || m.doc.ed.is_editing()
+    for l in [("Unwrap along the seams", "uv.unwrap"), ("Unwrap, every angle right", "uv.unwrap how=Angles"), ("Unwrap in patches", "uv.smart"), ("", ""), ("From a box", "uv.project from=Box"), ("From a cylinder", "uv.project from=Cylinder"), ("From a ball", "uv.project from=Ball"), ("From the view", "uv.view"), ("", "")] {
+        if l.0.is_empty() { u.group("") } else { uv_entry(mut m, mut u, l.0, l.1, any) }
+    }
+    if m.doc.ed.is_editing() { seam_items(mut m, mut u) }
+    uv_entry(mut m, mut u, "Seams where it bends", "uv.seams_sharp angle=30", any)
+    uv_entry(mut m, mut u, "Seams from islands", "uv.seams_islands", any)
+}
+fn seam_items(mut m: Model, mut u: bee_ui.Ui) {
+    uv_entry(mut m, mut u, "Mark as seam", "uv.seam on=true", true)
+    uv_entry(mut m, mut u, "Clear seam", "uv.seam on=false", true)
+}
+priv fn uv_items(mut m: Model, mut u: bee_ui.Ui) {
+    let any = is_mapped_here(mut m)
+    for l in [("Move", "app.uv_move way=Move"), ("Rotate", "app.uv_move way=Rotate"), ("Scale", "app.uv_move way=Scale"), ("", ""), ("Turn a quarter left", "uv.rotate degrees=90"), ("Turn a quarter right", "uv.rotate degrees=-90"), ("Mirror left and right", "uv.scale x=-1"), ("Mirror up and down", "uv.scale y=-1"),
+        ("Line up, one above another", "uv.line_up axis=X"), ("Line up, side by side", "uv.line_up axis=Y"), ("Join corners", "uv.weld"), ("", ""), ("Pack the islands", "uv.pack"), ("Fit in the editor", "app.uv_fit"), ("", "")] {
+        if l.0.is_empty() { u.group("") } else { uv_entry(mut m, mut u, l.0, l.1, any || l.1 == "app.uv_fit") }
+    }
+    unwrap_items(mut m, mut u)
+    u.group("")
+    uv_entry(mut m, mut u, "Remove the map", "uv.remove", any)
+}
+const UV_MENU: str = "uv"
+const UNWRAP_MENU: str = "unwrap"
+/// The menus that open at the pointer.
+fn uv_menus(mut m: Model, mut u: bee_ui.Ui) {
+    let asks = std.mem.take(mut m.uv.asks)
+    if !asks.is_empty() { u.open_popup(asks) }
+    if u.popup(UV_MENU) {
+        uv_items(mut m, mut u)
+        u.end_menu()
+    }
+    if u.popup(UNWRAP_MENU) {
+        u.group("Unwrap")
+        unwrap_items(mut m, mut u)
+        u.end_menu()
+    }
+}
+
+// ---- commands
+const UV_COMMANDS: [bee_commands.Command; 4] = [
+    bee_commands.Command { id: "app.unwrap_menu", label: "Unwrap menu", args: "", about: "asks how to lay the mesh flat for a picture" },
+    bee_commands.Command { id: "app.uv_level", label: "Select in the UV editor by", args: "kind:Places|Lines|Faces|Islands!", about: "what a click in the UV editor takes" },
+    bee_commands.Command { id: "app.uv_move", label: "Move in the UV editor", args: "way:Move|Rotate|Scale", about: "what is selected in the UV editor follows the pointer" },
+    bee_commands.Command { id: "app.uv_fit", label: "Fit in the UV editor", args: "", about: "shows all of the picture in the UV editor" },
+]
+/// While the pointer is in the UV editor, beside `bee_ops.MAP_KEYS`.
+const UV_KEYS: [(str, str); 9] = [
+    ("1", "app.uv_level kind=Places"), ("2", "app.uv_level kind=Lines"), ("3", "app.uv_level kind=Faces"), ("4", "app.uv_level kind=Islands"),
+    ("G", "app.uv_move way=Move"), ("R", "app.uv_move way=Rotate"), ("S", "app.uv_move way=Scale"), ("Home", "app.uv_fit"), ("shift+C", "app.uv_fit"),
+]
+/// What a key does there; `None` if it does what it does everywhere.
+fn uv_key(chord: str) -> Option<str> { if bee_commands.order_for(UV_KEYS, chord) is .Some(o) { .Some(o.clone()) } else if bee_commands.order_for(bee_ops.MAP_KEYS, chord) is .Some(o) { .Some(o.clone()) } else { .None } }
+/// The UV editor that a command is about: the one under the pointer, or the first one.
+priv fn uv_here(m: Model) -> Option<bee_ui.Area> {
+    if shown_area(m, m.desk.here) is .Some(a) && a.kind == UV { return .Some(a) }
+    for a in m.desk.shown { if a.kind == UV { return .Some(a) } }
+    .None
+}
+priv fn wide_here(mut m: Model) -> f32 { if m.doc.ed.map_target() is .Ok(t) { t.wide } else { 1.0 } }
+/// One of `UV_COMMANDS`; `None` if it is none.
+fn uv_order(mut m: Model, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = UV_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match UV_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    match id {
+        "app.unwrap_menu" => {
+            if !m.doc.ed.is_editing() && m.doc.ed.scene.selected().is_empty() { return .Some(.Err("select an object first")) }
+            m.uv.asks = UNWRAP_MENU
+        }
+        "app.uv_level" => m.uv.level = bee_scene.Pick.of(g.text("kind") ?? "") ?? .Island
+        _ => {
+            let .Some(a) = uv_here(m) else { return .Some(.Err("no UV editor is open: the menu View shows it")) }
+            if id == "app.uv_move" { return .Some(uv_start(mut m, a, match g.text("way") ?? "" { "Rotate" => .Rotate, "Scale" => .Scale, _ => .Move })) }
+            let wide = wide_here(mut m)
+            m.uv.gazes.insert(a.id, all_of_it(inner(a), wide))
+        }
+    }
+    .Some(.Ok(""))
+}
+
+// ---- the pointer
+priv fn uv_start(mut m: Model, a: bee_ui.Area, way: bee_ops.Way) -> Result<str, str> {
+    let r = inner(a)
+    let wide = wide_here(mut m)
+    let g = gaze_of(mut m, a.id, r, wide)
+    m.uv.on = a.id
+    m.uv.at = r
+    let done = m.doc.ed.start_flat(way, bee_ops.over_picture(g.x, g.y, g.zoom, r.w, r.h), m.x - r.x, m.y - r.y)
+    m.view.changed()
+    done
+}
+/// A mesh without a map is no error of a click.
+priv fn uv_quiet(mut m: Model, u: bee_ui.Ui, order: str) { if is_mapped_here(mut m) { let _ = m.run(u, order) } }
+priv fn uv_click(mut m: Model, u: bee_ui.Ui, a: bee_ui.Area, x: f32, y: f32, mods: i32) {
+    let wide = wide_here(mut m)
+    let g = gaze_of(mut m, a.id, inner(a), wide)
+    let p = g.place(inner(a), x, y)
+    uv_quiet(mut m, u, "uv.select_at x=${p[0]} y=${p[1]} what=${m.uv.level.name()} near=${10.0 / g.zoom}${if mods & bee_window.SHIFT != 0 { " extend=true" } else { "" }}")
+}
+/// It goes further than a click: a tool moves what is under it, and else it is a box.
+priv fn uv_drag(mut m: Model, u: bee_ui.Ui, a: bee_ui.Area, x: f32, y: f32, mods: i32) {
+    m.uv.pull = .Box { x, y, mods }
+    // With Shift or Ctrl it is a box with every tool.
+    if m.doc.ed.tool is .Do(way) && mods & (bee_window.SHIFT | bee_window.CTRL | bee_window.ALT) == 0 {
+        m.uv.pull = .None
+        let to = (m.x, m.y)
+        m.x = x
+        m.y = y
+        if uv_start(mut m, a, way).is_err() {
+            uv_click(mut m, u, a, x, y, 0)
+            m.x = x
+            m.y = y
+            let _ = uv_start(mut m, a, way)
+        }
+        if moves_map(m) { m.uv.pull = .Move }
+        m.point(to.0, to.1)
+    }
+}
+priv fn uv_done(mut m: Model, keep: bool) {
+    m.uv.pull = .None
+    m.doc.ed.finish(keep)
+    m.view.changed()
+}
+/// `true` if it was for a UV editor.
+fn uv_event(mut m: Model, e: bee_window.Event, mut u: bee_ui.Ui) -> bool {
+    let moves = moves_map(m)
+    if !moves && (is_taken(m) || m.time.pull != .None || m.curve.pull != .None) { return false }
+    let busy = moves || m.uv.pull != .None
+    let found: Option<bee_ui.Area> = .None
+    if busy { found = shown_area(m, m.uv.on) } else { for a in m.desk.shown { if a.kind == UV && inner(a).has(m.x, m.y) { found = .Some(a) } } }
+    let there = if found is .Some(a) { a.kind == UV } else { false }
+    let .Some(a) = found else {
+        if busy { uv_done(mut m, false) }
+        return busy
+    }
+    if !there {
+        if busy { uv_done(mut m, false) }
+        return busy
+    }
+    let r = inner(a)
+    match e {
+        .Move { x, y } => {
+            if !busy { return false }
+            let dx = x - m.x
+            let dy = y - m.y
+            m.point(x, y)
+            match m.uv.pull {
+                .Pan => if m.uv.gazes.lookup(a.id) is .Some(g) { m.uv.gazes.insert(a.id, Gaze { x: g.x - dx / g.zoom, y: g.y + dy / g.zoom, ..g }) }
+                .Press { x: px, y: py, mods } => if (x - px).abs() > NEAR || (y - py).abs() > NEAR { uv_drag(mut m, u, a, px, py, mods) }
+                _ => {}
+            }
+            true
+        }
+        .Button { which, down, mods } => {
+            if down { uv_down(mut m, mut u, a, which, mods) } else { return uv_up(mut m, u, a, which) }
+            true
+        }
+        .Scroll { x, .. } => {
+            if moves { return true }
+            let wide = wide_here(mut m)
+            let g = gaze_of(mut m, a.id, r, wide)
+            let zoom = (g.zoom * (1.15f32).pow(-x / 15.0)).max(20.0).min(400000.0)
+            if zoom.is_nan() { return true }
+            // What is under the pointer stays there.
+            let px = m.x - r.x - r.w * 0.5
+            let py = r.y + r.h * 0.5 - m.y
+            m.uv.gazes.insert(a.id, Gaze { x: g.x + px / g.zoom - px / zoom, y: g.y + py / g.zoom - py / zoom, zoom, wide })
+            true
+        }
+        .Leave => {
+            if !moves { m.uv.pull = .None }
+            false
+        }
+        .Key { sym, down, mods } => {
+            if moves || m.uv.pull == .None { return false }
+            if down && bee_commands.chord(sym, mods) == "Escape" {
+                u.let_go()
+                m.uv.pull = .None
+            }
+            true
+        }
+        .Repeat { .. } => busy && !moves
+        _ => false
+    }
+}
+priv fn uv_down(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, which: i32, mods: i32) {
+    if moves_map(m) {
+        // A drag with a tool ends when it is let go, and anything else with a click.
+        if which == 1 { uv_done(mut m, false) } else if which == 0 && m.uv.pull != .Move { uv_done(mut m, true) }
+        return
+    }
+    if m.uv.pull != .None {
+        if which == 1 && m.uv.pull != .Pan { m.uv.pull = .None }
+        return
+    }
+    m.uv.on = a.id
+    if which == 0 {
+        // What a panel changed is a step of its own.
+        m.doc.ed.end_open(m.tweak)
+        m.uv.pull = .Press { x: m.x, y: m.y, mods }
+    } else if which == 2 { m.uv.pull = .Pan } else {
+        m.desk.here = a.id
+        u.open_popup(UV_MENU)
+    }
+}
+priv fn uv_up(mut m: Model, u: bee_ui.Ui, a: bee_ui.Area, which: i32) -> bool {
+    let was = m.uv.pull
+    // Only the button that began it ends it.
+    if which != (if was == .Pan { 2 } else { 0 }) { return was != .None || moves_map(m) }
+    match was {
+        .None => return moves_map(m)
+        .Move => uv_done(mut m, true)
+        .Press { x, y, mods } => {
+            m.uv.pull = .None
+            uv_click(mut m, u, a, x, y, mods)
+        }
+        .Box { x, y, mods } => {
+            m.uv.pull = .None
+            let wide = wide_here(mut m)
+            let g = gaze_of(mut m, a.id, inner(a), wide)
+            let p = g.place(inner(a), x, y)
+            let q = g.place(inner(a), m.x, m.y)
+            let how = if mods & bee_window.CTRL != 0 { " less=true" } else if mods & bee_window.SHIFT != 0 { " extend=true" } else { "" }
+            uv_quiet(mut m, u, "uv.select_in x=${p[0]} y=${p[1]} to_x=${q[0]} to_y=${q[1]} what=${m.uv.level.name()}$how")
+        }
+        .Pan => m.uv.pull = .None
+    }
+    true
+}
+/// What can be done there, for the bar at the top.
+fn uv_hint() -> str { "Click or drag: select    Shift: more    1 2 3 4: places, lines, faces, islands    G R S: move, rotate, scale    A: all    P: pack    U: unwrap    Middle drag, wheel: look    Home: all of it" }

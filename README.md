@@ -80,8 +80,8 @@ G, R and S work on what is selected. E extrudes, I insets, Ctrl+B bevels and Ctr
 cuts and a second click ends the slide. F fills, J connects, Shift+D duplicates, P separates, X and M have menus to delete, dissolve and merge. The Mesh menu, which is
 under the right button too, has the rest: sharp edges, creases, flat and smooth faces, and which way faces look.
 
-Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand. Seams and
-bone weights that came with a file stay when points move; an edit that makes other faces drops them, and says so. Places in a picture go on over
+Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand. Bone
+weights that came with a file stay when points move; an edit that makes other faces drops them, and says so. Seams and places in a picture go on over
 new faces, and through the modifiers; only Decimate and Remesh make a mesh without them, as in beemodelrt.
 
 ## Materials
@@ -90,13 +90,26 @@ Material, in Properties, has what the active object is made of: its colour, meta
 material that others have too, or a new one with a name. All that is made of one material changes together, and one that nothing is made of any more is gone.
 
 Picture puts a PNG or JPEG on it, by which its colour is multiplied, with holes where it is clear. It lies as a box, flat, around a ball, or by the mesh's own
-map if that came with a file; its size and turn are below. The picture becomes a part of the scene and its file.
+map, which the UV editor makes; its size and turn are below. The picture becomes a part of the scene and its file.
 
 An object can have several materials, each in a slot. In edit mode, select faces and click "New material for these faces", or put them on a slot that is there.
 A Boolean gives the faces that it cuts the slot with the same material as the other object, or else the one with the same number.
 
 In scripts: `run object.set color=1,0,0 roughness=0.2`, `run material.assign name=Oak`, `run file.texture path=wood.png`, and `run material.list`, which prints them.
-`BeeModel/scene/src/paint.blood` has how they are shared. `./run.sh materials` tests all this. Not yet: nodes, which stay in the file, making a map (UV) here, and painting on a mesh.
+`BeeModel/scene/src/paint.blood` has how they are shared. `./run.sh materials` tests all this. Not yet: nodes, which stay in the file, and painting on a mesh.
+
+## Unwrapping, and the UV editor
+
+View, With the UV editor puts it beside the view. It shows how the faces of the active object lie on its picture. U, or Object, Unwrap, unwraps: along
+the seams, in patches that need none, or as seen from a box, a cylinder, a ball or the view; in edit mode only the faces that are selected.
+Seams are cut in edit mode: select edges, then Shift+S, and Alt+S takes them away. They are red in the view. "Seams where it bends" marks every sharp edge.
+
+In the UV editor 1, 2, 3 and 4 choose places, lines, faces or whole islands. G, R and S and the tools move, turn and scale them as in the view, which
+follows. P packs the islands, W joins corners, and Home shows all of it. The right button has the rest. The two buttons after the levels show how far
+the picture is stretched, in colours, and put test squares on the mesh. What the map is like is said below it.
+
+In scripts: `run uv.unwrap`, `run uv.project from=Box`, `run uv.told`. `./run.sh uv` tests all this, and `./run.sh unwrapping` lays 1,620 random
+meshes flat here and in beemodelrt and compares them; like the next one, it needs `rustc` and a checkout of beemodelrt.
 
 ## Modifiers
 

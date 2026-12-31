@@ -1,0 +1,138 @@
+namespace bee_ops
+
+priv fn map_of(e: Editor) -> Vec<[f32; 2]> { if e.scene.named("Box") is .Some(i) { e.scene.meshes[e.scene.objects[i].mesh].map_places() } else { [] } }
+priv fn seams_in(e: Editor) -> u64 { if e.scene.named("Box") is .Some(i) { e.scene.meshes[e.scene.objects[i].mesh].seam_count() } else { 0 } }
+priv fn says(mut e: Editor, order: str) -> str { match e.run(order) { .Ok(t) => t.clone(), .Err(why) => "no: $why" } }
+/// Each place is that much further than before.
+priv fn is_off(now: [[f32; 2]], was: [[f32; 2]], x: f32, y: f32, within: f32) -> bool {
+    if now.len() != was.len() { return false }
+    for i in 0..now.len() { if (now[i][0] - was[i][0] - x).abs() > within || (now[i][1] - was[i][1] - y).abs() > within { return false } }
+    true
+}
+
+test "a mesh is unwrapped, and that can be undone and saved" {
+    let e = with_cube("select.none")
+    assert says(mut e, "uv.unwrap").starts_with("no: ")
+    let _ = e.run("select.object name=Box")
+    assert map_of(e).is_empty() && says(mut e, "uv.told") == "Box: no map, 0 seams" && says(mut e, "uv.pack") == "no: $BARE"
+    let said = says(mut e, "uv.unwrap")
+    assert said.starts_with("6 faces in") && said.contains("no seam to open at")
+    let u = map_of(e)
+    assert u.len() == 24
+    for p in u { assert p[0] >= 0.0 && p[0] <= 1.0 && p[1] >= 0.0 && p[1] <= 1.0 }
+    assert says(mut e, "uv.seams_sharp angle=30") == "12 new seams" && seams_in(e) == 12
+    assert says(mut e, "uv.seams_sharp").starts_with("It bends nowhere") && says(mut e, "uv.unwrap") == "6 faces in 6 islands"
+    let new = map_of(e)
+    assert says(mut e, "uv.told").starts_with("Box: 12 seams, 6 islands, ") && says(mut e, "uv.told").contains("angles are off by 0.0°, sizes by 0%")
+    let back = bee_files.read(bee_files.write(e.scene.to_file(bee_files.File {}, e.camera)))?
+    let again = Editor.new(bee_scene.Scene.of(back))
+    assert map_of(again) == new && seams_in(again) == 12
+    assert runs(mut e, ["uv.project from=Box", "uv.project from=Cylinder", "uv.project from=Ball", "uv.view", "uv.smart", "uv.remove"]) && map_of(e).is_empty()
+    for _k in 0..8 { let _ = e.run("edit.undo") }
+    assert map_of(e) == u && seams_in(e) == 0
+    let _ = e.run("edit.undo")
+    assert map_of(e).is_empty()
+}
+test "places of a map are chosen and moved" {
+    let e = with_cube("uv.smart")
+    let was = map_of(e)
+    assert says(mut e, "uv.move x=0.1") == "no: nothing is selected in the UV editor"
+    // The island that is under a place.
+    let x = (was[0][0] + was[1][0] + was[2][0] + was[3][0]) / 4.0
+    let y = (was[0][1] + was[1][1] + was[2][1] + was[3][1]) / 4.0
+    assert runs(mut e, ["uv.select_at x=$x y=$y", "uv.move x=0.25 y=-0.5"])
+    let now = map_of(e)
+    assert is_off(now[..4], was[..4], 0.25, -0.5, 1.0e-6) && now[4..] == was[4..]
+    assert runs(mut e, ["uv.rotate degrees=90", "uv.rotate degrees=-90", "uv.scale x=2 y=4", "uv.scale x=0.5 y=0.25"]) && is_off(map_of(e), now, 0.0, 0.0, 1.0e-5)
+    assert says(mut e, "uv.line_up axis=Y") == ""
+    let flat = map_of(e)
+    assert flat[0][1] == flat[1][1] && flat[1][1] == flat[2][1] && says(mut e, "uv.line_up axis=Y").starts_with("no: ")
+    assert runs(mut e, ["uv.select how=All"]) && says(mut e, "uv.weld") == "8 corners joined" && says(mut e, "uv.weld").starts_with("no: ")
+    let u = map_of(e)
+    let m = e.scene.meshes[e.scene.objects[e.scene.named("Box") ?? 0].mesh].clone()
+    for a in 0u32..24 { for b in 0u32..24 { if m.point_of(a) == m.point_of(b) { assert u[a.to_u64()] == u[b.to_u64()] } } }
+    // Far away is no place.
+    assert says(mut e, "uv.move x=10000000").starts_with("no: ") && map_of(e) == u
+}
+test "what is chosen of a map is a step of its own" {
+    let e = with_cube("uv.smart")
+    let steps = e.history.done.len()
+    assert runs(mut e, ["uv.select how=All"]) && e.history.done.len() == steps + 1
+    let _ = e.run("edit.undo")
+    assert says(mut e, "uv.move x=0.1").starts_with("no: ")
+    let _ = e.run("edit.redo")
+    assert says(mut e, "uv.move x=0.1") == "" && says(mut e, "uv.select how=Invert") == "" && says(mut e, "uv.move x=0.1").starts_with("no: ")
+    // A box takes what is in it, more of that, and less.
+    assert runs(mut e, ["uv.select_in x=-1 y=-1 to_x=2 to_y=2 what=Faces", "uv.select_in x=-1 y=-1 to_x=2 to_y=2 less=true"]) && says(mut e, "uv.move x=0.1").starts_with("no: ")
+    // With other faces nothing of it is left.
+    assert runs(mut e, ["uv.select how=All", "mesh.edit", "mesh.select_none", "mesh.level kind=Faces", "mesh.select_facing way=0,0,1", "mesh.extrude along=1", "mesh.edit"]) && says(mut e, "uv.move x=0.1").starts_with("no: ")
+}
+test "a map follows the pointer, and keys" {
+    let e = with_cube("uv.smart")
+    let was = map_of(e)
+    // A picture that is 400 points high.
+    let eye = over_picture(0.5, 0.5, 400.0, 400.0, 400.0)
+    assert e.start_flat(.Move, eye, 200.0, 200.0).is_err() && runs(mut e, ["uv.select how=All"])
+    assert e.start_flat(.Move, eye, 200.0, 200.0).is_ok()
+    e.moved(240.0, 160.0)
+    e.settle()
+    assert is_off(map_of(e), was, 0.1, 0.1, 1.0e-4) && e.transform.is_some()
+    e.finish(false)
+    assert map_of(e) == was
+    // With Ctrl by eighths.
+    assert e.start_flat(.Move, eye, 200.0, 200.0).is_ok()
+    e.held(false, true)
+    e.moved(245.0, 195.0)
+    e.finish(true)
+    assert is_off(map_of(e), was, 0.125, 0.0, 1.0e-6)
+    let _ = e.run("edit.undo")
+    // A quarter turn, typed: clockwise, as in the view.
+    assert e.start_flat(.Rotate, eye, 300.0, 200.0).is_ok()
+    press(mut e, ["9", "0"])
+    e.finish(true)
+    let typed = map_of(e)
+    assert !is_off(typed, was, 0.0, 0.0, 0.01)
+    let _ = e.run("edit.undo")
+    assert map_of(e) == was && runs(mut e, ["uv.rotate degrees=-90"]) && is_off(map_of(e), typed, 0.0, 0.0, 1.0e-5)
+    let _ = e.run("edit.undo")
+    // Along one axis only; Z is none.
+    assert e.start_flat(.Scale, eye, 300.0, 200.0).is_ok()
+    press(mut e, ["X", "Z", "2"])
+    e.finish(true)
+    let wide = map_of(e)
+    let _ = e.run("edit.undo")
+    assert runs(mut e, ["uv.scale x=2"]) && is_off(map_of(e), wide, 0.0, 0.0, 1.0e-5)
+}
+test "only what is selected is unwrapped in edit mode" {
+    let e = with_cube("uv.smart")
+    let was = map_of(e)
+    assert runs(mut e, ["mesh.edit", "mesh.level kind=Faces", "mesh.select_none", "mesh.select_facing way=0,0,1"]) && says(mut e, "uv.unwrap") == "1 face in 1 island, of what is selected"
+    let now = map_of(e)
+    let n: u64 = 0
+    for f in 0..6 { if now[f * 4..f * 4 + 4] != was[f * 4..f * 4 + 4] { n += 1 } }
+    assert n == 1 && says(mut e, "uv.seams_sharp") == "4 new seams"
+    let _ = e.run("edit.undo")
+    assert runs(mut e, ["mesh.level kind=Edges"]) && says(mut e, "uv.seam") == "4 seams more, 4 in all" && says(mut e, "uv.seam on=false") == "4 seams less, 0 left"
+    assert runs(mut e, ["mesh.edit"]) && says(mut e, "uv.seam").starts_with("no: ") && says(mut e, "uv.seams_islands") == "12 new seams"
+}
+test "squares cover every slot, and packing takes all or what is chosen" {
+    let e = with_cube("uv.unwrap")
+    assert runs(mut e, ["uv.seams_sharp", "uv.unwrap", "material.slot_add", "uv.squares"])
+    let i = e.scene.named("Box") ?? 0
+    let covers = [if l.cover is .Some(c) { e.scene.pictures[c.picture].image.w == 1024 && c.wrap == .Map } else { false } for l in e.scene.objects[i].looks]
+    assert covers == [true, true]
+    assert runs(mut e, ["uv.squares"]) && e.scene.objects[i].looks[0].cover.is_none() && e.scene.objects[i].looks[1].cover.is_none()
+    let _ = e.run("edit.undo")
+    // One that lay as a box lies by the map as soon as there is one.
+    assert runs(mut e, ["uv.remove", "material.slot_remove slot=2", "uv.squares", "uv.squares"]) && e.scene.objects[i].looks[0].cover is .Some(c) && c.wrap == .Box
+    assert runs(mut e, ["uv.unwrap"]) && e.scene.objects[i].looks[0].cover is .Some(d) && d.wrap == .Map
+    let _ = e.run("uv.select_at x=0.1 y=0.1")
+    assert says(mut e, "uv.pack") == "Packed 6 islands" && says(mut e, "uv.pack chosen=true") == "Packed 1 island"
+    // A new map has nothing chosen.
+    assert runs(mut e, ["uv.unwrap"]) && says(mut e, "uv.move x=1").starts_with("no: ")
+}
+test "copies that share a mesh have one map" {
+    let e = with_cube("object.duplicate_linked by=3,0,0")
+    assert runs(mut e, ["select.all"]) && says(mut e, "uv.project from=Box") == "6 faces in 6 islands"
+    for i in e.scene.selected() { assert e.scene.meshes[e.scene.objects[i].mesh].is_mapped() }
+}

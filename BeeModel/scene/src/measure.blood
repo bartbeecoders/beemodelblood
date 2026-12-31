@@ -1,0 +1,130 @@
+/// How good a map is: how much it stretches, and what lies over something else.
+namespace bee_scene
+
+/// `angle`: how far off one is, in degrees. `size`: what part of the surface has too much or too little of the picture. `used`: what
+/// part of the picture is used, and `twice`: what part of that twice. `flipped`: faces that lie on their back.
+@derive(Eq, Copy)
+pub struct Measure { pub islands: u64, pub angle: f32, pub size: f32, pub used: f32, pub twice: f32, pub flipped: u64 }
+/// So many dots to a side, to see what is used.
+priv const ACROSS: u64 = 512
+
+/// A triangle of a face on the mesh and in the map, where a step to the right is as long as one up.
+priv struct Pair { p: [Vec3; 3], u: [[f64; 2]; 3] }
+priv fn pair_at(m: Mesh, f: u64, k: [u32; 3], long: Vec3, wide: f32) -> Pair {
+    let from = m.starts[f]
+    let out = Pair { p: [Vec3.zero(); 3], u: [[0.0; 2]; 3] }
+    for i in 0..3 {
+        out.p[i] = corner_there(m, from + k[i], long)
+        let u = m.map[(from + k[i]).to_u64()]
+        out.u[i] = [(u[0] * wide).to_f64(), u[1].to_f64()]
+    }
+    out
+}
+/// Twice its area on the mesh; that in the map, below 0 if it lies on its back; and how far off its angles are together, by the first.
+priv fn off_of(t: Pair) -> (f64, f64, f64) {
+    let a = t.p[1].minus(t.p[0]).cross(t.p[2].minus(t.p[0])).length().to_f64()
+    let b = (t.u[1][0] - t.u[0][0]) * (t.u[2][1] - t.u[0][1]) - (t.u[2][0] - t.u[0][0]) * (t.u[1][1] - t.u[0][1])
+    let off: f64 = 0.0
+    for i in 0..3 {
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        let d = t.p[j].minus(t.p[i])
+        let e = t.p[k].minus(t.p[i])
+        let x: [f64; 2] = [t.u[j][0] - t.u[i][0], t.u[j][1] - t.u[i][1]]
+        let y: [f64; 2] = [t.u[k][0] - t.u[i][0], t.u[k][1] - t.u[i][1]]
+        off += (std.f64.atan2(d.cross(e).length().to_f64(), d.dot(e).to_f64()) - std.f64.atan2((x[0] * y[1] - x[1] * y[0]).abs(), x[0] * y[0] + x[1] * y[1])).abs()
+    }
+    (a, b, off * a / 3.0)
+}
+/// `wide`: how wide the picture is for its height. `None` without a map.
+pub fn Mesh.measure(m: Mesh, t: Topo, on: [bool], long: Vec3, wide: f32) -> Option<Measure> {
+    if m.map.is_empty() { return .None }
+    let faces = sets(m.count())
+    for e in 0..t.edges.len() {
+        let u = uses_of(t, e)
+        if u.len() != 2 { continue }
+        let f = t.face[u[0].to_u64()]
+        let g = t.face[u[1].to_u64()]
+        if on[f.to_u64()] && on[g.to_u64()] && lie_together(t, m.map, u[0], u[1]) { join_sets(mut faces, f, g) }
+    }
+    let (_, all) = numbered(mut faces, on)
+    let sums: Vec<(f64, f64)> = []
+    let whole: (f64, f64) = (0.0, 0.0)
+    let off: f64 = 0.0
+    let flipped: u64 = 0
+    let cells: Vec<u8> = Vec.filled(ACROSS * ACROSS, 0)
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        if !on[f] { continue }
+        let _ = m.cut(f, mut cut)
+        let there: f64 = 0.0
+        let here: f64 = 0.0
+        for k in cut {
+            let p = pair_at(m, f, k, long, wide)
+            let (a, b, o) = off_of(p)
+            there += a
+            here += b
+            off += o
+            cover_cells(mut cells, p.u, wide.to_f64())
+        }
+        if here < 0.0 { flipped += 1 }
+        sums.push((there, here.abs()))
+        whole = (whole.0 + there, whole.1 + here.abs())
+    }
+    let size: f64 = 0.0
+    if whole.0 > 0.0 && whole.1 > 0.0 { for s in sums { size += (s.0 / whole.0 - s.1 / whole.1).abs() * 0.5 } }
+    let once: u64 = 0
+    let more: u64 = 0
+    for c in cells {
+        if c > 0 { once += 1 }
+        if c > 1 { more += 1 }
+    }
+    .Some(Measure {
+        islands: all.len(), angle: if whole.0 > 0.0 { (off / whole.0).to_f32() * 57.29578 } else { 0.0 }, size: size.to_f32()
+        used: once.to_f32() / (ACROSS * ACROSS).to_f32(), twice: if once > 0 { more.to_f32() / once.to_f32() } else { 0.0 }, flipped
+    })
+}
+/// How far each of these faces is from its shape and its size on the mesh, compared with all of them: 0 is right, and at 1 it is
+/// half as large or twice, or 30 degrees askew.
+pub fn Mesh.strain(m: Mesh, on: [bool], long: Vec3, wide: f32) -> Vec<f32> {
+    if m.map.is_empty() { return [] }
+    let out: Vec<f32> = Vec.filled(m.count(), 0.0)
+    let size: Vec<(f64, f64)> = Vec.filled(m.count(), (0.0, 0.0))
+    let whole: (f64, f64) = (0.0, 0.0)
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        if !on[f] { continue }
+        let _ = m.cut(f, mut cut)
+        let s: (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for k in cut {
+            let (a, b, o) = off_of(pair_at(m, f, k, long, wide))
+            s = (s.0 + a, s.1 + b.abs(), s.2 + o)
+        }
+        size[f] = (s.0, s.1)
+        whole = (whole.0 + s.0, whole.1 + s.1)
+        if s.0 > 0.0 { out[f] = (s.2 / s.0 / 0.5236).to_f32() }
+    }
+    if !(whole.0 > 0.0 && whole.1 > 0.0) { return out }
+    for f in 0..out.len() { if size[f].0 > 0.0 {
+        let much: f32 = if size[f].1 > 0.0 { ((size[f].1 / whole.1) / (size[f].0 / whole.0)).log2().abs().to_f32() } else { 1.0 }
+        out[f] = out[f].max(much).min(1.0)
+    } }
+    out
+}
+/// One more on each cell whose middle is inside.
+priv fn cover_cells(mut cells: Vec<u8>, u: [[f64; 2]; 3], wide: f64) {
+    let n = ACROSS.to_f64()
+    let a: [f64; 2] = [u[0][0] / wide * n, u[0][1] * n]
+    let b: [f64; 2] = [u[1][0] / wide * n, u[1][1] * n]
+    let c: [f64; 2] = [u[2][0] / wide * n, u[2][1] * n]
+    let turn = turn_at(a, b, c)
+    if turn == 0.0 { return }
+    let right = a[0].max(b[0]).max(c[0])
+    let up = a[1].max(b[1]).max(c[1])
+    if right < 0.0 || up < 0.0 { return }
+    let k: f64 = if turn < 0.0 { -1.0 } else { 1.0 }
+    for y in a[1].min(b[1]).min(c[1]).max(0.0).min(n).to_u64()..up.min(n - 1.0).to_u64() + 1 { for x in a[0].min(b[0]).min(c[0]).max(0.0).min(n).to_u64()..right.min(n - 1.0).to_u64() + 1 {
+        let p: [f64; 2] = [x.to_f64() + 0.5, y.to_f64() + 0.5]
+        if turn_at(a, b, p) * k > 1.0e-6 && turn_at(b, c, p) * k > 1.0e-6 && turn_at(c, a, p) * k > 1.0e-6 && cells[y * ACROSS + x] < 255 { cells[y * ACROSS + x] += 1 }
+    } }
+}
