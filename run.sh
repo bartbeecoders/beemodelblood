@@ -64,7 +64,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | moving) build_model; exec build/beemodel "$what" "$@" ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;

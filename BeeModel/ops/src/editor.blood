@@ -5,6 +5,10 @@ namespace bee_ops
 @derive(Copy, Eq, Show)
 pub enum Tool { Select, Do(Way) }
 
+/// Which changes get keys by themselves: all that can have some, or only what has some already, or none.
+@derive(Copy, Eq)
+priv enum Follow { All, Moving, Nothing }
+
 pub struct Editor {
     pub scene: bee_scene.Scene
     pub history: bee_scene.History
@@ -40,6 +44,13 @@ pub struct Editor {
     pub bad: bool = false
     /// The next command for materials is about this one, whatever is selected: for a panel that shows it.
     pub only: Option<u64> = .None
+    /// What is changed gets a key at the frame that is shown.
+    pub auto: bool = false
+    /// The Timeline is about all that has keys, and not only what is selected.
+    pub all_keys: bool = false
+    priv follows: Follow = .All
+    /// What has to be said about what was just kept.
+    priv warns: Option<str> = .None
     /// When its first frame was shown, as long as it plays.
     priv since: Option<f64> = .None
 }
@@ -67,6 +78,7 @@ pub fn Editor.keep(mut e: Editor, name: str) -> Result<bool, str> {
         e.scene.roll_back()
         return .Err("that is too large or too far away: nothing was changed")
     }
+    if e.scene.is_open() && e.follows != .Nothing { e.warns = follow_keys(mut e, e.follows == .All) }
     let c = e.scene.commit(name)
     let any = c.is_some()
     e.history.push(move c)
@@ -75,18 +87,32 @@ pub fn Editor.keep(mut e: Editor, name: str) -> Result<bool, str> {
 }
 /// What a panel changed is a step too, once it is done.
 pub fn Editor.end_open(mut e: Editor, name: str) {
-    if e.transform.is_some() || !e.scene.is_open() { return }
-    if e.keep(name) is .Err(why) { e.say(why, true) }
+    if e.transform.is_some() { return }
+    defer e.follows = .All
+    if !e.scene.is_open() { return }
+    if e.keep(name) is .Err(why) { e.say(why, true) } else if std.mem.take(mut e.warns) is .Some(t) { e.say(t, false) }
 }
 /// A command as text, as in `object.move by=1,0,0`. What it says is kept in `said`.
 pub fn Editor.run(mut e: Editor, order: str) -> Result<str, str> {
+    // What a panel began is another step, with keys of its own.
+    if e.transform.is_none() { e.end_open("Edit") }
+    e.warns = .None
+    e.follows = .Moving
+    for p in MOVES { if order.starts_with(p) { e.follows = .All } }
+    for p in ["key.", "time.", "material.", "select.", "folder.", "edit."] { if order.starts_with(p) { e.follows = .Nothing } }
     let r = run_order(mut e, order)
+    e.follows = .All
+    if std.mem.take(mut e.warns) is .Some(t) && r.is_ok() {
+        e.say(t, false)
+        return .Ok(t)
+    }
     match r {
         .Ok(t) => e.say(t, false)
         .Err(t) => e.say(t, true)
     }
     r
 }
+const MOVES: [str; 5] = ["object.move", "object.rotate", "object.scale", "object.set", "object.clear"]
 priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
     let (id, rest) = bee_commands.parted(order)
     let .Some(k) = COMMANDS.find_index({ c => c.id == id }) else { return .Err("no command \"$id\"") }
@@ -101,7 +127,7 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
         return r
     }
-    if e.is_editing() && (whole || id.starts_with("time.")) { return .Err("that is for whole objects: Tab leaves edit mode") }
+    if e.is_editing() && (whole || id.starts_with("time.") || id.starts_with("key.")) { return .Err("that is for whole objects: Tab leaves edit mode") }
     if whole {
         if id == "object.duplicate_move" || id == "object.duplicate_linked_move" { return copy_and_move(mut e, id == "object.duplicate_linked_move") }
         let r = if id.starts_with("physics.") { physics(mut e.scene, id, g) } else if id == "joint.add" { add_joints(mut e.scene, g) } else if id == "joint.set" { set_joints(mut e.scene, g) } else { change(mut e.scene, id, g) }
@@ -117,6 +143,16 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
     if id.starts_with("render.") {
         let r = render(mut e.scene, id, g)
         if r.is_ok() && e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
+    if id.starts_with("key.") || id == "time.set" {
+        let r = if id == "time.set" { set_frames(mut e, g) } else { key_order(mut e, id, g) }
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        // The frame that is shown is one of the film.
+        if id == "time.set" {
+            let f = e.scene.frame()
+            let _ = e.scene.show_frame(f, WORK)
+        }
         return r
     }
     match id {
@@ -142,7 +178,7 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
             .Ok("")
         }
         "time.play" => {
-            if !e.scene.plays && !e.scene.has_falls() { return .Err("nothing falls yet: physics.add makes what is selected fall") }
+            if !e.scene.plays && !e.scene.has_film() { return .Err("nothing moves yet: I puts a key for what is selected at this frame, and physics.add makes it fall") }
             e.scene.plays = !e.scene.plays
             e.since = .None
             .Ok("")
@@ -152,6 +188,8 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
             let f = e.scene.frame()
             go_to(mut e, f + frame_of(g.number("by") ?? 1.0))
         }
+        "time.next" => to_key(mut e, true)
+        "time.previous" => to_key(mut e, false)
         "time.first" => {
             let f = e.scene.film.first
             go_to(mut e, f)
@@ -382,14 +420,11 @@ pub fn Editor.finish(mut e: Editor, keep: bool) {
         e.scene.roll_back()
         return
     }
-    let keyed: u64 = 0
-    for i in e.scene.selected() { if e.scene.objects[i].keyed { keyed += 1 } }
     match e.keep(t.name) {
         .Ok(any) => {
             if any && t.joins { e.history.join() }
-            if any && t.part.is_some() { if e.lost { e.say(LOST, false) } } else if any && keyed > 0 { e.say(KEYED, false) }
+            if any && t.part.is_some() { if e.lost { e.say(LOST, false) } } else if any && std.mem.take(mut e.warns) is .Some(w) { e.say(w, false) }
         }
         .Err(why) => e.say(why, true)
     }
 }
-const KEYED: str = "It has animation, which this version can't change: other versions will show it where that says"

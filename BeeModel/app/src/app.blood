@@ -35,6 +35,9 @@ struct Model {
     pieces: i32 = 30
     /// Which of its materials the panel shows.
     slot: Slot = Slot {}
+    /// The Timeline, and the curves in its place.
+    time: Timeline = Timeline {}
+    curve: Curves = Curves {}
 }
 
 fn Model.new(move doc: Doc, move files: bee_shell.Files) -> Model {
@@ -55,6 +58,11 @@ fn Model.run(mut m: Model, u: bee_ui.Ui, order: str) -> Result<str, str> {
         if r is .Err(why) { m.doc.ed.say(why, true) }
         return r
     }
+    if m.curve.pull != .None { curve_drop(mut m) }
+    if time_order(mut m, order) is .Some(r) {
+        if r is .Err(why) { m.doc.ed.say(why, true) }
+        return r
+    }
     if render_order(mut m, order) is .Some(r) {
         match r {
             // What a script asks for isn't news to the user.
@@ -68,6 +76,8 @@ fn Model.run(mut m: Model, u: bee_ui.Ui, order: str) -> Result<str, str> {
 }
 /// It ends what follows the pointer, and what a panel has begun.
 fn Model.end_all(mut m: Model) {
+    m.time.pull = .None
+    if m.curve.pull != .None { curve_drop(mut m) }
     m.doc.ed.finish(false)
     m.doc.ed.end_open(m.tweak)
     m.drag = .None
@@ -145,6 +155,10 @@ priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
         of_mesh(mut m, mut u)
         u.end_menu()
     }
+    if u.menu("Animation") {
+        animation_items(mut m, mut u)
+        u.end_menu()
+    }
     if u.menu("Render") {
         for c in RENDER_COMMANDS[..3] { if u.item_if(c.label, bee_commands.key_for(RENDER_KEYS, c.id), c.id != "render.stop" || m.render.works(), false) { let _ = m.run(u, c.id) }
             u.tip(c.about) }
@@ -160,6 +174,7 @@ priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
         if u.item("Standard layout", "") { let _ = m.run(u, "app.layout kind=Standard") }
         if u.item("Four views", "") { let _ = m.run(u, "app.layout kind=Four") }
         u.tip("From above, from the front, from the right, and the one that you have now")
+        if u.item("With the Timeline", "") { let _ = m.run(u, "app.layout kind=Animation") }
         if u.item(if m.desk.areas.is_full() { "Show all areas" } else { "Fill the window" }, bee_commands.pretty(FILL)) {
             if !m.desk.areas.is_full() { m.desk.here = m.desk.main }
             let _ = m.run(u, "app.fill")
@@ -209,11 +224,11 @@ priv fn of_object(mut m: Model, mut u: bee_ui.Ui) {
 const HOW: str = "Middle button, or Alt and the left one: turn    With Shift: pan    Wheel: zoom"
 /// In the bar, after the menus: which file it is, and what was done.
 priv fn named(m: Model, mut u: bee_ui.Ui, wide: f32) {
-    let x: f32 = 385.0
+    let x: f32 = 465.0
     let half = ((wide - x) * 0.5).max(0.0)
     u.text_fit(bee_ui.Rect.new(x, 0.0, (half - 8.0).max(0.0), BAR), m.files.label(m.doc), u.theme.text)
     let ink = if m.doc.ed.bad { u.theme.accent } else { u.theme.dim }
-    let said = if m.doc.ed.said.is_empty() { HOW } else { m.doc.ed.said.clone() }
+    let said = if !m.doc.ed.said.is_empty() { m.doc.ed.said.clone() } else if shown_area(m, m.desk.here) is .Some(a) && has_keys(a.kind) { if a.kind == CURVES { curve_hint(m) } else { time_hint(m) } } else { HOW }
     u.text_fit(bee_ui.Rect.new(x + half, 0.0, (half - 8.0).max(0.0), BAR), said, ink)
 }
 /// What is written over the scene.
@@ -329,6 +344,7 @@ impl bee_shell.App for Model {
             merges(mut m, mut u)
             u.end_menu()
         }
+        time_menus(mut m, mut u)
         missing_list(m, mut u)
         end_step(mut m, mut u)
         m.files.questions(mut u, mut m.doc)
@@ -343,6 +359,7 @@ impl bee_shell.App for Model {
             hover(mut m)
             m.point(m.x, m.y)
         }
+        if time_event(mut m, e, mut u) || curve_event(mut m, e, mut u) { return }
         match e {
             .Button { which, down, mods } => button(mut m, mut u, which, down, mods)
             .Move { x, y } => {
@@ -376,15 +393,15 @@ impl bee_shell.App for Model {
             .Repeat { sym, mods } => {
                 let c = bee_commands.chord(sym, mods)
                 if m.doc.ed.transform.is_some() { if c == "Backspace" { m.doc.ed.transform_key(c) } }
-                else if bee_commands.order_for(bee_ops.KEYS, c) is .Some(o) && (o.starts_with("edit.") || o.contains("way=") || o.starts_with("time.step")) { let _ = m.run(u, o) }
+                else if bee_commands.order_for(bee_ops.KEYS, c) is .Some(o) && (o.starts_with("edit.") || o.contains("way=") || o.starts_with("time.step") || o == "time.next" || o == "time.previous") { let _ = m.run(u, o) }
             }
             _ => {}
         }
     }
-    fn busy(m: Self) -> bool { m.doc.ed.scene.plays || m.view.traced.more }
+    fn busy(m: Self) -> bool { m.doc.ed.scene.plays || m.doc.ed.scene.is_behind() || m.view.traced.more }
     fn done(m: Self) -> bool { m.files.quit }
     fn title(m: Self) -> str { m.files.title(m.doc) }
-    fn grabs(m: Self) -> bool { m.doc.ed.transform.is_some() }
+    fn grabs(m: Self) -> bool { m.doc.ed.transform.is_some() || m.time.floats() || m.curve.floats() }
     fn command(mut m: Self, text: str, mut u: bee_ui.Ui) -> Result<str, str> {
         let (id, rest) = bee_commands.parted(text)
         if id == IMPORT.id { order_import(mut m, mut u, rest) } else if id == PICTURE.id { order_picture(mut m, mut u, rest) } else { m.run(u, text) }
@@ -405,7 +422,7 @@ impl bee_shell.App for Model {
         m.files.end(mut m.doc)
     }
     fn works(m: Self) -> bool { m.render.waits() }
-    fn layout(m: Self) -> str { m.desk.write() }
+    fn layout(m: Self) -> str { m.desk.kept() }
     fn restore(mut m: Self, text: str) { m.desk.read(text) }
 }
 const OBJECT: str = "object"
@@ -423,7 +440,7 @@ priv fn wheel(mut m: Model, by: f32) {
 }
 /// What was dragged or typed in a panel is one step, once it is done.
 fn end_step(mut m: Model, mut u: bee_ui.Ui) {
-    if u.holds() || u.types() || m.doc.ed.transform.is_some() || !m.doc.ed.scene.is_open() { return }
+    if u.holds() || u.types() || m.curve.pull != .None || m.doc.ed.transform.is_some() || !m.doc.ed.scene.is_open() { return }
     m.doc.ed.end_open(m.tweak)
     m.view.changed()
     u.again = true
@@ -509,6 +526,11 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
         "F12" | "F11" => { let _ = m.run(u, bee_commands.order_for(RENDER_KEYS, c) ?? "") }
         "ctrl+Space" => { let _ = m.run(u, "app.fill") }
         _ => {
+            let over: Option<bee_ui.Area> = shown_area(m, m.desk.here)
+            if over is .Some(a) && has_keys(a.kind) && time_key(c) is .Some(o) {
+                let _ = m.run(u, o)
+                return
+            }
             if m.doc.ed.is_editing() {
                 if c == "X" || c == "Delete" || c == "M" {
                     u.open_popup(if c == "M" { MERGE } else { DELETE })
@@ -518,6 +540,10 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
                     let _ = m.run(u, o)
                     return
                 }
+            }
+            if c == "K" && !m.doc.ed.is_editing() {
+                let _ = m.run(u, "app.key_menu")
+                return
             }
             if c == "M" && !m.doc.ed.scene.selected().is_empty() {
                 u.open_popup(INTO)
@@ -537,13 +563,14 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
 /// What `main` does with the command line: a file may come first, ours or another program's.
 fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    // `falling` and `breaking`: scenes to try physics with.
+    // `falling`, `breaking` and `moving`: scenes to try physics and keys with.
     let falling = !args.is_empty() && args[0] == "falling"
+    let moving = !args.is_empty() && args[0] == "moving"
     let breaking = !args.is_empty() && args[0] == "breaking"
-    let path: Option<str> = if !falling && !breaking && !args.is_empty() && !args[0].starts_with("--") { .Some(bee_shell.whole_path(args[0])) } else { .None }
+    let path: Option<str> = if !falling && !breaking && !moving && !args.is_empty() && !args[0].starts_with("--") { .Some(bee_shell.whole_path(args[0])) } else { .None }
     // A scene to make a picture of, with lights and a camera.
     let still = !args.is_empty() && args[0] == "--still"
-    let rest = args.slice(if path.is_some() || still || falling || breaking { 1 } else { 0 }, args.len())
+    let rest = args.slice(if path.is_some() || still || falling || breaking || moving { 1 } else { 0 }, args.len())
     let brings = if path is .Some(p) { bee_ops.Form.of(p).is_some() } else { false }
     let dock = Dock.new()
     defer dock.close()
@@ -552,8 +579,10 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     defer darkroom.close()
     let t = darkroom.tray()
     // What is imported comes alone.
-    let m = Model.new(Doc.new(if brings { bee_files.File {} } else if still { bee_scene.still_file() } else if falling { bee_scene.falling_file() } else if breaking { bee_scene.breaking_file() } else { bee_scene.sample_file() }), new_files(bee_shell.home_folder()))
+    let m = Model.new(Doc.new(if brings { bee_files.File {} } else if still { bee_scene.still_file() } else if falling { bee_scene.falling_file() } else if breaking { bee_scene.breaking_file() } else if moving { bee_scene.moving_file() } else { bee_scene.sample_file() }), new_files(bee_shell.home_folder()))
     m.home = bee_shell.home_folder()
+    m.desk.animates = moving
+    m.doc.ed.all_keys = moving
     if brings { m.trade.first = path.clone() } else if path is .Some(at) {
         let why: Option<str> = match bee_shell.read_file(at) {
             .Ok(l) => match m.files.start_with(mut m.doc, at, l) { .Ok(_) => .None, .Err(w) => .Some(w.clone()) }
