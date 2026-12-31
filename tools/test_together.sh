@@ -22,42 +22,42 @@ printf 'o Block\nv -1 0 -1\nv 1 0 -1\nv 1 0 1\nv -1 0 1\nv -1 2 -1\nv 1 2 -1\nv 
 clear="run select.all; run object.delete"
 small="run render.set width=96 height=64 samples=4"
 # Imported, edited and let fall on a floor, and saved. Nothing that falls is written into the file.
-said="$(do_it --size 1400x1100 --do "$clear; run object.add kind=Plane name=Floor; run physics.add kind=Passive; run file.import path=block.obj; run object.move by=0,0,3; key Tab; run mesh.level kind=Faces; run mesh.select_none; run mesh.select_facing way=0,0,1; run mesh.extrude along=0.5; key Tab; run physics.add shape=Hull; run scene.list; run view.all; run time.go to=60; dump; shot fallen.ppm; $small; run render.start; run render.save path=fallen.png; key Escape; dump; run render.told; key ctrl+s; type ~/all; key Enter; title")"
+said="$(do_it --size 1400x1100 --do "run app.tab name=Physics; $clear; run object.add kind=Plane name=Floor; run physics.add kind=Passive; run file.import path=block.obj; run object.move by=0,0,3; key Tab; run mesh.level kind=Faces; run mesh.select_none; run mesh.select_facing way=0,0,1; run mesh.extrude along=0.5; key Tab; run physics.add shape=Hull; run scene.list; run view.all; run time.go to=60; dump; shot fallen.ppm; $small; run render.start; run render.save path=fallen.png; key Escape; dump; run render.told; key ctrl+s; type ~/all; key Enter; title")"
 [[ "$(faces Block 1)" == 10 ]] || fail "an imported mesh isn't edited: $said"
 has 'number "Frame" 60 '; has "Saved"; has "all.bee"; has "96 × 64"
 [[ -s "$tmp/fallen.png" ]] || fail "no picture: $said"
 before="$(at Block 1)"
-said="$(do_it all.bee --do "run scene.list; run time.go to=60; dump; $small; run render.start; run render.save path=again.png")"
+said="$(do_it all.bee --do "run app.tab name=Physics; run scene.list; run time.go to=60; dump; $small; run render.start; run render.save path=again.png")"
 [[ "$(faces Block 1)" == 10 && "$(at Block 1)" == "$before" ]] || fail "it isn't saved as it was ($before): $said"
 has 'number "Frame" 60 '
 cmp "$tmp/fallen.png" "$tmp/again.png" || fail "what was saved falls or looks different"
 echo "ok: imported, edited, let fall, rendered, saved, and the same again from the file"
 
 # Undo goes back through all of it, and forward again.
-said="$(do_it --do "$clear; run file.import path=block.obj; key Tab; run mesh.select_all; run mesh.inset thickness=0.1 each=true; key Tab; run physics.add; run render.set samples=9; run scene.list; key ctrl+z; key ctrl+z; key ctrl+z; key ctrl+z; run scene.list; key ctrl+z; key ctrl+z; key ctrl+z; run scene.list; $(printf 'key ctrl+shift+z; %.0s' {1..7}) run scene.list")"
+said="$(do_it --do "run app.tab name=Physics; $clear; run file.import path=block.obj; key Tab; run mesh.select_all; run mesh.inset thickness=0.1 each=true; key Tab; run physics.add; run render.set samples=9; run scene.list; key ctrl+z; key ctrl+z; key ctrl+z; key ctrl+z; run scene.list; key ctrl+z; key ctrl+z; key ctrl+z; run scene.list; $(printf 'key ctrl+shift+z; %.0s' {1..7}) run scene.list")"
 [[ "$(faces Block 1)" == 30 && "$(faces Block 2)" == 6 && -z "$(line Block 4)" && "$(faces Block 3)" == 30 ]] || fail "undo of all of it: $said"
 echo "ok: undo and redo go through all of it"
 
 # Edit mode begins at the first frame, and keys that play do nothing to it.
-said="$(do_it falling --size 1280x1200 --do "run time.go to=40; dump; run select.object name=Domino.003; key Tab; key Space; key Right; dump; title; key Tab; dump; key Right; dump")"
+said="$(do_it falling --size 1280x1200 --do "run app.tab name=Physics; run time.go to=40; dump; run select.object name=Domino.003; key Tab; key Space; key Right; dump; title; key Tab; dump; key Right; dump")"
 has 'number "Frame" 40 '; has 'number "Frame" 1 '; has 'number "Frame" 2 '; has 'tab "Vertices"'
 [[ "$(grep -c 'number "Frame"' <<<"$said")" == 3 ]] || fail "in edit mode nothing plays: $said"
 echo "ok: nothing falls in edit mode"
 
 # An import that comes in edit mode, or behind the page of a picture; and playing stops behind that.
-said="$(do_it --do "$clear; run object.add kind=Cube; key Tab; run file.import path=parts.step; dump; run scene.list; $small; key F12; run file.import path=block.obj; dump; click Close; key Escape; run scene.list; shot parts.ppm")"
+said="$(do_it --do "run app.tab name=Physics; $clear; run object.add kind=Cube; key Tab; run file.import path=parts.step; dump; run scene.list; $small; key F12; run file.import path=block.obj; dump; key Escape; run scene.list; shot parts.ppm")"
 [[ -n "$(line Ring 1)" && -n "$(line Block 1)" ]] || fail "imports beside edit mode and pictures: $said"
 hasnt 'tab "Vertices"'
-said="$(do_it falling --do "key Space; $small; key F12; key Escape; dump")"
+said="$(do_it falling --do "run app.tab name=Physics; key Space; $small; key F12; key Escape; dump")"
 has 'button "Play"'
 echo "ok: imports beside edit mode and pictures"
 if [[ -n "${1:-}" ]]; then cp "$tmp"/*.ppm "$tmp"/*.png "$1/"; fi
 
 # What breaks and hangs on a joint is saved, and falls the same way from the file.
-said="$(do_it --size 1280x1200 --do "$clear; run object.add kind=Plane name=Floor; run physics.add kind=Passive; run file.import path=block.obj; run object.move by=0,0,4; run physics.add; run physics.shatter count=12; run object.add kind=Cube name=Weight at=5,0,4; run physics.add; run joint.add kind=Rope; run select.object name=Block; run time.go to=60; dump; run view.all; shot apart.ppm; run time.go to=1; key ctrl+s; type ~/apart; key Enter; title")"
+said="$(do_it --size 1280x1200 --do "run app.tab name=Physics; $clear; run object.add kind=Plane name=Floor; run physics.add kind=Passive; run file.import path=block.obj; run object.move by=0,0,4; run physics.add; run physics.shatter count=12; run object.add kind=Cube name=Weight at=5,0,4; run physics.add; run joint.add kind=Rope; run select.object name=Block; run time.go to=60; dump; run view.all; shot apart.ppm; run time.go to=1; key ctrl+s; type ~/apart; key Enter; title")"
 has "apart.bee"; parts="$(grep '^fact "Parts"' <<<"$said")"
 [[ "$parts" =~ ,\ [1-9][0-9]*\ loose ]] || fail "it doesn't break: $said"
-said="$(do_it apart.bee --size 1280x1200 --do "run select.object name=Block; run time.go to=60; dump; run view.all; shot again.ppm; click Rope Weight; dump")"
+said="$(do_it apart.bee --size 1280x1200 --do "run app.tab name=Physics; run select.object name=Block; run time.go to=60; dump; run view.all; shot again.ppm; click Rope Weight; dump")"
 [[ "$(grep '^fact "Parts"' <<<"$said")" == "$parts" ]] || fail "from the file it breaks differently ($parts): $said"
 has 'menu "Joint" Rope'; has 'menu "Holds" Weight'
 # The bar at the top has the name of the file.
@@ -69,7 +69,7 @@ view() { python3 -I - "$tmp/$1" "$tmp/$2" "$3" <<'P'
 import sys
 def view(p):
     d = open(p, 'rb').read(); w, h = 1280, 1200; d = d[-w * h * 3:]
-    return [d[(y * w + x) * 3:(y * w + x) * 3 + 3] for y in range(60, h - 30) for x in range(100, 1020)]
+    return [d[(y * w + x) * 3:(y * w + x) * 3 + 3] for y in range(60, h - 30) for x in range(100, 950)]
 a, b = view(sys.argv[1]), view(sys.argv[2]); off = sum(1 for p, q in zip(a, b) if max(abs(i - j) for i, j in zip(p, q)) > 3)
 wood = sum(1 for p in a if p[0] > p[2] + 40 and p[0] > 80)
 assert wood > 3000 and (off < 200 if sys.argv[3] == "same" else off > 2000), (wood, off)
@@ -82,7 +82,7 @@ said="$(do_it "$crates" --size 1280x1200 --do "run view.all; run select.object n
 view whole.ppm cut.ppm same || fail "the pictures aren't where they were on the pieces"
 export BEE_COPIES="$tmp/copies"
 sum="$(md5sum "$tmp/crates.bee")"
-look="run view.all; run select.object name=Crate; run time.go to=1; run select.none; shot %s1.ppm; run time.go to=60; shot %s60.ppm; run view.shading kind=Rendered; shot %sr.ppm; run view.shading kind=Material; run select.object name=Crate; dump; run scene.list"
+look="run app.tab name=Physics; run view.all; run select.object name=Crate; run time.go to=1; run select.none; shot %s1.ppm; run time.go to=60; shot %s60.ppm; run view.shading kind=Rendered; shot %sr.ppm; run view.shading kind=Material; run select.object name=Crate; dump; run scene.list"
 # The first copy is made at the first change, and the next one half a minute later.
 change="run object.add kind=Torus at=-3,0,1"
 before="$(do_it "$tmp/crates.bee" --size 1280x1200 --do "$change; ${look//%s/was}")"

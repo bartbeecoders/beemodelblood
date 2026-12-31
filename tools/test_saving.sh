@@ -13,9 +13,9 @@ has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 line() { grep -qxF -- "$1" <<<"$said" || fail "no line '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 
-said="$(do_it --do "title; click Show Torus; click Torus; click Add modifier; click Mirror; click File; click Save as…; type ~/Models/first; key Enter; title; close")"
+said="$(do_it --do "title; click Show Torus; click Torus; click Modifiers tab; click Add modifier; click Mirror; click File; click Save as…; type ~/Models/first; key Enter; title; close")"
 has "Untitled - BeeModel"; has "first.bee - BeeModel"; line "closed"
-said="$(cd Models; do_it first.bee --do "title; dump")"
+said="$(cd Models; do_it first.bee --do "title; click Modifiers tab; dump")"
 has "first.bee - BeeModel"; has 'eye "Show Torus" false'; has 'choice "Torus" true'; has 'eye "Use Mirror" true'
 echo "ok: a saved scene comes back"
 

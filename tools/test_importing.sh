@@ -66,7 +66,7 @@ python3 -I - a.ppm b.ppm <<'P' || fail "the pictures aren't there, or not after 
 import sys
 def view(p):
     d = open(p, 'rb').read(); w, h = 900, 600; d = d[-w * h * 3:]
-    return [d[(y * w + x) * 3:(y * w + x) * 3 + 3] for y in range(60, h - 30) for x in range(100, 640)]
+    return [d[(y * w + x) * 3:(y * w + x) * 3 + 3] for y in range(60, h - 30) for x in range(100, 570)]
 a, b = view(sys.argv[1]), view(sys.argv[2])
 wood = sum(1 for p in a if p[0] > p[2] + 40 and p[0] > 80); many = len(set(a))
 assert wood > 3000 and many > 3000, (wood, many)
@@ -79,7 +79,7 @@ echo "ok: pictures on things, also from the saved scene"
 # STEP: in metres, whatever the file is in, as fine as chosen; and parts that are there twice have one mesh.
 cp "$samples/every_kind.step" "All kinds.STEP"
 said="$(do_it "All kinds.STEP" --do "dump; key Escape; run scene.list; key ctrl+s; type ~/kinds; key Enter; title")"
-hasnt '"Cube"'; has 'item "Close"'; has '"Ring" at=0.080,0.000,0.000'; has '"Vase é中"'; has "kinds.bee - BeeModel"
+hasnt '"Cube"'; hasnt 'item "Close"'; has 'choice "Round things"'; has '"Ring" at=0.080,0.000,0.000'; has '"Vase é中"'; has "kinds.bee - BeeModel"
 [[ "$(grep -c '"Plate.* linked=2' <<<"$said")" == 2 ]] || fail "the plates share no mesh: $said"
 faces() { grep '"Ring"' <<<"$1" | sed 's/.*faces=\([0-9]*\).*/\1/'; }
 said="$(do_it --preferences "$HOME/likes" --do "click File; click Import…; click Round; click Fine; type ~/All kinds.STEP; key Enter; key Escape; run scene.list")"

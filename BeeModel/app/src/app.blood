@@ -2,7 +2,6 @@
 namespace beemodel
 
 const BAR: f32 = 28.0
-const SIDE: f32 = 250.0
 
 /// What a button that is down does. `Press`: the left one, until it is clear whether that is a click or a drag from there;
 /// `alt` was held. `Tool`: what is selected follows the pointer until it is let go.
@@ -17,9 +16,12 @@ struct Model {
     /// The user's own folder.
     home: str
     view: bee_view.View
+    /// How the window is divided, and what the lists of objects show.
+    desk: Desk
+    list: Outline = Outline {}
     /// The GPU can't show it.
     blind: bool
-    /// Where the scene is in the window, in points.
+    /// Where the scene is in the window, in points: in the view that is worked in.
     at: bee_ui.Rect
     /// The pointer.
     x: f32
@@ -33,12 +35,10 @@ struct Model {
     pieces: i32 = 30
     /// Which of its materials the panel shows.
     slot: Slot = Slot {}
-    /// Broken objects whose pieces are in the list too.
-    unfolded: Set<u64> = Set.new()
 }
 
 fn Model.new(move doc: Doc, move files: bee_shell.Files) -> Model {
-    Model { doc, files, trade: Trade {}, render: Render {}, home: "", view: bee_view.View.new(), blind: false, at: bee_ui.Rect.new(0.0, 0.0, 1.0, 1.0), x: 0.0, y: 0.0, drag: .None, tweak: "Edit" }
+    Model { doc, files, trade: Trade {}, render: Render {}, home: "", view: bee_view.View.new(), desk: Desk.new(), blind: false, at: bee_ui.Rect.new(0.0, 0.0, 1.0, 1.0), x: 0.0, y: 0.0, drag: .None, tweak: "Edit" }
 }
 /// The pointer goes there, in points of the window.
 fn Model.point(mut m: Model, x: f32, y: f32) {
@@ -50,6 +50,11 @@ fn Model.point(mut m: Model, x: f32, y: f32) {
 fn Model.run(mut m: Model, u: bee_ui.Ui, order: str) -> Result<str, str> {
     m.point(u.input.x, u.input.y)
     m.drag = .None
+    m.desk.ran = true
+    if area_order(mut m, order) is .Some(r) {
+        if r is .Err(why) { m.doc.ed.say(why, true) }
+        return r
+    }
     if render_order(mut m, order) is .Some(r) {
         match r {
             // What a script asks for isn't news to the user.
@@ -82,12 +87,14 @@ fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim, bee_window.Shim }
     }
     if m.doc.ed.scene.is_open() { m.view.changed() }
     for k in m.doc.ed.scene.take_stale() { m.view.renew(k) }
-    let r = m.at
-    let one = bee_view.Shown { camera: m.doc.ed.camera, x: (r.x * scale).round(), y: (r.y * scale).round(), w: (r.w * scale).round(), h: (r.h * scale).round(), shading: m.doc.ed.shading }
     let _ = m.doc.ed.edited()
     m.view.edit(m.doc.ed.scene, m.doc.ed.net, m.doc.ed.sees_through(), scale.max(1.0))
     // Behind the page of a picture there is nothing to draw.
-    let views: Vec<bee_view.Shown> = if m.render.open { [] } else { [one] }
+    let views: Vec<bee_view.Shown> = []
+    if !m.render.open { for a in m.desk.shown { if a.kind == VIEW && m.doc.ed.eye_of(a.id) is .Some(e) {
+        let r = inner(a)
+        views.push(bee_view.Shown { camera: e.camera, x: (r.x * scale).round(), y: (r.y * scale).round(), w: (r.w * scale).round(), h: (r.h * scale).round(), shading: e.shading })
+    } } }
     m.view.show(m.doc.ed.scene, views, m.doc.ed.grid, scale)
 }
 
@@ -149,6 +156,14 @@ priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
         for c in ["view.front", "view.back", "view.right", "view.left", "view.top", "view.bottom"] { entry(mut m, mut u, c, true) }
         if u.item_if("Perspective", bee_ops.hint("view.flat"), true, !m.doc.ed.camera.flat) { let _ = m.run(u, "view.flat") }
         if u.item_if("Grid", "", true, m.doc.ed.grid) { let _ = m.run(u, "view.grid") }
+        u.group("Areas")
+        if u.item("Standard layout", "") { let _ = m.run(u, "app.layout kind=Standard") }
+        if u.item("Four views", "") { let _ = m.run(u, "app.layout kind=Four") }
+        u.tip("From above, from the front, from the right, and the one that you have now")
+        if u.item(if m.desk.areas.is_full() { "Show all areas" } else { "Fill the window" }, bee_commands.pretty(FILL)) {
+            if !m.desk.areas.is_full() { m.desk.here = m.desk.main }
+            let _ = m.run(u, "app.fill")
+        }
         u.end_menu()
     }
 }
@@ -172,13 +187,15 @@ priv fn of_object(mut m: Model, mut u: bee_ui.Ui) {
     entry(mut m, mut u, "object.ungroup", any)
     entry(mut m, mut u, "object.parent", ids.len() > 1)
     entry(mut m, mut u, "object.unparent", any)
+    if u.item_if("Move to folder…", "M", any, false) { u.open_popup(INTO) }
+    u.tip("Folders sort the objects in the Outliner")
     for c in ["object.hide", "object.hide_others"] { entry(mut m, mut u, c, any) }
     entry(mut m, mut u, "object.show_all", true)
     if u.item_if("Physics: let it fall", "", any, false) { let _ = m.run(u, "physics.add kind=Active") }
     if u.item_if("Physics: others hit it", "", any, false) { let _ = m.run(u, "physics.add kind=Passive") }
     entry(mut m, mut u, "physics.shatter", any)
     if u.item_if("Joint: hinge to the active one", "", any, false) { let _ = m.run(u, "joint.add") }
-    u.tip("Holds what is selected to the one that was clicked last, or one alone to the world. Its kind is chosen in Physics at the side")
+    u.tip("Holds what is selected to the one that was clicked last, or one alone to the world. Its kind is chosen in Properties, Physics")
     if u.item_if("Joint: chain", "", ids.len() > 1, false) { let _ = m.run(u, "joint.add chain=true") }
     u.tip("Each on a hinge at the nearest one, beginning from the one that was clicked last")
     if u.item_if("Joint: wheel", "", any, false) { let _ = m.run(u, "joint.add wheel=true") }
@@ -188,28 +205,6 @@ priv fn of_object(mut m: Model, mut u: bee_ui.Ui) {
     if u.item_if("Clear location", bee_ops.hint("object.clear what=Place"), any, false) { let _ = m.run(u, "object.clear what=Place") }
     if u.item_if("Clear rotation", bee_ops.hint("object.clear what=Turn"), any, false) { let _ = m.run(u, "object.clear what=Turn") }
     if u.item_if("Clear scale", bee_ops.hint("object.clear what=Scale"), any, false) { let _ = m.run(u, "object.clear what=Scale") }
-}
-priv fn side(mut m: Model, mut u: bee_ui.Ui, s: bee_shell.Stats) {
-    if u.section("Shading") {
-        u.split(2)
-        if u.tab("Wire", m.doc.ed.shading == .Wireframe) { m.doc.ed.shading = .Wireframe }
-        if u.tab("Solid", m.doc.ed.shading == .Solid) { m.doc.ed.shading = .Solid }
-        u.split(2)
-        if u.tab("Material", m.doc.ed.shading == .Material) { m.doc.ed.shading = .Material }
-        u.tip("What things are made of, in the light of a studio")
-        if u.tab("Rendered", m.doc.ed.shading == .Rendered) { m.doc.ed.shading = .Rendered }
-        u.tip(if m.view.traced.can { "In the light of the scene itself" } else { "This graphics card can't follow light, so it looks as Material does; F12 makes a picture on the processor" })
-    }
-    if u.section("Objects") { objects(mut m, mut u) }
-    if u.section("Object") { object(mut m, mut u) }
-    if u.section("Materials") { materials(mut m, mut u) }
-    if u.section("Modifiers") { modifiers(mut m, mut u) }
-    if u.section("Physics") { physics(mut m, mut u) }
-    if u.section("Preferences") { u.preferences() }
-    if u.section("Speed") {
-        u.fact("Processor", "${std.text.fmt_f32_fixed_ties_even(s.cpu, 2)} ms")
-        u.fact("Graphics card", "${std.text.fmt_f32_fixed_ties_even(s.gpu, 2)} ms")
-    }
 }
 const HOW: str = "Middle button, or Alt and the left one: turn    With Shift: pan    Wheel: zoom"
 /// In the bar, after the menus: which file it is, and what was done.
@@ -245,7 +240,7 @@ priv fn over(m: Model, mut u: bee_ui.Ui) {
     } else if m.view.bare > 0 {
         u.text_fit(bee_ui.Rect.new(r.x + 12.0, y, w, 18.0), "Not all pictures are shown: there is no room on the graphics card", u.theme.text)
     }
-    if m.doc.ed.transform is .Some(t) {
+    if m.doc.ed.view == m.desk.main && m.doc.ed.transform is .Some(t) {
         let help = match t.way {
             .Ring => "Click: take it, and slide it    Right click or Esc: cancel    Wheel: more cuts"
             .Slide => "Click or Enter: keep    Right click: leave it in the middle    Esc: cancel    Wheel: more cuts    0-9: exact"
@@ -286,7 +281,7 @@ priv fn axes(mut m: Model, mut u: bee_ui.Ui) {
     }
     for i in order {
         let b = bee_ui.Rect.new(x + right[i] * 30.0 - 8.0, y - up[i] * 30.0 - 8.0, 16.0, 16.0)
-        if u.spot(b, "Along ${names[i]}").clicked { let _ = m.run(u, if back[i].abs() > 0.999 { "view.opposite" } else { ["view.right", "view.back", "view.top"][i] }) }
+        if u.spot(b, "Along ${names[i]}##${m.doc.ed.view}").clicked { let _ = m.run(u, if back[i].abs() > 0.999 { "view.opposite" } else { ["view.right", "view.back", "view.top"][i] }) }
     }
 }
 
@@ -307,12 +302,9 @@ impl bee_shell.App for Model {
             m.files.questions(mut u, mut m.doc)
             return
         }
-        let wide = SIDE.min(c.w * 0.5)
-        m.at = bee_ui.Rect.new(0.0, BAR, (c.w - wide).max(1.0), (c.h - BAR).max(1.0))
-        m.doc.ed.w = m.at.w
-        m.doc.ed.h = m.at.h
+        arrange(mut m, mut u, bee_ui.Rect.new(0.0, BAR, c.w, (c.h - BAR).max(1.0)))
         if m.doc.fit {
-            m.doc.ed.frame(.None)
+            fit_all(mut m)
             m.doc.fit = false
         }
         if m.doc.ed.play(u.now) { m.view.changed() }
@@ -323,12 +315,8 @@ impl bee_shell.App for Model {
         menus(mut m, mut u)
         named(m, mut u, c.w)
         u.end_panel()
-        over(m, mut u)
-        axes(mut m, mut u)
-        tools(mut m, mut u)
-        u.panel("side", bee_ui.Rect.new(m.at.w, BAR, wide, m.at.h))
-        side(mut m, mut u, s)
-        u.end_panel()
+        show_areas(mut m, mut u, s)
+        folder_menus(mut m, mut u)
         if u.popup(OBJECT) {
             if m.doc.ed.is_editing() { of_mesh(mut m, mut u) } else { of_object(mut m, mut u) }
             u.end_menu()
@@ -348,11 +336,21 @@ impl bee_shell.App for Model {
     fn event(mut m: Self, e: bee_window.Event, mut u: bee_ui.Ui) {
         // There is no view to work in behind the page.
         if m.files.browser.is_open() || (m.render.open && render_event(mut m, e, mut u)) { return }
+        // While a widget held the pointer, its moves didn't come here.
+        if (e is .Button { .. } || e is .Key { .. } || e is .Scroll { .. }) && u.input.inside && m.doc.ed.transform.is_none() {
+            m.x = u.input.x
+            m.y = u.input.y
+            hover(mut m)
+            m.point(m.x, m.y)
+        }
         match e {
             .Button { which, down, mods } => button(mut m, mut u, which, down, mods)
             .Move { x, y } => {
                 let dx = x - m.x
                 let dy = y - m.y
+                m.x = x
+                m.y = y
+                hover(mut m)
                 m.point(x, y)
                 drag(mut m, dx, dy)
             }
@@ -407,8 +405,8 @@ impl bee_shell.App for Model {
         m.files.end(mut m.doc)
     }
     fn works(m: Self) -> bool { m.render.waits() }
-    fn layout(_m: Self) -> str { "" }
-    fn restore(mut _m: Self, _text: str) {}
+    fn layout(m: Self) -> str { m.desk.write() }
+    fn restore(mut m: Self, text: str) { m.desk.read(text) }
 }
 const OBJECT: str = "object"
 const DELETE: str = "delete"
@@ -497,6 +495,8 @@ priv fn drag(mut m: Model, dx: f32, dy: f32) {
 priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
     if sym == bee_ui.ESCAPE {
         u.let_go()
+        m.desk.areas.cancel()
+        m.list.load = .None
         m.drag = .None
     }
     let c = bee_commands.chord(sym, mods)
@@ -507,6 +507,7 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
         "ctrl+S" => command(mut m, mut u, "Save")
         "ctrl+shift+S" => command(mut m, mut u, "Save as…")
         "F12" | "F11" => { let _ = m.run(u, bee_commands.order_for(RENDER_KEYS, c) ?? "") }
+        "ctrl+Space" => { let _ = m.run(u, "app.fill") }
         _ => {
             if m.doc.ed.is_editing() {
                 if c == "X" || c == "Delete" || c == "M" {
@@ -518,7 +519,17 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
                     return
                 }
             }
-            if bee_commands.order_for(bee_ops.KEYS, c) is .Some(o) { let _ = m.run(u, o) }
+            if c == "M" && !m.doc.ed.scene.selected().is_empty() {
+                u.open_popup(INTO)
+                return
+            }
+            if bee_commands.order_for(bee_ops.KEYS, c) is .Some(o) {
+                // In an Outliner that shows only some of the objects, "all" is all of those.
+                if (o == "select.all" || o == "select.invert") && !m.doc.ed.is_editing() && found(m, m.desk.here) is .Some(ids) {
+                    m.doc.ed.choose_these(ids, o == "select.invert")
+                    m.view.changed()
+                } else { let _ = m.run(u, o) }
+            }
         }
     }
 }

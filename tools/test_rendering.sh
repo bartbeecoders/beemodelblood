@@ -51,11 +51,11 @@ echo "ok: a scene without lights and camera, and the way back"
 
 # A view follows light on the graphics card, where that can, and shows what F12 makes.
 crates="$PWD/BeeModel/exchange/samples/crates.obj"
-said="$(do_it "$crates" --size 650x428 --do "run select.none; run view.grid; run render.set width=400 height=400 samples=100 bounces=4; run view.shading kind=Rendered; bench 2; dump; bench 160; shot view.ppm; key F12; run render.save path=~/view.png; dump")"
+said="$(do_it "$crates" --size 400x454 --do "run app.fill; run select.none; run view.grid; run render.set width=400 height=400 samples=100 bounces=4; run view.shading kind=Rendered; bench 2; dump; bench 160; shot view.ppm; key F12; run render.save path=~/view.png; dump")"
 if grep -q "can't follow light" <<<"$said"; then echo "left out: this graphics card can't follow light"; else
     python3 -I - "$tmp/view.ppm" "$tmp/view.png" <<'P'
 import sys, zlib, struct
-d = open(sys.argv[1], 'rb').read()[-650 * 428 * 3:]
+d = open(sys.argv[1], 'rb').read()[-400 * 454 * 3:]
 e = open(sys.argv[2], 'rb').read(); at = 8; z = b''
 while at < len(e):
     n, k = struct.unpack('>I4s', e[at:at + 8]); z += e[at + 8:at + 8 + n] if k == b'IDAT' else b''; at += 12 + n
@@ -64,7 +64,7 @@ for y in range(120, 390):
     r = z[y * 1201 + 1:(y + 1) * 1201]; last = [0, 0, 0]
     for x in range(1200):
         last[x % 3] = (last[x % 3] + r[x]) & 255
-        if x >= 90 * 3 and x < 390 * 3: total += abs(last[x % 3] - d[((y + 28) * 650) * 3 + x]); many += 1
+        if x >= 90 * 3 and x < 390 * 3: total += abs(last[x % 3] - d[((y + 54) * 400) * 3 + x]); many += 1
 assert total / many < 4, f'{total / many} of 255 off on average'
 print(f'ok: a rendered view shows what F12 makes: {total / many:.2f} of 255 off on average')
 P
