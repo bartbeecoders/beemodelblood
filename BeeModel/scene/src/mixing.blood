@@ -1,0 +1,293 @@
+/// All sounds of a film as one: which is heard when, by the frames of the scene or as the shots show those, and the sum of them, 48,000 times a second for
+/// two ears, as videos have it.
+namespace bee_scene
+
+pub const MIX_RATE: u32 = 48_000
+/// `sound`: its place among the scene's. In seconds: when it begins, what is left out of it, and how long it is heard; it begins again if it is shorter.
+@derive(Copy)
+pub struct Heard { pub sound: u64, pub at: f64, pub skip: f64 = 0.0, pub long: f64, pub loud: f32 = 1.0, pub rise: f32 = 0.0, pub fall: f32 = 0.0 }
+/// What was going on when a run of shots ends rings on so long, and fades.
+priv const RINGS: f64 = 0.6
+
+/// What is heard at the frames of the scene: frame `f` begins at `f` / rate seconds.
+pub fn Scene.pieces_here(s: Scene) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let rate = s.film.rate.to_f64()
+    for p in s.movie.players {
+        let loud = s.voice_of(p.folder).loud
+        for t in p.says {
+            let .Some(k) = s.sound_named(t.sound) else { continue }
+            let .Some(i) = p.acts.find_index({ a => a.id == t.id }) else { continue }
+            // Said wildly it is louder.
+            out.push(Heard { sound: k, at: p.acts[i].start.to_f64() / rate, long: sound_seconds(s.sounds[k]).min(p.acts[i].length.to_f64() / rate), loud: loud * p.acts[i].much })
+        }
+    }
+    let narrator = s.voice_of(0).loud
+    for c in s.movie.clips { if c.track == IN_SCENE && s.heard_of(c, c.start.to_f64() / rate) is .Some(p) { out.push(if c.words.is_empty() { p } else { Heard { loud: p.loud * narrator, ..p } }) } }
+    out
+}
+priv fn Scene.heard_of(s: Scene, c: bee_files.Clip, at: f64) -> Option<Heard> {
+    let .Some(k) = s.sound_named(c.sound) else { return .None }
+    if sound_frames(s.sounds[k]) == 0 { return .None }
+    .Some(Heard { sound: k, at, skip: c.skip.to_f64(), long: c.length.to_f64() / s.film.rate.to_f64(), loud: c.loud, rise: c.rise, fall: c.fall })
+}
+/// What is heard while the shots are shown one after the other: the film begins at 0.
+pub fn Scene.pieces_in_film(s: Scene) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let rate = s.film.rate.to_f64()
+    let here = s.pieces_here()
+    let first: i64 = 0
+    let k: u64 = 0
+    while k < s.movie.shots.len() {
+        // Shots whose frames go on from each other are one for the ear.
+        let from = s.movie.shots[k].start
+        let to = shot_end(s.movie.shots[k])
+        k += 1
+        while k < s.movie.shots.len() && s.movie.shots[k].start == to {
+            to = shot_end(s.movie.shots[k])
+            k += 1
+        }
+        let a = from.to_f64() / rate
+        let b = to.to_f64() / rate
+        let shift = first.to_f64() / rate - a
+        for p in here {
+            if p.at + p.long <= a || p.at >= b { continue }
+            let late = (a - p.at).max(0.0)
+            let q = Heard { at: p.at + late + shift, skip: p.skip + late, long: p.long - late, rise: if late > 0.0 { 0.0 } else { p.rise }, ..p }
+            let most = b - (p.at + late) + RINGS
+            if q.long > most {
+                q.long = most
+                q.fall = RINGS.to_f32()
+            }
+            out.push(q)
+        }
+        first += (to - from).to_i64()
+    }
+    let end = first.to_f64() / rate
+    for c in s.movie.clips { if c.track == IN_FILM && s.heard_of(c, (c.start - 1).to_f64() / rate) is .Some(p) && p.at < end { out.push(Heard { long: p.long.min(end - p.at), ..p }) } }
+    out
+}
+/// How long the shots are together.
+pub fn Scene.film_seconds(s: Scene) -> f64 { s.film_frames().to_f64() / s.film.rate.to_f64() }
+
+// ---- the sum
+/// Between two samples there are values too: each is worked out of so many around it, for so many places between them.
+priv const TAPS: u64 = 16
+priv const PHASES: u64 = 256
+priv fn kernel_for(rate: u32) -> Vec<f32> {
+    // What is too high for the mix is left out, as it would sound of something else.
+    let cut = (MIX_RATE.to_f64() / rate.to_f64()).min(1.0)
+    let out: Vec<f32> = Vec.with_capacity((PHASES + 1) * TAPS)
+    for f in 0..PHASES + 1 {
+        let row: [f64; 16] = [0.0; 16]
+        let sum: f64 = 0.0
+        for k in 0..TAPS {
+            let x = k.to_f64() - 7.0 - f.to_f64() / PHASES.to_f64()
+            let y = x * cut * 3.141592653589793
+            let window = if x.abs() >= 8.0 { 0.0 } else { 0.5 + 0.5 * (x / 8.0 * 3.141592653589793).cos() }
+            row[k] = (if y.abs() < 1.0e-9 { 1.0 } else { y.sin() / y }) * window
+            sum += row[k]
+        }
+        for k in 0..TAPS { out.push((row[k] / sum).to_f32()) }
+    }
+    out
+}
+/// Keeps what it needs for the next part.
+pub struct Mixer { priv kernels: Map<u32, Vec<f32>> = Map.new() }
+priv fn sample_at(s: bee_files.Sound, i: i64, way: u64, n: i64, again: bool) -> f32 {
+    let k = i
+    if k < 0 || k >= n {
+        if !again { return 0.0 }
+        k = k % n
+        if k < 0 { k += n }
+    }
+    let at = (k.to_u64() * s.ways.to_u64() + way) * 2
+    let raw = s.data[at].to_u32() | s.data[at + 1].to_u32() << 8
+    (if raw >= 32768 { raw.to_f32() - 65536.0 } else { raw.to_f32() }) / 32768.0
+}
+/// The sum of the pieces from the sample `from` on, so many as `out` has room for: left and right by turns. It isn't held in bounds yet: see `as_samples`.
+pub fn Mixer.add(mut m: Mixer, sounds: [bee_files.Sound], pieces: [Heard], from: i64, mut out: Vec<f32>) {
+    let many = (out.len() / 2).to_i64()
+    let rate = MIX_RATE.to_f64()
+    for p in pieces {
+        if p.sound >= sounds.len() || p.loud <= 0.0 { continue }
+        let s: view bee_files.Sound = sounds[p.sound]
+        let n = sound_frames(s).to_i64()
+        if n == 0 { continue }
+        let first = std.num.max((p.at * rate).ceil().to_i64(), from)
+        let last = std.num.min(((p.at + p.long) * rate).ceil().to_i64(), from + many)
+        if first >= last { continue }
+        if !m.kernels.contains(s.rate) { m.kernels.insert(s.rate, kernel_for(s.rate)) }
+        let .Some(kernel) = m.kernels.get_view(s.rate) else { continue }
+        let step = s.rate.to_f64() / rate
+        // Cut off at once it would click.
+        let rise = p.rise.to_f64().max(0.002)
+        let fall = p.fall.to_f64().max(0.004)
+        let whole = n.to_f64() / s.rate.to_f64()
+        let again = p.skip + p.long > whole + 0.05
+        for i in first..last {
+            let t = i.to_f64() / rate - p.at
+            let gain = p.loud * ((t / rise).min(1.0) * ((p.long - t) / fall).min(1.0)).max(0.0).to_f32()
+            let x = p.skip * s.rate.to_f64() + t * rate * step
+            let whole_part = x.floor()
+            let far = (x - whole_part) * PHASES.to_f64()
+            let row = far.to_u64()
+            let w = (far - row.to_f64()).to_f32()
+            let base = whole_part.to_i64() - 7
+            if !again && base >= n { break }
+            let at = ((i - from) * 2).to_u64()
+            for way in 0..s.ways.to_u64() {
+                let v: f32 = 0.0
+                for k in 0..TAPS {
+                    let c = kernel[row * TAPS + k]
+                    v += sample_at(s, base + k.to_i64(), way, n, again) * (c + (kernel[(row + 1) * TAPS + k] - c) * w)
+                }
+                out[at + way] += v * gain
+                if s.ways == 1 { out[at + 1] += v * gain }
+            }
+        }
+    }
+}
+/// For a card or a file: 16 bits, the lower ones first. What is too loud is bent down softly.
+pub fn as_samples(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len() * 2)
+    for x in v {
+        let a = x.abs()
+        let y = if a <= 0.7 { x } else { (0.7 + 0.3 * ((a - 0.7) / 0.3).tanh()) * (if x < 0.0 { -1.0 } else { 1.0 }) }
+        let k = (y * 32767.0).round().to_i32()
+        let raw = (if k < 0 { k + 65536 } else { k }).to_u32()
+        out.push((raw & 255).to_u8())
+        out.push((raw >> 8).to_u8())
+    }
+    out
+}
+/// All that is heard from one second to another, as a sound: of the film, or at the frames of the scene.
+pub fn Scene.mixed(s: Scene, film: bool, from: f64, to: f64) -> bee_files.Sound {
+    let pieces = if film { s.pieces_in_film() } else { s.pieces_here() }
+    let m = Mixer {}
+    let data: Vec<u8> = []
+    let at = (from * MIX_RATE.to_f64()).round().to_i64()
+    let end = (to * MIX_RATE.to_f64()).round().to_i64()
+    while at < end {
+        let n = std.num.min(end - at, 48_000)
+        let part: Vec<f32> = Vec.filled((n * 2).to_u64(), 0.0)
+        m.add(s.sounds, pieces, at, mut part)
+        data.append_move(as_samples(part))
+        at += n
+    }
+    bee_files.Sound { name: "Film", rate: MIX_RATE, ways: 2, data: move data }
+}
+
+// ---- WAV files
+/// Where its samples are in a WAV file, and how they are written.
+priv struct Waves { from: u64, to: u64, real: bool, ways: u64, rate: u32, wide: u64 }
+priv fn waves_in(data: [u8]) -> Result<Waves, str> {
+    if data.len() < 12 || data[0..4] != [82u8, 73, 70, 70] || data[8..12] != [87u8, 65, 86, 69] { return .Err("it is no WAV file: save the sound as WAV") }
+    let (form, ways, rate, bits): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    let at: u64 = 12
+    while at + 8 <= data.len() {
+        let size = four_bytes(data, at + 4).to_u64()
+        let from = at + 8
+        // One that was written while it was recorded may not know how long it is.
+        let to = std.num.min(from + size, data.len())
+        if data[at..at + 4] == [102u8, 109, 116, 32] && to >= from + 16 {
+            form = two_bytes(data, from)
+            ways = two_bytes(data, from + 2)
+            rate = four_bytes(data, from + 4)
+            bits = two_bytes(data, from + 14)
+            if form == 0xfffe && to >= from + 26 { form = two_bytes(data, from + 24) }
+        } else if data[at..at + 4] == [100u8, 97, 116, 97] {
+            if ways == 0 || ways > 32 || rate < 1000 || rate > 1_000_000 { return .Err("the WAV file doesn't say what is in it") }
+            if !((form == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (form == 3 && bits == 32)) { return .Err("the sound in the WAV file is packed: save it as plain PCM") }
+            return .Ok(Waves { from, to, real: form == 3, ways: ways.to_u64(), rate, wide: (bits / 8).to_u64() })
+        }
+        at = from + size + size % 2
+    }
+    .Err("there is no sound in the WAV file")
+}
+/// One sample of it, from -1 to 1.
+priv fn wave_at(d: [u8], at: u64, real: bool, wide: u64) -> f32 {
+    if real {
+        let v = std.f32.from_bits(four_bytes(d, at))
+        return if v.is_finite() { v } else { 0.0 }
+    }
+    if wide == 1 { return (d[at].to_f32() - 128.0) / 128.0 }
+    let raw: u32 = 0
+    for x in 0..wide { raw = raw | d[at + x].to_u32() << ((4 - wide + x) * 8).to_u32() }
+    (if raw >= 0x8000_0000 { raw.to_f32() - 4294967296.0 } else { raw.to_f32() }) / 2147483648.0
+}
+/// The sound of a WAV file, for one ear or two: of more than those the first two.
+pub fn sound_from(name: str, data: [u8]) -> Result<bee_files.Sound, str> {
+    let w = match waves_in(data) { .Ok(w) => w, .Err(why) => return .Err(why.clone()) }
+    let one = w.ways * w.wide
+    let n = (w.to - w.from) / one
+    if n == 0 { return .Err("there is no sound in it") }
+    if n / w.rate.to_u64() > LONGEST_SOUND { return .Err("it is longer than ${LONGEST_SOUND / 60} minutes: cut it first") }
+    let ways = std.num.min(w.ways, 2)
+    let out: Vec<u8> = Vec.with_capacity(n * ways * 2)
+    for i in 0..n { for k in 0..ways {
+        let v = (wave_at(data, w.from + i * one + k * w.wide, w.real, w.wide).max(-1.0).min(1.0) * 32767.0).round().to_i32()
+        let raw = (if v < 0 { v + 65536 } else { v }).to_u32()
+        out.push((raw & 255).to_u8())
+        out.push((raw >> 8).to_u8())
+    } }
+    .Ok(bee_files.Sound { name: name.clone(), rate: w.rate, ways: ways.to_u32(), data: move out })
+}
+/// As a WAV file.
+pub fn wav_of(s: bee_files.Sound) -> Vec<u8> {
+    let d: Vec<u8> = Vec.with_capacity(s.data.len() + 44)
+    let long = s.data.len().to_u32()
+    d.push_str("RIFF")
+    d.push_u32_le(36 + long)
+    d.push_str("WAVEfmt ")
+    d.push_u32_le(16)
+    d.push_u32_le(1 | s.ways << 16)
+    d.push_u32_le(s.rate)
+    d.push_u32_le(s.rate * s.ways * 2)
+    d.push_u32_le(s.ways * 2 | 16u32 << 16)
+    d.push_str("data")
+    d.push_u32_le(long)
+    d.push_bytes(s.data)
+    d
+}
+/// A voice as loud as every other one: by how loud it is where something is said, as long as that is possible.
+pub fn levelled(move s: bee_files.Sound) -> bee_files.Sound {
+    let n = s.data.len() / 2
+    let part = std.num.max((s.rate * s.ways / 50).to_u64(), 1)
+    let powers: Vec<f64> = []
+    let most: f32 = 0.0
+    let at: u64 = 0
+    while at < n {
+        let sum: f64 = 0.0
+        let to = std.num.min(at + part, n)
+        for i in at..to {
+            let v = sample_at(s, i.to_i64(), 0, n.to_i64(), false)
+            most = most.max(v.abs())
+            sum += (v * v).to_f64()
+        }
+        powers.push(sum / (to - at).to_f64())
+        at = to
+    }
+    let top: f64 = 0.0
+    for p in powers { top = top.max(p) }
+    let sum: f64 = 0.0
+    let many: f64 = 0.0
+    // A fiftieth of the loudest part is no silence.
+    for p in powers { if p > top * 0.02 {
+        sum += p
+        many += 1.0
+    } }
+    if many == 0.0 || most < 1.0e-4 { return s }
+    let k = (0.1 / (sum / many).sqrt()).min(0.9 / most.to_f64()).min(20.0).to_f32()
+    let out: Vec<f32> = [sample_at(s, i.to_i64(), 0, n.to_i64(), false) * k for i in 0..n]
+    // Nothing of it is above 0.9, where it would be bent.
+    let data: Vec<u8> = Vec.with_capacity(n * 2)
+    for v in out {
+        let x = (v * 32767.0).round().to_i32()
+        let raw = (if x < 0 { x + 65536 } else { x }).to_u32()
+        data.push((raw & 255).to_u8())
+        data.push((raw >> 8).to_u8())
+    }
+    s.data = data
+    s
+}
