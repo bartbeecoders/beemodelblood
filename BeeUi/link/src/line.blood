@@ -1,0 +1,139 @@
+/// A socket that only programs of the same user can open: its folder is closed to others, and who connects is asked for from the
+/// kernel as well. One line goes there, and one comes back.
+namespace bee_link
+
+const MS: u64 = 1_000_000
+const READS: u64 = 65536
+
+/// Where such a socket is: in the folder that the system has for running programs of this user. `runs`: what `XDG_RUNTIME_DIR` says.
+pub fn place(runs: Option<str>, folder: str, name: str) -> Option<str> {
+    let .Some(r) = runs else { return .None }
+    if !r.starts_with("/") { return .None }
+    .Some("$r/$folder/$name")
+}
+
+/// A descriptor, and what waits for something to happen at it.
+linear struct Line { fd: std.os.Fd, poll: std.sys.Poller, writes: bool, came: std.bytes.Bytes }
+/// Whoever is at the other side has to be the same user. A socket pair is of nobody else.
+priv fn is_ours(fd: std.os.Fd) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let .Some(who) = (try std.sys.Unix.peer(fd)).ok() else { return false }
+    let .Ok((a, b)) = move try std.sys.Unix.pair() else { return false }
+    let me = (try std.sys.Unix.peer(a)).ok()
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move b)
+    if me is .Some(m) { m.uid() == who.uid() } else { false }
+}
+fn Line.of(move fd: std.os.Fd) -> Option<Line> needs { std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    if !is_ours(fd) || (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let poll = open_poll(fd)
+    if move poll is .Some(p) { return .Some(Line { fd, poll: p, writes: false, came: std.bytes.Bytes.new() }) }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+fn open_poll(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let .Ok(p) = move try std.sys.Poll.open() else { return .None }
+    if (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() {
+        let _ = try std.sys.Poll.close(mut p)
+        return .None
+    }
+    .Some(p)
+}
+fn Line.open(path: str) -> Option<Line> needs { std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    let .Ok(fd) = move try std.sys.Unix.connect(path) else { return .None }
+    Line.of(move fd)
+}
+fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { fd, poll, .. } = move l
+    let p = move poll
+    let _ = try std.sys.Poll.close(mut p)
+    std.sys.Net.close_quiet(move fd)
+}
+/// Which process is at the other side; 0 if that isn't known.
+fn Line.peer(l: Line) -> i32 needs { std.sys.Unix } { if (try std.sys.Unix.peer(l.fd)).ok() is .Some(p) { p.pid() ?? 0 } else { 0 } }
+/// The process at the other side is this one, or one that it started, or one that that started.
+fn Line.is_from(l: Line, pid: i32) -> bool needs { std.sys.Fs, std.sys.Unix } {
+    let p = l.peer()
+    for _ in 0..64 {
+        if p <= 1 || pid <= 1 { return false }
+        if p == pid { return true }
+        p = parent(p)
+    }
+    false
+}
+/// Who started it, or 0.
+priv fn parent(pid: i32) -> i32 needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read("/proc/$pid/stat") else { return 0 }
+    let s = std.text.from_utf8_lossy(b)
+    parent_in(s)
+}
+/// Its name is before that, and may have anything in it.
+fn parent_in(stat: str) -> i32 {
+    let words = 0u64
+    let parts = stat.split(")")
+    if parts.is_empty() { return 0 }
+    for w in parts[parts.len() - 1].split(" ") {
+        if w.is_empty() { continue }
+        words += 1
+        if words == 2 { return ((try std.text.parse_i64(w)).ok() ?? 0).to_i32() }
+    }
+    0
+}
+priv fn Line.wants(mut l: Line, writes: bool) needs { std.sys.Poll } {
+    if l.writes == writes { return }
+    if (try std.sys.Poll.modify_fd(mut l.poll, l.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(if writes { .Writable } else { .Readable }))).is_ok() { l.writes = writes }
+}
+/// Something came, or the end; it waits for so long at most.
+fn Line.ready(mut l: Line, ms: u64) -> bool needs { std.sys.Poll } {
+    l.wants(false)
+    l.waits(ms)
+}
+priv fn Line.waits(mut l: Line, ms: u64) -> bool needs { std.sys.Poll } {
+    let out: Vec<std.sys.PollEvent> = []
+    match try std.sys.Poll.wait(mut l.poll, mut out, .Some(ms * MS)) { .Ok(n) => n > 0, .Err(_) => false }
+}
+/// Takes what is there. `false`: the other side has gone.
+priv fn Line.pull(mut l: Line) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.recv_upto(l.fd, mut l.came, READS) {
+        .Ok(n) => n > 0
+        .Err(e) => e.kind == .WouldBlock
+    }
+}
+/// Whether nobody is at the other side any more, after waiting for so long at most. It says nothing more once its line is read.
+fn Line.gone(mut l: Line, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } { l.ready(ms) && !l.pull() }
+/// Up to the end of the line, without it; `None` if it fails, takes too long, or is longer than `most`.
+fn Line.read(mut l: Line, most: u64, seconds: u64) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let began = std.sys.Clock.now()
+    let seen = 0u64
+    loop {
+        if l.came.view_range(seen, l.came.len()).find_index({ b => b == 10 }) is .Some(i) {
+            let line = std.text.from_utf8_lossy(l.came.view_range(0, seen + i))
+            l.came.consume(seen + i + 1)
+            return .Some(line)
+        }
+        seen = l.came.len()
+        if seen > most || seconds_from(began) > seconds.to_f64() { return .None }
+        if l.ready(100) && !l.pull() { return .None }
+    }
+}
+fn Line.write(mut l: Line, line: str, seconds: u64) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let all = std.bytes.Bytes.new()
+    all.push_str(line)
+    all.push_str("\n")
+    let began = std.sys.Clock.now()
+    let at = 0u64
+    while at < all.len() {
+        match try std.sys.Net.send_from(l.fd, all, at) {
+            .Ok(n) => at += n
+            .Err(e) => {
+                if e.kind != .WouldBlock || seconds_from(began) > seconds.to_f64() { return false }
+                l.wants(true)
+                let _ = l.waits(100)
+            }
+        }
+    }
+    true
+}
+fn seconds_from(t: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - t).to_f64() / 1.0e9 }

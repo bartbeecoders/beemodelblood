@@ -1,0 +1,179 @@
+/// Real sockets in a folder of their own, and real programs.
+namespace bee_link
+
+priv fn call(path: str, tool: str) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    let .Some(l) = Line.open(path) else { return "closed" }
+    let _ = l.write("{\"tool\":\"$tool\",\"given\":{\"n\":3}}", 5)
+    let r = l.read(MOST, 20) ?? "nothing"
+    l.close()
+    r
+}
+/// The app: answers all but what is called "wait".
+priv fn answers(d: Door, many: u64) needs { std.sys.Clock } {
+    let done = 0u64
+    for _ in 0..5000 {
+        if done >= many { return }
+        if d.next() is .Some(a) {
+            done += 1
+            let n = (a.given.get("n") ?? bee_mcp.Json.Null).as_number() ?? 0.0
+            if a.tool != "wait" { d.reply(a.number, Answer.of(if a.tool == "bad" { .Err("no") } else { .Ok("${a.tool} $n") })) }
+        } else { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+priv fn settle(d: Door) -> State needs { std.sys.Clock } {
+    for _ in 0..3000 {
+        let s = d.state()
+        if s != .Opens { return s }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .Opens
+}
+
+test "what is asked at the door gets its answer, and is told when AI is off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bee_window.Waker } {
+        let dir = std.r#test.TempDir.with_prefix("bee_link")?
+        defer dir.close_quiet()
+        let path = place(.Some(dir.path().clone()), "app", SOCKET)
+        let at = path ?? ""
+        let porch = Porch.new()
+        defer porch.close()
+        let d = porch.door()
+        let two = Porch.new()
+        defer two.close()
+        let other = two.door()
+        let seen: Vec<str> = scope {
+            let keeps = fork { keep_door(d) }
+            let also = fork { keep_door(other) }
+            let out: Vec<str> = [call(at, "early")]
+            d.open(path)
+            let _ = settle(d)
+            let app = fork { answers(d, 2) }
+            out.push(call(at, "look"))
+            out.push(call(at, "bad"))
+            std.tasks.Task.join_ok(move app)
+            other.open(path)
+            out.push(if settle(other) is .Refused(w) { w.clone() } else { "it opened" })
+            // One that waits hears that it is off.
+            let waits = fork { call(at, "wait") }
+            answers(d, 1)
+            d.shut()
+            out.push(std.tasks.Task.join_ok(move waits))
+            out.push(call(at, "late"))
+            // It can be opened again at once.
+            d.open(path)
+            out.push(if settle(d) == .Open { "again" } else { "not again" })
+            d.finish()
+            other.finish()
+            std.tasks.Task.join_ok(move keeps)
+            std.tasks.Task.join_ok(move also)
+            out
+        }
+        let is_left = try std.sys.Fs.stat(at)
+        assert seen[0] == "closed"
+        assert seen[1].contains("look 3") && !seen[1].contains("isError\":true")
+        assert seen[2].contains("isError\":true")
+        assert seen[3] == "another window has it on: turn it off there first"
+        assert seen[4].contains(OFF)
+        assert seen[5] == "closed" || seen[5] == "nothing" || seen[5].contains(OFF)
+        assert seen[6] == "again"
+        assert is_left.is_err()
+    }
+}
+
+test "a folder that others can open is refused, and so is a system without one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bee_window.Waker } {
+        let dir = std.r#test.TempDir.with_prefix("bee_link")?
+        defer dir.close_quiet()
+        std.sys.Fs.create_dir_mode("${dir.path()}/app", 0o755)?
+        let porch = Porch.new()
+        defer porch.close()
+        let d = porch.door()
+        let seen: Vec<State> = scope {
+            let keeps = fork { keep_door(d) }
+            d.open(place(.Some(dir.path().clone()), "app", SOCKET))
+            let out: Vec<State> = [settle(d)]
+            d.open(place(.None, "app", SOCKET))
+            out.push(settle(d))
+            d.finish()
+            std.tasks.Task.join_ok(move keeps)
+            out
+        }
+        assert seen[0] is .Refused(a) && a.contains("only you can open")
+        assert seen[1] is .Refused(b) && b.contains("XDG_RUNTIME_DIR")
+    }
+}
+
+test "the assistant's door lets in only what the assistant started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bee_window.Waker } {
+        let dir = std.r#test.TempDir.with_prefix("bee_link")?
+        defer dir.close_quiet()
+        let path = place(.Some(dir.path().clone()), "app", "one.sock")
+        let porch = Porch.new()
+        defer porch.close()
+        let d = porch.door()
+        let seen: Vec<str> = scope {
+            let keeps = fork { keep_door(d) }
+            d.open_for_one(path)
+            let _ = settle(d)
+            let out: Vec<str> = [call(path ?? "", "look")]
+            d.only(std.sys.Process.pid().to_i32())
+            let app = fork { answers(d, 1) }
+            out.push(call(path ?? "", "look"))
+            std.tasks.Task.join_ok(move app)
+            d.finish()
+            std.tasks.Task.join_ok(move keeps)
+            out
+        }
+        assert seen[0].contains("for the assistant of the window alone")
+        assert seen[1].contains("look 3")
+    }
+    assert parent_in("12 (a) b (c) S 7 12 12") == 7
+    assert parent_in("nonsense") == 0
+}
+
+priv fn talk(h: Helper, env: [(str, str)], script: str, says: [str]) -> Vec<str> needs { std.sys.Clock } {
+    h.start(Start { words: ["sh", "-c", script.clone()], folder: "/", env: env.to_vec() })
+    for s in says { h.say(s) }
+    h.hush()
+    let out: Vec<str> = []
+    for _ in 0..4000 {
+        for l in h.hear() { out.push(l.clone()) }
+        if h.ended() { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    out.push(if h.well() { "well" } else { "not well: ${h.wrong()}" })
+    out
+}
+
+test "a program is talked with in lines, and is stopped with what it started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bee_window.Waker } {
+        let bench = Bench.new()
+        defer bench.close()
+        let h = bench.helper()
+        let env = around([("BEE_WORD", "honey")])
+        let (first, second, third, took, there) = scope {
+            let keeps = fork { keep_helper(h) }
+            let first = talk(h, env, "pwd; echo $$BEE_WORD; while read l; do echo \"got $$l\"; done", ["one", "two"])
+            let second = talk(h, env, "echo so >&2; exit 3", [])
+            h.start(Start { words: ["/no/such/program"], folder: "", env: env.clone() })
+            while !h.ended() { std.sys.Clock.sleep(std.time.millis(1)) }
+            let third = h.wrong()
+            // It would go on for long.
+            h.start(Start { words: ["sh", "-c", "sleep 60 & echo $$!; wait"], folder: "", env: env.clone() })
+            let kid: str = ""
+            while kid.is_empty() && !h.ended() {
+                for l in h.hear() { kid = l.clone() }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            let began = std.sys.Clock.now()
+            h.finish()
+            std.tasks.Task.join_ok(move keeps)
+            (first, second, third, seconds_from(began), (try std.sys.Fs.read("/proc/$kid/cmdline")).ok() is .Some(t) && !t.is_empty())
+        }
+        assert first == ["/", "honey", "got one", "got two", "well"]
+        assert second == ["not well: so"]
+        assert third == "it isn't there"
+        assert took < 5.0
+        assert !there
+    }
+}
