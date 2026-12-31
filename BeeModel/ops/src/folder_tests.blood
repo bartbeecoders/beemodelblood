@@ -1,0 +1,83 @@
+namespace bee_ops
+
+priv fn count_in(e: Editor, name: str) -> u64 { if e.scene.folder_named(name) is .Some(f) { e.scene.in_folder(f).len() } else { 99 } }
+priv fn place_named(e: Editor, name: str) -> u64 { e.scene.named(name) ?? 9999 }
+
+test "folders sort the objects" {
+    let e = new_editor()
+    let _ = e.run("select.all")
+    let _ = e.run("object.delete")
+    let _ = e.run("select.object name=Drill")
+    for o in ["object.add kind=Cube name=Leg", "object.add kind=Cube name=Leg at=3,0,0", "object.add kind=Cube name=Leg at=6,0,0", "object.add kind=Cube name=Top at=9,0,0", "object.add kind=Cube name=Seat at=0,9,0", "object.group name=Chair", "object.add kind=Cube name=Back at=3,9,0", "object.group name=Chair"] { assert e.run(o).is_ok() }
+    assert e.run("folder.tidy").is_ok()
+    assert count_in(e, "Leg") == 3 && count_in(e, "Chair") == 2 && count_in(e, "Top") == 99
+    assert e.run("folder.tidy") == .Err("everything is tidy already")
+    // One in another, by its colour, and it can't be in itself.
+    let _ = e.run("select.object name=Top")
+    assert e.run("folder.new name=Leg color=Pink") == .Ok("Leg.001")
+    assert e.run("folder.set name=Leg.001 rename=Table").is_ok() && e.run("folder.set name=Leg inside=Table").is_ok()
+    assert e.run("folder.set name=Table inside=Leg").is_err() && e.run("folder.set name=Table rename=Leg").is_err() && count_in(e, "Table") == 4 && count_in(e, "Leg") == 3
+    assert e.run("select.folder name=Table").is_ok() && e.scene.selected().len() == 4
+    let had = e.scene.folders.clone()
+    let file = e.scene.to_file(bee_files.File {}, e.camera)
+    // It goes, what was in it stays, and undo brings it back.
+    assert e.run("folder.remove name=Table").is_ok()
+    assert count_in(e, "Table") == 99 && count_in(e, "Leg") == 3 && e.scene.objects[place_named(e, "Top")].folder == 0
+    assert e.run("edit.undo").is_ok() && e.scene.folders == had && count_in(e, "Table") == 4
+    assert e.run("edit.redo").is_ok() && count_in(e, "Table") == 99 && e.run("edit.undo").is_ok()
+    // They are in the file.
+    let back = Editor.new(bee_scene.Scene.of(bee_files.read(bee_files.write(file))?))
+    assert back.scene.folders == had && count_in(back, "Table") == 4
+    // Moved into a new one; and what is refused leaves nothing of it.
+    assert e.run("object.set name=Top folder=New locked=true in_pictures=false").is_ok()
+    let top = place_named(e, "Top")
+    assert count_in(e, "New") == 1 && e.scene.objects[top].locked && e.scene.objects[top].absent
+    let n = e.scene.folders.len()
+    assert e.run("object.set name=Top folder=Other glass=-5").is_err() == (e.scene.folders.len() == n)
+}
+test "a list drops objects on folders and on each other" {
+    let e = new_editor()
+    let cube = place_named(e, "Cube")
+    let torus = place_named(e, "Torus")
+    let cone = place_named(e, "Cone")
+    let was = at_of(e, "Torus")
+    e.drop_on([torus, cone], .Some(cube))
+    assert e.scene.above(torus) == [cube] && e.scene.above(cone) == [cube] && at_of(e, "Torus").minus(was).length() < 1.0e-4
+    let steps = e.history.done.len()
+    e.drop_on([cube], .Some(torus))
+    assert e.bad && e.history.done.len() == steps && e.scene.above(cube).is_empty()
+    // What hangs on it goes along into a folder, and it goes into that of its parent.
+    let f = e.new_folder(0, []) ?? 0
+    e.drop_in_folder([cube], f)
+    assert e.scene.in_folder(f) == [cube, torus, cone] || e.scene.in_folder(f).len() == 3
+    let ball = place_named(e, "Sphere")
+    e.drop_on([ball], .Some(torus))
+    assert e.scene.objects[ball].folder == f && e.scene.above(ball) == [torus, cube]
+    e.drop_on([torus], .None)
+    assert e.scene.above(torus).is_empty() && e.scene.above(ball) == [torus]
+    // Two with one name: the number says which.
+    let g = e.new_folder(f, [ball]) ?? 0
+    e.set_folder(g, .Some("Balls"), .Some(2), .None)
+    e.set_folder(f, .None, .None, .Some(g))
+    assert e.bad && e.scene.folder_named("Balls") == .Some(g) && e.scene.in_folder(f).contains(ball)
+    e.remove_folder(f)
+    assert e.scene.folders.len() == 1 && e.scene.folders[0].inside == 0
+}
+test "a list selects from one to another, and gives groups names" {
+    let e = new_editor()
+    let all = [i for i in 0..e.scene.objects.len() if e.scene.is_there(i)]
+    let _ = e.run("select.object name=Sphere")
+    e.choose_to(place_named(e, "Cylinder"), all)
+    assert [e.scene.objects[i].name.clone() for i in e.scene.selected()] == ["Sphere", "Torus", "Cylinder"]
+    e.choose_these([place_named(e, "Sphere"), place_named(e, "Cone")], true)
+    assert e.scene.selected() == [place_named(e, "Cone")]
+    let _ = e.run("select.object name=Torus")
+    let _ = e.run("object.group name=Rings")
+    assert !e.rename_group("Rings", "Cube") && e.rename_group("Rings", "Round") && e.scene.objects[place_named(e, "Torus")].group == "Round"
+    e.set_locked([0], true)
+    e.set_absent([0], true)
+    e.set_visible([0], false)
+    assert e.scene.objects[0].locked && e.scene.objects[0].absent && !e.scene.objects[0].visible
+    for _ in 0..3 { let _ = e.run("edit.undo") }
+    assert !e.scene.objects[0].locked && !e.scene.objects[0].absent && e.scene.objects[0].visible
+}

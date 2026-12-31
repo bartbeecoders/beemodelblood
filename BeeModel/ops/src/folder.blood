@@ -1,0 +1,262 @@
+/// Folders: their commands, and what a list of objects does with these.
+namespace bee_ops
+
+const FULL: str = "there are too many folders"
+priv fn known_folder(s: bee_scene.Scene, name: str) -> Result<u32, str> { if s.folder_named(name.trim()) is .Some(id) { .Ok(id) } else { .Err("no folder \"${name.trim()}\"") } }
+priv fn colored(g: bee_commands.Given) -> Option<u32> {
+    let .Some(c) = g.text("color") else { return .None }
+    if bee_scene.COLORS.find_index({ n => n == c }) is .Some(k) { .Some(k.to_u32()) } else { .None }
+}
+/// The folder of that name, or a new one; "" is none.
+priv fn folder_for(mut s: bee_scene.Scene, name: str) -> Result<u32, str> {
+    if name.trim().is_empty() { return .Ok(0) }
+    if s.folder_named(name.trim()) is .Some(id) { return .Ok(id) }
+    if !is_name(name) { return .Err(NO_NAME) }
+    if s.add_folder(name, 0, 0) is .Some(id) { .Ok(id) } else { .Err(FULL) }
+}
+/// Gives a folder other values; what is `None` stays.
+priv fn set_folder(mut s: bee_scene.Scene, id: u32, name: Option<str>, color: Option<u32>, inside: Option<u32>) -> Result<str, str> {
+    let .Some(k) = s.folder(id) else { return .Err("that folder is gone") }
+    if name is .Some(n) {
+        if !is_name(n) { return .Err(NO_NAME) }
+        let had = s.folder_named(n.trim())
+        // One that has its name already keeps it, also if a file gave that to another one too.
+        if had.is_some() && had != .Some(id) && s.folders[k].name != n.trim() { return .Err("there is a folder ${n.trim()} already") }
+        s.touch_folders()
+        s.folders[k].name = n.trim()
+    }
+    if color is .Some(c) {
+        s.touch_folders()
+        s.folders[k].color = c
+    }
+    if inside is .Some(to) {
+        if to != 0 && bee_scene.folder_within(s.folders, to, id) { return .Err("a folder can't be in itself") }
+        s.touch_folders()
+        s.folders[k].inside = to
+    }
+    .Ok("")
+}
+priv fn folder_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Result<str, str> {
+    let name = g.text("name") ?? ""
+    if id == "folder.tidy" { return tidy(mut s) }
+    if id == "folder.new" {
+        let inside = 0u32
+        if g.text("inside") is .Some(n) && !n.trim().is_empty() { inside = match known_folder(s, n) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) } }
+        if name.is_empty() { name = "Folder" }
+        if !is_name(name) { return .Err(NO_NAME) }
+        let .Some(new) = s.add_folder(name, inside, colored(g) ?? 0) else { return .Err(FULL) }
+        if g.flag("empty") != .Some(true) { s.put_in_folder(s.selected(), new) }
+        return .Ok(s.folders[s.folders.len() - 1].name.clone())
+    }
+    if id == "folder.put" {
+        let ids = match some(s) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+        let to = match folder_for(mut s, name) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) }
+        s.put_in_folder(ids, to)
+        return .Ok(if to == 0 { "${many(ids.len())} in no folder now" } else { "${many(ids.len())} in ${name.trim()}" })
+    }
+    let one = match known_folder(s, name) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) }
+    match id {
+        "folder.set" => {
+            let inside: Option<u32> = .None
+            if g.text("inside") is .Some(n) { inside = .Some(if n.trim().is_empty() { 0u32 } else { match known_folder(s, n) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) } }) }
+            set_folder(mut s, one, g.text("rename"), colored(g), inside)
+        }
+        "folder.remove" => {
+            s.remove_folder(one)
+            .Ok("The folder is gone; what was in it stays")
+        }
+        // select.folder
+        _ => {
+            let ids = [i for i in s.in_folder(one) if s.objects[i].visible]
+            if ids.is_empty() { return .Err("nothing in it is shown") }
+            if g.flag("extend") == .Some(true) {
+                for i in ids { s.select(i, true) }
+                s.set_active(.Some(ids[ids.len() - 1]))
+            } else { s.select_only(ids) }
+            .Ok("")
+        }
+    }
+}
+
+/// Its name without a number at its end: what "Leg.001" and "Leg 2" have in common.
+priv fn stem_of(name: str) -> str {
+    let n = name.len()
+    while n > 0 && name.byte(n - 1) >= 48 && name.byte(n - 1) <= 57 { n -= 1 }
+    while n > 0 && (name.byte(n - 1) == 46 || name.byte(n - 1) == 95 || name.byte(n - 1) == 45 || name.byte(n - 1) == 32) { n -= 1 }
+    if n == 0 { name.clone() } else { name[..n].clone() }
+}
+priv fn tidy(mut s: bee_scene.Scene) -> Result<str, str> {
+    let order: Vec<(str, u32)> = []
+    let sets: Vec<Vec<u64>> = []
+    let at: Map<str, u64> = Map.new()
+    for i in 0..s.objects.len() {
+        if !s.is_there(i) || s.folder_of(i) != 0 { continue }
+        // Parts of a group belong together.
+        let (name, color) = if s.objects[i].light().is_some() { ("Lights", 3u32) } else if s.objects[i].lens().is_some() { ("Cameras", 8u32) } else { (stem_of(if s.objects[i].group.is_empty() { s.objects[i].name } else { s.objects[i].group }), 0u32) }
+        if at.lookup(name) is .Some(k) { sets[k].push(i) } else {
+            at.insert(name.clone(), sets.len())
+            order.push((name, color))
+            sets.push([i])
+        }
+    }
+    let made: u64 = 0
+    let moved: u64 = 0
+    let next = s.folders.len()
+    let turn: [u32; 8] = [6, 4, 2, 7, 5, 1, 3, 8]
+    for k in 0..order.len() {
+        let name = order[k].0.clone()
+        let color = order[k].1
+        let there = s.folder_named(name)
+        // One alone needs no folder, but for a light or a camera, or if there is one for it.
+        if sets[k].len() < 2 && color == 0 && there.is_none() { continue }
+        if there.is_none() {
+            there = s.add_folder(name, 0, if color > 0 { color } else { turn[next % 8] })
+            if there.is_none() { return .Err(FULL) }
+            if color == 0 { next += 1 }
+            made += 1
+        }
+        s.put_in_folder(sets[k], there ?? 0)
+        moved += sets[k].len()
+    }
+    // Those with nothing in them go, and then those that had only such ones.
+    let gone: u64 = 0
+    loop {
+        let used: Set<u32> = Set.new()
+        for i in 0..s.objects.len() { if !s.objects[i].gone { let _ = used.insert(s.objects[i].folder) } }
+        for f in s.folders { let _ = used.insert(f.inside) }
+        let empty = [f.id for f in s.folders if !used.contains(f.id)]
+        if empty.is_empty() { break }
+        for id in empty { s.remove_folder(id) }
+        gone += empty.len()
+    }
+    if made + moved + gone == 0 { return .Err("everything is tidy already") }
+    .Ok("${many(moved)} sorted, $made new folder${if made == 1 { "" } else { "s" }}${if gone > 0 { ", $gone empty one${if gone == 1 { "" } else { "s" }} gone" } else { "" }}")
+}
+
+// ---- for a list of the objects: each is a step of its own
+/// Ends what is open, does this, and keeps it as a step; or says why not.
+priv fn Editor.step(mut e: Editor, name: str, move r: Result<str, str>) -> bool {
+    match move r {
+        .Ok(t) => {
+            if e.keep(name) is .Err(why) {
+                e.say(why, true)
+                return false
+            }
+            e.say(t, false)
+            true
+        }
+        .Err(why) => {
+            e.scene.roll_back()
+            e.say(why, true)
+            false
+        }
+    }
+}
+/// The eye, the lock and the camera in a list.
+pub fn Editor.set_visible(mut e: Editor, ids: [u64], on: bool) {
+    e.end_open("Edit")
+    for i in ids { e.scene.show(i, on) }
+    let _ = e.step(if on { "Show" } else { "Hide" }, .Ok(""))
+}
+pub fn Editor.set_locked(mut e: Editor, ids: [u64], on: bool) {
+    e.end_open("Edit")
+    for i in ids { if e.scene.objects[i].locked != on {
+        e.scene.touch(i)
+        e.scene.objects[i].locked = on
+    } }
+    let _ = e.step(if on { "Lock" } else { "Unlock" }, .Ok(""))
+}
+pub fn Editor.set_absent(mut e: Editor, ids: [u64], on: bool) {
+    e.end_open("Edit")
+    for i in ids { if e.scene.objects[i].absent != on {
+        e.scene.touch(i)
+        e.scene.objects[i].absent = on
+    } }
+    let _ = e.step(if on { "Not in pictures" } else { "In pictures" }, .Ok(""))
+}
+/// All that a list has from the active one to this one, as Shift does.
+pub fn Editor.choose_to(mut e: Editor, i: u64, all: [u64]) {
+    let from: Option<u64> = if e.scene.active is .Some(a) { all.find_index({ k => k == a }) } else { .None }
+    let to = all.find_index({ k => k == i })
+    if from is .Some(a) && to is .Some(b) {
+        e.end_open("Edit")
+        if e.scene.editing.is_some() {
+            e.picks = e.level()
+            e.scene.set_editing(.None)
+        }
+        for k in all[std.num.min(a, b)..std.num.max(a, b) + 1] { if e.scene.objects[k].visible { e.scene.select(k, true) } }
+        let _ = e.step("Select", .Ok(""))
+    } else { e.choose(i, [i], true) }
+}
+/// Selects these alone; or of these, what isn't selected. For a list that doesn't show everything: what it doesn't show isn't
+/// selected then, or Delete would take it unseen.
+pub fn Editor.choose_these(mut e: Editor, ids: [u64], invert: bool) {
+    e.end_open("Edit")
+    let now = [i for i in ids if e.scene.objects[i].visible && !(invert && e.scene.objects[i].selected)]
+    let active = e.scene.active
+    e.scene.select_only(now)
+    if active is .Some(a) && now.contains(a) { e.scene.set_active(active) }
+    let _ = e.step(if invert { "Invert selection" } else { "Select all" }, .Ok(""))
+}
+/// Objects are dropped on a folder; 0: on none.
+pub fn Editor.drop_in_folder(mut e: Editor, ids: [u64], folder: u32) {
+    e.end_open("Edit")
+    e.scene.nest_in_folder(ids, folder)
+    let _ = e.step("Move to folder", .Ok(""))
+}
+/// Objects are dropped on another one, which they then hang on; or with `None` beside all.
+pub fn Editor.drop_on(mut e: Editor, ids: [u64], to: Option<u64>) {
+    e.end_open("Edit")
+    let .Some(p) = to else {
+        e.scene.let_go(e.scene.tops(ids))
+        let _ = e.step("Clear parent", .Ok(""))
+        return
+    }
+    // What hangs on another one of them stays there.
+    let tops = e.scene.tops([i for i in ids if i != p])
+    let r: Result<str, str> = .Ok("${if tops.len() == 1 { e.scene.objects[tops[0]].name.clone() } else { many(tops.len()) }} on ${e.scene.objects[p].name} now")
+    for i in tops {
+        let mine = if e.scene.objects[i].hung is .Some(h) { h.to == p } else { false }
+        if !mine && e.scene.hang(i, p) is .Err(why) {
+            r = .Err(why.clone())
+            break
+        }
+    }
+    // The list shows them under it then.
+    if r.is_ok() { e.scene.nest_in_folder(tops, e.scene.folder_of(p)) }
+    let _ = e.step("Parent", move r)
+}
+/// Other values for a folder, named by its number: two may have one name.
+pub fn Editor.set_folder(mut e: Editor, id: u32, name: Option<str>, color: Option<u32>, inside: Option<u32>) {
+    e.end_open("Edit")
+    let r = set_folder(mut e.scene, id, name, color, inside)
+    let _ = e.step(if name.is_some() { "Rename folder" } else { "Set folder" }, move r)
+}
+pub fn Editor.remove_folder(mut e: Editor, id: u32) {
+    e.end_open("Edit")
+    e.scene.remove_folder(id)
+    let _ = e.step("Remove folder", .Ok("The folder is gone; what was in it stays"))
+}
+/// A new one in another, or in none. `with`: these go into it. Gives its number.
+pub fn Editor.new_folder(mut e: Editor, inside: u32, with: [u64]) -> Option<u32> {
+    e.end_open("Edit")
+    let new = e.scene.add_folder("Folder", inside, (e.scene.folders.len() % 8 + 1).to_u32())
+    if new is .Some(f) { e.scene.put_in_folder(with, f) }
+    if e.step("New folder", if new.is_some() { .Ok("") } else { .Err(FULL) }) { new } else { .None }
+}
+/// Another name for a group. `false`: it keeps its own.
+pub fn Editor.rename_group(mut e: Editor, old: str, wanted: str) -> bool {
+    let new = wanted.trim()
+    if new == old { return false }
+    e.end_open("Edit")
+    let r: Result<str, str> = .Ok("The group is $new now")
+    if !is_name(new) { r = .Err(NO_NAME) } else if e.scene.named(new).is_some() { r = .Err("an object is called $new already: give the group another name") }
+    else {
+        for o in e.scene.objects { if !o.gone && o.group == new { r = .Err("there is a group $new already") } }
+    }
+    if r.is_ok() { for i in 0..e.scene.objects.len() { if !e.scene.objects[i].gone && e.scene.objects[i].group == old {
+        e.scene.touch(i)
+        e.scene.objects[i].group = new.clone()
+    } } }
+    e.step("Rename group", move r)
+}

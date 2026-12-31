@@ -41,9 +41,25 @@ and animation by keys.
 
 `./run.sh crates` opens a sample with pictures on its materials, which is an OBJ file with its pictures in `BeeModel/exchange/samples`.
 
-Shading, at the top of the panel at the side, has Wire, Solid, Material and Rendered. Rendered shows the scene in its own light: lamps, things that glow, the
+Above each view are the four ways to show it: Wireframe, Solid, Material and Rendered. Rendered shows the scene in its own light: lamps, things that glow, the
 sky, shadows, mirrors and glass. It gets finer while nothing changes, as fine as the panel says for F12. The graphics card has to know Vulkan's ray
 queries (`VK_KHR_ray_query`); with another one it looks as Material does, and the view says so.
+
+## Areas, the Outliner and Properties
+
+The window is divided into areas. Drag the border between two to move it. The buttons at the right above each one fill the window with it (Ctrl+Space with the
+pointer there does too), split it to the right or below, and close it; the menu at its left chooses what it shows: 3D View, Outliner or
+Properties. View has Standard layout and Four views: from above, the front and the right, and the one that you had. Each view has its own side and shading, and
+keys go to the one under the pointer. How the window is divided is kept for the next time.
+
+The Outliner lists every object, in folders with colours, with children under their parents, and at the right whether it can be clicked, is in pictures and is shown.
+Two clicks rename, and Shift takes a row of them. Drag objects onto a folder to put them in it, onto an object to hang them on that, and below all rows to take them out.
+Below the list are a filter; Tidy, which sorts what is in no folder; and +, a new folder for what is selected. M in a view moves what is selected to a folder. All of
+that can be undone and is in the file, as beemodelrt has it.
+
+Properties has a tab each for the object, its modifiers, physics and materials, and for pictures and the view.
+
+In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run app.layout kind=Four`, `run app.tab name=Physics`. `./run.sh areas` tests all this.
 
 ## Selecting, moving and undo
 
@@ -70,7 +86,7 @@ new faces, and through the modifiers; only Decimate and Remesh make a mesh witho
 
 ## Materials
 
-Materials, in the panel at the side, has what the active object is made of: its colour, metallic, roughness, glass, coat, opacity and glow. "Made of" gives it a
+Material, in Properties, has what the active object is made of: its colour, metallic, roughness, glass, coat, opacity and glow. "Made of" gives it a
 material that others have too, or a new one with a name. All that is made of one material changes together, and one that nothing is made of any more is gone.
 
 Picture puts a PNG or JPEG on it, by which its colour is multiplied, with holes where it is clear. It lies as a box, flat, around a ball, or by the mesh's own
@@ -87,7 +103,7 @@ In scripts: `run object.set color=1,0,0 roughness=0.2`, `run material.assign nam
 What an object goes through before it is shown; its own mesh stays as it is. `BeeModel/scene/src/modify.blood` has the table
 of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Boolean, Decimate, Remesh and Smooth by angle. Not yet:
 Skeleton, Cloth, Soft body, Particles and Liquid; a file that has them says so at the bottom of the view. Select an object, and
-the panel at the side has its modifiers. File, Save keeps what was changed.
+Modifiers in Properties has them. File, Save keeps what was changed.
 
 Boolean cuts an object with another one, joins the two, or leaves what they share: choose the other one under it, and hide
 that with the eye in the list of objects. The edges that it makes stay sharp: it can't round them yet, as beemodelrt can.
@@ -98,7 +114,7 @@ and a checkout of beemodelrt beside this one.
 ## Pictures
 
 F12 makes a picture of the scene, seen through its camera, or as the view shows it when there is none. It appears at once and gets finer while
-you watch; Escape or F12 goes back to the model, and F11 shows the last one again. The wheel zooms and a drag moves it. Render in the panel at the side has its size,
+you watch; Escape or F12 goes back to the model, and F11 shows the last one again. The wheel zooms and a drag moves it. Render in Properties has its size,
 how many rays each point gets, taking noise out, brightness, colours and the light all around: they belong to the scene, so undo and Save cover
 them. Save there writes a PNG. `./run.sh render` starts with a scene that has lights, glass and metal.
 
@@ -110,7 +126,7 @@ this one; `./run.sh rendering quick` tests the rest.
 ## Physics
 
 Things fall, slide, roll, pile up, hang on joints and break. `./run.sh falling` and `./run.sh breaking` open scenes to try it with: Space plays and stops, Left and Right go a
-frame back and on, and with Shift to the first and last one. Select an object, and Physics in the panel at the side says
+frame back and on, and with Shift to the first and last one. Select an object, and Physics in Properties says
 whether it falls (Active) or is fallen on (Passive), what shape it is taken for, its mass, friction and bounce. The Object menu has it for all
 that are selected, and "Begin here", which leaves them where they have fallen to. A change goes back to the first frame. Undo and saving know of it all.
 
@@ -152,7 +168,7 @@ of the page one chooses which axis is up and a scale, as one unit is a metre her
 
 STEP files (.step, .stp) have solids with exact curves and surfaces. They become meshes, in the size that the file says, with the
 place, name and colours of each part; Round says how fine they become: 16, 32 or 64 parts in a circle. Parts that are there more
-than once share a mesh. An assembly comes without its folders, which this version doesn't have yet. `./run.sh FILE.obj` starts
+than once share a mesh. An assembly comes as a folder. `./run.sh FILE.obj` starts
 with that file alone, and `run file.import path=x.stl scale=0.001` does it in a script, with `round=64` for STEP.
 
 `BeeModel/exchange` reads OBJ and STL, and `BeeModel/step` STEP, on another thread, so the window goes on. `./run.sh importing`
