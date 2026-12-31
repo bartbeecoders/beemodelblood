@@ -69,6 +69,26 @@ has "Tab leaves edit mode"; has "mesh.bee"
 said="$(do_it mesh.bee --do "run scene.list; key Tab; run mesh.select_all; key Delete; click Delete faces; run scene.list")"
 [[ "$(faces 1)" == 10 && "$(faces 2)" == 0 ]] || fail "an edited mesh in a file: $said"
 echo "ok: an edited mesh is saved and opened again"
+# The knife from side to side of the front: a point back with Ctrl+Z, and again. Then Escape, and a line that ends within the face.
+said="$(do_it --do "$cube; key Tab; dump; move 400 380; click Start Knife; move 60 300; press left; release left; wait 1; move 500 330; press left; release left; wait 1; key ctrl+z; dump; move 950 300; press left; release left; wait 1; shot knife.ppm; key Enter; run scene.list; key ctrl+z; run scene.list; key K; move 60 300; press left; release left; move 950 300; press left; release left; key Escape; run scene.list; key K; move 505 400; press left; release left; key Enter; run scene.list")"
+has 'tab "Proportional" false'
+[[ "$(faces 1)" -ge 7 && "$(faces 2)" == 6 && "$(faces 3)" == 6 && "$(faces 4)" == 6 ]] || fail "the knife: $said"
+grep -aq . knife.ppm || fail "no picture of the knife"
+echo "ok: the knife cuts, and takes a click back"
+
+# What is near goes along: the wheel changes how far, and O while it moves lets go. The commands say how many places there are.
+sheet="$front; run select.all; run object.delete; run object.add kind=Plane name=Box; key Tab; run mesh.loop_cut edge=0 cuts=9; run mesh.loop_cut edge=0 cuts=9; key 3; run mesh.select_none; run view.top; run view.all; move 505 400; press left; release left"
+said="$(do_it --do "$sheet; key O; dump; key G; key Z; key 1; shot a.ppm; wheel -1; wheel -1; wheel -1; shot b.ppm; key O; shot c.ppm; key Enter; dump")"
+grep -q 'tab "Proportional" true' <<<"$said" && [[ "$(grep 'tab "Proportional"' <<<"$said" | tail -1)" == *false* ]] || fail "O doesn't turn it on and off: $said"
+for p in "a b" "b c"; do read -r x y <<<"$p"; ! cmp -s "$x.ppm" "$y.ppm" || fail "proportional editing looks the same in $x and $y"; done
+echo "ok: what is near goes along"
+
+# Normals that were set by hand are saved, and given up.
+said="$(do_it --do "$cube; key Tab; key 3; run mesh.select_all; run mesh.shade smooth=true; run mesh.select_facing way=0,0,1; move 1000 700; click Mesh; click Normals from faces; key Tab; run scene.list; key ctrl+s; type ~/looks; key Enter; title")"
+has "normals=set-by-hand"; has "looks.bee"
+said="$(do_it looks.bee --do "run scene.list; run select.object name=Box; key Tab; key 3; run mesh.select_all; click Mesh; click Automatic normals; run scene.list")"
+[[ "$(grep -c 'normals=set-by-hand' <<<"$said")" == 1 ]] || fail "normals set by hand in a file: $said"
+echo "ok: normals set by hand"
 said="$(do_it falling --do "run app.tab name=Physics; key Right; key Right; dump; key Space; wait 2; dump; key Space; dump; key shift+Right; dump; key shift+Left; dump; run scene.list")"
 has 'button "Stop"'; has 'number "Frame" 3 '; has 'number "Frame" 250 '; has 'number "Frame" 1 '
 [[ "$(grep -c '^\(([a-z ]*) \)\?button "Play"' <<<"$said")" == 4 ]] || fail "Space plays and stops: $said"

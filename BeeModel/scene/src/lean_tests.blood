@@ -1,0 +1,136 @@
+namespace bee_scene
+
+priv fn as_near(a: [Vec3], b: [Vec3], far: f32) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !(a[i].minus(b[i]).length() < far) { return false } }
+    true
+}
+/// A cylinder that looks as something else would, in part.
+priv fn bent_looks() -> Mesh {
+    let m = Mesh.cylinder(12, 1.0)
+    let l = m.looks(true)
+    for i in 0..l.len() { l[i] = if i % 5 == 0 { Vec3.zero() } else { l[i].plus(Vec3.new(0.3, -0.2, 0.4 * (i % 3).to_f32())).unit() } }
+    m.with_looks(l)
+}
+priv fn shaped_by(kind: u64, set: [(u64, f32)], m: Mesh) -> Mesh {
+    let k = Modifier.new(kind)
+    for v in set { k.values[v.0] = v.1 }
+    match k.run(m, .None) { .Ok(r) => r.clone(), .Err(_) => Mesh.empty() }
+}
+priv fn everywhere(m: Mesh) -> Vec<bool> { Vec.filled(m.count(), true) }
+
+test "looks are kept as they were set" {
+    let m = Mesh.cylinder(12, 1.0)
+    let auto = m.looks(true)
+    assert !m.with_looks(auto).is_leaning() && !m.with_looks(auto[1..]).is_leaning()
+    let want: Vec<Vec3> = [auto[i].plus(Vec3.new(i.to_f32().sin(), (i.to_f32() * 1.7).cos(), 0.3)).unit() for i in 0..auto.len()]
+    let b = m.with_looks(want)
+    assert as_near(b.looks(true), want, 1.0e-4) && !b.is_even() && b != m
+    // A flat object is flat.
+    assert b.looks(false) == m.looks(false)
+    // In a file and back.
+    let .Some(back) = Mesh.from_shape(b.to_shape()) else { assert false
+        return }
+    assert back == b && b.looking_plain(everywhere(b)) == m
+    // Those with nothing to say stay as the shape has them.
+    let told = looks_told(bent_looks())
+    for i in 0..told.len() { assert (told[i] == Vec3.zero()) == (i % 5 == 0) }
+}
+test "looks go along with what moves" {
+    let m = bent_looks()
+    let was = m.looks(true)
+    let turn = Mat4.turned(Vec3.new(1.0, 2.0, 0.5).unit(), 70.0)
+    let t = m.moved_to([turn.point(p) for p in m.points])
+    assert as_near(t.looks(true), [turn.direction(n) for n in was], 1.0e-3) && as_near(moved_by(m, turn).looks(true), t.looks(true), 1.0e-3)
+    // Longer along X, and mirrored: what looked along the surface still does.
+    let long = Mat4.identity()
+    long.m[0] = -3.0
+    let told = looks_told(moved_by(m, long))
+    for f in 0..m.count() {
+        let a = m.starts[f].to_u64()
+        let n = face(m, f).len()
+        for i in 0..n {
+            let o = was[a + n - 1 - i]
+            let k = told[a + i]
+            if k != Vec3.zero() { assert k.minus(Vec3.new(-o.x / 3.0, o.y, o.z).unit()).length() < 1.0e-3 }
+        }
+    }
+}
+test "looks stay when faces are cut, turned and taken away" {
+    let m = bent_looks()
+    let t = topo_of(m)
+    let was = looks_told(m)
+    let off = Vec.filled(m.count(), false)
+    off[3] = true
+    let left: Vec<Vec3> = []
+    for f in 0..m.count() { if !off[f] { for k in m.starts[f]..m.starts[f + 1] { left.push(was[k.to_u64()]) } } }
+    assert as_near(looks_told(only_faces(m, [!o for o in off])), left, 1.0e-3)
+    assert as_near(looks_told(flipped(flipped(m, off), off)), was, 1.0e-3)
+    let over = looks_told(flipped(m, everywhere(m)))
+    for f in 0..m.count() {
+        let a = m.starts[f].to_u64()
+        let n = face(m, f).len()
+        for i in 0..n { assert over[a + i].plus(was[a + n - 1 - i]).length() < 1.0e-3 }
+    }
+    // Across a side, which has four corners.
+    let f: u64 = 1
+    let a = m.points[face(m, f)[0].to_u64()]
+    let b = m.points[face(m, f)[1].to_u64()]
+    let .Some(e) = between(t, face(m, f)[0], face(m, f)[1]) else { assert false
+        return }
+    let .Some(r) = loop_cut(m, t, Mat4.identity(), e, 1) else { assert false
+        return }
+    let c = r.mesh.clone()
+    lean_as(mut c, m)
+    let all = m.looks(true)
+    let new = c.looks(true)
+    let s = m.starts[f].to_u64()
+    let middle = a.plus(b).times(0.5)
+    let want = all[s].plus(all[s + 1]).unit()
+    let found = false
+    for k in 0..c.corners.len() { if c.points[c.corners[k].to_u64()].minus(middle).length() < 1.0e-4 && new[k].minus(want).length() < 0.02 { found = true } }
+    assert found && c.count() > m.count()
+}
+test "modifiers keep looks" {
+    let m = bent_looks()
+    for i in 0..m.points.len() { m.points[i].x += 3.0 }
+    let was = looks_told(m)
+    let n = was.len()
+    let k = shaped_by(MIRROR, [(0, 1.0)], m)
+    let l = looks_told(k)
+    assert k.corners.len() == 2 * n && as_near(l[..n], was, 1.0e-3)
+    for f in 0..m.count() {
+        let a = m.starts[f].to_u64()
+        let c = face(m, f).len()
+        for i in 0..c { assert l[n + a + i].minus(across_axis(was[a + c - 1 - i], 0)).length() < 1.0e-3 }
+    }
+    let three = looks_told(shaped_by(ARRAY, [(0, 3.0)], m))
+    assert three.len() == 3 * n
+    for i in 0..3 { assert as_near(three[i * n..(i + 1) * n], was, 1.0e-3) }
+    assert !shaped_by(SUBDIVISION, [(0, 1.0)], m).is_leaning()
+}
+test "faces can say how the ones around them look" {
+    let m = shaped_by(BEVEL, [(0, 0.2)], Mesh.cube(2.0))
+    let big = [twice_area(m, f).length() > 2.0 for f in 0..m.count()]
+    let l = m.looking_as(big).looks(true)
+    for f in 0..m.count() { if big[f] { for k in m.starts[f]..m.starts[f + 1] { assert l[k.to_u64()].minus(m.normal(f)).length() < 1.0e-4 } } }
+    for n in l { assert (n.x.abs().max(n.y.abs()).max(n.z.abs()) - 1.0).abs() < 1.0e-4 }
+}
+test "a piece that breaks off looks as the whole did" {
+    let m = Mesh.sphere(1.0, 24, 12)
+    let l = match shatter(m, Mat4.identity(), Breaks { count: 6, smooth: true }) { .Ok(l) => l.clone(), .Err(_) => [] }
+    assert l.len() > 3
+    let old: u64 = 0
+    for p in l {
+        let looks = p.looks(true)
+        for f in 0..p.count() { for k in p.starts[f]..p.starts[f + 1] {
+            let at = p.points[p.corners[k.to_u64()].to_u64()]
+            // On the ball it looks away from the middle, as before; on a crack as that does.
+            let out = looks[k.to_u64()].minus(at.unit()).length()
+            let flat = looks[k.to_u64()].minus(p.normal(f)).length()
+            assert out < 0.05 || flat < 0.01
+            if out < 0.05 { old += 1 }
+        } }
+    }
+    assert old > 500
+}
