@@ -91,7 +91,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint | shaping | sculpt | weights) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;

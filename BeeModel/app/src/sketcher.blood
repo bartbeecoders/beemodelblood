@@ -1,0 +1,413 @@
+/// Sketching in the window: the pens, the rules, the sizes, and what is drawn over the view. What it does is in `bee_ops`.
+namespace beemodel
+
+/// What is known of the active sketch, worked out once for each change of it.
+struct Sketching {
+    /// Of which object, and how that was.
+    of: Option<u64> = .None
+    was: Option<bee_sketch.Sketch> = .None
+    /// In how many ways it can still move, and which points can't.
+    free: u64 = 0
+    still: Vec<bool> = []
+    /// Why there is no solid.
+    wrong: str = ""
+    /// One was drawing when that was looked at last.
+    drew: bool = false
+}
+const SKETCH_MENU: str = "sketch"
+priv const PEN_ICONS: [bee_ui.Icon; 5] = [.Select, .Edge, .Plane, .Sphere, .Curve]
+priv const PEN_TIPS: [str; 5] = [
+    "Click a line or a point to choose it, with Shift for more; drag to move it, as far as the rules allow",
+    "Click from place to place; type a length. Nearly level or upright becomes that",
+    "Click two corners; or type its width and its height, with Enter after each",
+    "Click its middle, then its edge; or type its radius",
+    "Click where it begins, where it ends, and a place between",
+]
+/// Things that are done with what is chosen: a name, its picture, its order, what it is.
+struct Deed { name: str, icon: bee_ui.Icon, order: str, tip: str }
+priv const CHOSEN: [Deed; 3] = [
+    Deed { name: "Size", icon: .Measure, order: "app.sketch_size", tip: "How long a line is, how wide a circle, how far two points are from each other, or an angle: type it" },
+    Deed { name: "Guide", icon: .Constraint, order: "app.sketch_guide", tip: "It is there to hold on to, and no part of the outline" },
+    Deed { name: "Delete", icon: .Trash, order: "app.sketch_delete", tip: "And the rules that it has" },
+]
+/// Of the corners of the solid: no rules of the lines.
+priv const CORNERS: [Deed; 2] = [
+    Deed { name: "Round", icon: .Curve, order: "app.sketch_rule kind=Round", tip: "The chosen corners become arcs: type their radius, or 0 for sharp. With nothing chosen: all corners" },
+    Deed { name: "Chamfer", icon: .Bevel, order: "app.sketch_rule kind=Chamfer", tip: "The chosen corners are cut off: type how far. With nothing chosen: all corners" },
+]
+priv const RULES: [Deed; 9] = [
+    Deed { name: "Level", icon: .Minus, order: "app.sketch_rule kind=Level", tip: "The chosen lines are level" },
+    Deed { name: "Upright", icon: .ChevronUp, order: "app.sketch_rule kind=Upright", tip: "The chosen lines are upright" },
+    Deed { name: "Parallel", icon: .SplitV, order: "app.sketch_rule kind=Parallel", tip: "Lines run beside each other" },
+    Deed { name: "Square", icon: .Inset, order: "app.sketch_rule kind=Square", tip: "Lines are at a right angle" },
+    Deed { name: "Equal", icon: .Duplicate, order: "app.sketch_rule kind=Equal", tip: "Lines are as long, or circles as wide, as the one chosen first" },
+    Deed { name: "Touch", icon: .Snap, order: "app.sketch_rule kind=Touch", tip: "A circle or an arc touches a line, or another one" },
+    Deed { name: "Middle", icon: .Pivot, order: "app.sketch_rule kind=Middle", tip: "A point is in the middle of a line" },
+    Deed { name: "On", icon: .Link, order: "app.sketch_rule kind=On", tip: "A point is on a line or a circle" },
+    Deed { name: "Fixed", icon: .Lock, order: "app.sketch_rule kind=Fixed", tip: "A point stays where it is" },
+]
+
+// ---- what goes on
+/// The sketch of the active object.
+fn active_sketch(m: Model) -> Option<bee_sketch.Sketch> { if active_of(m) is .Some(i) { m.doc.ed.scene.objects[i].sketch.clone() } else { .None } }
+/// Before each frame is described: whether one still draws, and how free the sketch is.
+fn sketch_frame(mut m: Model) {
+    // Another tool, and that goes on instead.
+    if m.doc.ed.drafting.on && m.doc.ed.tool != .Select { m.doc.ed.draft_end() }
+    m.doc.ed.draft_check()
+    let draws = m.doc.ed.drafts()
+    if draws != m.sketch.drew {
+        m.sketch.drew = draws
+        m.view.changed()
+        // Properties shows it as soon as one draws.
+        if draws {
+            m.brush.tab = false
+            for a in m.desk.shown { if a.kind == PROPERTIES { m.desk.tabs.insert(a.id, .Sketch) } }
+        }
+    }
+    let k = active_sketch(m)
+    let of = active_of(m)
+    // Not while something is pulled: that takes a while for a large one.
+    if (m.sketch.of == of && m.sketch.was == k) || (m.sketch.of == of && m.doc.ed.scene.is_open()) { return }
+    m.sketch.of = of
+    m.sketch.free = 0
+    m.sketch.still = []
+    m.sketch.wrong = ""
+    if k is .Some(s) {
+        let (free, still) = s.freedom()
+        m.sketch.free = free
+        m.sketch.still = still.clone()
+        if (try s.regions()) is .Err(w) { m.sketch.wrong = w.text.clone() }
+    }
+    m.sketch.was = move k
+}
+priv const SKETCH_COMMANDS: [bee_commands.Command; 7] = [
+    bee_commands.Command { id: "app.sketch", label: "New sketch", args: "plane:XY|XZ|YZ|Face", about: "begins a sketch in the view: lines and circles on a plane, with sizes, of which a solid is made" },
+    bee_commands.Command { id: "app.sketch_pen", label: "Pen", args: "kind:Choose|Line|Rectangle|Circle|Arc!", about: "what a click draws on the sketch" },
+    bee_commands.Command { id: "app.sketch_rule", label: "Rule for what is chosen", args: "kind:Level|Upright|Parallel|Square|Equal|Touch|Fixed|On|Middle|Long|Far|Across|Up|Off|Radius|Angle|Round|Chamfer!", about: "the chosen lines and points of the sketch keep to this" },
+    bee_commands.Command { id: "app.sketch_size", label: "Size", args: "", about: "asks how long, how wide or how far apart what is chosen of the sketch is to be" },
+    bee_commands.Command { id: "app.sketch_guide", label: "Guide", args: "", about: "what is chosen of the sketch is there to hold on to, and no part of the outline; or it is again" },
+    bee_commands.Command { id: "app.sketch_delete", label: "Delete from the sketch", args: "", about: "takes away what is chosen of the sketch" },
+    bee_commands.Command { id: "app.sketch_look", label: "Look straight at the sketch", args: "", about: "turns the view so that it looks straight at the sketch, with all of it in sight" },
+]
+/// One of `SKETCH_COMMANDS`; `None` if it is none.
+fn sketcher_order(mut m: Model, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(n) = SKETCH_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match SKETCH_COMMANDS[n].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    m.view.changed()
+    let kind = g.text("kind") ?? ""
+    .Some(match id {
+        "app.sketch" => {
+            let r = m.doc.ed.run("sketch.new plane=${g.text("plane") ?? "XY"}")
+            if r is .Ok(_) {
+                if m.doc.ed.draft_start() is .Err(why) { return .Some(.Err(why.clone())) }
+                m.doc.ed.draft_view()
+            } else { r }
+        }
+        "app.sketch_pen" => if bee_ops.Pen.of(kind) is .Some(p) { m.doc.ed.draft_pen(p) } else { .Err("which pen?") }
+        "app.sketch_rule" => if bee_sketch.Law.of(kind) is .Some(l) { m.doc.ed.draft_rule(l) } else { .Err("which rule?") }
+        "app.sketch_size" => m.doc.ed.draft_size()
+        "app.sketch_guide" => m.doc.ed.draft_guide()
+        "app.sketch_delete" => m.doc.ed.draft_delete()
+        _ => m.doc.ed.draft_view()
+    })
+}
+/// What a key does over a view while one draws on a sketch. `Some("")`: nothing more.
+fn sketch_key(mut m: Model, chord: str) -> Option<str> {
+    if !m.doc.ed.drafts() { return .None }
+    let .Some(a) = shown_area(m, m.desk.here) else { return .None }
+    if a.kind != VIEW { return .None }
+    if m.doc.ed.draft_key(chord) {
+        m.view.changed()
+        return .Some("")
+    }
+    if bee_commands.order_for(bee_ops.SKETCH_KEYS, chord) is .Some(o) { return .Some(o.clone()) }
+    // Only these keys of the view go on.
+    if bee_commands.order_for(bee_ops.KEYS, chord) is .Some(o) { for yes in ["view.", "edit.", "mesh.edit"] { if o.starts_with(yes) { return .Some(o.clone()) } } }
+    .Some("")
+}
+/// The left button: down and up again. `false`: it isn't for this.
+fn sketch_button(mut m: Model, mut u: bee_ui.Ui, which: i32, down: bool, shift: bool) -> bool {
+    if m.drag == .Draft {
+        if which == 0 && !down { m.doc.ed.draft_release() } else if which == 1 && down { let _ = m.doc.ed.draft_key("Escape") } else { return true }
+        m.drag = .None
+    } else if m.drag != .None || !m.doc.ed.drafts() || !down || which == 2 { return false } else if which == 0 {
+        m.doc.ed.draft_to(m.x - m.at.x, m.y - m.at.y)
+        m.doc.ed.draft_press(shift)
+        m.drag = .Draft
+    } else if m.doc.ed.drafting.clicks.is_empty() { u.open_popup(SKETCH_MENU) } else { let _ = m.doc.ed.draft_key("Escape") }
+    m.view.changed()
+    true
+}
+/// The pointer moved in the view.
+fn sketch_move(mut m: Model) {
+    if !m.doc.ed.drafts() || (m.drag != .None && m.drag != .Draft) { return }
+    m.doc.ed.draft_to(m.x - m.at.x, m.y - m.at.y)
+    if m.drag == .Draft { m.view.changed() }
+}
+
+// ---- panel and menus
+priv fn deeds(mut m: Model, mut u: bee_ui.Ui, l: [Deed], of: str) {
+    for d in l {
+        if u.tool("${d.name}##$of", d.icon, bee_ops.hint(d.order), false) { let _ = m.run(u, d.order) }
+        u.tip(d.tip)
+    }
+}
+/// In Properties, of the active object.
+fn sketch_panel(mut m: Model, mut u: bee_ui.Ui) {
+    let .Some(i) = active_of(m) else { return }
+    let draws = m.doc.ed.drafts()
+    if u.button(if draws { "Leave the sketch" } else { "Draw on the sketch" }) { let _ = m.run(u, "mesh.edit") }
+    u.tip("Tab, over the view")
+    if draws {
+        if u.section("Draw") { for k in 0..5 {
+            let order = "app.sketch_pen kind=${bee_ops.PENS[k]}"
+            if u.tool("${bee_ops.PENS[k]}##pen", PEN_ICONS[k], bee_ops.hint(order), m.doc.ed.drafting.pen == bee_ops.EACH_PEN[k]) { let _ = m.run(u, order) }
+            u.tip(PEN_TIPS[k])
+        } }
+        if u.section("What is chosen") { deeds(mut m, mut u, CHOSEN, "draft") }
+        if u.section("Corners") { deeds(mut m, mut u, CORNERS, "edge") }
+        if u.section("Rules") { deeds(mut m, mut u, RULES, "law") }
+    }
+    u.about(i)
+    if u.section("Solid") { solid_values(mut m, mut u, i) }
+    if sizes_of(m, i).len() > 0 && u.section("Sizes") { size_values(mut m, mut u, i) }
+    if u.section("Rules of the sketch") { rule_lines(mut m, mut u, i) }
+    u.about(ALL)
+}
+/// Without the noise that the shorter number has: 0.1 is 0.1.
+priv fn exact_of(v: f32) -> f64 { std.num.parse_f64("$v") ?? v.to_f64() }
+/// What is made of a sketch.
+priv fn solid_values(mut m: Model, mut u: bee_ui.Ui, i: u64) {
+    let .Some(k) = m.doc.ed.scene.objects[i].sketch.clone() else { return }
+    let b = k.body
+    if u.named_chooser("Make", b.make.name()) {
+        for n in bee_sketch.MAKES { if u.item_if(n, "", true, b.make.name() == n) { let _ = m.run(u, "sketch.body kind=$n") } }
+        u.end_menu()
+    }
+    u.tip("A flat shape, a solid with a depth, or one that turns around an axis")
+    let far = false
+    match b.make {
+        .Extrude => {
+            let d = b.depth.to_f32()
+            if u.number("Depth", mut d, 0.01, -1.0e4, 1.0e4) && d != 0.0 {
+                b.depth = exact_of(d)
+                far = true
+            }
+            u.tip("Less than 0: to the other side")
+            if u.checkbox("Both sides", mut b.both) { far = true }
+            // As fine as the solid is thin.
+            let step = (b.depth.abs().to_f32() * 0.005).max(1.0e-5).min(1.0)
+            let top = b.top.to_f32()
+            if u.number_to("Round above", mut top, step, 0.0, 1.0e4, 4) {
+                b.top = exact_of(top)
+                far = true
+            }
+            u.tip("How far all edges are rounded where the solid ends")
+            let bottom = b.bottom.to_f32()
+            if u.number_to("Round below", mut bottom, step, 0.0, 1.0e4, 4) {
+                b.bottom = exact_of(bottom)
+                far = true
+            }
+            u.tip("How far all edges are rounded on the sketch's own plane, where the solid begins")
+            if b.top > 0.0 || b.bottom > 0.0 {
+                if u.checkbox("Cut off straight", mut b.slant) { far = true }
+                u.tip("A chamfer in place of a round edge")
+                if u.checkbox("Also around holes", mut b.holes) { far = true }
+            }
+        }
+        .Turn => {
+            let a = b.angle.to_f32()
+            if u.number("Angle", mut a, 0.5, 1.0, 360.0) {
+                b.angle = exact_of(a)
+                far = true
+            }
+            if u.checkbox("Around X", mut b.around_x) { far = true }
+            u.tip("The sketch's own X; otherwise its Y")
+        }
+        .Flat => {}
+    }
+    let n = b.steps.to_i32()
+    if u.whole("Steps", mut n, 0.2, 3, 1024) {
+        b.steps = n.to_u32()
+        far = true
+    }
+    u.tip("In how many straight parts a circle is shown. In a STEP file it is round")
+    if far {
+        m.doc.ed.sketch_body(i, b)
+        m.doc.ed.scene.settle(false)
+        m.tweak = "Solid"
+        m.view.changed()
+    }
+    if !k.traits.is_empty() { u.fact("Can still move", if m.sketch.free == 0 { "no: all is set" } else { "${m.sketch.free} way${if m.sketch.free == 1 { "" } else { "s" }}" }) }
+    if !m.sketch.wrong.is_empty() { u.explain("No solid: ${m.sketch.wrong}") }
+}
+priv fn sizes_of(m: Model, i: u64) -> Vec<u64> { if m.doc.ed.scene.objects[i].sketch is .Some(k) { [n for n in 0..k.rules.len() if k.rules[n].law.is_size()] } else { [] } }
+priv fn size_values(mut m: Model, mut u: bee_ui.Ui, i: u64) {
+    for n in sizes_of(m, i) {
+        let .Some(k) = m.doc.ed.scene.objects[i].sketch.clone() else { return }
+        let r = k.rules[n]
+        let what = match r.law {
+            .Long => "Line ${r.a + 1}"
+            .Radius | .Round | .Chamfer => "${r.law.name()} ${r.a + 1}"
+            .Off => "Point ${r.a + 1}, line ${r.b + 1}"
+            _ => "${r.law.name()} ${r.a + 1} ${r.b + 1}"
+        }
+        let angle = r.law == .Angle
+        let v = r.value.to_f32()
+        if u.number("$what##size$n", mut v, if angle { 0.5 } else { 0.005 }, 1.0e-4, if angle { 180.0 } else { 1.0e5 }) {
+            m.doc.ed.sketch_size(i, n, exact_of(v))
+            m.doc.ed.scene.settle(false)
+            m.tweak = "Size"
+            m.view.changed()
+        }
+    }
+}
+/// Which rules there are, to take one away.
+priv fn rule_lines(mut m: Model, mut u: bee_ui.Ui, i: u64) {
+    let .Some(k) = m.doc.ed.scene.objects[i].sketch.clone() else { return }
+    if k.rules.is_empty() { u.explain("None yet. Choose lines or points in the view, and then a rule.") }
+    for n in 0..k.rules.len() {
+        let r = u.row(20.0)
+        u.label_in(bee_ui.Rect.new(r.x, r.y, (r.w - 24.0).max(0.0), r.h), bee_ops.rule_told(k.rules[n]))
+        if u.mark_in(bee_ui.Rect.new(r.x + r.w - 20.0, r.y + 1.0, 18.0, 18.0), "Without this rule##$n", .Close, false) {
+            let _ = m.run(u, "sketch.delete rule=${n + 1}")
+            return
+        }
+        u.tip("Without this rule")
+    }
+}
+priv fn deed_items(mut m: Model, mut u: bee_ui.Ui, l: [Deed], more: str) { for d in l {
+    u.picture(d.icon)
+    if u.item("${d.name}$more", bee_ops.hint(d.order)) { let _ = m.run(u, d.order) }
+    u.tip(d.tip)
+} }
+/// What the right button opens, and the menu bar.
+fn of_sketch(mut m: Model, mut u: bee_ui.Ui) {
+    u.group("Draw")
+    for k in 0..5 {
+        let order = "app.sketch_pen kind=${bee_ops.PENS[k]}"
+        u.picture(PEN_ICONS[k])
+        if u.item(bee_ops.PENS[k], bee_ops.hint(order)) { let _ = m.run(u, order) }
+    }
+    u.group("What is chosen")
+    deed_items(mut m, mut u, CHOSEN, "")
+    u.group("Corners")
+    deed_items(mut m, mut u, CORNERS, "…")
+    u.group("Rules")
+    deed_items(mut m, mut u, RULES, "")
+    u.group("")
+    if u.item("Look straight at it", bee_ops.hint("app.sketch_look")) { let _ = m.run(u, "app.sketch_look") }
+    if u.item("Done", bee_ops.hint("mesh.edit")) { let _ = m.run(u, "mesh.edit") }
+}
+fn sketch_menus(mut m: Model, mut u: bee_ui.Ui) {
+    if !u.popup(SKETCH_MENU) { return }
+    of_sketch(mut m, mut u)
+    u.end_menu()
+}
+/// In the menu Add.
+fn new_sketches(mut m: Model, mut u: bee_ui.Ui) {
+    u.group("Sketch")
+    for l in [("Sketch, flat", "XY"), ("Sketch, from the front", "XZ"), ("Sketch, from the right", "YZ")] {
+        u.picture(.Sketch)
+        if u.item(l.0, "") { let _ = m.run(u, "app.sketch plane=${l.1}") }
+        u.tip("Lines and circles on a plane, with sizes, of which a solid is made")
+    }
+}
+/// The pens, at the edge of the view in place of the tools.
+fn pens(mut m: Model, mut u: bee_ui.Ui) {
+    let r = bee_ui.Rect.new(m.at.x + 8.0, m.at.y + 52.0, 38.0, 5.0 * 34.0 + 6.0)
+    u.draw.rect(r, 6.0, u.theme.panel)
+    u.cover(r)
+    for k in 0..5 {
+        let name = bee_ops.PENS[k]
+        let order = "app.sketch_pen kind=$name"
+        if u.switch_in(bee_ui.Rect.new(r.x + 4.0, r.y + 4.0 + k.to_f32() * 34.0, 30.0, 30.0), "Pen $name##${m.doc.ed.view}", PEN_ICONS[k], m.doc.ed.drafting.pen == bee_ops.EACH_PEN[k]) { let _ = m.run(u, order) }
+        u.tip("$name: ${bee_ops.hint(order)}. ${PEN_TIPS[k]}")
+    }
+}
+
+// ---- over the view
+priv fn sketch_ink(how: u8) -> bee_ui.Color { bee_ui.Color.hex(match how { 0 => 0xffffff, 1 => 0x6fe08a, 2 => 0xb58cff, 3 => 0xffa833, _ => 0xffd040 }) }
+/// Sketches of which nothing is made yet, while one does something else.
+fn sketch_ghosts(m: Model, mut u: bee_ui.Ui) {
+    for l in m.doc.ed.bare_sketches() {
+        let ink = bee_ui.Color.hex(if l.1 { 0xffa833 } else { 0xc8ccd0 })
+        for i in 1..l.0.len() { view_line(m, mut u, l.0[i - 1], l.0[i], 1.4, ink) }
+    }
+}
+/// A line of dashes, which go on from one part to the next.
+priv fn dashes(m: Model, mut u: bee_ui.Ui, l: [(f32, f32)], ink: bee_ui.Color) {
+    let far: f32 = 0.0
+    for i in 1..l.len() {
+        let .Some(c) = cut_line([l[i - 1].0, l[i - 1].1, l[i].0, l[i].1], m.at.w, m.at.h) else { continue }
+        let dx = c[2] - c[0]
+        let dy = c[3] - c[1]
+        let d = (dx * dx + dy * dy).sqrt()
+        let t: f32 = 0.0
+        while t < d {
+            let part = (far + t) % 10.0
+            let next = (t + if part < 6.0 { 6.0 - part } else { 10.0 - part }).min(d).max(t + 0.01)
+            if part < 6.0 { u.draw.line(m.at.x + c[0] + dx * t / d, m.at.y + c[1] + dy * t / d, m.at.x + c[0] + dx * next / d, m.at.y + c[1] + dy * next / d, 1.4, ink) }
+            t = next
+        }
+        far += d
+    }
+}
+/// All that one draws on. A click on a size asks for another.
+fn sketch_over(mut m: Model, mut u: bee_ui.Ui) {
+    let .Some(o) = m.doc.ed.draft_look(m.sketch.still) else { return }
+    u.draw.push_clip(m.at)
+    for l in o.lines {
+        let ink = sketch_ink(l.1)
+        if l.1 == 2 { dashes(m, mut u, l.0, ink) } else { for i in 1..l.0.len() { view_line(m, mut u, l.0[i - 1], l.0[i], if l.1 == 3 { 2.5 } else { 1.7 }, ink) } }
+    }
+    for d in o.dots {
+        // What is at the pointer is only so in its own view.
+        if d.1 == 4 && m.doc.ed.view != m.desk.main { continue }
+        let r: f32 = if d.1 == 4 { 4.5 } else { 3.5 }
+        let x = m.at.x + d.0.0
+        let y = m.at.y + d.0.1
+        u.draw.rect(bee_ui.Rect.new(x - r - 1.0, y - r - 1.0, r * 2.0 + 2.0, r * 2.0 + 2.0), r + 1.0, bee_ui.Color.hex(0x1d1d1d))
+        u.draw.rect(bee_ui.Rect.new(x - r, y - r, r * 2.0, r * 2.0), r, sketch_ink(d.1))
+    }
+    let again: Option<u32> = .None
+    for n in o.notes {
+        let r = bee_ui.Rect.new(m.at.x + n.x, m.at.y + n.y, u.text_width(n.text) + 8.0, 17.0)
+        if r.x > m.at.x + m.at.w || r.y > m.at.y + m.at.h || r.x + r.w < m.at.x || r.y + r.h < m.at.y { continue }
+        let own = n.rule >= bee_ops.MEASURED
+        let hot = false
+        // Only while one chooses: a click with a pen is for that.
+        if n.size && m.doc.ed.drafting.pen == .Choose {
+            let s = u.spot(r, "Size ${n.rule + 1}##${m.doc.ed.view}")
+            hot = s.hot
+            if s.clicked { again = .Some(n.rule) }
+            u.tip("Click to give it another value")
+        }
+        u.draw.rect(r, 4.0, if n.rule == bee_ops.ASKED { bee_ui.Color.hex(0x6b4a00) } else if hot { bee_ui.Color.hex(0x3d5a80) } else { bee_ui.Color.hex(0x101418).fade(0.75) })
+        u.text_middle(r, n.text, if own { sketch_ink(4) } else if n.size { bee_ui.Color.hex(0x9ecbff) } else { bee_ui.Color.hex(0xd3dae1) })
+    }
+    u.draw.pop_clip()
+    if again is .Some(r) { m.doc.ed.draft_again(r) }
+}
+/// Over the view: what one draws on.
+fn sketched_name(m: Model) -> Option<str> { if m.doc.ed.drafts() { .Some("Sketch: ${m.doc.ed.scene.objects[m.doc.ed.drafting.id].name}") } else { .None } }
+/// What can be done, for the bar at the top.
+fn sketch_hint(m: Model) -> str {
+    let d: view bee_ops.Drafting = m.doc.ed.drafting
+    if d.asks is .Some(r) { return "${r.law.name()}: type its value and Enter${if r.law == .Angle { ", in degrees" } else if r.law.is_edge() { ": as proposed, or another; 0 makes it sharp" } else { ", sums too: 1+0.5, 12cm" }}    Esc: leave it" }
+    match d.pen {
+        .Choose => "${chosen_told(m)}Click: choose, + Shift: more    Drag: move    L R C A: line, rectangle, circle, arc    D: size    H V: level, upright    B Shift+B: round, cut corners    G: guide    X: delete    N: look straight at it    Tab: done"
+        .Line => "Click: the next place    0-9: its length, then Enter    A click on the first point closes it    Ctrl: steps of 0.1    Esc or right click: stop"
+        .Box => if d.wide.is_some() { "0-9: its height, then Enter    Click: where the pointer is    Esc: another width" } else { "Click two corners    0-9: its width, then Enter, and its height    Ctrl: steps of 0.1    Esc: stop" }
+        .Circle => "Click its middle, then its edge    0-9: its radius, then Enter    Ctrl: steps of 0.1    Esc: stop"
+        .Arc => "Click where it begins, where it ends, and a place between    Ctrl: steps of 0.1    Esc: stop"
+    }
+}
+/// How long and how wide what is chosen is.
+priv fn chosen_told(m: Model) -> str {
+    let .Some(k) = m.doc.ed.drafted() else { return "" }
+    let all: Vec<str> = ["${if k.traits[t.to_u64()].draft.is_line() { "line" } else { "radius" }} ${bee_ops.brief((k.size(t) * 1.0e4).round() / 1.0e4)} m" for t in m.doc.ed.drafting.traits if t.to_u64() < k.traits.len()]
+    if all.is_empty() { "" } else { "[${std.text.join(all, ", ")}]    " }
+}
