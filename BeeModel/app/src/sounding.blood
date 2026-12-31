@@ -1,0 +1,281 @@
+/// What the window lets hear: the film in time with its picture, and the voices that are made for its lines. A program beside this one speaks them,
+/// Sherpa-ONNX with the voices of Kokoro: `run.sh get-voices` brings both, and nothing of it goes to anybody else's computer.
+namespace beemodel
+
+const SOUND: bee_commands.Command = bee_commands.Command { id: "file.sound", label: "Sound from a file…", args: "path:text track:Scene|Film start:number end:number seconds:number skip:number loud:number rise:number fall:number", about: "a sound effect or music from a WAV, MP3, OGG, FLAC or M4A file, heard from the frame that is shown on. The rest is as with sound.add" }
+const SOUND_ENDS: [str; 8] = [".wav", ".mp3", ".ogg", ".opus", ".flac", ".m4a", ".aac", ".aiff"]
+const SOUND_COMMANDS: [bee_commands.Command; 3] = [
+    bee_commands.Command { id: "app.hear", label: "Listen", args: "who:text words:text sound:text", about: "lets hear how somebody speaks, by some words, or a sound; without a name it is quiet again" },
+    bee_commands.Command { id: "app.volume", label: "How loud it is", args: "value:number mute:flag", about: "how loud all of it is here, from 0 to 1: that changes nothing in the film" },
+    bee_commands.Command { id: "app.hush", label: "Stop speaking", args: "", about: "the lines that still wait aren't spoken" },
+]
+/// Something that is heard by itself: since when, by the clock.
+struct Alone { sound: bee_files.Sound, since: f64 }
+struct Sounding {
+    /// Where the voices are, or would be, and the program for them; "" if they aren't there.
+    folder: str = ""
+    speaker: str = ""
+    looked: f64 = -1000.0
+    /// How loud it is here.
+    volume: f32 = 0.8
+    mute: bool = false
+    /// "off", or as `bee_sound.choose` takes it; and that it was told so.
+    device: str = ""
+    begun: bool = false
+    /// What is spoken now, whether only for a try, and where that comes.
+    doing: Option<bee_ops.Saying> = .None
+    tries: bool = false
+    file: str = ""
+    count: u64 = 0
+    total: u64 = 0
+    /// What somebody wants to hear by itself, and what is heard so.
+    asks: Option<bee_ops.Saying> = .None
+    sample: Option<Alone> = .None
+    /// Something is new to see.
+    news: bool = false
+    /// When the last pass was, by its clock, and the least that the real one was ahead of that.
+    pass: f64 = 0.0
+    ahead: f64 = 1.0e18
+    on: bool = false
+    state: u64 = 0
+    mixer: bee_scene.Mixer = bee_scene.Mixer.new()
+    /// For `file.sound`.
+    order: str = ""
+    shelf: Option<str> = .None
+}
+/// Where the voices are: `run.sh get-voices` puts them in the user's own data.
+fn voices_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BEE_VOICES") is .Some(d) && d.starts_with("/") { return d.clone() }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(d) && d.starts_with("/") { return "$d/beemodel-blood/voices" }
+    if std.sys.Env.var("HOME") is .Some(h) && h.starts_with("/") { return "$h/.local/share/beemodel-blood/voices" }
+    ""
+}
+fn Sounding.write(s: Sounding) -> str { "volume ${(s.volume * 100.0).round().to_u32()} ${if s.mute { "off" } else { "on" }}\n" }
+fn Sounding.read(mut s: Sounding, line: str) -> bool {
+    if !line.starts_with("volume ") { return false }
+    let w = line.split(" ")
+    if w.len() == 3 && (try std.text.parse_u64(w[1])).ok() is .Some(v) {
+        s.volume = std.num.min(v, 100).to_f32() / 100.0
+        s.mute = w[2] == "off"
+    }
+    true
+}
+
+// ---- commands
+fn sounding_order(mut m: Model, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = SOUND_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match SOUND_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    .Some(match id {
+        "app.hear" => listen(mut m, g)
+        "app.volume" => {
+            if g.number("value") is .Some(v) {
+                m.sounds.volume = v.max(0.0).min(1.0)
+                m.sounds.mute = false
+            }
+            if g.flag("mute") is .Some(b) { m.sounds.mute = b }
+            .Ok("")
+        }
+        _ => {
+            m.doc.ed.hush()
+            .Ok("What wasn't spoken yet isn't")
+        }
+    })
+}
+priv fn listen(mut m: Model, g: bee_commands.Given) -> Result<str, str> {
+    m.sounds.sample = .None
+    m.sounds.asks = .None
+    if g.text("sound") is .Some(n) {
+        let .Some(k) = m.doc.ed.scene.sound_named(n) else { return .Err("no sound \"$n\"") }
+        m.sounds.sample = .Some(Alone { sound: m.doc.ed.scene.sounds[k].clone(), since: -1.0 })
+        return .Ok("")
+    }
+    let .Some(who) = g.text("who") else { return .Ok("") }
+    let f: u32 = 0
+    if who.lower() != bee_ops.NARRATOR.lower() { f = if m.doc.ed.scene.folder_named(who) is .Some(k) { k } else { return .Err("there is nobody called $who") } }
+    let v = m.doc.ed.scene.voice_of(f)
+    let words = g.text("words") ?? "Hello! My name is $who. This is how I speak."
+    if f == 0 && g.text("words").is_none() { words = "Once upon a time there was a film, and somebody told it." }
+    m.sounds.asks = .Some(bee_ops.Saying { voice: v, words: words.clone(), key: bee_scene.voice_key(v, words) })
+    if !m.doc.ed.has_voices { .Err(bee_ops.NO_VOICES) } else { .Ok("") }
+}
+/// `file.sound` as a command. Without a path it asks for the file.
+fn order_sound(mut m: Model, mut u: bee_ui.Ui, rest: str) -> Result<str, str> {
+    let g = match SOUND.read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
+    m.end_all()
+    m.sounds.order = rest.clone()
+    if g.text("path") is .Some(p) { return begin_sound(mut m, mut u, p) }
+    m.trade.asks = .Sound
+    m.files.ask(mut u, mut m.doc, bee_shell.Asks { verb: "Bring it in", what: "sound", ends: SOUND_ENDS.to_vec(), backups: false }, if m.sounds.shelf.is_some() { m.sounds.shelf.clone() } else { m.trade.folder.clone() })
+    .Ok("")
+}
+fn begin_sound(mut m: Model, mut u: bee_ui.Ui, path: str) -> Result<str, str> {
+    let low = std.text.lower(path)
+    if !SOUND_ENDS.any({ e => low.ends_with(e) }) { return .Err("a sound is a WAV, MP3, OGG, Opus, FLAC, M4A, AAC or AIFF file") }
+    let .Some(id) = m.files.begin_other(mut u, mut m.doc, "Listening to ${name_of(path)}", false) else { return .Err("something else is still being done") }
+    m.sounds.shelf = .Some((try std.path.parent(path)).ok() ?? "/")
+    m.trade.skin = .None
+    m.trade.glances = false
+    m.trade.jobs.push(Job { id, path: path.clone(), what: .Sound(m.sounds.order.clone(), m.render.programs.clone()) })
+    .Ok("")
+}
+fn hear_sound(mut m: Model, order: str, move sound: bee_files.Sound) -> Result<str, str> {
+    let g = match SOUND.read(order) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
+    m.end_all()
+    m.doc.ed.give_sound(g, move sound)
+}
+/// On a thread. What isn't a plain WAV file is unpacked by ffmpeg, which reads only that one file.
+fn sound_of_file(path: str, data: [u8], programs: str) -> Result<bee_files.Sound, str> needs { std.sys.Fs, std.sys.Process } {
+    let name = name_of(path)
+    let own: Option<str> = .None
+    if std.text.lower(path).ends_with(".wav") { match move bee_scene.sound_from(name, data) { .Ok(s) => return .Ok(move s), .Err(why) => { own = .Some(why) } } }
+    let .Some(program) = find_ffmpeg(programs) else { return .Err(own ?? "sounds other than WAV need ffmpeg, which isn't on this computer") }
+    let .Ok(d) = move try std.test.TempDir.new_in("/tmp", "beemodel-sound") else { return .Err("there is no room for it in /tmp") }
+    defer d.close_quiet()
+    let to = "${d.path()}/sound.wav"
+    let c = std.sys.command(program)
+    for a in ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i", "file:$path", "-vn", "-t", "${bee_scene.LONGEST_SOUND}", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav", "file:$to"] { std.sys.arg(mut c, a) }
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }) { .Ok(k) => k, .Err(_) => return .Err("ffmpeg can't start") }
+    let out = try child.close()
+    if !(if out is .Ok(o) { o.status == .Code { code: 0 } } else { false }) { return .Err("there is no sound in it that ffmpeg can read") }
+    match move try std.sys.Fs.read(to) { .Ok(b) => bee_scene.sound_from(name, b), .Err(_) => .Err("ffmpeg made nothing of it") }
+}
+
+// ---- speaking
+/// The program that speaks, if all that it needs is there.
+priv fn find_speaker(folder: str) -> str needs { std.sys.Fs } {
+    if folder.is_empty() { return "" }
+    let at = "$folder/engine/bin/sherpa-onnx-offline-tts"
+    if kind_of(at) != .Some(.File) || kind_of("$folder/kokoro/voices.bin") != .Some(.File) || model_in(folder).is_empty() { return "" }
+    at
+}
+priv fn model_in(folder: str) -> str needs { std.sys.Fs } {
+    for n in ["model.onnx", "model.int8.onnx"] { if kind_of("$folder/kokoro/$n") == .Some(.File) { return "$folder/kokoro/$n" } }
+    ""
+}
+/// What it is told. The higher a voice is to be, the slower it speaks, as `heard_so` plays that faster again.
+priv fn told_speaker(program: str, folder: str, t: bee_ops.Saying, file: str) -> Vec<str> needs { std.sys.Fs } {
+    let k = "$folder/kokoro"
+    let v = bee_scene.SPEAKERS[bee_scene.speaker_named(t.voice.name) ?? 0].clone()
+    let slow = higher(t.voice) / t.voice.pace
+    let lexicon = if v.tongue == "en-gb" { "lexicon-gb-en.txt" } else { "lexicon-us-en.txt" }
+    let out: Vec<str> = [program.clone(), "--kokoro-model=${model_in(folder)}", "--kokoro-voices=$k/voices.bin", "--kokoro-tokens=$k/tokens.txt", "--kokoro-data-dir=$k/espeak-ng-data", "--num-threads=4", "--sid=${v.number}", "--kokoro-length-scale=$slow", "--output-filename=$file"]
+    if v.tongue.starts_with("en") { out.push("--kokoro-lexicon=$k/$lexicon,$k/lexicon-zh.txt") } else { out.push("--kokoro-lang=${v.tongue}") }
+    // With a space before them no words are taken for an option.
+    out.push(" ${t.words}")
+    out
+}
+priv fn higher(v: bee_files.Voice) -> f32 { (2.0f32).pow(v.pitch / 12.0) }
+priv fn heard_so(t: bee_ops.Saying, data: [u8]) -> Result<bee_files.Sound, str> {
+    let s = match move bee_scene.sound_from("", data) { .Ok(s) => s, .Err(why) => return .Err(why) }
+    s.rate = (s.rate.to_f32() * higher(t.voice)).round().to_u32()
+    .Ok(bee_scene.levelled(move s))
+}
+/// After each pass, and when the one that speaks is done.
+fn carry_sound(mut m: Model, h: bee_link.Helper, g: Ground) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let clock = std.sys.Clock.now().to_f64() / 1.0e9
+    if m.sounds.speaker.is_empty() && clock - m.sounds.looked > 2.0 {
+        m.sounds.looked = clock
+        m.sounds.speaker = find_speaker(m.sounds.folder)
+        m.doc.ed.has_voices = !m.sounds.speaker.is_empty()
+    }
+    if m.sounds.doing.is_some() {
+        if !h.ended() { return }
+        let .Some(t) = std.mem.take(mut m.sounds.doing) else { return }
+        let r: Result<bee_files.Sound, str> = if h.well() { match move try std.sys.Fs.read(m.sounds.file) { .Ok(d) => heard_so(t, d), .Err(_) => .Err("it said nothing") } } else { .Err(last_line(h.wrong())) }
+        let _ = try std.sys.Fs.remove(m.sounds.file)
+        m.sounds.news = true
+        match move r {
+            .Err(why) => {
+                m.doc.ed.hush()
+                m.sounds.asks = .None
+                m.doc.ed.say("The voice can't speak: $why", true)
+            }
+            .Ok(s) => if m.sounds.tries { m.sounds.sample = .Some(Alone { sound: s, since: -1.0 }) } else if m.doc.ed.unspoken().any({ o => o.key == t.key }) { m.doc.ed.was_spoken(t, move s) }
+        }
+    }
+    let next = std.mem.take(mut m.sounds.asks)
+    m.sounds.tries = next.is_some()
+    if next is .Some(t) && m.doc.ed.scene.sound_made(t.key) is .Some(k) {
+        m.sounds.sample = .Some(Alone { sound: m.doc.ed.scene.sounds[k].clone(), since: -1.0 })
+        return
+    }
+    if next.is_none() && m.doc.ed.speaks() {
+        let l = m.doc.ed.unspoken()
+        if l.is_empty() {
+            m.sounds.total = 0
+            if m.doc.ed.all_spoken() is .Some(r) {
+                match r { .Ok(t) => m.doc.ed.say(t, false), .Err(why) => m.doc.ed.say(why, true) }
+                m.view.changed()
+                m.sounds.news = true
+            }
+            return
+        }
+        m.sounds.total = std.num.max(m.sounds.total, l.len())
+        m.doc.ed.say("Speaking line ${m.sounds.total - l.len() + 1} of ${m.sounds.total}: ${bee_ops.on_a_line(l[0].words, 60)}", false)
+        m.sounds.news = true
+        next = .Some(l[0].clone())
+    }
+    let .Some(t) = next else { return }
+    if m.sounds.speaker.is_empty() {
+        m.doc.ed.hush()
+        return
+    }
+    m.sounds.count += 1
+    m.sounds.file = "${m.sounds.folder}/.said-${g.pid}-${m.sounds.count}.wav"
+    h.start(bee_link.Start { words: told_speaker(m.sounds.speaker, m.sounds.folder, t, m.sounds.file), folder: "", env: g.env.clone() })
+    h.hush()
+    m.sounds.doing = .Some(t)
+}
+priv fn last_line(text: str) -> str {
+    let out = "it ended without a word"
+    for l in text.lines() { if !l.trim().is_empty() { out = bee_ops.on_a_line(l, 200) } }
+    out
+}
+
+// ---- hearing it
+/// After each pass: what is heard now follows what is seen.
+fn follow_sound(mut m: Model) needs { bee_sound.Shim, std.sys.Clock } {
+    if m.sounds.device == "off" { return }
+    let clock = std.sys.Clock.now().to_f64() / 1.0e9
+    let at = m.doc.ed.heard_at(m.sounds.pass)
+    if at is .Some(_) { m.sounds.sample = .None }
+    if at.is_none() && m.sounds.sample.is_none() {
+        if m.sounds.on { bee_sound.stop() }
+        m.sounds.on = false
+        m.sounds.ahead = 1.0e18
+        return
+    }
+    if !m.sounds.begun {
+        bee_sound.choose(m.sounds.device)
+        m.sounds.begun = true
+    }
+    bee_sound.set_loud(if m.sounds.mute { 0.0 } else { m.sounds.volume * m.sounds.volume })
+    let anew = m.sounds.state != m.doc.ed.history.state()
+    m.sounds.state = m.doc.ed.history.state()
+    if at is .Some(p) {
+        // The pass was a moment ago.
+        m.sounds.ahead = m.sounds.ahead.min(clock - m.sounds.pass)
+        let now = p.1 + (clock - m.sounds.pass - m.sounds.ahead)
+        let pieces = if p.0 { m.doc.ed.scene.pieces_in_film() } else { m.doc.ed.scene.pieces_here() }
+        if !m.sounds.on && pieces.is_empty() { return }
+        m.sounds.on = true
+        feed(mut m.sounds.mixer, m.doc.ed.scene.sounds, pieces, now, anew)
+        return
+    }
+    let .Some(s) = std.mem.take(mut m.sounds.sample) else { return }
+    let t = s
+    let first = t.since < 0.0
+    if first { t.since = clock }
+    let long = bee_scene.sound_seconds(t.sound)
+    m.sounds.on = true
+    feed(mut m.sounds.mixer, [t.sound.clone()], [bee_scene.Heard { sound: 0, at: 0.0, long }], clock - t.since, first)
+    if clock - t.since < long + 0.2 { m.sounds.sample = .Some(move t) }
+}
+priv fn feed(mut mixer: bee_scene.Mixer, sounds: [bee_files.Sound], pieces: [bee_scene.Heard], now: f64, anew: bool) needs { bee_sound.Shim } {
+    bee_sound.follow((now * bee_sound.RATE.to_f64()).to_i64(), anew, { from, n =>
+        let part: Vec<f32> = Vec.filled(n * 2, 0.0)
+        mixer.add(sounds, pieces, from, mut part)
+        bee_scene.as_samples(part)
+    })
+}

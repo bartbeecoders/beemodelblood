@@ -58,6 +58,7 @@ struct Model {
     /// What other programs may do here, and the one that this window starts.
     ai: Ai = Ai {}
     assistant: Assistant = Assistant {}
+    sounds: Sounding = Sounding {}
     /// When a pass left what falls to go on before the next drawing; and whether a script runs, which doesn't wait for that.
     falls: Option<f64> = .None
     scripted: bool = false
@@ -129,6 +130,13 @@ fn Model.run(mut m: Model, u: bee_ui.Ui, order: str) -> Result<str, str> {
     }
     if node_order(mut m, order) is .Some(r) {
         if r is .Err(why) { m.doc.ed.say(why, true) }
+        return r
+    }
+    if sounding_order(mut m, order) is .Some(r) {
+        match r {
+            .Ok(t) => if !t.is_empty() { m.doc.ed.say(t, false) }
+            .Err(t) => m.doc.ed.say(t, true)
+        }
         return r
     }
     if render_order(mut m, order) is .Some(r) {
@@ -525,6 +533,7 @@ priv fn axes(mut m: Model, mut u: bee_ui.Ui) {
 impl bee_shell.App for Model {
     fn pass(mut m: Self, mut u: bee_ui.Ui, s: bee_shell.Stats) {
         let c = u.draw.clip()
+        m.sounds.pass = u.now
         // Behind a page nothing goes on falling.
         if m.files.browser.is_open() || m.render.open { m.doc.ed.scene.plays = false }
         if m.files.browser.is_open() {
@@ -659,13 +668,13 @@ impl bee_shell.App for Model {
             _ => {}
         }
     }
-    fn busy(m: Self) -> bool { m.doc.ed.scene.plays || (m.doc.ed.scene.is_behind() && !m.render.open && !m.files.browser.is_open()) || m.view.traced.more || m.render.hurries() || !m.ai.shots.is_empty() }
+    fn busy(m: Self) -> bool { m.doc.ed.scene.plays || (m.doc.ed.scene.is_behind() && !m.render.open && !m.files.browser.is_open()) || m.view.traced.more || m.render.hurries() || !m.ai.shots.is_empty() || m.sounds.sample.is_some() }
     fn done(m: Self) -> bool { m.files.quit }
     fn title(m: Self) -> str { m.files.title(m.doc) }
     fn grabs(m: Self) -> bool { m.doc.ed.transform.is_some() || m.time.floats() || m.curve.floats() || m.nodes.floats() || m.brush.gauge.is_some() }
     fn command(mut m: Self, text: str, mut u: bee_ui.Ui) -> Result<str, str> {
         let (id, rest) = bee_commands.parted(text)
-        if id == IMPORT.id { order_import(mut m, mut u, rest) } else if id == EXPORT.id { order_export(mut m, mut u, rest) } else if id == PICTURE.id { order_picture(mut m, mut u, rest) } else if id == SKY.id { order_sky(mut m, mut u, rest) } else if id == VOICE.id { order_voice(mut m, mut u, rest) } else if id == GLANCE.id { order_glance(mut m, mut u, rest) } else { m.run(u, text) }
+        if id == IMPORT.id { order_import(mut m, mut u, rest) } else if id == EXPORT.id { order_export(mut m, mut u, rest) } else if id == PICTURE.id { order_picture(mut m, mut u, rest) } else if id == SKY.id { order_sky(mut m, mut u, rest) } else if id == SOUND.id { order_sound(mut m, mut u, rest) } else if id == VOICE.id { order_voice(mut m, mut u, rest) } else if id == GLANCE.id { order_glance(mut m, mut u, rest) } else { m.run(u, text) }
     }
     fn close(mut m: Self, mut u: bee_ui.Ui) -> bool {
         if film_holds(mut m) { return false }
@@ -673,13 +682,13 @@ impl bee_shell.App for Model {
         m.files.leave(mut u, mut m.doc)
         m.files.quit
     }
-    fn preferences(m: Self) -> str { "render ${if m.render.device is .Some(g) { if g { "GPU" } else { "CPU" } } else { "Automatic" }}\n${m.assistant.write()}${m.files.write()}${m.trade.write()}" }
+    fn preferences(m: Self) -> str { "render ${if m.render.device is .Some(g) { if g { "GPU" } else { "CPU" } } else { "Automatic" }}\n${m.assistant.write()}${m.files.write()}${m.trade.write()}${m.sounds.write()}" }
     fn prefer(mut m: Self, line: str) -> bool {
         if line.starts_with("render ") {
             m.render.device = device_of(.Some(line[7..].clone()))
             return true
         }
-        m.assistant.read(line) || m.trade.read(line) || m.files.read(line)
+        m.assistant.read(line) || m.trade.read(line) || m.sounds.read(line) || m.files.read(line)
     }
     fn wants(mut m: Self) -> Vec<bee_shell.Ask> { m.files.take_wants() }
     fn hear(mut m: Self, move t: bee_shell.Told, mut u: bee_ui.Ui) { if t is .Other { .. } { hear_import(mut m, mut u) } else { m.files.hear(mut u, mut m.doc, move t) } }
@@ -689,11 +698,12 @@ impl bee_shell.App for Model {
         m.end_all()
         m.files.end(mut m.doc)
     }
-    fn works(m: Self) -> bool { m.render.waits() || m.ai.until.is_some() || m.assistant.is_waited_for() }
+    fn works(m: Self) -> bool { m.render.waits() || m.ai.until.is_some() || m.assistant.is_waited_for() || m.sounds.doing.is_some() || m.sounds.asks.is_some() || m.doc.ed.speaks() }
     fn hurries(m: Self) -> bool { m.render.hurries() || !m.ai.shots.is_empty() }
     fn tick(mut m: Self, mut u: bee_ui.Ui) -> bee_shell.Tick {
         let t = serve_ai(mut m, mut u)
         talk_tick(mut m, u.now, mut t)
+        if std.mem.replace(mut m.sounds.news, false) { t.again = true }
         t
     }
     fn layout(m: Self) -> str { m.desk.kept() }
@@ -725,7 +735,9 @@ fn Model.fall(mut m: Model, work: (mut bee_physics.World, f32, [bee_physics.Led]
     if std.mem.take(mut m.falls) is .Some(now) && m.doc.ed.play_by(now, work) { m.view.changed() }
 }
 /// Between the app and the threads that work for it.
-fn Model.carry(mut m: Model, p: Pier, t: Tray, w: Way, g: Ground) needs { std.sys.Clock, std.sys.Fs } {
+fn Model.carry(mut m: Model, p: Pier, t: Tray, w: Way, g: Ground) needs { bee_sound.Shim, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    follow_sound(mut m)
+    carry_sound(mut m, w.voice, g)
     carry_ai(mut m, w, g)
     carry_talk(mut m, w, g)
     m.trade.carry(p)
@@ -890,7 +902,7 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
 }
 
 /// What `main` does with the command line: a file may come first, ours or another program's.
-fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
+fn start() -> u8 needs { bee_sound.Shim, bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "--version" {
         return if (try std.sys.Stdio.write_out("BeeModel $VERSION\n")).is_ok() { 0 } else { 1 }
@@ -941,6 +953,8 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     m.library.folder = characters_folder(m.scripted)
     read_library(m.library.folder, mut m.doc.ed.shelf)
     m.home = bee_shell.home_folder()
+    m.sounds.folder = voices_folder()
+    m.sounds.device = std.sys.Env.var("BEE_SOUND") ?? (if m.scripted { "off" } else { "" })
     m.ai.joining = join_line(ground.me)
     m.render.programs = std.sys.Env.var_non_empty("BEE_FFMPEG") ?? std.sys.Env.var("PATH") ?? ""
     m.render.has_ffmpeg = find_ffmpeg(m.render.programs).is_some()
@@ -986,6 +1000,7 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
         let outside = fork { bee_link.keep_door(way.outside) }
         let inside = fork { bee_link.keep_door(way.inside) }
         let helper = fork { bee_link.keep_helper(way.helper) }
+        let speaker = fork { bee_link.keep_helper(way.voice) }
         let code = bee_shell.run_over("BeeModel", "beemodel-blood", rest, d, mut m, { (mut a: Model, scale: f32) -> () =>
             a.fall({ mut w, seconds, led => bee_scene.step_together(mut w, seconds, led) })
             a.show(scale)
@@ -999,10 +1014,12 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
         std.tasks.Task.join_ok(move outside)
         std.tasks.Task.join_ok(move inside)
         std.tasks.Task.join_ok(move helper)
+        std.tasks.Task.join_ok(move speaker)
+        bee_sound.close()
         tidy_doors(ground)
         code
     }
 }
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, bee_window.Waker, bee_window.Shim, bee_view.Shim } { start() }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, bee_window.Waker, bee_window.Shim, bee_view.Shim, bee_sound.Shim } { start() }
 }
