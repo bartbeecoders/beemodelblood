@@ -1,0 +1,393 @@
+namespace bee_scene
+
+priv fn put_mesh_in(mut s: Scene, name: str, move m: Mesh) -> u64 {
+    let k = s.meshes.len()
+    s.meshes.push(move m)
+    s.shares += 1
+    put_in(mut s, Object { name: name.clone(), mesh: k, share: s.shares, shown: k, looks: [Look { color: [0.7, 0.7, 0.7] }], place: Mat4.identity() })
+}
+priv fn put_bone(mut s: Scene, name: str, at: Vec3, turn: Vec3, long: f32) -> u64 {
+    let k = s.meshes.len()
+    s.meshes.push(Mesh.empty())
+    s.shares += 1
+    let i = put_in(mut s, Object { name: name.clone(), what: .Other, lamp: .Some(bee_files.Lamp { kind: BONE, values: [long] }), mesh: k, share: s.shares, shown: k, at, turn, looks: [Look { color: [1.0, 1.0, 1.0] }], place: Mat4.identity() })
+    s.settle(true)
+    i
+}
+priv fn bend_with(mut s: Scene, i: u64, top: u64, held: Mat4) {
+    let k = Modifier.new(SKELETON)
+    k.object = .Some(top)
+    k.held = .Some(held)
+    let _ = s.modify(i, k)
+}
+/// A round bar along Z from 0 to 4.
+priv fn long_bar(wide: f32) -> Mesh {
+    let around: u32 = 16
+    let up: u32 = 40
+    let m = Mesh.empty()
+    for z in 0..up + 1 { for i in 0..around {
+        let (a, c) = (i.to_f32() / around.to_f32() * 6.2831853).sin_cos()
+        m.points.push(Vec3.new(c * 0.4 * wide, a * 0.4 * wide, z.to_f32() * 4.0 / up.to_f32()))
+    } }
+    for z in 0..up { for i in 0..around {
+        let j = (i + 1) % around
+        add_face(mut m, [(z * around + i).to_u64(), (z * around + j).to_u64(), ((z + 1) * around + j).to_u64(), ((z + 1) * around + i).to_u64()])
+    } }
+    add_face(mut m, [(around - 1 - i).to_u64() for i in 0..around])
+    add_face(mut m, [(up * around + i).to_u64() for i in 0..around])
+    m
+}
+/// The bar, bound to two bones that meet in its middle: the scene, the bar, and those two.
+priv fn arm() -> (Scene, u64, u64, u64) {
+    let s = Scene.bare()
+    let bar = put_mesh_in(mut s, "Bar", long_bar(1.0))
+    let a = put_bone(mut s, "Upper", Vec3.zero(), Vec3.new(90.0, 0.0, 0.0), 2.0)
+    let b = put_bone(mut s, "Lower", Vec3.new(0.0, 0.0, 2.0), Vec3.new(90.0, 0.0, 0.0), 2.0)
+    assert s.hang(b, a).is_ok()
+    s.settle(true)
+    assert s.settle_bones(a, true) == 2
+    let held = s.held_from(bar, a) ?? Mat4.identity()
+    bend_with(mut s, bar, a, held)
+    assert s.hang(bar, a).is_ok()
+    s.settle(true)
+    let _ = s.commit("")
+    (s, bar, a, b)
+}
+priv fn turn_bone(mut s: Scene, i: u64, turn: Vec3) {
+    s.touch_place(i)
+    s.objects[i].turn = turn
+    s.settle(true)
+}
+priv fn own_of(s: Scene, i: u64) -> Mesh { s.meshes[s.objects[i].mesh].clone() }
+priv fn seen_of(s: Scene, i: u64) -> Mesh { s.meshes[s.objects[i].shown].clone() }
+priv fn apart_by(a: Mesh, b: Mesh) -> f32 {
+    let d: f32 = 0.0
+    assert a.points.len() == b.points.len()
+    for i in 0..a.points.len() { d = d.max(a.points[i].minus(b.points[i]).length()) }
+    d
+}
+priv fn flesh_in(s: Scene, i: u64) -> Flesh { match rig_of(s, s.objects[i], s.objects[i].modifiers[0], .None) { .Ok(r) => flesh_of(own_of(s, i), r), .Err(_) => {
+    assert false
+    flesh_of(Mesh.empty(), Rig { to: Mat4.identity(), back: Mat4.identity(), limbs: [], who: [] })
+} } }
+
+test "at rest nothing moves" {
+    let (s, bar, a, b) = arm()
+    let own = own_of(s, bar)
+    assert own.is_closed() && apart_by(seen_of(s, bar), own) < 1.0e-5
+    // All of it moved and turned goes as one: in its own space nothing changes, and nothing is worked out again.
+    let turns = s.turns()
+    s.touch_place(a)
+    s.objects[a].at = Vec3.new(5.0, -3.0, 2.0)
+    s.objects[a].turn = Vec3.new(10.0, 50.0, 70.0)
+    s.settle(true)
+    assert apart_by(seen_of(s, bar), own) < 1.0e-4 && s.turns() == turns
+    // Bent, and back.
+    turn_bone(mut s, b, s.objects[b].turn.plus(Vec3.new(80.0, 0.0, 0.0)))
+    assert apart_by(seen_of(s, bar), own) > 1.0 && s.bones_away(a) == 1
+    assert s.rest_bones(a) == 1
+    s.settle(true)
+    assert apart_by(seen_of(s, bar), own) < 1.0e-3 && s.bones_away(a) == 0
+}
+test "an elbow bends and keeps its width" {
+    let (s, bar, _, b) = arm()
+    let own = own_of(s, bar)
+    turn_bone(mut s, b, s.objects[b].turn.plus(Vec3.new(90.0, 0.0, 0.0)))
+    let m = seen_of(s, bar)
+    assert s.objects[bar].said.all({ w => w.is_none() }) && m.is_closed()
+    for i in 0..own.points.len() {
+        let p = own.points[i]
+        let q = m.points[i]
+        // The far ends go with one bone only: the first stays, and the last lies level.
+        if p.z < 0.5 { assert p.minus(q).length() < 0.02 }
+        if p.z > 3.5 { assert q.y.abs() > 1.4 && (q.z - 2.0).abs() < 0.45 }
+    }
+    // How much is in it stays about the same, and more so than without the half bones.
+    let soft = m.volume() / own.volume()
+    s.touch_shape(bar)
+    s.objects[bar].modifiers[0].values[0] = 0.0
+    s.settle(true)
+    let hard = seen_of(s, bar).volume() / own.volume()
+    assert soft > 0.85 && soft < 1.1 && soft > hard
+}
+test "shares add up and stay on their limb" {
+    let (s, bar, _, _) = arm()
+    let k = flesh_in(s, bar)
+    for i in 0..k.of.len() {
+        let sum: f32 = 0.0
+        let lower: f32 = 0.0
+        for w in k.of[i] {
+            sum += w.share
+            if w.bone == 1 { lower += w.share }
+        }
+        let z = k.mesh.points[i].z
+        assert (sum - 1.0).abs() < 1.0e-4
+        if z < 1.0 { assert lower < 0.02 }
+        if z > 3.0 { assert lower > 0.98 }
+        if (z - 2.0).abs() < 0.01 { assert lower > 0.3 && lower < 0.7 }
+    }
+}
+test "bones of two bars that nearly touch leave each other alone" {
+    let s = Scene.bare()
+    let one = Mesh.cylinder(12, 1.0)
+    let n = one.points.len()
+    let both = one.clone()
+    for p in one.points { both.points.push(Vec3.new(p.x + 2.05, p.y, p.z)) }
+    for f in 0..one.count() { add_face(mut both, [c.to_u64() + n for c in face(one, f)]) }
+    let two = put_mesh_in(mut s, "Two", move both)
+    let up = Vec3.new(90.0, 0.0, 0.0)
+    let hip = put_bone(mut s, "Hip", Vec3.new(1.0, 0.0, -6.0), up, 1.8)
+    let a = put_bone(mut s, "A", Vec3.new(0.0, 0.0, -0.9), up, 1.8)
+    let b = put_bone(mut s, "B", Vec3.new(2.05, 0.0, -0.9), up, 1.8)
+    assert s.hang(a, hip).is_ok() && s.hang(b, hip).is_ok()
+    s.settle(true)
+    let _ = s.settle_bones(hip, true)
+    bend_with(mut s, two, hip, s.objects[hip].place)
+    let k = flesh_in(s, two)
+    for i in 0..k.of.len() {
+        let other: u32 = if i < n { 2 } else { 1 }
+        for w in k.of[i] { assert w.bone != other || w.share == 0.0 }
+    }
+}
+test "a new top and new bones change nothing" {
+    let (s, bar, a, b) = arm()
+    turn_bone(mut s, b, s.objects[b].turn.plus(Vec3.new(60.0, 0.0, 0.0)))
+    let was = seen_of(s, bar)
+    // A hip above the top one, and a hand at the end: nothing goes by them yet, and what is bound stays as it was.
+    let hip = put_bone(mut s, "Hip", Vec3.new(1.0, 1.0, -2.0), Vec3.zero(), 1.0)
+    let hand = put_bone(mut s, "Hand", Vec3.new(0.0, -1.7320508, 3.0), Vec3.zero(), 1.0)
+    assert s.hang(a, hip).is_ok() && s.hang(hand, b).is_ok()
+    s.settle(true)
+    assert apart_by(seen_of(s, bar), was) < 1.0e-6
+    assert s.top_bone(hand) == .Some(hip) && s.bones(hip).len() == 4 && s.bent_by(hip) == [bar]
+    assert s.settle_bones(hip, false) == 4
+    s.settle(true)
+    // The hand takes a part of it now, but goes along with what was there.
+    let hold = seen_of(s, bar)
+    assert apart_by(hold, was) < 5.0e-3
+    turn_bone(mut s, hip, Vec3.new(20.0, 30.0, 40.0))
+    assert apart_by(seen_of(s, bar), hold) < 1.0e-4
+    // Without its top one it says so, and shows its own mesh.
+    s.remove([a])
+    s.settle(true)
+    assert s.objects[bar].said[0].is_some() && apart_by(seen_of(s, bar), own_of(s, bar)) == 0.0
+}
+test "a bone is turned as it goes" {
+    for v in [Vec3.new(0.0, 0.0, 1.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(-1.0, 0.2, 0.3), Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, -3.0, 0.0), Vec3.new(0.0, 0.0, -2.0)] {
+        let y = Mat4.placed(Vec3.zero(), turn_along(v), ONE).direction(Vec3.axis(1))
+        assert y.minus(v.unit()).length() < 1.0e-5
+    }
+    assert turn_along(Vec3.axis(2)).minus(Vec3.new(90.0, 0.0, 0.0)).length() < 1.0e-3
+}
+test "loose pieces bend by themselves" {
+    // A sleeve around the arm, which is farther from the bones all around, bends as it does alone.
+    let (s, bar, _, b) = arm()
+    let own = own_of(s, bar)
+    let wide = long_bar(2.0)
+    let n = own.points.len()
+    let both = own.clone()
+    both.points.append_copy(wide.points)
+    for f in 0..wide.count() { add_face(mut both, [c.to_u64() + n for c in face(wide, f)]) }
+    let all = put_mesh_in(mut s, "All", move both)
+    let alone = put_mesh_in(mut s, "Alone", wide)
+    for i in [all, alone] { let _ = s.modify(i, s.objects[bar].modifiers[0]) }
+    turn_bone(mut s, b, s.objects[b].turn.plus(Vec3.new(90.0, 0.0, 0.0)))
+    let p = seen_of(s, all)
+    let q = seen_of(s, alone)
+    let r = seen_of(s, bar)
+    for i in 0..n { assert p.points[i].minus(r.points[i]).length() < 1.0e-5 && p.points[n + i].minus(q.points[i]).length() < 1.0e-5 }
+}
+test "a squashed mesh bends the same" {
+    let (s, bar, _, b) = arm()
+    // The same shape, of a mesh that is squashed, turned and mirrored in its own space.
+    let odd = Mat4.placed(Vec3.new(0.5, 0.0, 1.0), Vec3.new(0.0, 90.0, 20.0), Vec3.new(-0.2, 5.0, 1.5))
+    let back = odd.inverse() ?? Mat4.identity()
+    let m = own_of(s, bar)
+    for i in 0..m.points.len() { m.points[i] = back.point(m.points[i]) }
+    let two = put_mesh_in(mut s, "Odd", move m)
+    s.objects[two].at = Vec3.new(0.5, 0.0, 1.0)
+    s.objects[two].turn = Vec3.new(0.0, 90.0, 20.0)
+    s.objects[two].scale = Vec3.new(-0.2, 5.0, 1.5)
+    let k = s.objects[bar].modifiers[0]
+    k.held = .Some(back.times(k.held ?? Mat4.identity()))
+    let _ = s.modify(two, k)
+    turn_bone(mut s, b, Vec3.new(20.0, 70.0, 10.0))
+    let p = seen_of(s, bar)
+    let q = seen_of(s, two)
+    for i in 0..p.points.len() { assert p.points[i].minus(s.objects[two].place.point(q.points[i])).length() < 2.0e-3 }
+}
+priv fn turned_at(at: Vec3, d: f32) -> Mat4 { Mat4.placed(at, Vec3.zero(), ONE).times(Mat4.turned(Vec3.new(1.0, 2.0, -1.0).unit(), d)).times(Mat4.placed(at.times(-1.0), Vec3.zero(), ONE)) }
+test "half a turn is half" {
+    let at = Vec3.new(1.0, 2.0, 3.0)
+    for d in [10.0f32, 90.0, 170.0, -120.0] {
+        let a = Mat4.placed(Vec3.new(0.3, 0.1, 0.0), Vec3.new(20.0, 30.0, 40.0), ONE)
+        let h = halfway(a, a.times(turned_at(at, d)), at)
+        let want = a.times(turned_at(at, d * 0.5))
+        for i in 0..16 { assert (h.m[i] - want.m[i]).abs() < 1.0e-4 }
+    }
+}
+
+// ---- what came with a mesh
+/// How much of bone 1 a point has, by its height: from 0 at the bottom to 1 at the top.
+priv fn by_height(m: Mesh) -> Mesh {
+    let l: Vec<[bee_files.Pull; 4]> = []
+    for p in m.points {
+        let k = ((p.z + 1.0) * 0.5).max(0.0).min(1.0)
+        let s = STILL
+        take_share(mut s, 0, 1.0 - k)
+        take_share(mut s, 1, k)
+        l.push(s)
+    }
+    m.with_pulls(l)
+}
+priv fn share_in(p: [bee_files.Pull; 4], b: u32) -> f32 {
+    let sum: f32 = 0.0
+    for l in p { if l.bone & 0x1fffffff == b { sum += l.share } }
+    sum
+}
+test "names have another side" {
+    for t in [("Arm.L", "Arm.R"), ("arm_r", "arm_l"), ("Arm.L.001", "Arm.R.001"), ("L_Arm", "R_Arm"), ("LeftHand", "RightHand"), ("hand left", "hand right"), ("Zwölf.L", "Zwölf.R")] { assert other_side(t.0) == .Some(t.1.clone()) }
+    for a in ["Spine", "L", "Arm.001", "Tail", "Ball", "", "é"] { assert other_side(a).is_none() }
+}
+test "modifiers take shares along" {
+    let m = by_height(Mesh.cube(2.0))
+    for t in [(ARRAY, 0u64, 3.0f32), (SUBDIVISION, 0, 2.0), (BEVEL, 0, 0.2), (MIRROR, 3, 0.0), (REMESH, 0, 0.3), (SOLIDIFY, 0, 0.1)] {
+        let k = Modifier.new(t.0)
+        k.values[t.1] = t.2
+        if t.0 == SUBDIVISION { k.values[1] = 1.0 }
+        let r = run_before(k, m, .None, true)
+        assert r.is_ok()
+        if r is .Ok(r) {
+            assert has_pulls(r)
+            for i in 0..r.points.len() {
+                let k = ((r.points[i].z + 1.0) * 0.5).max(0.0).min(1.0)
+                assert (share_in(r.pulls[i], 1) - k).abs() < (if t.0 == SOLIDIFY { 0.06 } else { 0.02 }) && (share_in(r.pulls[i], 1) + share_in(r.pulls[i], 0) - 1.0).abs() < 1.0e-3
+            }
+        }
+    }
+}
+test "an edit takes shares along" {
+    let s = Scene.bare()
+    let i = put_mesh_in(mut s, "Cube", by_height(Mesh.cube(2.0)))
+    // Another mesh in its place, with other points.
+    assert s.reshape(i, Mesh.sphere(1.0, 16, 12), Chosen { level: .Face, on: [] })
+    let m = own_of(s, i)
+    assert has_pulls(m)
+    for k in 0..m.points.len() { if m.points[k].z.abs() > 0.8 { assert (share_in(m.pulls[k], 1) - (m.points[k].z + 1.0) * 0.5).abs() < 0.15 } }
+    let less = only_faces(m, [f > 20 for f in 0..m.count()])
+    let more = doubled(m, [f > 20 for f in 0..m.count()]).mesh
+    assert has_pulls(less) && has_pulls(more) && more.points.len() > m.points.len()
+    for k in 0..more.points.len() { assert (share_in(more.pulls[k], 1) - share_in(more.pulls[k], 1)).abs() < 1.0e-6 }
+    // And through a file.
+    let back = Mesh.from_shape(less.to_shape())
+    assert back == .Some(less)
+}
+/// Two arms along X with a bone in each, from a third one in the middle: the scene, the shape, and the bones.
+priv fn arms() -> (Scene, u64, [u64; 3]) {
+    let s = Scene.bare()
+    let m = subdivide(Mesh.cube(2.0), 4, true, true)
+    for i in 0..m.points.len() { m.points[i].x *= 4.0 }
+    let bar = put_mesh_in(mut s, "Bar", move m)
+    let a = put_bone(mut s, "Middle", Vec3.zero(), Vec3.zero(), 0.5)
+    let l = put_bone(mut s, "Arm.L", Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 0.0, -90.0), 3.0)
+    let r = put_bone(mut s, "Arm.R", Vec3.new(-1.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 90.0), 3.0)
+    assert s.hang(l, a).is_ok() && s.hang(r, a).is_ok()
+    s.settle(true)
+    let _ = s.settle_bones(a, true)
+    bend_with(mut s, bar, a, Mat4.identity())
+    (s, bar, [a, l, r])
+}
+test "shares that came with it are gone by, and a mirror goes with the other side" {
+    let (s, bar, bones) = arms()
+    // Its left half, as it is worked out, told as numbers of bones that aren't in their order; and a mirror for the rest.
+    let k = flesh_in(s, bar)
+    let own = own_of(s, bar)
+    let told: Vec<[bee_files.Pull; 4]> = []
+    for p in k.of {
+        let q = p
+        for z in 0..4 { q[z].bone = [2u32, 0, 1][q[z].bone.to_u64()] }
+        told.push(q)
+    }
+    let half: Vec<bool> = []
+    for f in 0..own.count() {
+        let on = true
+        for c in face(own, f) { if own.points[c.to_u64()].x < -0.01 { on = false } }
+        half.push(on)
+    }
+    let left = only_faces(own.with_pulls(told), half)
+    assert has_pulls(left)
+    put_mesh(mut s, bar, left)
+    s.touch_shape(bar)
+    s.objects[bar].pullers = [.Some(bones[1]), .Some(bones[2]), .Some(bones[0])]
+    let turned = Modifier.new(MIRROR)
+    s.objects[bar].modifiers = [turned, s.objects[bar].modifiers[0]]
+    turn_bone(mut s, bones[1], Vec3.new(0.0, 0.0, -50.0))
+    assert s.is_pulled(bar)
+    let high: (f32, f32) = (0.0, 0.0)
+    for p in seen_of(s, bar).points { if p.x > 0.0 { high.0 = high.0.max(p.y) } else { high.1 = high.1.max(p.y) } }
+    assert high.0 > 2.0 && high.1 < 1.05
+    // The other arm by its name, and then the same one for both halves.
+    turn_bone(mut s, bones[2], Vec3.new(0.0, 0.0, 50.0))
+    high = (0.0, 0.0)
+    for p in seen_of(s, bar).points { if p.x > 0.0 { high.0 = high.0.max(p.y) } else { high.1 = high.1.max(p.y) } }
+    assert high.0 > 2.0 && (high.0 - high.1).abs() < 1.0e-3
+    turn_bone(mut s, bones[2], Vec3.new(0.0, 0.0, 90.0))
+    s.touch(bones[2])
+    s.objects[bones[2]].name = "Other"
+    s.touch_shape(bar)
+    s.objects[bar].modifiers[0].values[BONES_THERE] = 1.0
+    s.settle(true)
+    let r = seen_of(s, bar)
+    let low = std.f32.INFINITY
+    for p in r.points { if p.x < 0.0 { low = low.min(p.y) } }
+    assert low < -2.0
+    // Worked out again by itself, none of that counts.
+    assert s.forget_pulls(bar) && !s.is_pulled(bar) && s.objects[bar].pullers.is_empty()
+}
+test "a skeleton comes back from a file, and by undo" {
+    let (s, bar, a, b) = arm()
+    turn_bone(mut s, b, s.objects[b].turn.plus(Vec3.new(50.0, 20.0, 0.0)))
+    let step = s.commit("Bend")
+    let bent = seen_of(s, bar)
+    let f = s.to_file(bee_files.File {}, Camera.new())
+    let t = Scene.of(f)
+    let there = t.named("Bar") ?? 0
+    assert t.missing.is_empty() && apart_by(seen_of(t, there), bent) == 0.0 && t.objects[there].modifiers[0].held == s.objects[bar].modifiers[0].held
+    // Once more, as it was read.
+    let again = t.to_file(f, Camera.new())
+    assert again.things == f.things && again.shapes == f.shapes
+    let h = History.new()
+    h.push(step)
+    assert h.undo(mut s).is_some() && apart_by(seen_of(s, bar), own_of(s, bar)) < 1.0e-5
+    assert h.redo(mut s).is_some() && apart_by(seen_of(s, bar), bent) < 1.0e-6
+    // A copy of all of it has bones of its own.
+    let new = s.duplicate([a, b, bar], false)
+    s.settle(true)
+    assert s.top_bone(new[1]) == .Some(new[0]) && s.objects[new[2]].modifiers[0].object == .Some(new[0])
+    turn_bone(mut s, new[1], Vec3.zero())
+    assert apart_by(seen_of(s, bar), bent) < 1.0e-6 && apart_by(seen_of(s, new[2]), bent) > 0.5
+    // One of the lower bone alone rests nowhere yet.
+    let lone = s.duplicate([b], false)
+    assert s.objects[lone[0]].bone() is .Some(o) && o.rest.is_none()
+    let _ = s.commit("")
+    assert s.rest_of(b).is_some() && s.rest_of(a).is_none()
+}
+test "keys of bones bend it" {
+    let (s, bar, _, b) = arm()
+    assert !s.is_bent_later(bar)
+    let turn = s.objects[b].turn
+    s.edit_keys([b], { (_i: u64, mut m: Motion) -> () => {
+        m.put(3, 1.0, turn.x, .Some(.Linear))
+        m.put(3, 11.0, turn.x + 90.0, .Some(.Linear))
+    } })
+    let _ = s.commit("")
+    assert s.is_bent_later(bar) && apart_by(seen_of(s, bar), own_of(s, bar)) < 1.0e-5
+    assert s.show_frame(11, 1000)
+    let there = seen_of(s, bar)
+    assert apart_by(there, own_of(s, bar)) > 1.0
+    assert s.show_frame(6, 1000)
+    let half = apart_by(seen_of(s, bar), own_of(s, bar))
+    assert half > 0.5 && half < apart_by(there, own_of(s, bar))
+    assert s.show_frame(1, 1000)
+    assert apart_by(seen_of(s, bar), own_of(s, bar)) < 1.0e-5
+}

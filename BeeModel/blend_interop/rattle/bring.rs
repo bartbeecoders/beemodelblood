@@ -1,6 +1,6 @@
 //! `bring scenes IN OUT`: every Blender and glTF file in the folder IN as a scene that beemodelrt would have of it, NAME.bee in the folder OUT;
 //! and what it says that isn't there, or why there is none. `bring told IN OUT`: what is in all the .bee files of the folder IN, as text in
-//! the one file OUT. What the Blood version doesn't have yet is left out: how bones and normals set by hand do things, and a sky of photographs.
+//! the one file OUT. What the Blood version doesn't have yet is left out: normals set by hand, and a sky of photographs.
 use std::fmt::Write;
 use std::path::Path;
 
@@ -68,6 +68,7 @@ fn shape(o: &mut String, s: &bee_files::Shape) {
     nums(o, "slots", &slots.iter().map(|v| *v as f32).collect::<Vec<f32>>());
     nums(o, "seams", &wide(&s.seams.concat()));
     nums(o, "flat", &wide(&s.flat));
+    nums(o, "pulls", &s.pulls.iter().flatten().flat_map(|p| [p.0 as f32, p.1]).collect::<Vec<f32>>());
     nums(o, "marks", &s.marks.iter().flat_map(|m| [m.0[0] as f32, m.0[1] as f32, m.1 as f32, m.2]).collect::<Vec<f32>>());
 }
 fn paint(o: &mut String, f: &bee_files::File, name: &str, from: usize, v: &[f32]) {
@@ -99,7 +100,8 @@ fn told(o: &mut String, f: &bee_files::File) {
             match shown.iter().position(|s| *s == text) { Some(k) => { let _ = write!(o, "\nshape {}", k); } None => { o.push_str(&text); shown.push(text); } }
         }
         for w in f.wears.iter().filter(|w| w[0] as usize == i) { let _ = write!(o, "\nwears {}", w[1]); net(o, f, &f.nets[w[2] as usize]); }
-        for m in t.modifiers.iter().filter(|m| m.kind != 8) { let n = [4, 8, 3, 3, 3, 1, 1, 2, 0, 1][m.kind as usize]; let _ = write!(o, "\nmodifier {} {} {:?}", m.kind, m.on, m.object); nums(o, "values", &m.values[..n]); }
+        for m in t.modifiers.iter() { let n = [5, 8, 3, 3, 3, 1, 1, 2, 16, 1][m.kind as usize].min(m.values.len()); let _ = write!(o, "\nmodifier {} {} {:?}", m.kind, m.on, m.object); nums(o, "values", &m.values[..n]); }
+        if !t.pullers.is_empty() { let _ = write!(o, "\npullers {:?}", t.pullers); }
         nums(o, "rigid", &t.rigid);
         if let Some((a, b, v)) = &t.joint { nums(o, &format!("joint {:?} {:?}", a, b), v); }
         for k in f.tracks.iter().filter(|k| k.thing as usize == i) { nums(o, &format!("track {}", k.prop), &k.keys.iter().flat_map(|k| [k.at, k.value, k.marks as f32, k.left[0], k.left[1], k.right[0], k.right[1]]).collect::<Vec<f32>>()); }
@@ -114,6 +116,7 @@ fn exports(from: &str, to: &str) {
         for (form, end) in [(Form::Glb, "glb"), (Form::Obj, "obj"), (Form::Stl, "stl"), (Form::Step, "step")] {
             let mut m = Model::new();
             match bee_ops::Opened::read(&data) { Ok(o) => m.open(o), Err(_) => continue }
+            m.work_out();
             // Every other one with the other axis up, and smaller.
             let odd = n.len() % 2 == 1;
             let how = How { selected: false, y_up: odd != (form == Form::Obj), scale: if odd { 0.01 } else { 1.0 }, round: 32.0 };

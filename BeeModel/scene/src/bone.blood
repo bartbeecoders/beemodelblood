@@ -1,0 +1,216 @@
+/// Bones: objects that have a length along their Y, as in Blender, and hang on the one before them. Once a mesh is bound to one,
+/// it knows where it was then, seen from the top one: `Bone.rest`.
+namespace bee_scene
+
+/// `rest`: from its own space to that of the top one, as it was when a mesh was bound to it.
+@derive(Copy, Eq)
+pub struct Bone { pub long: f32, pub rest: Option<Mat4> = .None }
+pub fn Bone.is_sound(b: Bone) -> bool {
+    if !(b.long >= 1.0e-4 && b.long <= 1.0e4) { return false }
+    let .Some(r) = b.rest else { return true }
+    is_firm(r)
+}
+/// Something can be seen from there, and brought back.
+priv fn is_firm(m: Mat4) -> bool {
+    for v in m.m { if !(v.abs() <= 1.0e9) { return false } }
+    m.inverse().is_some()
+}
+/// As a file has it: how long, and then where it rests.
+pub fn Bone.values(b: Bone) -> Vec<f32> {
+    let v: Vec<f32> = [b.long]
+    if b.rest is .Some(r) { for x in r.to_rows() { v.push(x) } }
+    v
+}
+/// More bones than this don't bend one mesh.
+pub const BONES: u64 = 1000
+/// The number of a bone among a file's lamps.
+pub const BONE: u32 = 18
+
+pub fn Object.is_bone(o: Object) -> bool { if o.lamp is .Some(l) { l.kind == BONE } else { false } }
+/// `None` if it is something else. One that can't be is a metre long, and rests nowhere.
+pub fn Object.bone(o: Object) -> Option<Bone> {
+    let .Some(l) = o.lamp else { return .None }
+    if l.kind != BONE { return .None }
+    let b = Bone { long: if l.values.is_empty() { 1.0 } else { l.values[0] } }
+    if l.values.len() >= 13 {
+        let r: [f32; 12] = [0.0; 12]
+        for i in 0..12 { r[i] = l.values[i + 1] }
+        b.rest = .Some(Mat4.of_rows(r))
+    }
+    if b.is_sound() { return .Some(b) }
+    b.rest = .None
+    .Some(if b.is_sound() { b } else { Bone { long: 1.0 } })
+}
+/// Another length, or another rest: a part of the open transaction.
+pub fn Scene.set_bone(mut s: Scene, i: u64, b: Bone) {
+    if s.objects[i].bone() == .Some(b) { return }
+    s.touch_place(i)
+    s.objects[i].lamp = .Some(bee_files.Lamp { kind: BONE, values: b.values() })
+}
+
+/// The top one of the skeleton that a bone is of.
+pub fn Scene.top_bone(s: Scene, i: u64) -> Option<u64> {
+    if !s.is_there(i) || !s.objects[i].is_bone() { return .None }
+    let top = i
+    for k in s.above(i) {
+        if !s.is_there(k) || !s.objects[k].is_bone() { break }
+        top = k
+    }
+    .Some(top)
+}
+/// All bones from this one on, each after the one that it hangs on.
+pub fn Scene.bones(s: Scene, top: u64) -> Vec<u64> {
+    let .Some(whole) = s.top_bone(top) else { return [] }
+    s.from_the_top([i for i in s.with_children([top]) if s.top_bone(i) == .Some(whole)])
+}
+/// From the space of a bone to that of the top one, given that of the one that it hangs on. It goes by their own numbers
+/// alone, so it is the same to the last bit wherever the whole skeleton is.
+priv fn bone_step(o: Object, at: Stand, before: Mat4) -> Mat4 {
+    let own = at.place()
+    if o.hung is .Some(h) { before.times(h.fix).times(own) } else { own }
+}
+priv fn hangs_on(o: Object) -> u64 { if o.hung is .Some(h) { h.to } else { std.u64.MAX } }
+
+/// The bones of a skeleton rest where they are now; without `anew` only those that rested nowhere, and the others stay as they
+/// were. Gives how many are new.
+pub fn Scene.settle_bones(mut s: Scene, top: u64, anew: bool) -> u64 {
+    // Where each rested, and where it does now.
+    let had: Map<u64, (Option<Mat4>, Mat4)> = Map.new()
+    let new: Vec<(u64, Bone)> = []
+    for i in s.bones(top) {
+        let .Some(b) = s.objects[i].bone() else { continue }
+        let rest = Mat4.identity()
+        let before: Option<(Option<Mat4>, Mat4)> = if i == top { .None } else { had.lookup(hangs_on(s.objects[i])) }
+        if before is .Some(u) {
+            rest = bone_step(s.objects[i], s.objects[i].own(), u.1)
+            if u.0 is .Some(was) && b.rest is .Some(r) && !anew && r != Mat4.identity() {
+                if was == u.1 { rest = r } else if was.to_other(r) is .Some(own) { rest = u.1.times(own) }
+            }
+        }
+        had.insert(i, (b.rest, rest))
+        if b.rest != .Some(rest) { new.push((i, Bone { long: b.long, rest: .Some(rest) })) }
+    }
+    for n in new { s.set_bone(n.0, n.1) }
+    new.len()
+}
+/// Those of a skeleton that aren't where they rest, and where they would be there. The top one stays: all is seen from it.
+priv fn bones_to_rest(s: Scene, top: u64) -> Vec<(u64, Stand)> {
+    let had: Map<u64, Mat4> = Map.new()
+    let new: Vec<(u64, Stand)> = []
+    for i in s.bones(top) {
+        let .Some(b) = s.objects[i].bone() else { continue }
+        let above: Option<Mat4> = if i == top { .None } else { had.lookup(hangs_on(s.objects[i])) }
+        let .Some(before) = above else {
+            had.insert(i, b.rest ?? Mat4.identity())
+            continue
+        }
+        let now = bone_step(s.objects[i], s.objects[i].own(), before)
+        if b.rest.is_none() || b.rest == .Some(now) {
+            had.insert(i, now)
+            continue
+        }
+        let to = b.rest ?? now
+        had.insert(i, to)
+        let base = if s.objects[i].hung is .Some(h) { before.times(h.fix) } else { before }
+        let .Some(own) = base.to_other(to) else { continue }
+        let was = s.objects[i].own()
+        let p = own.parted(was.turn)
+        // Only what is really elsewhere: rounding isn't a move.
+        if p.at.minus(was.at).length() > b.long * 1.0e-5 || p.turn.minus(was.turn).length() > 1.0e-3 || p.scale.minus(was.scale).length() > 1.0e-5 { new.push((i, p)) }
+    }
+    new
+}
+/// They go back to where they rest. Gives how many went.
+pub fn Scene.rest_bones(mut s: Scene, top: u64) -> u64 {
+    let all = bones_to_rest(s, top)
+    for n in all { s.put_own(n.0, n.1) }
+    all.len()
+}
+/// By its own numbers it is there from now on.
+pub fn Scene.put_own(mut s: Scene, i: u64, to: Stand) {
+    s.touch_place(i)
+    s.objects[i].at = to.at
+    s.objects[i].turn = to.turn
+    s.objects[i].scale = to.scale
+}
+/// The place, turn and scale of its own that a bone has at rest. `None` for the top one, and if nothing was bound to it.
+pub fn Scene.rest_of(s: Scene, i: u64) -> Option<Stand> {
+    let o = s.objects[i]
+    let .Some(b) = o.bone() else { return .None }
+    let .Some(rest) = b.rest else { return .None }
+    let .Some(h) = o.hung else { return .None }
+    if h.to >= s.objects.len() || rest == Mat4.identity() { return .None }
+    let .Some(up) = s.objects[h.to].bone() else { return .None }
+    let .Some(before) = up.rest else { return .None }
+    let .Some(own) = before.times(h.fix).to_other(rest) else { return .None }
+    .Some(own.parted(o.turn))
+}
+/// How many bones aren't where they rest.
+pub fn Scene.bones_away(s: Scene, top: u64) -> u64 { bones_to_rest(s, top).len() }
+/// The objects that a skeleton bends.
+pub fn Scene.bent_by(s: Scene, top: u64) -> Vec<u64> {
+    let all = marked(s, s.bones(top))
+    [i for i in 0..s.objects.len() if s.is_there(i) && s.objects[i].modifiers.any({ m => m.kind == SKELETON && m.held.is_some() && (if m.object is .Some(b) && b < all.len() { all[b] } else { false }) })]
+}
+/// A bone of it has keys, so it is bent otherwise at another frame.
+pub fn Scene.is_bent_later(s: Scene, i: u64) -> bool {
+    for m in s.objects[i].modifiers {
+        if !m.on || m.kind != SKELETON { continue }
+        let .Some(t) = m.object else { continue }
+        if !s.is_there(t) { continue }
+        for b in s.bones(t) { if b != t && s.objects[b].motion.has(0, 9) { return true } }
+    }
+    false
+}
+/// From the space of a top bone to that of a mesh, as they are now: for `Modifier.held`. `None` if one of the two is flat.
+pub fn Scene.held_from(s: Scene, i: u64, top: u64) -> Option<Mat4> {
+    let here = s.stands_at(i)
+    if here.inverse().is_none() { return .None }
+    let .Some(to) = here.to_other(s.stands_at(top)) else { return .None }
+    if to.inverse().is_some() { .Some(to) } else { .None }
+}
+
+/// How something is turned whose Y goes along `way`, with its Z as near to the front as it can.
+pub fn turn_along(to: Vec3) -> Vec3 {
+    let y = to.unit()
+    let x = if y.y.abs() > 0.999 { y.cross(Vec3.axis(2)).unit() } else { y.cross(Vec3.new(0.0, -1.0, 0.0)).unit() }
+    let z = x.cross(y)
+    Mat4 { m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, 0.0, 0.0, 0.0, 1.0] }.parted(Vec3.zero()).turn
+}
+/// Where a bone starts and ends, in the scene.
+pub fn Scene.bone_ends(s: Scene, i: u64) -> Option<(Vec3, Vec3)> {
+    let .Some(b) = s.objects[i].bone() else { return .None }
+    let m = s.objects[i].place
+    .Some((m.point(Vec3.zero()), m.point(Vec3.new(0.0, b.long, 0.0))))
+}
+/// Every bone of `now` that `was` had without its top one is a new one: it rests nowhere yet.
+priv fn free_copies(mut s: Scene, ids: [u64], copies: Map<u64, u64>) {
+    for i in ids {
+        let .Some(t) = s.top_bone(i) else { continue }
+        if copies.contains(t) { continue }
+        if copies.lookup(i) is .Some(n) && s.objects[n].bone() is .Some(b) { s.objects[n].lamp = .Some(bee_files.Lamp { kind: BONE, values: [b.long] }) }
+    }
+}
+/// A new bone from one place to another in the scene, on another one if that is said; selected alone.
+pub fn Scene.add_bone(mut s: Scene, name: str, from: Vec3, to: Vec3, on: Option<u64>) -> Result<u64, str> {
+    let b = Bone { long: to.minus(from).length() }
+    if !b.is_sound() { return .Err("a bone is from a tenth of a millimetre to 10 kilometres long") }
+    if on is .Some(p) && s.top_bone(p) is .Some(t) && s.bones(t).len() >= BONES { return .Err("a skeleton can have $BONES bones at most") }
+    let names = Names.of(s)
+    let mesh = s.meshes.len()
+    for p in s.primitives { if p.0 == "" { mesh = p.1 } }
+    if mesh == s.meshes.len() {
+        s.meshes.push(Mesh.empty())
+        s.primitives.push(("", mesh))
+    }
+    s.shares += 1
+    let o = Object { name: names.take(name), what: .Other, lamp: .Some(bee_files.Lamp { kind: BONE, values: b.values() }), mesh, share: s.shares, shown: mesh, at: from, turn: turn_along(to.minus(from)), looks: [Look { color: [1.0, 1.0, 1.0] }], place: Mat4.identity() }
+    if on is .Some(p) {
+        o.folder = s.objects[p].folder
+        o.group = s.objects[p].group.clone()
+    }
+    let i = put_in(mut s, move o)
+    if on is .Some(p) && s.hang(i, p) is .Err(why) { return .Err(why.clone()) }
+    s.select_only([i])
+    .Ok(i)
+}

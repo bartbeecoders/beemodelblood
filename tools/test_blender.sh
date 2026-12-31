@@ -2,7 +2,8 @@
 # Whether BeeModel finds the same in Blender and glTF files as beemodelrt does, and makes the same scene of it: both read the
 # samples, random glTF files and some thousand damaged ones, and what they found and made is compared. Then both write some of
 # those scenes as GLB, OBJ, STL and STEP files, which have to be the same. Numbers may differ by rounding (a hundred thousandth), and
-# 1 in 50 of the damaged ones otherwise: where beemodelrt keeps nonsense, or what this version doesn't have.
+# 1 in 50 of the damaged ones otherwise: where beemodelrt keeps nonsense, or what this version doesn't have. And random skeletons bend
+# random shapes in both.
 #
 #   tools/test_blender.sh [BEEMODELRT [FOLDER]]    beemodelrt's checkout (../beemodelrt), and a folder of more .blend, .glb and .gltf files to try
 #
@@ -36,7 +37,7 @@ both() {
 }
 mkdir -p "$tmp/files/beside" "$tmp/open" "$tmp/harm"
 cp BeeModel/blend/samples/*.blend "$tmp/files/"; cp BeeModel/blend/samples/scene_53.blend "$tmp/files/beside/b.blend"
-echo "samples:"; both "$tmp/files" 0
+echo "samples:"; both "$tmp/files" 0; cp -r "$tmp/made_rattle" "$tmp/samples_rattle"
 if [[ -n "$more" ]]; then echo "more:"; both "$more" 0; fi
 "$tmp/blood" unpack "$tmp/files" "$tmp/open"
 python3 -I $cases harm "$tmp/open" "$tmp/harm" 80
@@ -49,5 +50,11 @@ mkdir "$tmp/scenes" "$tmp/out_rattle" "$tmp/out_blood"; cp "$tmp"/made_rattle/g_
 echo "exported:"
 "$tmp/bring" exports "$tmp/scenes" "$tmp/out_rattle" & one=$!; "$tmp/blood" exports "$tmp/scenes" "$tmp/out_blood"; wait $one
 python3 -I $cases exports "$tmp/out_rattle" "$tmp/out_blood"
+# Random skeletons that bend random shapes. In beemodelrt too some of them jump when a bone is longer by its last bit.
+mkdir "$tmp/skeletons" "$tmp/bent_rattle" "$tmp/bent_blood"; "$tmp/blood" skeletons "$tmp/skeletons"
+cp "$tmp"/samples_rattle/bo[un]*.bee "$tmp/skeletons/"
+echo "bent by bones:"
+"$tmp/bring" exports "$tmp/skeletons" "$tmp/bent_rattle" & one=$!; "$tmp/blood" exports "$tmp/skeletons" "$tmp/bent_blood"; wait $one
+python3 -I $cases exports "$tmp/bent_rattle" "$tmp/bent_blood" 10
 python3 -I $made harm "$tmp/gltf" "$tmp/gltf_harm" 10
 echo "damaged glTF:"; both "$tmp/gltf_harm" 2

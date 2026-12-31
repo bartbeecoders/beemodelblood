@@ -12,9 +12,11 @@
 #   ./run.sh water              a tank in which a block of water falls over, and a tap that fills a bowl
 #   ./run.sh float              what floats in a pool and what sinks, and honey over a plate
 #   ./run.sh moving             a scene of things that move by keys, with the Timeline below it: Space plays it
+#   ./run.sh bones              a figure that walks and waves, and a worm, with bones in them: Space plays it
 #   ./run.sh nodes              a scene of materials that are made of nodes: bricks, wood, marble, rust
 #   ./run.sh paint              a ball, a mug and a block to paint on, with the brush in your hand and the UV editor beside them
 #   ./run.sh blender            a file that Blender made, with its materials, lights and camera: F12 makes a picture of it
+#   ./run.sh rig                skeletons that Blender made, with what they move: Space plays them
 #   ./run.sh toys               a GLB file, which Blender made too, in which a ring turns: Space plays it
 #   ./run.sh crates             a sample with pictures on materials: try Shading, Rendered
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
@@ -29,6 +31,7 @@
 #   ./run.sh areas              test dividing the window, several views, and the Outliner, without a window (tools/test_areas.sh)
 #   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
 #   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
+#   ./run.sh boning             test bones in BeeModel, without a window (tools/test_bones.sh)
 #   ./run.sh uv                 test unwrapping and the UV editor in BeeModel, without a window (tools/test_uv.sh)
 #   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
@@ -83,8 +86,9 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | moving | nodes | paint) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
+    rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
@@ -95,6 +99,7 @@ case "$what" in
     areas) build_model; tools/test_areas.sh ;;
     timeline) build_model; tools/test_timeline.sh ;;
     bending) build_model; tools/test_bending.sh ;;
+    boning) build_model; tools/test_bones.sh ;;
     uv) build_model; tools/test_uv.sh ;;
     materials) build_model; tools/test_materials.sh ;;
     weaving) build_model; tools/test_nodes.sh "$@" ;;

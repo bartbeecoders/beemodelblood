@@ -1,0 +1,448 @@
+/// How bones bend a mesh: which one moves which point, and how much, is worked out after Bob's `rig.rt`, as in beemodelrt. Each
+/// point starts with the bone that it is nearest to, and gets heat from it. That spreads along the surface (Baran and Popovic,
+/// "Automatic Rigging and Animation of 3D Characters", 2007), so blends are about as wide as a limb is thick, and don't cross the
+/// air between two limbs. What a bone and its parent share goes to a half bone, which turns half as far: so an elbow keeps its width.
+namespace bee_scene
+
+/// A bone as a mesh sees it. `up`: the one before it, among these. `rest`: where it was; `now`: from there to where it is.
+@derive(Copy, Eq)
+priv struct Limb { up: Option<u64>, long: f32, rest: Mat4, now: Mat4 }
+/// All of them, in the space of the top one: the mesh can be squashed in its own, and nothing would turn well there.
+/// `to`: from there to the space of the mesh. `slots`: for each number in the mesh the bone that it is here, and those on the
+/// other side of X, Y and Z, and of several of these; or `NIL`.
+@derive(Eq)
+struct Rig { to: Mat4, back: Mat4, limbs: Vec<Limb>, who: Vec<u64>, slots: Vec<[u32; 8]> = [] }
+/// What moves each point: up to four, with their shares. From the number of bones on, they are the half bones between each and
+/// the one before it. `soft`: with those.
+struct Flesh { of: Vec<[bee_files.Pull; 4]>, soft: Vec<[bee_files.Pull; 4]>, mesh: Mesh, rests: Rig }
+
+/// Which bone a number in the mesh is.
+priv fn limb_of(r: Rig, slot: u32) -> Option<u32> {
+    let k = (slot & 0x1fffffff).to_u64()
+    if k >= r.slots.len() || r.slots[k][side_in(slot)] == NIL { .None } else { .Some(r.slots[k][side_in(slot)]) }
+}
+/// The mesh may tell which of them moves what.
+priv fn knows(r: Rig) -> bool {
+    for s in r.slots { if s[0] != NIL { return true } }
+    false
+}
+
+priv const LOOSE: str = "it isn't bound yet: select it, then a bone, and choose Bind to bones"
+priv const FLAT_BONE: str = "a bone is flat: a scale is 0"
+/// Where a bone is while they are gone through; its place among them, or that of the one before; and whether it is one that was
+/// hung on them later.
+@derive(Copy)
+priv struct Passed { place: Mat4, nth: Option<u64>, other: bool }
+/// The bones of a Skeleton of an object, as they are now.
+/// `frame`: as their keys have them there; or as they are.
+priv fn rig_of(s: Scene, of: Object, m: Modifier, frame: Option<i32>) -> Result<Rig, str> {
+    let .Some(top) = m.object else { return .Err("bind it to a skeleton: select it, then a bone, and choose Bind to bones") }
+    if !s.is_there(top) || !s.objects[top].is_bone() { return .Err("the skeleton is gone: bind it to another one") }
+    let .Some(to) = m.held else { return .Err(LOOSE) }
+    let .Some(back) = to.inverse() else { return .Err(FLAT_BONE) }
+    // What the places at rest are seen from, if this isn't the top one of all any more.
+    let .Some(own) = s.objects[top].bone() else { return .Err(LOOSE) }
+    let .Some(start) = own.rest else { return .Err(LOOSE) }
+    let first: Option<Mat4> = .None
+    if start != Mat4.identity() {
+        first = start.inverse()
+        if first.is_none() { return .Err(FLAT_BONE) }
+    }
+    let out = Rig { to, back, limbs: [], who: [] }
+    let at: Map<u64, Passed> = Map.new()
+    for i in s.bones(top) {
+        let o: view Object = s.objects[i]
+        let .Some(b) = o.bone() else { continue }
+        let before = at.lookup(hangs_on(o))
+        let now = Mat4.identity()
+        if i != top && before is .Some(u) { now = bone_step(o, if frame is .Some(f) { own_at(o, f) } else { o.own() }, u.place) }
+        let up: Option<u64> = if before is .Some(u) { u.nth } else { .None }
+        // One that was made since goes along with the one before it. So does a skeleton that was hung on this one: its bones rest as
+        // seen from its own top one.
+        let other = i != top && ((if before is .Some(u) { u.other } else { false }) || b.rest == .Some(Mat4.identity()))
+        if other || b.rest.is_none() {
+            at.insert(i, Passed { place: now, nth: up, other })
+            continue
+        }
+        let rest = b.rest ?? now
+        if first is .Some(f) { rest = f.times(rest) }
+        if out.limbs.len() >= BONES { return .Err("a skeleton can have 1000 bones at most") }
+        at.insert(i, Passed { place: now, nth: .Some(out.limbs.len()), other: false })
+        // Nothing moves if it didn't, to the last bit.
+        let went = Mat4.identity()
+        if now != rest && i != top {
+            let .Some(from) = rest.inverse() else { return .Err(FLAT_BONE) }
+            went = now.times(from)
+        }
+        out.limbs.push(Limb { up, long: b.long, rest, now: went })
+        out.who.push(i)
+    }
+    if !of.pullers.is_empty() { out.slots = slots_in(s, of, out) }
+    .Ok(out)
+}
+priv fn slots_in(s: Scene, of: Object, r: Rig) -> Vec<[u32; 8]> {
+    let nth: Map<u64, u32> = Map.new()
+    for i in 0..r.who.len() { nth.insert(r.who[i], i.to_u32()) }
+    let names: Vec<str> = [s.objects[w].name.clone() for w in r.who]
+    let sides: Vec<[u32; 8]> = []
+    if of.modifiers.find_index({ m => m.kind == MIRROR }) is .Some(k) {
+        // As in Blender: across each axis by the name alone, if the mesh has something of that one.
+        sides = if of.modifiers[k].values[BONES_THERE] == 1.0 { over_names(names, [of.pullers.contains(.Some(w)) for w in r.who]) } else { over_all(names, r) }
+    }
+    let out: Vec<[u32; 8]> = Vec.with_capacity(of.pullers.len())
+    for p in of.pullers {
+        let own: u32 = if p is .Some(b) { nth.lookup(b) ?? NIL } else { NIL }
+        out.push(if own != NIL && own.to_u64() < sides.len() { sides[own.to_u64()] } else { [own; 8] })
+    }
+    out
+}
+/// Of each Skeleton of an object that is on its bones, or why there are none.
+priv fn rigs_of(s: Scene, i: u64, frame: Option<i32>) -> Vec<Option<Result<Rig, str>>> {
+    let out: Vec<Option<Result<Rig, str>>> = []
+    for m in s.objects[i].modifiers { out.push(if m.on && m.kind == SKELETON { .Some(rig_of(s, s.objects[i], m, frame)) } else { .None }) }
+    out
+}
+
+/// What a point can be near to: a bone, where it starts, and the way to its end.
+@derive(Copy)
+priv struct Shaft { of: u32, from: Vec3, to: Vec3 }
+/// The nearest point of a line from a place so far on, and how far past its ends `p` is.
+priv fn nearest_along(p: Vec3, from: Vec3, to: Vec3) -> (Vec3, f32) {
+    let t = p.minus(from).dot(to) / to.dot(to).max(1.0e-30)
+    let u = t.max(0.0).min(1.0)
+    (from.plus(to.times(u)), (t - u).abs() * to.length())
+}
+priv fn shaft_of(l: Limb) -> (Vec3, Vec3) {
+    let a = l.rest.point(Vec3.zero())
+    (a, l.rest.point(Vec3.new(0.0, l.long, 0.0)).minus(a))
+}
+priv fn shafts(limbs: [Limb]) -> Vec<Shaft> {
+    let out: Vec<Shaft> = []
+    for i in 0..limbs.len() {
+        let (from, to) = shaft_of(limbs[i])
+        out.push(Shaft { of: i.to_u32(), from, to })
+        // What joins a bone to one that starts away from it, as a hip or a shoulder, is of the first.
+        if limbs[i].up is .Some(u) {
+            let (a, d) = shaft_of(limbs[u])
+            let q = nearest_along(from, a, d).0
+            let gap = from.minus(q)
+            if gap.length() > limbs[i].long * 0.01 { out.push(Shaft { of: u.to_u32(), from: q, to: gap }) }
+        }
+    }
+    out
+}
+
+/// No bone moves it.
+pub const STILL: [bee_files.Pull; 4] = [bee_files.Pull { bone: 0, share: 0.0 }; 4]
+/// The four largest, the largest first.
+fn take_share(mut s: [bee_files.Pull; 4], bone: u32, share: f32) {
+    let new = bee_files.Pull { bone, share }
+    for z in 0..4 { if new.share > s[z].share {
+        let old = s[z]
+        s[z] = new
+        new = old
+    } }
+}
+/// They add up to 1, without what is less than `cut`.
+priv fn even_shares(mut s: [bee_files.Pull; 4], cut: f32) {
+    let sum: f32 = 0.0
+    for i in 0..4 {
+        s[i].share = (s[i].share - cut).max(0.0)
+        sum += s[i].share
+    }
+    if sum > 0.0 { for i in 0..4 { s[i].share /= sum } }
+}
+/// What was painted of it, or came from a file. A point that no bone has stays where it is.
+priv fn told_shares(m: Mesh, r: Rig) -> Vec<[bee_files.Pull; 4]> {
+    let out: Vec<[bee_files.Pull; 4]> = Vec.with_capacity(m.points.len())
+    for p in m.pulls {
+        let s = STILL
+        for l in p {
+            if !(l.share > 0.0) { continue }
+            let .Some(j) = limb_of(r, l.bone) else { continue }
+            let had: u64 = 4
+            for k in 0..4 { if had == 4 && s[k].bone == j && s[k].share > 0.0 { had = k } }
+            if had < 4 { s[had].share += l.share } else { take_share(mut s, j, l.share) }
+        }
+        even_shares(mut s, 0.0)
+        out.push(s)
+    }
+    out
+}
+
+/// The neighbours of each point: those of `p` from `starts[p]` on; and how much heat goes over there, or how far that is.
+priv struct Links { starts: Vec<u32>, to: Vec<u32>, by: Vec<f32> }
+priv fn links_in(m: Mesh, points: [Vec3]) -> Links {
+    let n = points.len()
+    let t = topo_of(m)
+    let starts: Vec<u32> = Vec.filled(n + 1, 0)
+    for e in t.edges { for p in e { starts[p.to_u64() + 1] += 1 } }
+    for i in 0..n { starts[i + 1] += starts[i] }
+    let next = starts.clone()
+    let to: Vec<u32> = Vec.filled(t.edges.len() * 2, 0)
+    let by: Vec<f32> = Vec.filled(t.edges.len() * 2, 0.0)
+    for e in t.edges {
+        let d = points[e[0].to_u64()].minus(points[e[1].to_u64()])
+        for k in 0..2 {
+            let p = e[k].to_u64()
+            let at = next[p].to_u64()
+            to[at] = e[1 - k]
+            by[at] = d.dot(d)
+            next[p] += 1
+        }
+    }
+    Links { starts, to, by }
+}
+/// Which way a face looks, whatever its corners.
+priv fn slope_of(points: [Vec3], f: [u32]) -> Vec3 {
+    let at = points[f[0].to_u64()]
+    let n = Vec3.zero()
+    for i in 1..f.len() - 1 { n = n.plus(points[f[i].to_u64()].minus(at).cross(points[f[i + 1].to_u64()].minus(at))) }
+    n.unit()
+}
+/// It is closed, and what is in it is less than nothing.
+priv fn is_inside_out(m: Mesh, back: Mat4) -> bool { m.is_closed() && m.volume() * back.volume() < 0.0 }
+/// The bone that each point is nearest to, and how far that is, squared.
+priv fn nearest_bones(m: Mesh, r: Rig, points: [Vec3]) -> Vec<(u32, f32)> {
+    // Where the surface looks; outward, also if it is inside out.
+    let up: Vec<Vec3> = Vec.filled(points.len(), Vec3.zero())
+    for f in 0..m.count() {
+        let u = slope_of(points, face(m, f))
+        for p in face(m, f) { up[p.to_u64()] = up[p.to_u64()].plus(u) }
+    }
+    let sign: f32 = if is_inside_out(m, r.back) { -1.0 } else { 1.0 }
+    let all = shafts(r.limbs)
+    let out: Vec<(u32, f32)> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let p = points[i]
+        let u = up[i].unit().times(sign)
+        let best: (u32, f32) = (0, 1.0)
+        let least = std.f32.INFINITY
+        for a in all {
+            let (q, past) = nearest_along(p, a.from, a.to)
+            let e = q.minus(p)
+            // One in front of the surface is far. Where two bones meet, the one that points more toward it has it.
+            let cost = e.length() + (u.dot(e) * 4.0).max(0.0) + past * 0.01
+            if cost < least {
+                least = cost
+                best = (a.of, e.dot(e))
+            }
+        }
+        out.push(best)
+    }
+    out
+}
+/// The first point of the loose piece that each one is in.
+priv fn pieces_in(l: Links, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(n, NIL)
+    for i in 0..n {
+        if out[i] != NIL { continue }
+        out[i] = i.to_u32()
+        let list: Vec<u64> = [i]
+        while list.try_pop() is .Some(k) { for c in l.starts[k]..l.starts[k + 1] {
+            let j = l.to[c.to_u64()].to_u64()
+            if out[j] == NIL {
+                out[j] = i.to_u32()
+                list.push(j)
+            }
+        } }
+    }
+    out
+}
+/// How much heat each point gets from its own bone. In a fold, as between two legs, one far off may have a patch that is cut off
+/// from the rest that it has: there the skin around it counts instead, and nothing of `s` is left. That goes for each loose piece by
+/// itself: another one may be far nearer to the bone, but no share comes from there.
+priv fn heat_of(l: Links, own: [(u32, f32)], mut s: Vec<[bee_files.Pull; 4]>) -> Vec<f32> {
+    let n = own.len()
+    let piece = pieces_in(l, n)
+    let best: Map<(u32, u32), f32> = Map.new()
+    for i in 0..n {
+        let k = (piece[i], own[i].0)
+        best.insert(k, (best.lookup(k) ?? std.f32.INFINITY).min(own[i].1))
+    }
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if seen[i] { continue }
+        seen[i] = true
+        let patch: Vec<u64> = [i]
+        let k: u64 = 0
+        let d = own[i].1
+        while k < patch.len() {
+            let p = patch[k]
+            for c in l.starts[p]..l.starts[p + 1] {
+                let j = l.to[c.to_u64()].to_u64()
+                if !seen[j] && own[j].0 == own[i].0 {
+                    seen[j] = true
+                    d = d.min(own[j].1)
+                    patch.push(j)
+                }
+            }
+            k += 1
+        }
+        let far = d > (best.lookup((piece[i], own[i].0)) ?? d) * 2.0 + 1.0e-12
+        for j in patch {
+            out[j] = (if far { 0.0005f32 } else { 0.5f32 }) * (l.starts[j + 1] - l.starts[j]).to_f32() / (own[j].1 + 1.0e-12)
+            if far { s[j] = STILL }
+        }
+    }
+    out
+}
+/// Which bones move each point, and how much, by how the heat of each spreads.
+priv fn heat_shares(m: Mesh, r: Rig) -> Vec<[bee_files.Pull; 4]> {
+    let points: Vec<Vec3> = [r.back.point(p) for p in m.points]
+    let n = points.len()
+    let l = links_in(m, points)
+    let own = nearest_bones(m, r, points)
+    let s: Vec<[bee_files.Pull; 4]> = Vec.filled(n, STILL)
+    for i in 0..n { s[i][0] = bee_files.Pull { bone: own[i].0, share: 1.0 } }
+    let heat = heat_of(l, own, mut s)
+    for i in 0..l.by.len() { l.by[i] = 1.0 / (l.by[i] + 1.0e-12) }
+    spread(l, own, heat, r.limbs.len(), mut s)
+    // The last hundredth of a share goes: that keeps far bones out without a step.
+    for i in 0..n { even_shares(mut s[i], 0.01) }
+    s
+}
+/// Over all points, forth and back, until nothing moves much.
+priv fn spread(l: Links, own: [(u32, f32)], heat: [f32], bones: u64, mut s: Vec<[bee_files.Pull; 4]>) {
+    let n = own.len()
+    let hot: Vec<bool> = Vec.filled(n, true)
+    let sum: Vec<f32> = Vec.filled(bones, 0.0)
+    let some: Vec<u32> = []
+    for round in 0..400 {
+        let calm = true
+        for k in 0..n {
+            let i = if round % 2 == 0 { n - 1 - k } else { k }
+            if !hot[i] { continue }
+            hot[i] = false
+            calm = false
+            some.clear()
+            some.push(own[i].0)
+            sum[own[i].0.to_u64()] = heat[i]
+            for c in l.starts[i].to_u64()..l.starts[i + 1].to_u64() {
+                let a = l.by[c]
+                for w in s[l.to[c].to_u64()] {
+                    if !(w.share > 0.0) { continue }
+                    let b = w.bone.to_u64()
+                    if sum[b] == 0.0 { some.push(w.bone) }
+                    sum[b] += w.share * a
+                }
+            }
+            let new = STILL
+            for b in some { if sum[b.to_u64()] > 0.0 {
+                take_share(mut new, b, sum[b.to_u64()])
+                sum[b.to_u64()] = 0.0
+            } }
+            even_shares(mut new, 0.0)
+            let moved = new[0].bone != s[i][0].bone || (new[0].share - s[i][0].share).abs() > 1.0e-4
+            s[i] = new
+            if moved { for c in l.starts[i].to_u64()..l.starts[i + 1].to_u64() { hot[l.to[c].to_u64()] = true } }
+        }
+        if calm { break }
+    }
+}
+
+priv fn flesh_of(m: Mesh, r: Rig) -> Flesh {
+    let of = if knows(r) && has_pulls(m) { told_shares(m, r) } else { heat_shares(m, r) }
+    // What a bone and the one before it share goes to the half bone between them, those near the top first.
+    let count = r.limbs.len().to_u32()
+    let soft: Vec<[bee_files.Pull; 4]> = Vec.with_capacity(of.len())
+    for one in of {
+        let s = one
+        let has: Vec<u32> = [w.bone for w in s if w.share > 0.0]
+        has.sort()
+        for i in has {
+            let .Some(u) = r.limbs[i.to_u64()].up else { continue }
+            let a = place_of_bone(s, i)
+            let b = place_of_bone(s, u.to_u32())
+            if a == 4 || b == 4 { continue }
+            let first = s[a].share <= s[b].share
+            let low = if first { a } else { b }
+            let high = if first { b } else { a }
+            let w = s[low].share
+            s[high].share -= w
+            s[low] = bee_files.Pull { bone: count + i, share: w * 2.0 }
+        }
+        soft.push(s)
+    }
+    Flesh { of, soft, mesh: m.clone(), rests: r.clone() }
+}
+/// Which of the four is of that bone; or 4.
+priv fn place_of_bone(s: [bee_files.Pull; 4], bone: u32) -> u64 {
+    for z in 0..4 { if s[z].bone == bone && s[z].share > 0.0 { return z } }
+    4
+}
+/// It is for that mesh, and for bones that rest there.
+priv fn fits(f: Flesh, m: Mesh, r: Rig) -> bool {
+    if f.rests.to != r.to || f.rests.limbs.len() != r.limbs.len() || f.rests.slots != r.slots { return false }
+    for i in 0..r.limbs.len() {
+        let a = f.rests.limbs[i]
+        let b = r.limbs[i]
+        if a.up != b.up || a.long != b.long || a.rest != b.rest { return false }
+    }
+    f.mesh.points == m.points && f.mesh.corners == m.corners && f.mesh.starts == m.starts && f.mesh.pulls == m.pulls
+}
+/// The mesh as the bones bend it. `soft`: with the half bones.
+priv fn bent_mesh(f: Flesh, m: Mesh, r: Rig, soft: bool) -> Mesh {
+    let out = m.clone()
+    if r.limbs.all({ l => l.now == Mat4.identity() }) { return out }
+    let ways: Vec<Mat4> = [l.now for l in r.limbs]
+    if soft { for l in r.limbs { ways.push(if l.up is .Some(u) { halfway(r.limbs[u].now, l.now, l.rest.point(Vec3.zero())) } else { l.now }) } }
+    let all: [[bee_files.Pull; 4]] = if soft { f.soft } else { f.of }
+    for i in 0..std.num.min(all.len(), out.points.len()) {
+        // The sum of the ways, not of the places: so nothing moves at rest.
+        let p = m.points[i]
+        let q = r.back.point(p)
+        let by = Vec3.zero()
+        for w in all[i] { if w.share > 0.0 { by = by.plus(ways[w.bone.to_u64()].point(q).minus(q).times(w.share)) } }
+        out.points[i] = p.plus(r.to.direction(by))
+    }
+    out
+}
+/// Half of the way from `a` to `b`, turned about `at`, which both had there at rest.
+priv fn halfway(a: Mat4, b: Mat4, at: Vec3) -> Mat4 {
+    let .Some(l) = a.to_other(b) else { return a }
+    let x = l.direction(Vec3.axis(0)).unit()
+    let y = l.direction(Vec3.axis(1)).unit()
+    let z = l.direction(Vec3.axis(2)).unit()
+    // As a quaternion: the largest part first, so that nothing is divided by a small number.
+    let t = x.x + y.y + z.z
+    let (w, v) = if t > 0.0 { (1.0 + t, Vec3.new(y.z - z.y, z.x - x.z, x.y - y.x)) }
+        else if x.x >= y.y && x.x >= z.z { (y.z - z.y, Vec3.new(1.0 + x.x - y.y - z.z, x.y + y.x, z.x + x.z)) }
+        else if y.y >= z.z { (z.x - x.z, Vec3.new(x.y + y.x, 1.0 - x.x + y.y - z.z, y.z + z.y)) }
+        else { (x.y - y.x, Vec3.new(z.x + x.z, y.z + z.y, 1.0 - x.x - y.y + z.z)) }
+    let long = (w * w + v.dot(v)).sqrt()
+    if !(long > 0.0) { return a }
+    let sign: f32 = if w < 0.0 { -1.0 } else { 1.0 }
+    let c = w * sign / long + 1.0
+    let u = v.times(sign / long)
+    let all = (c * c + u.dot(u)).sqrt()
+    c = c / all
+    u = u.times(1.0 / all)
+    let (px, py, pz) = (by_quaternion(c, u, Vec3.axis(0)), by_quaternion(c, u, Vec3.axis(1)), by_quaternion(c, u, Vec3.axis(2)))
+    let to = at.plus(l.point(at)).times(0.5).minus(by_quaternion(c, u, at))
+    a.times(Mat4 { m: [px.x, px.y, px.z, 0.0, py.x, py.y, py.z, 0.0, pz.x, pz.y, pz.z, 0.0, to.x, to.y, to.z, 1.0] })
+}
+priv fn by_quaternion(w: f32, v: Vec3, p: Vec3) -> Vec3 {
+    let k = v.cross(p).times(2.0)
+    p.plus(k.times(w)).plus(v.cross(k))
+}
+/// A mesh bent by a Skeleton. `had`: the shares that were worked out before, which stay if they still fit.
+priv fn bent_by_rig(m: Mesh, r: Rig, soft: bool, mut had: Option<Flesh>) -> Mesh {
+    if r.limbs.is_empty() || m.count() == 0 { return m.clone() }
+    let old = std.mem.take(mut had)
+    let f = if move old is .Some(f) && fits(f, m, r) { move f } else { flesh_of(m, r) }
+    let out = bent_mesh(f, m, r, soft)
+    had = .Some(move f)
+    out
+}
+/// A mesh as one of an object's modifiers bends it, now.
+pub fn Scene.bend(s: Scene, i: u64, mesh: Mesh, m: Modifier) -> Result<Mesh, str> {
+    match move rig_of(s, s.objects[i], m, .None) {
+        .Err(why) => .Err(why)
+        .Ok(r) => {
+            let none: Option<Flesh> = .None
+            .Ok(bent_by_rig(mesh, r, holds_at(m, 0), mut none))
+        }
+    }
+}
