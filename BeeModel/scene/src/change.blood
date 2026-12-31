@@ -31,11 +31,27 @@ pub struct Step {
 pub fn Step.told(s: Step) -> str { if s.about.is_empty() { s.name.clone() } else { "${s.name}: ${s.about}" } }
 
 /// The same but for what follows from the rest, and for whether it is selected.
-priv fn is_like(a: Object, b: Object) -> bool {
+pub fn is_like(a: Object, b: Object) -> bool {
     a.gone == b.gone && a.at == b.at && a.turn == b.turn && a.scale == b.scale && a.visible == b.visible && a.locked == b.locked && a.absent == b.absent && a.folder == b.folder && a.smooth == b.smooth && a.mesh == b.mesh && a.share == b.share && a.sketch == b.sketch &&
     a.hung == b.hung && a.name == b.name && a.group == b.group && a.modifiers == b.modifiers && a.links == b.links && a.pullers == b.pullers && a.lamp == b.lamp && a.rigid == b.rigid && a.joint == b.joint && a.field == b.field && a.motion.is_like(b.motion) && a.looks == b.looks && a.called == b.called
 }
 
+/// The same, whatever its keys say of it at the frames at which each was last.
+pub fn is_like_moving(a: Object, b: Object, frame: i32) -> bool {
+    if !a.is_moving() && !b.is_moving() { return is_like(a, b) }
+    let p = a.clone()
+    let q = b.clone()
+    pose_one(mut p, frame)
+    pose_one(mut q, frame)
+    is_like(p, q)
+}
+/// A number that another mesh hardly has.
+pub fn Mesh.mark(m: Mesh) -> u64 {
+    let h: u64 = m.corners.len()
+    for p in m.points { for v in [p.x, p.y, p.z] { h = (h ^ v.to_bits().to_u64()).wrapping_mul(0x100000001b3) } }
+    for c in m.corners { h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
 pub fn Scene.is_open(s: Scene) -> bool { s.open.is_some() }
 priv fn open(mut s: Scene) { if s.open.is_none() { s.open = .Some(Open { active: s.active, editing: s.editing, was: [], touched: Set.new(), nets: s.nets.len() }) } }
 /// This object is going to be changed: its name, what is said of it, whether it is shown or selected.
@@ -146,6 +162,8 @@ pub struct History {
     /// The last number that a step got, and that of the last one dropped.
     priv count: u64
     priv dropped: u64
+    /// Nothing is thrown away: someone else's steps may need it.
+    priv keeps: bool = false
 }
 /// Objects that all steps together may keep.
 const MOST_KEPT: u64 = 200_000
@@ -153,6 +171,54 @@ const MOST_KEPT: u64 = 200_000
 const MOST_TILES: u64 = 32_768
 
 pub fn History.new() -> History { History { done: [], undone: [], count: 0, dropped: 0 } }
+/// For steps that are tried on a copy of a scene, and become one of its own with `as_one`.
+pub fn History.trial() -> History { History { keeps: true, ..History.new() } }
+/// Of what both replaced, what the earlier one did stays. `had`: the objects of that.
+priv fn fold_in(mut a: Step, mut had: Set<u64>, move d: Step) {
+    let Step { objects, selects, setup, film, folders, paints, .. } = move d
+    for k in move objects { if had.insert(k.at) { a.objects.push(move k) } }
+    a.selects = a.selects && selects
+    if a.setup.is_none() { a.setup = setup }
+    if a.film.is_none() { a.film = film }
+    if a.folders.is_none() { a.folders = folders }
+    join_paints(mut a.paints, move paints)
+}
+/// The steps so far are one, with this name; `None` if they changed nothing. `s`: the scene as it is after them.
+pub fn History.as_one(move h: History, s: Scene, name: str) -> Option<Step> {
+    let History { done, .. } = move h
+    let all: Option<Step> = .None
+    let had: Set<u64> = Set.new()
+    for d in move done {
+        if move std.mem.take(mut all) is .Some(a) {
+            fold_in(mut a, mut had, move d)
+            all = .Some(move a)
+        } else {
+            for k in d.objects { let _ = had.insert(k.at) }
+            all = .Some(move d)
+        }
+    }
+    let .Some(a) = move all else { return .None }
+    let n: u64 = 0
+    let one = ""
+    let kept: Vec<Kept> = []
+    for k in move std.mem.take(mut a.objects) {
+        let now = s.objects[k.at]
+        let alike = is_like(k.object, now)
+        if alike && k.object.selected == now.selected && k.object.chosen == now.chosen && k.object.picked == now.picked { continue }
+        if !alike {
+            n += 1
+            one = now.name.clone()
+        }
+        kept.push(move k)
+    }
+    a.name = name.clone()
+    a.about = if n == 0 { "" } else if n == 1 { one } else { "$n objects" }
+    a.objects = kept
+    let more = a.setup.is_some() || a.film.is_some() || a.folders.is_some() || !a.paints.is_empty()
+    a.selects = n == 0 && !more
+    if a.objects.is_empty() && !more && a.active == s.active && a.editing == s.editing { return .None }
+    .Some(move a)
+}
 /// Empty, for another document: no state of that one is taken for one of this.
 pub fn History.anew(mut h: History) {
     h.done.clear()
@@ -177,6 +243,7 @@ pub fn History.push(mut h: History, move c: Option<Step>) {
     s.number = h.count
     h.undone.clear()
     h.done.push(move s)
+    if h.keeps { return }
     let sum: u64 = 0
     let tiles: u64 = 0
     for d in h.done {
@@ -225,19 +292,26 @@ pub fn History.join(mut h: History) {
     let .Some(a) = h.done.try_pop() else { return }
     let had: Set<u64> = Set.new()
     for k in a.objects { let _ = had.insert(k.at) }
-    let Step { objects, number, selects, .. } = move b
-    for k in move objects { if !had.contains(k.at) { a.objects.push(move k) } }
+    let number = b.number
+    fold_in(mut a, mut had, move b)
     a.number = number
-    a.selects = a.selects && selects
     h.done.push(move a)
 }
+/// How many steps at the end only selected something.
+pub fn History.clicks(h: History) -> u64 {
+    let n: u64 = 0
+    while n < h.done.len() && h.done[h.done.len() - 1 - n].selects { n += 1 }
+    n
+}
+/// Whether a step with this number can still be undone.
+pub fn History.has(h: History, number: u64) -> bool { h.done.any({ d => d.number == number }) }
 
 /// Corners of meshes that nothing shows any more and that only steps still need. More than that lets the oldest steps go:
 /// they are about half a gigabyte.
 const MOST_CORNERS: u64 = 50_000_000
 /// Empties the meshes that neither the scene nor any step needs, and forgets the oldest steps if theirs are too large.
 pub fn History.sweep(mut h: History, mut s: Scene) {
-    if s.is_open() { return }
+    if s.is_open() || h.keeps { return }
     let used = meshes_used(s)
     for d in h.undone { for k in d.objects { used[k.object.mesh] = true } }
     // From the newest on, as far as there is room. The newest itself always stays.

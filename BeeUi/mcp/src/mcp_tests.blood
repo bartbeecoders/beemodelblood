@@ -1,0 +1,85 @@
+namespace bee_mcp
+
+priv fn json(t: str) -> Json { if Json.read(t) is .Ok(j) { j.clone() } else { .Text("not JSON: $t") } }
+priv fn server() -> Server { Server { name: "t", version: "1", about: "hello", tools: [Tool { name: "look", title: "Look", about: "looks", given: json("{\"properties\":{\"n\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"k\":{\"type\":\"integer\"}}}"), reads: true }] } }
+priv fn ask(text: str) -> Json { if server().take(text, { _, n, _ => answer(n, false, .Some([102, 111, 111])) }) is .Some(t) { json(t) } else { .Null } }
+/// By a path as in `result/tools/0`.
+priv fn at(j: Json, path: str) -> Json {
+    let now = j.clone()
+    for p in path.split("/") {
+        let l = now.as_list()
+        now = if (try std.num.parse_u64(p)).ok() is .Some(i) && i < l.len() { l[i].clone() } else { now.get(p) ?? .Null }
+    }
+    now
+}
+priv fn text(t: str) -> Json { .Text(t.clone()) }
+
+test "JSON is read and written" {
+    for t in ["null", "true", "[1,-2.5,\"a\\n\\\"b\\\\\"]", "{\"a\":{\"b\":[]},\"c\":{}}", "\"\\u0001\\u001f\"", "1500000"] { assert json(t).write() == t }
+    assert json("\"\\ud83d\\ude00\\u00e9\\u20ac\\/\"") == .Text("\u{1f600}\u{e9}\u{20ac}/")
+    assert json(" { \"a\" : 1 , \"b\" : [ ] } ").write() == "{\"a\":1,\"b\":[]}" && json("2e3") == .Number(2000.0) && json("-0.5E-1") == .Number(-0.05)
+    for bad in ["", "{", "[1,]", "{\"a\"}", "{\"a\":1,}", "{a:1}", "01", "+1", ".5", "5.", "1e", "-", "nul", "\"", "\"\n\"", "\"\\x\"", "\"\\ud83d\"", "\"\\ude00\"", "\"\\u12g4\"", "1 2", "1e999", "tru", "\"\\u12"] { assert Json.read(bad).is_err() }
+    let deep = ""
+    for _ in 0..64 { deep.push("[") }
+    let closed = deep.clone()
+    for _ in 0..64 { closed.push("]") }
+    assert Json.read(closed).is_ok() && Json.read("[$closed]").is_ok() && Json.read("[[$closed]]").is_err() && Json.read(deep).is_err()
+    assert Json.short(0.1).write() == "0.1" && Json.short(1.0 / 3.0).write() == "0.3333" && Json.Number(std.f64.INFINITY).write() == "null" && Json.Number(-0.0).write() == "0"
+}
+test "old and new programs are understood" {
+    assert at(ask("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}"), "result/protocolVersion") == text("2025-06-18")
+    assert at(ask("{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}"), "result/protocolVersion") == text("2025-11-25")
+    let r = ask("{\"id\":\"a\",\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}")
+    assert at(r, "result/supportedVersions/0") == text("2026-07-28") && at(r, "id") == text("a")
+    assert at(ask("{\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\"}}}"), "error/code") == .Number(-32022.0)
+}
+test "tools are listed and called" {
+    assert at(ask("{\"id\":1,\"method\":\"tools/list\"}"), "result/tools/0/annotations/readOnlyHint") == .Bool(true)
+    let r = ask("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"look\"}}")
+    assert at(r, "result/content/0/text") == text("look") && at(r, "result/content/1/data") == text("Zm9v")
+    assert at(ask("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"no\"}}"), "error/code") == .Number(-32602.0)
+    assert at(ask("{\"id\":1,\"method\":\"no\"}"), "error/code") == .Number(-32601.0) && at(ask("{"), "error/code") == .Number(-32700.0)
+    for c in [("{\"n\":[\"a\"],\"k\":2}", false), ("{\"n\":null}", false), ("{\"m\":1}", true), ("{\"n\":[1]}", true), ("{\"n\":\"a\"}", true), ("{\"k\":1.5}", true), ("[]", true)] {
+        assert at(ask("{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":${c.0}}}"), "result/isError") == .Bool(c.1)
+    }
+    // Nobody waits for an answer to these.
+    assert ask("{\"method\":\"notifications/initialized\"}") == .Null && ask("{\"id\":4,\"result\":{}}") == .Null
+}
+const ARGS: str = "name:text! at:vector how:Left_edge|Rim"
+test "a command is read as any other" {
+    let all = [bee_commands.Command { id: "a.b", label: "B", args: ARGS, about: "does b" }]
+    let .Ok(r) = order(json("{\"do\":\"a.b\",\"name\":\"My \\\"big\\\" at=1 \\\\ one\",\"at\":[1,-0.5,2e-3],\"how\":null,\"on\":[\"x\",\"y\"]}"), all) else { assert false
+        return }
+    assert r.on == .Some(["x", "y"])
+    let .Ok(g) = all[0].read(r.text[4..]) else { assert false
+        return }
+    assert g.text("name") == .Some("My \"big\" at=1 \\ one") && g.vector("at") == .Some([1.0, -0.5, 0.002])
+    for bad in ["{}", "{\"do\":\"a.c\"}", "{\"do\":\"a.b\",\"nam\":1}", "{\"do\":\"a.b\",\"at\":[\"x\"]}", "{\"do\":\"a.b\",\"on\":3}", "{\"do\":\"a.b\",\"at\":{}}", "[]"] { assert order(json(bad), all).is_err() }
+    assert manual(all[0]) == "- a.b: does b. It takes name (text, needed), at ([x,y,z]), how (\"Left edge\"|\"Rim\")\n"
+}
+test "Claude Code is understood" {
+    assert heard("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\",\"model\":\"m\"}") == [.Ready("s", "m")]
+    assert heard("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}}") == [.Text("Hi")]
+    assert heard("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"x\"},{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"n\",\"input\":{}}]}}") == [.Uses("1", "n", Json.empty())]
+    assert heard("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"1\",\"is_error\":true,\"content\":[{\"type\":\"text\",\"text\":\"no\"}]}]}}") == [.Used("1", .Some("no"))]
+    assert heard("{\"subtype\":\"success\",\"is_error\":false,\"type\":\"result\"}") == [.Over(.None)]
+    assert heard("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in\"}") == [.Over(.Some("Not logged in"))]
+    assert heard("{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"errors\":[\"e\"]}") == [.Over(.Some("e"))]
+    for odd in ["", "{", "[]", "{\"type\":\"user\",\"message\":{\"content\":\"x\"}}", "{\"type\":\"assistant\"}", "{\"type\":\"stream_event\",\"event\":3}"] { assert heard(odd).is_empty() }
+    let j = json(asks("a \"b\"\n", .Some(("image/png", [102, 111, 111]))))
+    assert at(j, "message/content/0/source/data") == text("Zm9v") && at(j, "message/content/1/text") == text("a \"b\"\n") && !interrupts(3).contains("\n")
+}
+test "a wrong name tells of the right ones" {
+    let c = [("object.add", "Adds a shape"), ("object.delete", "Deletes it"), ("modifier.add", "Rounds edges and more"), ("sketch.body", "Makes a solid, also by turning it")]
+    let all = [bee_commands.Command { id: p.0.clone(), label: "", args: "", about: p.1.clone() } for p in c]
+    assert index(all) == "object: add, delete\nmodifier: add\nsketch: body\n"
+    assert like("object.addd", all) == ". Like it are: object.add, modifier.add. All of \"object\": add, delete"
+    assert like("object.remove", all) == ". Like it are: object.delete. All of \"object\": add, delete"
+    assert like("Mesh.Delete", all) == ". Like it are: object.delete" && like("mesh.turning", all) == ". Like it are: sketch.body"
+    assert like("object.xyz", all) == ", nor one like it. All of \"object\": add, delete"
+    for odd in ["", ".", "help", "\u{e9}\u{e9}.\u{e9}"] { assert like(odd, all) == ", nor one like it. There are commands for: object, modifier, sketch" }
+    let long = ""
+    for _ in 0..100_000 { long.push("x") }
+    assert like(long, all).len() < 200
+    assert order(json("{\"do\":\"mesh.delete\"}"), all) == .Err("there is no command \"mesh.delete\" for you. Like it are: object.delete")
+}

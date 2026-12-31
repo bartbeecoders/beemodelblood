@@ -1,0 +1,111 @@
+/// The Model Context Protocol, for a server that only has tools: what it answers to a line.
+namespace bee_mcp
+
+/// `given`: a JSON Schema for what it is given. `reads`: it changes nothing.
+pub struct Tool { pub name: str, pub title: str, pub about: str, pub given: Json, pub reads: bool }
+/// `about`: what the AI should know first.
+pub struct Server { pub name: str, pub version: str, pub about: str, pub tools: Vec<Tool> }
+
+/// The newest version, which has no greeting, and those before it, which have.
+const NEW: str = "2026-07-28"
+const OLD: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv fn is_old(v: str) -> bool { OLD.find_index({ o => o == v }).is_some() }
+const META: str = "io.modelcontextprotocol/"
+
+/// What a tool gives back: some text, and perhaps a picture as PNG.
+pub fn answer(text: str, wrong: bool, picture: Option<Vec<u8>>) -> Json {
+    let all: Vec<Json> = []
+    if !text.is_empty() { all.push(Json.map([("type", Json.text("text")), ("text", Json.text(text))])) }
+    if picture is .Some(p) { all.push(Json.map([("type", Json.text("image")), ("data", Json.text(std.enc.base64_str(p, .Standard))), ("mimeType", Json.text("image/png"))])) }
+    Json.map([("content", .List(all)), ("isError", .Bool(wrong))])
+}
+priv fn wrong(id: Json, code: i32, what: str, data: Option<Json>) -> str {
+    let e: Vec<(str, Json)> = [("code", .Number(code.to_f64())), ("message", Json.text(what))]
+    if data is .Some(d) { e.push(("data", d.clone())) }
+    Json.map([("jsonrpc", Json.text("2.0")), ("id", id.clone()), ("error", .Map(e))]).write()
+}
+priv fn right(id: Json, move l: Vec<(str, Json)>) -> str { Json.map([("jsonrpc", Json.text("2.0")), ("id", id.clone()), ("result", .Map(l))]).write() }
+
+/// The line to send back for one that came, if it wants any. `call` gets the request's id, runs a tool, and gives an `answer`.
+pub fn Server.take(s: Server, line: str, call: (Json, str, Json) -> Json) -> Option<str> {
+    let m = match Json.read(line) { .Ok(m) => m.clone(), .Err(why) => return .Some(wrong(.Null, -32700, "that isn't JSON: $why", .None)) }
+    let method = m.word("method")
+    if m.get("method").is_none() || m.get("method") != .Some(.Text(method.clone())) { return if m.get("result").is_some() || m.get("error").is_some() { .None } else { .Some(wrong(.Null, -32600, "a request needs a method", .None)) } }
+    // Without a number nobody waits for an answer.
+    let id = m.get("id") ?? .Null
+    if id == .Null { return .None }
+    let given = m.get("params") ?? Json.empty()
+    let asks = ""
+    if given.get("_meta") is .Some(x) { asks = x.word("${META}protocolVersion") }
+    if !asks.is_empty() && asks != NEW && !is_old(asks) { return .Some(wrong(id, -32022, "this version of the protocol isn't known here", .Some(Json.map([("supported", .List([Json.text(NEW)]))])))) }
+    let new = asks == NEW
+    let out: Vec<(str, Json)> = []
+    match method {
+        "server/discover" => {
+            out = [("supportedVersions", .List([Json.text(NEW)])), ("capabilities", can()), ("instructions", Json.text(s.about)), ("ttlMs", .Number(0.0)), ("cacheScope", Json.text("private"))]
+        }
+        "initialize" => {
+            let v = given.word("protocolVersion")
+            if !is_old(v) { v = OLD[0].clone() }
+            out = [("protocolVersion", Json.text(v)), ("capabilities", can()), ("serverInfo", s.me()), ("instructions", Json.text(s.about))]
+        }
+        "ping" => {}
+        "tools/list" => {
+            out.push(("tools", .List([told(t) for t in s.tools])))
+            if new {
+                out.push(("ttlMs", .Number(0.0)))
+                out.push(("cacheScope", Json.text("private")))
+            }
+        }
+        "tools/call" => {
+            let name = given.word("name")
+            let .Some(k) = s.tools.find_index({ t => t.name == name }) else { return .Some(wrong(id, -32602, "Unknown tool: $name", .None)) }
+            let with = given.get("arguments") ?? Json.empty()
+            let r = if misfit(with, s.tools[k].given) is .Some(w) { answer(w, true, .None) } else { call(id, name, with) }
+            let l = r.as_map()
+            if new { l.push(("resultType", Json.text("complete"))) }
+            return .Some(right(id, l))
+        }
+        _ => return .Some(wrong(id, -32601, "Unknown method: $method", .None))
+    }
+    if new || method == "server/discover" {
+        out.push(("resultType", Json.text("complete")))
+        out.push(("_meta", Json.map([("${META}serverInfo", s.me())])))
+    }
+    .Some(right(id, out))
+}
+priv fn can() -> Json { Json.map([("tools", Json.empty())]) }
+priv fn Server.me(s: Server) -> Json { Json.map([("name", Json.text(s.name)), ("version", Json.text(s.version))]) }
+priv fn told(t: Tool) -> Json {
+    Json.map([("name", Json.text(t.name)), ("title", Json.text(t.title)), ("description", Json.text(t.about)), ("inputSchema", t.given.clone()),
+        ("annotations", Json.map([("title", Json.text(t.title)), ("readOnlyHint", .Bool(t.reads)), ("destructiveHint", .Bool(!t.reads)), ("openWorldHint", .Bool(false))]))])
+}
+
+/// What is wrong with what a tool is given, by its schema: names that it doesn't have, and other kinds of values. What is deeper
+/// than a list is for the tool to judge.
+priv fn misfit(given: Json, schema: Json) -> Option<str> {
+    if given == .Null { return .None }
+    if !(given is .Map(_)) { return .Some("the arguments should be an object") }
+    let has = (schema.get("properties") ?? Json.empty()).as_map()
+    for p in given.as_map() {
+        let name = p.0.clone()
+        let .Some(k) = has.find_index({ h => h.0 == name }) else { return .Some("there is no \"$name\"${if has.is_empty() { "" } else { ": it takes ${std.text.join([h.0.clone() for h in has], ", ")}" }}") }
+        let want = has[k].1.word("type")
+        if p.1 != .Null && !is_a(p.1, want) { return .Some("\"$name\" should be of the type $want") }
+        let one = (has[k].1.get("items") ?? .Null).word("type")
+        if !one.is_empty() { if p.1.as_list().find_index({ v => !is_a(v, one) }) is .Some(i) { return .Some("number ${i + 1} in \"$name\" should be of the type $one") } }
+    }
+    .None
+}
+priv fn is_a(v: Json, want: str) -> bool {
+    match want {
+        "" => true
+        "string" => v is .Text(_)
+        "array" => v is .List(_)
+        "object" => v is .Map(_)
+        "number" => v is .Number(_)
+        "boolean" => v is .Bool(_)
+        "integer" => if v is .Number(n) { n == n.floor() } else { false }
+        _ => false
+    }
+}

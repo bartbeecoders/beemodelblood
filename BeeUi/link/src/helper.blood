@@ -1,0 +1,212 @@
+/// A program that works for this one in the background, and says what it does in lines. Nothing here waits for it.
+namespace bee_link
+
+/// A line longer than this ends the talk.
+const LONGEST_LINE: u64 = 67_108_864
+/// Of its complaints so much is kept, from the end.
+const TAIL: u64 = 2000
+/// So many lines wait to be heard; then it has to wait itself.
+const MANY: u64 = 4000
+
+/// The program and its words, the folder it starts in, and its whole environment: see `around`.
+pub struct Start { pub words: Vec<str>, pub folder: str, pub env: Vec<(str, str)> }
+/// What the environment says to this program, with `more` in place of what it says of those. It can only be read where the program began.
+pub fn around(more: [(str, str)]) -> Vec<(str, str)> needs { std.sys.Env } {
+    let all: Vec<(str, str)> = []
+    for v in std.sys.Env.vars() { if more.find_index({ e => e.0 == v.0 }).is_none() { all.push(v.clone()) } }
+    for m in more { all.push(m.clone()) }
+    all
+}
+pub fn word_in(env: [(str, str)], name: str) -> str {
+    for e in env { if e.0 == name { return e.1.clone() } }
+    ""
+}
+struct Task { start: Start, turn: u64 }
+struct Talk {
+    turn: u64 = 0
+    pid: i32 = 0
+    /// It was started and hasn't ended.
+    on: bool = false
+    lines: Vec<str> = []
+    says: Vec<str> = []
+    /// No more comes: its input ends after these.
+    last: bool = false
+    /// What it complained of, or why it can't start.
+    wrong: str = ""
+    /// It ended by itself, and says that all went well.
+    well: bool = false
+}
+pub linear struct Bench { tasks: std.sync.Channel<Task>, talk: std.sync.Mutex<Talk> }
+/// The same for whoever works with it. One program at a time: the next that starts ends the one before.
+pub struct Helper { tasks: view std.sync.Channel<Task>, talk: view std.sync.Mutex<Talk> }
+pub fn Bench.new() -> Bench { Bench { tasks: std.sync.Channel.unbounded<Task>(), talk: std.sync.Mutex.new(Talk {}) } }
+pub fn Bench.helper(b: Bench) -> Helper { Helper { tasks: b.tasks, talk: b.talk } }
+pub fn Bench.close(move b: Bench) {
+    let Bench { tasks, talk } = b
+    std.sync.Channel.release(move tasks)
+    let _ = std.sync.Mutex.into_inner(move talk)
+}
+pub fn Helper.start(h: Helper, start: Start) {
+    let turn = h.talk.with { mut t =>
+        let next = t.turn + 1
+        t = Talk { turn: next, on: true }
+        next
+    }
+    let _ = h.tasks.try_send(Task { start: start.clone(), turn })
+}
+/// It ends, with all that it started, and nothing more is heard of it.
+pub fn Helper.stop(h: Helper) {
+    h.talk.with { mut t =>
+        let next = t.turn + 1
+        t = Talk { turn: next }
+    }
+}
+/// The window ends.
+pub fn Helper.finish(h: Helper) {
+    h.stop()
+    std.sync.Channel.close(h.tasks)
+}
+pub fn Helper.say(h: Helper, line: str) { h.talk.with { mut t => t.says.push(line.clone()) } }
+/// That was all: its input ends when it has taken it.
+pub fn Helper.hush(h: Helper) { h.talk.with { mut t => t.last = true } }
+pub fn Helper.hear(h: Helper) -> Vec<str> { h.talk.with { mut t => std.mem.take(mut t.lines) } }
+/// 0 until it is there.
+pub fn Helper.number(h: Helper) -> i32 { h.talk.with { mut t => t.pid } }
+/// It has gone, and all that it said was heard.
+pub fn Helper.ended(h: Helper) -> bool { h.talk.with { mut t => !t.on && t.lines.is_empty() } }
+pub fn Helper.well(h: Helper) -> bool { h.talk.with { mut t => t.well } }
+/// The last that it complained of, or why it can't start.
+pub fn Helper.wrong(h: Helper) -> str { h.talk.with { mut t => t.wrong.trim().clone() } }
+
+// ---- on a thread of its own
+/// Starts what is to be started, until `finish`.
+pub fn keep_helper(h: Helper) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    loop {
+        let .Ok(t) = try h.tasks.recv() else { return }
+        if !h.is_on(t.turn) { continue }
+        let r = work_with(h, t)
+        h.talk.with { mut k => if k.turn == t.turn {
+            k.on = false
+            match r {
+                .Ok(well) => k.well = well
+                .Err(why) => k.wrong = why.clone()
+            }
+        } }
+        bee_window.wake()
+    }
+}
+priv fn Helper.next(h: Helper, turn: u64) -> Option<str> { h.talk.with { mut t => if t.turn == turn && !t.says.is_empty() { (try t.says.remove(0)).ok() } else { .None } } }
+priv fn Helper.is_on(h: Helper, turn: u64) -> bool { h.talk.with { mut t => t.turn == turn } }
+/// Where a program is, by the folders that `PATH` names. One with a `/` in it is where that says.
+pub fn find_program(name: str, paths: str) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() { return .None }
+    if name.contains("/") { return if is_program(name) { .Some(name.clone()) } else { .None } }
+    for d in paths.split(":") {
+        let at = "$d/$name"
+        if d.starts_with("/") && is_program(at) { return .Some(at) }
+    }
+    .None
+}
+priv fn is_program(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(s) { s.kind == .File && s.mode & 0o111 != 0 } else { false } }
+priv fn work_with(h: Helper, t: Task) -> Result<bool, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, bee_window.Waker } {
+    let s = t.start
+    if s.words.is_empty() { return .Err("it isn't there") }
+    let .Some(program) = find_program(s.words[0], word_in(s.env, "PATH")) else { return .Err("it isn't there") }
+    let c = std.sys.command(program)
+    for w in s.words[1..] { std.sys.arg(mut c, w) }
+    if !s.folder.is_empty() { std.sys.in_dir(mut c, s.folder) }
+    let all: Vec<str> = []
+    for e in s.env { all.push("${e.0}=${e.1}") }
+    c.env = .Some(all)
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) {
+        .Ok(k) => k
+        .Err(e) => return .Err(match e.kind {
+            .NotFound => "it isn't there"
+            .Denied | .NotPermitted => "this user may not start it"
+            _ => "the system can't start it"
+        })
+    }
+    let pid = child.pid().to_i32()
+    h.talk.with { mut k => if k.turn == t.turn { k.pid = pid } }
+    bee_window.wake()
+    let came = std.bytes.Bytes.new()
+    let wrong = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    let seen = 0u64
+    let open = true
+    let whole = false
+    let exit: Option<std.sys.Exit> = .None
+    // Its output may be held by something that it left behind.
+    let left = 0u32
+    while h.is_on(t.turn) {
+        // What it is told.
+        if open {
+            if at >= out.len() {
+                out.clear()
+                at = 0
+                let last = h.talk.with { mut k => k.last }
+                let next = h.next(t.turn)
+                if next is .Some(l) {
+                    out.push_str(l)
+                    out.push_str("\n")
+                } else if last {
+                    child.close_stdin()
+                    open = false
+                }
+            }
+            if at < out.len() {
+                match try child.write_some(out.view_range(at, out.len())) {
+                    .Ok(n) => at += n
+                    .Err(e) => if e.kind != .WouldBlock {
+                        out.clear()
+                        at = 0
+                        open = false
+                    }
+                }
+            }
+        }
+        // What it says.
+        let room = h.talk.with { mut k => k.lines.len() < MANY }
+        let pause = if at < out.len() { 2u64 } else { 15 }
+        let got = 0u64
+        if room && !whole {
+            match try child.read_stdout_within(mut came, pause * MS) {
+                .Ok(n) => {
+                    got = n
+                    whole = n == 0
+                }
+                .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { whole = true }
+            }
+        } else { std.sys.Clock.sleep(std.time.millis(10)) }
+        let _ = try child.read_stderr_within(mut wrong, 0)
+        if wrong.len() > 2 * TAIL { wrong.consume(wrong.len() - TAIL) }
+        let some = false
+        while came.view_range(seen, came.len()).find_index({ b => b == 10 }) is .Some(i) {
+            let line = std.text.from_utf8_lossy(came.view_range(0, seen + i))
+            came.consume(seen + i + 1)
+            seen = 0
+            if !line.is_empty() {
+                h.talk.with { mut k => if k.turn == t.turn { k.lines.push(line.clone()) } }
+                some = true
+            }
+        }
+        seen = came.len()
+        if some { bee_window.wake() }
+        if came.len() > LONGEST_LINE { break }
+        if exit.is_none() { exit = (try child.try_wait()).ok() ?? .None } else {
+            left += 1
+            if got == 0 && (whole || left > 40) { break }
+        }
+    }
+    let _ = try child.read_stderr_within(mut wrong, 0)
+    let words = std.text.from_utf8_lossy(wrong.view_range(if wrong.len() > TAIL { wrong.len() - TAIL } else { 0 }, wrong.len()))
+    h.talk.with { mut k => if k.turn == t.turn { k.wrong = words.clone() } }
+    if exit.is_none() {
+        // A moment to end well.
+        child.close_stdin()
+        exit = (try child.wait_within(300 * MS)).ok() ?? .None
+    }
+    child.abort()
+    .Ok(exit == .Some(.Code { code: 0 }))
+}

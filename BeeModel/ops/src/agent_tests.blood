@@ -1,0 +1,290 @@
+namespace bee_ops
+
+/// A cube of the user's, which is selected.
+priv fn users_cube() -> Editor {
+    let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+    let _ = e.run("object.add kind=Cube name=Cube")
+    e
+}
+/// `names`: with a space between them; "" for what is selected.
+priv fn ask_for(names: str, text: str) -> bee_mcp.Order { bee_mcp.Order { on: if names.is_empty() { .None } else { .Some(names.split(" ")) }, text: text.clone() } }
+priv fn one(names: str, text: str) -> Vec<bee_mcp.Order> { [ask_for(names, text)] }
+priv fn there(e: Editor) -> u64 { [i for i in 0..e.scene.objects.len() if e.scene.is_there(i)].len() }
+priv fn steps(e: Editor) -> u64 { e.history.done.len() }
+priv fn agent_place(e: Editor, name: str) -> bee_scene.Vec3 { if e.scene.named(name) is .Some(i) { e.scene.objects[i].at } else { bee_scene.Vec3.new(-999.0, 0.0, 0.0) } }
+priv fn color_of(s: bee_scene.Scene, name: str) -> [f32; 3] { if s.named(name) is .Some(i) { s.objects[i].looks[0].color } else { [-1.0; 3] } }
+priv fn does(mut e: Editor, step: str, orders: [bee_mcp.Order]) -> bool { e.act(step, orders) is .Ok(d) && !d.proposed }
+priv fn asks_first(mut e: Editor, step: str, orders: [bee_mcp.Order]) -> bool { e.act(step, orders) is .Ok(d) && d.proposed }
+priv fn joins(mut e: Editor, step: str, orders: [bee_mcp.Order]) -> bool { e.act(step, orders) is .Ok(d) && d.joined }
+priv fn number_now(e: Editor) -> u64 { if e.proposal() is .Some(p) { p.number } else { 0 } }
+
+priv fn letters_in(t: str) -> u64 { [c for c in t.chars()].len() }
+priv fn as_asked(t: str) -> bee_mcp.Json { if bee_mcp.Json.read(t) is .Ok(j) { j.clone() } else { .Null } }
+
+test "what an AI does is one step and leaves the selection" {
+    let e = users_cube()
+    let n = steps(e)
+    let cube = e.scene.active
+    let .Ok(d) = e.act("Table", [ask_for("", "object.add kind=Cube name=Top at=0,0,1 size=2,1,0.1"), ask_for("", "object.add kind=Cube name=Leg size=0.1,0.1,1"), ask_for("Leg", "object.move by=1,0,0"), ask_for("Leg", "object.duplicate")]) else { assert false; return }
+    assert d.added.len() == 3 && d.changed.is_empty() && d.removed.is_empty() && !d.joined
+    assert e.scene.active == cube && e.scene.selected().len() == 1 && steps(e) == n + 1
+    let (a, b) = box_around(e.scene, d.added[0])
+    assert (b.x - a.x - 2.0).abs() < 1.0e-5 && (b.z - a.z - 0.1).abs() < 1.0e-5 && (a.z - 0.95).abs() < 1.0e-5
+    // More of the same is the same step.
+    assert joins(mut e, "Table", one("Leg Top", "object.shade smooth=true")) && steps(e) == n + 1
+    // Another is another, and only the AI's own is taken back.
+    assert does(mut e, "Chair", one("", "object.add kind=Cube")) && e.agent_undo().is_ok() && there(e) == 4 && !e.changed_since()
+    let _ = e.run("object.move by=0,0,1")
+    assert e.changed_since() && e.agent_undo().is_err()
+    let _ = e.run("edit.undo")
+    // That the user clicks something changes none of this.
+    let _ = e.run("select.all")
+    let _ = e.run("select.none")
+    assert !e.changed_since() && !joins(mut e, "Table", one("Top", "object.move by=0,0,1"))
+    let _ = e.run("select.all")
+    assert joins(mut e, "Table", one("Top", "object.move by=0,0,1")) && e.scene.selected().len() == 4 && e.agent_undo().is_ok()
+    let _ = e.run("select.all")
+    assert e.agent_undo().is_ok() && there(e) == 1 && steps(e) == n
+    // What the user did in between isn't joined with it.
+    assert does(mut e, "Table", one("", "object.add kind=Cube"))
+    let _ = e.run("object.add kind=Cube")
+    assert !joins(mut e, "Table", one("", "object.add kind=Cube"))
+}
+test "an AI that goes wrong changes nothing" {
+    let e = users_cube()
+    let state = e.history.state()
+    let eye = e.camera
+    for bad in ["edit.undo", "transform.move", "time.go to=2", "object.add kind=Cow", "nope", "object.set name=Nobody", "object.add kind=Cube color=2,0,0", "modifier.add kind=Array width=1", "object.move by=9e5,9e5,9e6"] {
+        let r = e.act("x", [ask_for("", "object.add kind=Cube"), ask_for("Cube", "object.delete"), ask_for("", "view.front"), ask_for("", bad)])
+        assert r is .Err(why) && why.starts_with("Command 4,") && e.history.state() == state && there(e) == 1 && e.camera == eye && e.scene.selected().len() == 1
+    }
+    assert e.act("x", one("Nobody", "object.delete")).is_err() && !e.scene.is_open()
+    for c in for_agents() { assert !c.id.starts_with("edit.") && !c.id.starts_with("transform.") && !c.id.ends_with("_move") }
+}
+test "an AI is told all there is" {
+    let s = server("1", ["Usual", "Y", "Z"], ["Coarse", "Normal", "Fine"])
+    let all = for_agents()
+    // What is longer is cut off without a word: then an AI guesses.
+    assert letters_in(s.about) < LONGEST
+    let change = ""
+    for t in s.tools {
+        assert letters_in(t.about) < LONGEST
+        if t.name == "change" { change = t.about.clone() }
+    }
+    let kinds = change.split("\n")
+    for a in all {
+        let k = a.id.find(".") ?? 0
+        let line = [l.clone() for l in kinds if l.starts_with("${a.id[..k]}: ")]
+        assert line.len() == 1 && ", ${line[0][k + 2..]},".contains(", ${a.id[k + 1..]},")
+        // One and its kind; each says all that it takes.
+        let said = explained([a.id.clone()])
+        assert said.starts_with("- ${a.id}: ") && said.trim().split("\n").len() == 1
+        for g in a.args.split(" ") { if !g.is_empty() { assert said.contains(" ${g[..g.find(":") ?? 0]} (") } }
+    }
+    let kind = explained(["object", "object.add"])
+    assert kind.split("- object.add: ").len() == 2 && kind.contains("- object.delete: ") && !kind.contains("- folder.new: ")
+    assert explained([]).trim().split("\n").len() == all.len() && explained([]).len() < LONG_ANSWER
+    // What doesn't fit is named.
+    let long = explained([a.id.clone() for a in all])
+    assert long.len() < 50_000
+    for a in all { assert long.contains(a.id) }
+    for p in [("object.remove", "object.delete"), ("object.copy", "object.duplicate"), ("object.rename", "object.set"), ("folder.add", "folder.new"), ("sketch.add", "sketch.new"), ("array", "modifier.add"), ("boolean.cut", "object.boolean"), ("group.create", "object.group")] { assert explained([p.0.clone()]).contains(p.1) }
+}
+test "an AI works on what it just made and not on the user's" {
+    let e = users_cube()
+    let .Ok(d) = e.act("x", [ask_for("", "object.add kind=Cube name=New"), ask_for("", "object.move by=0,0,10"), ask_for("", "object.duplicate by=1,0,0"), ask_for("", "object.set color=1,0,0 rename=Red")]) else { assert false; return }
+    assert !d.proposed && agent_place(e, "Cube") == bee_scene.Vec3.zero() && agent_place(e, "Red") == bee_scene.Vec3.new(1.0, 0.0, 10.0)
+    // One call selects for itself only.
+    let n = steps(e)
+    assert does(mut e, "x", one("", "select.none")) && steps(e) == n && e.scene.selected().len() == 1
+    assert does(mut e, "x", one("New Red", "view.selected")) && e.camera.target.z > 5.0
+}
+test "what isn't the AI's is only proposed" {
+    let e = users_cube()
+    let n = steps(e)
+    // Its own at once.
+    assert does(mut e, "Lamp", one("", "object.add kind=Cube name=Lamp")) && does(mut e, "Lamp", one("Lamp", "object.move by=0,0,1"))
+    // The user's, with all else in that call, not.
+    let .Ok(d) = e.act("Red", [ask_for("Cube", "object.set color=1,0,0"), ask_for("Lamp", "object.delete"), ask_for("", "object.add kind=Cube name=New")]) else { assert false; return }
+    assert d.proposed && d.changed.len() == 1 && d.removed.len() == 1 && d.added.len() == 1
+    assert color_of(e.scene, "Cube")[1] > 0.5 && there(e) == 2 && steps(e) == n + 1
+    assert e.proposal() is .Some(p) && color_of(p.scene, "Cube") == [1.0, 0.0, 0.0] && p.scene.selected().len() == 2
+    assert e.proposal_told() is .Some(t) && t == "AI: deletes Lamp; colours Cube; adds New   (Red)"
+    assert e.act("Other", one("", "object.add kind=Cube")).is_err()
+    // More under that name goes with it; one that fails leaves it as it was.
+    assert asks_first(mut e, "Red", one("New", "object.move by=0,0,5")) && e.act("Red", one("Nobody", "object.delete")) is .Err(why) && why.starts_with("Command 1,")
+    assert e.accept().is_ok() && color_of(e.scene, "Cube") == [1.0, 0.0, 0.0] && agent_place(e, "New").z > 4.0 && e.scene.active == e.scene.named("Cube") && steps(e) == n + 2
+    assert e.verdict() is .Some(v) && v.1 == .Accepted
+    assert e.verdict().is_none()
+    // It stays the user's; and what the user changed is so from then on.
+    assert asks_first(mut e, "a", one("Cube", "object.move by=1,0,0")) && e.reject().is_ok()
+    assert e.verdict() is .Some(v) && v.1 == .Rejected
+    assert does(mut e, "b", one("New", "object.move by=1,0,0"))
+    let _ = e.run("select.object name=New")
+    let _ = e.run("object.move by=1,0,0")
+    assert asks_first(mut e, "b", one("New", "object.move by=1,0,0"))
+    assert e.agent_undo() is .Ok(t) && t.contains("proposal")
+    assert e.proposal().is_none() && e.verdict().is_none()
+}
+test "a proposal follows what the user does" {
+    let e = users_cube()
+    let _ = e.run("object.add kind=Cube name=B at=5,0,0")
+    let _ = e.run("select.object name=Cube")
+    // About what was selected then, whatever is selected later.
+    assert asks_first(mut e, "x", one("", "object.set color=1,0,0"))
+    let _ = e.run("select.object name=B")
+    let first = number_now(e)
+    e.refresh_proposal()
+    assert number_now(e) == first || e.proposal().is_some()
+    let _ = e.run("object.move by=0,0,1")
+    e.refresh_proposal()
+    assert number_now(e) > first && e.proposal() is .Some(p) && p.scene.named("B") is .Some(b) && p.scene.objects[b].at.z == 1.0
+    assert e.accept().is_ok() && color_of(e.scene, "B")[1] > 0.5 && color_of(e.scene, "Cube")[1] == 0.0 && e.scene.active == e.scene.named("B")
+    let _ = e.run("edit.undo")
+    assert color_of(e.scene, "Cube")[1] > 0.5
+    let _ = e.verdict()
+    assert asks_first(mut e, "y", one("B", "object.delete"))
+    let _ = e.run("select.object name=B")
+    let _ = e.run("object.delete")
+    e.refresh_proposal()
+    assert e.proposal().is_none() && e.verdict() is .Some(v) && v.1 is .Fell(_)
+}
+test "the assistant and other programs are apart" {
+    let e = users_cube()
+    e.as_agent(true)
+    assert does(mut e, "a", one("", "object.add kind=Cube name=N")) && asks_first(mut e, "red", one("Cube", "object.set color=1,0,0"))
+    e.as_agent(false)
+    // What the one made isn't the other's, and the user is asked about one thing at a time.
+    assert !e.has_proposal() && e.proposal().is_some() && e.proposes(true) && !e.proposes(false)
+    assert e.act("x", one("N", "object.delete")).is_err() && there(e) == 2 && e.proposal().is_some()
+    assert does(mut e, "x", one("", "object.add kind=Cube name=O"))
+    e.agent_looks()
+    // Each hears what came of its own.
+    assert e.proposal().is_some() && e.reject().is_ok()
+    e.as_agent(false)
+    assert e.verdict().is_none() && asks_first(mut e, "x", one("N", "object.delete")) && e.accept().is_ok()
+    e.as_agent(true)
+    assert e.verdict() is .Some(v) && v.1 == .Rejected
+    assert asks_first(mut e, "red", one("Cube", "object.set color=1,0,0"))
+    e.agent_stops()
+    assert e.proposal().is_none() && e.verdict().is_none()
+}
+test "an undone step leaves the AI its own" {
+    let e = users_cube()
+    assert does(mut e, "a", one("", "object.add kind=Cube name=A")) && does(mut e, "b", one("A", "object.move by=0,0,1")) && e.agent_undo().is_ok() && does(mut e, "c", one("A", "object.move by=0,0,2"))
+    // What the user undid isn't in its way.
+    assert does(mut e, "d", one("", "object.add kind=Cube name=B"))
+    let _ = e.run("edit.undo")
+    assert e.agent_undo().is_ok() && agent_place(e, "A") == bee_scene.Vec3.zero()
+    assert does(mut e, "a   \u{2003} x", one("", "object.add kind=Cube name=C group=G folder=F")) && e.history.done[steps(e) - 1].told().starts_with("AI: a x")
+}
+test "an AI asks before it joins the user's group" {
+    let e = users_cube()
+    let _ = e.run("object.group name=House")
+    assert asks_first(mut e, "a", one("", "object.add kind=Cube name=Door group=House")) && e.accept().is_ok()
+    // The user accepted it, so the AI doesn't take it back.
+    assert e.agent_undo().is_err() && does(mut e, "b", one("House", "object.duplicate by=9,0,0"))
+    assert asks_first(mut e, "b", one("Cube", "object.set color=1,0,0"))
+    e.agent_leaves()
+    assert e.proposal().is_none() && asks_first(mut e, "c", one("House", "object.delete"))
+    e.agent_looks()
+    assert e.proposal().is_none() && e.verdict().is_some()
+}
+test "facts say what touches" {
+    let e = users_cube()
+    let _ = e.run("object.delete")
+    let .Ok(d) = e.act("t", [ask_for("", "object.add kind=Cube name=Top at=0,0,0.75 size=1,1,0.1"), ask_for("", "object.add kind=Cube name=Leg at=0,0,0.35 size=0.1,0.1,0.7"), ask_for("", "object.add kind=Cube name=Short at=0.4,0,0.34 size=0.1,0.1,0.7"), ask_for("", "object.add kind=Plane name=Sheet at=9,0,0")]) else { assert false; return }
+    let f = facts(e.scene, d.added)
+    assert f[0].touches == ["Leg"] && f[1].touches == ["Top"] && f[2].touches.is_empty() && f[2].gaps.len() == 1 && (f[2].gaps[0].1 - 0.01).abs() < 1.0e-4
+    assert ((f[0].volume ?? 0.0) - 0.1).abs() < 1.0e-5 && f[0].closed && !f[3].closed && f[3].volume.is_none() && !f[3].unsure
+    // Many round ones: each says the same of the other.
+    let all: Vec<bee_mcp.Order> = []
+    for i in 0..40u64 { all.push(ask_for("", "object.add kind=Torus name=T$i at=${(i % 10).to_f32() * 1.9},${(i / 10).to_f32() * 1.9},50")) }
+    let .Ok(d) = e.act("t", all) else { assert false; return }
+    let f = facts(e.scene, d.added)
+    for a in f {
+        assert !a.unsure && a.touches.len() >= 2
+        for t in a.touches { for b in f { if e.scene.objects[b.id].name == t { assert b.touches.contains(e.scene.objects[a.id].name) } } }
+    }
+}
+test "an AI keeps what it made at every frame" {
+    let e = users_cube()
+    assert does(mut e, "Ball", [ask_for("", "object.add name=Ball kind=Sphere"), ask_for("Ball", "key.insert what=Location frame=1 to=0,0,1"), ask_for("Ball", "key.insert what=Location frame=21 to=0,0,5")])
+    let _ = e.run("time.go to=11")
+    // It is somewhere else now, and still its own.
+    assert does(mut e, "Ball", one("Ball", "object.set color=1,0,0"))
+    let _ = e.run("select.object name=Ball")
+    let _ = e.run("key.insert what=Location to=3,0,3")
+    // The user's own key makes it the user's. A proposal goes along with the frames.
+    assert asks_first(mut e, "Ball", one("Ball", "object.set color=0,1,0"))
+    let _ = e.run("time.go to=21")
+    e.proposal_at(21, std.u64.MAX)
+    assert e.proposal() is .Some(p) && p.scene.named("Ball") is .Some(i) && p.scene.objects[i].at.z == 5.0 && color_of(p.scene, "Ball") == [0.0, 1.0, 0.0]
+}
+test "modifiers by commands" {
+    let e = users_cube()
+    assert e.run("modifier.add kind=Array count=3 offset=0.5,0,0").is_ok() && e.run("modifier.add kind=Bevel width=0.1 segments=3").is_ok()
+    let i = e.scene.named("Cube") ?? 0
+    assert e.scene.objects[i].modifiers.len() == 2 && stack_told(e.scene, e.scene.objects[i].modifiers[0]) == "Array count=3 relative=1,0,0 offset=0.5,0,0 merge=0"
+    assert e.run("modifier.add kind=Array width=1") is .Err(why) && why.contains("it takes count, relative, offset, merge")
+    assert e.run("modifier.set index=3 count=2").is_err() && e.run("modifier.set index=1 count=0").is_err() && e.run("modifier.set index=1 count=2").is_ok() && e.run("modifier.place index=2 to=1").is_ok()
+    assert e.scene.objects[i].modifiers[0].kind == bee_scene.BEVEL && e.scene.objects[i].modifiers[1].values[0] == 2.0
+    let faces = e.scene.meshes[e.scene.objects[i].shown].count()
+    assert e.run("modifier.apply").is_ok() && e.scene.objects[i].modifiers.is_empty() && e.scene.meshes[e.scene.objects[i].mesh].count() == faces && e.run("modifier.apply").is_err() && e.run("modifier.remove").is_err()
+    let _ = e.run("edit.undo")
+    assert e.scene.objects[i].modifiers.len() == 2 && e.run("modifier.remove").is_ok() && e.scene.objects[i].modifiers.len() == 1
+    // Cut with another.
+    let _ = e.run("object.add kind=Sphere name=Ball at=1,1,1")
+    let _ = e.run("select.object name=Cube extend=true")
+    assert e.run("modifier.copy").is_ok() && e.scene.objects[e.scene.named("Ball") ?? 0].modifiers.len() == 1
+    assert e.run("object.boolean how=Difference round=0.05").is_ok() && stack_told(e.scene, e.scene.objects[i].modifiers[1]) == "Boolean how=Difference round=0.05 slant=false object=\"Ball\""
+    assert e.run("modifier.add kind=Boolean object=Cube name=Cube").is_err() && e.run("modifier.add kind=Boolean object=Cube name=Ball").is_err()
+}
+test "what an AI reads of the scene and of its own work" {
+    let e = users_cube()
+    let .Ok(l) = e.looked(as_asked("{\"facts\":true}")) else { assert false; return }
+    let j = as_asked(l)
+    let cube = (j.get("objects") ?? .Null).as_list()[0].clone()
+    assert cube.word("name") == "Cube" && (cube.get("volume") ?? .Null) == .Number(8.0) && cube.says("selected") && (cube.get("low") ?? .Null).write() == "[-1,-1,-1]" && (j.get("found") ?? .Null) == .Number(1.0)
+    let .Ok(t) = e.changed_by(as_asked("{\"step\":\"Lamp\",\"commands\":[{\"do\":\"object.add\",\"kind\":\"Light\",\"name\":\"Lamp\",\"at\":[1,2,3],\"power\":500},{\"do\":\"key.list\"}]}")) else { assert false; return }
+    assert t.contains("\"added\":[{\"name\":\"Lamp\"") && t.contains("key.list: frame 1 of") && e.said == "AI: Lamp: 1 added"
+    for bad in ["{}", "{\"step\":\"x\"}", "{\"step\":\"x\",\"commands\":[{\"do\":\"object.ad\"}]}", "{\"step\":\"x\",\"commands\":[{\"do\":\"object.add\",\"kind\":\"Cube\",\"what\":1}]}"] { assert e.changed_by(as_asked(bad)).is_err() }
+    let .Ok(t) = e.changed_by(as_asked("{\"step\":\"Red\",\"commands\":[{\"do\":\"object.set\",\"on\":\"Cube\",\"color\":[1,0,0]}]}")) else { assert false; return }
+    assert t.starts_with("{\"proposed\":") && e.looked(as_asked("{\"names\":[\"Lamp\"]}")) is .Ok(l) && l.contains("still waits") && l.contains("Point light power=500 size=")
+    let _ = e.reject()
+    assert e.looked(as_asked("{\"find\":\"cu\"}")) is .Ok(l) && l.contains("The user rejected your proposal \\\"Red\\\"") && l.contains("\"found\":1")
+    assert e.looked(as_asked("{\"names\":[\"Nobody\"]}")).is_err() && e.looked(as_asked("{\"frame\":100000}")).is_err()
+    // From where a picture is taken.
+    assert e.camera_for(e.scene, as_asked("{\"from\":\"top\",\"of\":[\"Cube\"]}")) is .Ok(c) && c.flat && c.pitch == 90.0 && c.target == bee_scene.Vec3.zero()
+    assert e.camera_for(e.scene, as_asked("{}")) is .Ok(c) && c == e.camera && e.camera_for(e.scene, as_asked("{\"from\":\"below\"}")).is_err()
+}
+test "what falls is told of at another frame" {
+    let e = users_cube()
+    assert e.run("object.move by=0,0,5").is_ok() && e.run("physics.add").is_ok() && e.run("object.add kind=Plane name=Floor").is_ok() && e.run("physics.add kind=Passive").is_ok()
+    let .Ok(j) = bee_mcp.Json.read("{\"names\":[\"Cube\"],\"frame\":60}") else { assert false; return }
+    let .Ok(l) = e.looked(j) else { assert false; return }
+    assert l.contains("Active shape=Auto mass=1 friction=0.5 bounce=0; begins at 0.000,0.000,5.000") && e.scene.frame() == 1
+    // Laid there for good, without the user seeing another frame.
+    let _ = e.run("select.object name=Cube")
+    assert e.run("physics.here frame=60").is_ok() && e.scene.frame() == 1 && agent_place(e, "Cube").z < 1.2 && e.run("physics.here frame=100000").is_err()
+}
+test "what was asked before comes back" {
+    let p = Past {}
+    p.add("one")
+    p.add("two\nlines")
+    p.add("one")
+    assert p.all == ["one", "two\nlines"] && p.newer("x").is_none()
+    assert p.older("typing") == .Some("one") && p.older("one") == .Some("two\nlines") && p.older("two\nlines").is_none() && p.is_walked()
+    // What was changed there isn't lost.
+    assert p.newer("two!") == .Some("one") && p.older("one") == .Some("two!") && p.choose(1, "two!") == .Some("two\nlines")
+    assert p.newer("two\nlines") == .Some("one") && p.newer("one") == .Some("typing") && !p.is_walked()
+    let q = Past {}
+    q.read("${p.write()}nonsense\n\"\"\n\"one\"\n")
+    assert q.all == p.all
+    // One that couldn't be written comes along with the file of another window.
+    q.is_kept(false, "three")
+    q.read("\"four\"\n")
+    assert q.all == ["three", "four"]
+    for i in 0..60u64 { q.add("n $i") }
+    assert q.all.len() == 50 && q.all[0] == "n 59"
+}
