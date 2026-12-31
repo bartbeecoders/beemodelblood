@@ -1,0 +1,509 @@
+/// What each kind of node gives, for one place: Blender's patterns and sums. `net.glsl` has the same for the GPU.
+namespace bee_scene
+
+const TWO_PI: f32 = 6.2831855
+
+/// As a screen shows it, from light: the other way round than `light`.
+pub fn dark(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.pow(1.0 / 2.4) - 0.055 } }
+@inline priv fn mix_of(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+@inline priv fn mix_all(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] { [mix_of(a[0], b[0], k), mix_of(a[1], b[1], k), mix_of(a[2], b[2], k)] }
+@inline priv fn held_in(v: f32) -> f32 { v.max(0.0).min(1.0) }
+@inline priv fn ease_of(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+@inline priv fn rest_of(v: f32, by: f32) -> f32 { v.rem_euclid(by) }
+
+/// Where in a picture a place is, across and up. From the sides of a box, or around a ball, as Blender has it.
+priv fn picture_place(wrap: u32, p: Vec3, n: Vec3) -> (f32, f32) {
+    if wrap == 0 { return (p.x, p.y) }
+    if wrap == 1 {
+        let x = n.x.abs()
+        let y = n.y.abs()
+        let z = n.z.abs()
+        if x >= y && x >= z { return (if n.x < 0.0 { 1.0 - p.y } else { p.y }, p.z) }
+        if y >= z { return (if n.y > 0.0 { 1.0 - p.x } else { p.x }, p.z) }
+        return (if n.z > 0.0 { 1.0 - p.y } else { p.y }, p.x)
+    }
+    let q = p.times(2.0).minus(Vec3.new(1.0, 1.0, 1.0))
+    let l = q.length()
+    if !(l > 0.0) { return (0.0, 0.0) }
+    (if q.x == 0.0 && q.y == 0.0 { 0.0 } else { (1.0 - q.x.atan2(q.y) / 3.1415927) * 0.5 }, 1.0 - (q.z / l).max(-1.0).min(1.0).acos() / 3.1415927)
+}
+priv fn picture_at(k: Picture, way: u32, out: u64, p: Vec3, n: Vec3) -> [f32; 3] {
+    let (u, v) = picture_place(way / 2, p, n)
+    if !(u.abs() < 1.0e9 && v.abs() < 1.0e9) { return [0.0; 3] }
+    let (c, a) = k.between(u, v)
+    if out == 1 { [a; 3] } else if way % 2 == 1 { [dark(c.x), dark(c.y), dark(c.z)] } else { three_of(c) }
+}
+/// `from`: where among the numbers its `many` stops are, each with its place and its colour.
+priv fn ramp_at(numbers: [[f32; 3]], from: u64, many: u64, way: u32, at: f32) -> [f32; 3] {
+    let k = held_in(at)
+    if many == 0 { return [0.0; 3] }
+    let i: u64 = 0
+    while i < many && numbers[from + 2 * i][0] <= k { i += 1 }
+    if i == 0 { return numbers[from + 1] }
+    if i == many || way == 1 { return numbers[from + 2 * i - 1] }
+    let a = numbers[from + 2 * i - 2][0]
+    let b = numbers[from + 2 * i][0]
+    let t: f32 = if b > a { (k - a) / (b - a) } else { 0.0 }
+    mix_all(numbers[from + 2 * i - 1], numbers[from + 2 * i + 1], if way == 2 { ease_of(t) } else { t })
+}
+
+/// What one node gives. A Ramp and a Picture have functions of their own.
+priv fn node_gives(kind: NodeKind, way: u32, out: u64, a: [[f32; 3]; 14], at: PointOn) -> [f32; 3] {
+    let p = Vec3.of(a[0])
+    match kind {
+        .Surface | .Ramp | .Picture => [0.0; 3]
+        .Value | .Color => a[0]
+        .Place => match out { 0 => three_of(at.whole), 1 => three_of(at.own), 2 => [at.map[0], at.map[1], 0.0], _ => three_of(at.normal) }
+        .Mapping => {
+            let v = mapped_by(a[0], a[2], a[3])
+            [v[0] + a[1][0], v[1] + a[1][1], v[2] + a[1][2]]
+        }
+        .Noise => noise_node(way, out, a, at)
+        .Voronoi => voronoi(way, out, p.times(a[1][0]), held_in(a[2][0]))
+        .Wave => [wave(way, a); 3]
+        .Checker => {
+            let x = checker_side(p.x, a[3][0])
+            let y = checker_side(p.y, a[3][0])
+            let z = checker_side(p.z, a[3][0])
+            let first = (x == y) == z
+            if out == 1 { [if first { 1.0f32 } else { 0.0f32 }; 3] } else if first { a[1] } else { a[2] }
+        }
+        .Gradient => [held_in(gradient(way, p)); 3]
+        .Brick => brick(out, a)
+        .Magic => magic(out, p, a)
+        .Mix => blend(way, held_in(a[0][0]), a[1], a[2])
+        .Math => [sum_of(way, a[0][0], a[1][0], a[2][0]); 3]
+        .Range => {
+            let t: f32 = if a[2][0] != a[1][0] { (a[0][0] - a[1][0]) / (a[2][0] - a[1][0]) } else { 0.0 }
+            let u = held_in(t)
+            [mix_of(a[3][0], a[4][0], match way { 0 => u, 1 => t, 2 => ease_of(u), _ => u * u * u * (u * (u * 6.0 - 15.0) + 10.0) }); 3]
+        }
+        .Hue => {
+            let h = hsv(a[0])
+            let c = rgb([rest_of(h[0] + a[1][0] + 0.5, 1.0), held_in(h[1] * a[2][0]), h[2] * a[3][0]])
+            let m = mix_all(a[0], c, a[4][0])
+            [m[0].max(0.0), m[1].max(0.0), m[2].max(0.0)]
+        }
+        .Bright => {
+            let k = 1.0 + a[2][0]
+            let b = a[1][0] - a[2][0] * 0.5
+            [(a[0][0] * k + b).max(0.0), (a[0][1] * k + b).max(0.0), (a[0][2] * k + b).max(0.0)]
+        }
+        .Invert => mix_all(a[0], [1.0 - a[0][0], 1.0 - a[0][1], 1.0 - a[0][2]], a[1][0])
+        .Gamma => [gamma_of(a[0][0], a[1][0]), gamma_of(a[0][1], a[1][0]), gamma_of(a[0][2], a[1][0])]
+        .Split => [(if way == 1 { hsv(a[0]) } else { a[0] })[std.num.min(out, 2)]; 3]
+        .Join => if way == 1 { rgb([a[0][0], a[1][0], a[2][0]]) } else { [a[0][0], a[1][0], a[2][0]] }
+        .Vectors => vectors(way, a[0], a[1], a[2], a[3][0])
+        .Bump => bump(way, a, at)
+        .Relief => relief(a[0][0].max(0.0), a[1], at)
+    }
+}
+priv fn gamma_of(x: f32, k: f32) -> f32 { if x > 0.0 { x.pow(k) } else { x } }
+priv fn checker_side(v: f32, scale: f32) -> bool { ((v * scale + 1.0e-6) * 0.999999).floor().abs() % 2.0 == 1.0 }
+priv fn gradient(way: u32, p: Vec3) -> f32 {
+    let r = (0.999999 - p.length()).max(0.0)
+    match way { 0 => p.x, 1 => p.x.max(0.0) * p.x.max(0.0), 2 => ease_of(held_in(p.x)), 3 => (p.x + p.y) * 0.5, 4 => p.y.atan2(p.x) / TWO_PI + 0.5, 5 => r * r, _ => r }
+}
+priv fn noise_node(way: u32, out: u64, a: [[f32; 3]; 14], at: PointOn) -> [f32; 3] {
+    let p = Vec3.of(a[0]).times(a[1][0])
+    let detail = a[2][0].max(0.0).min(15.0)
+    let rough = a[3][0].max(0.0)
+    let gaps = a[4][0]
+    // How many cells of its first layer what is seen at once is across.
+    let seen = if way & 4 != 0 { at.blur } else { at.wide }
+    let grain: f32 = if way & 3 != 0 && seen > 0.0 { at.rate(way & 3, [a[6], a[7], a[8]]) * a[1][0].abs() * seen } else { 0.0 }
+    if a[5][0] != 0.0 { p = p.plus(Vec3.new(noise(p.plus(shift_of(0))), noise(p.plus(shift_of(1))), noise(p.plus(shift_of(2)))).times(a[5][0])) }
+    let v = cloud(p, detail, rough, gaps, grain)
+    if out == 0 { [v; 3] } else { [v, cloud(p.plus(shift_of(3)), detail, rough, gaps, grain), cloud(p.plus(shift_of(4)), detail, rough, gaps, grain)] }
+}
+/// Which cell of 27 around one is meant, and how far away its dot is.
+priv fn cell_dot(k: i32, c: Vec3, f: Vec3, r: f32) -> (Vec3, Vec3) {
+    let o = Vec3.new((k % 3).to_f32() - 1.0, (k / 3 % 3).to_f32() - 1.0, (k / 9).to_f32() - 1.0)
+    (o, o.plus(Vec3.of(dots_of(c.plus(o))).times(r)).minus(f))
+}
+priv fn voronoi(way: u32, out: u64, p: Vec3, r: f32) -> [f32; 3] {
+    let c = Vec3.new(p.x.floor(), p.y.floor(), p.z.floor())
+    let f = p.minus(c)
+    let best = std.f32.INFINITY
+    let cell = c
+    // The next one after that.
+    let far = std.f32.INFINITY
+    let other = c
+    let near = Vec3.zero()
+    for k in 0..27i32 {
+        let (o, v) = cell_dot(k, c, f, r)
+        let d = v.length()
+        if d < best {
+            far = best
+            other = cell
+            best = d
+            cell = c.plus(o)
+            near = v
+        } else if d < far {
+            far = d
+            other = c.plus(o)
+        }
+    }
+    if way == 1 {
+        best = far
+        cell = other
+    }
+    if way == 2 && out == 0 {
+        best = std.f32.INFINITY
+        for k in 0..27i32 {
+            let (_, v) = cell_dot(k, c, f, r)
+            let a = v.minus(near)
+            if a.dot(a) > 0.0001 { best = best.min(near.plus(v).times(0.5).dot(a.unit())) }
+        }
+    }
+    if out == 0 { [best; 3] } else { dots_of(cell) }
+}
+priv fn wave(way: u32, a: [[f32; 3]; 14]) -> f32 {
+    let p = Vec3.of(a[0]).times(a[1][0]).plus(Vec3.new(1.0e-6, 1.0e-6, 1.0e-6)).times(0.999999)
+    let v = (match way % 8 {
+        0 => p.x * 20.0
+        1 => p.y * 20.0
+        2 => p.z * 20.0
+        3 => (p.x + p.y + p.z) * 10.0
+        4 => Vec3.new(0.0, p.y, p.z).length() * 20.0
+        5 => Vec3.new(p.x, 0.0, p.z).length() * 20.0
+        6 => Vec3.new(p.x, p.y, 0.0).length() * 20.0
+        _ => p.length() * 20.0
+    }) + a[6][0]
+    if a[2][0] != 0.0 { v += a[2][0] * (cloud(p.times(a[4][0]), a[3][0].max(0.0).min(15.0), a[5][0].max(0.0), 2.0, 0.0) * 2.0 - 1.0) }
+    let turn = v / TWO_PI
+    match way / 8 { 0 => 0.5 + 0.5 * (v - 1.5707964).sin(), 1 => turn - turn.floor(), _ => (turn - (turn + 0.5).floor()).abs() * 2.0 }
+}
+priv fn brick(out: u64, a: [[f32; 3]; 14]) -> [f32; 3] {
+    let q = Vec3.of(a[0]).times(a[4][0])
+    let wide = a[8][0].max(0.0001)
+    let high = a[9][0].max(0.0001)
+    let row = (q.y / high).floor()
+    let o = a[11][0].max(0.0).round()
+    let s = a[13][0].max(0.0).round()
+    let off: f32 = 0.0
+    if o > 0.0 && s > 0.0 {
+        if rest_of(row, s) == 0.0 { wide *= a[12][0] }
+        if rest_of(row, o) == 0.0 { off = wide * a[10][0] }
+    }
+    let col = ((q.x + off) / wide).floor()
+    let x = q.x + off - wide * col
+    let y = q.y - high * row
+    let tint = held_in(brick_tint((row.to_i32().to_u32() << 16).wrapping_add(col.to_i32().to_u32() & 65535)) + a[7][0])
+    let d = x.min(y).min(wide - x).min(high - y)
+    let size = a[5][0]
+    let smooth = a[6][0]
+    let k = 1.0 - d / size
+    let m: f32 = if d >= size { 0.0 } else if smooth <= 0.0 { 1.0 } else if k < smooth { ease_of(held_in(k / smooth)) } else { 1.0 }
+    if out == 1 { [m; 3] } else { mix_all(mix_all(a[1], a[2], tint), a[3], m) }
+}
+priv fn magic(out: u64, at: Vec3, a: [[f32; 3]; 14]) -> [f32; 3] {
+    let p = Vec3.new(rest_of(at.x * a[1][0], TWO_PI), rest_of(at.y * a[1][0], TWO_PI), rest_of(at.z * a[1][0], TWO_PI))
+    let x = ((p.x + p.y + p.z) * 5.0).sin()
+    let y = ((-p.x + p.y - p.z) * 5.0).cos()
+    let z = -((-p.x - p.y + p.z) * 5.0).cos()
+    let d = a[2][0]
+    for k in 0..a[3][0].max(0.0).min(10.0).to_i32() {
+        if k == 0 {
+            x *= d
+            y *= d
+            z *= d
+        }
+        match k {
+            0 => y = -(x - y + z).cos() * d
+            1 => x = (x - y - z).cos() * d
+            2 => z = (-x - y - z).sin() * d
+            3 => x = -(-x + y - z).cos() * d
+            4 => y = -(-x + y + z).sin() * d
+            5 => y = -(-x + y + z).cos() * d
+            6 => x = (x + y + z).cos() * d
+            7 => z = (x + y - z).sin() * d
+            8 => x = -(-x - y + z).cos() * d
+            _ => y = -(x - y + z).sin() * d
+        }
+    }
+    if d != 0.0 {
+        x /= d * 2.0
+        y /= d * 2.0
+        z /= d * 2.0
+    }
+    let c: [f32; 3] = [0.5 - x, 0.5 - y, 0.5 - z]
+    if out == 0 { c } else { [(c[0] + c[1] + c[2]) / 3.0; 3] }
+}
+priv fn unless_gone(r: Vec3, n: Vec3) -> [f32; 3] {
+    let l = r.length()
+    if l > 0.0 && l.is_finite() { three_of(r.times(1.0 / l)) } else { three_of(n) }
+}
+priv fn bump(way: u32, a: [[f32; 3]; 14], at: PointOn) -> [f32; 3] {
+    let n = Vec3.of(a[3])
+    let e = at.step()
+    let (t, b) = lies_beside(at.looks())
+    let far = a[1][0] * (if way == 1 { -1.0f32 } else { 1.0f32 })
+    let up = t.times((a[4][0] - a[2][0]) / e).plus(b.times((a[5][0] - a[2][0]) / e))
+    let bent = n.minus(up.times(far))
+    let k = a[0][0].max(0.0)
+    unless_gone(if bent.length() > 0.0 { bent.unit().times(k).plus(n.times(1.0 - k)) } else { n }, n)
+}
+priv fn relief(k: f32, color: [f32; 3], at: PointOn) -> [f32; 3] {
+    // Across and up in the map, as they lie on the surface.
+    let n = at.looks()
+    let u = at.lean[0]
+    let v = at.lean[1]
+    let side: f32 = if u.cross(v).dot(n) < 0.0 { -1.0 } else { 1.0 }
+    let t = v.cross(n).times(side)
+    let l = t.length()
+    // Black is no direction: there is no picture there.
+    if !(l > 0.0 && l.is_finite()) || color == [0.0f32; 3] { return three_of(n) }
+    t = t.times(1.0 / l)
+    let b = n.cross(t).times(side)
+    unless_gone(t.times((color[0] * 2.0 - 1.0) * k).plus(b.times((color[1] * 2.0 - 1.0) * k)).plus(n.times(mix_of(1.0, color[2] * 2.0 - 1.0, k.min(1.0)))), n)
+}
+
+priv fn sum_of(way: u32, a: f32, b: f32, c: f32) -> f32 {
+    let r = sum_raw(way, a, b, c)
+    if r.is_finite() { r } else { 0.0 }
+}
+priv fn sum_raw(way: u32, a: f32, b: f32, c: f32) -> f32 {
+    match way {
+        0 => a + b
+        1 => a - b
+        2 => a * b
+        3 => if b != 0.0 { a / b } else { 0.0 }
+        4 => a * b + c
+        5 => if a < 0.0 && b != b.floor() { 0.0 } else { a.pow(b) }
+        6 => if a > 0.0 && b > 0.0 && b != 1.0 { a.ln() / b.ln() } else { 0.0 }
+        7 => a.max(0.0).sqrt()
+        8 => a.abs()
+        9 => a.min(b)
+        10 => a.max(b)
+        11 => if a < b { 1.0 } else { 0.0 }
+        12 => if a > b { 1.0 } else { 0.0 }
+        13 => (a + 0.5).floor()
+        14 => a.floor()
+        15 => a.ceil()
+        16 => a - a.floor()
+        17 => modulo(a, b)
+        18 => a.sin()
+        19 => a.cos()
+        20 => a.tan()
+        21 => a.atan()
+        22 => a.max(-1.0).min(1.0).asin()
+        23 => a.max(-1.0).min(1.0).acos()
+        24 => if a == 0.0 && b == 0.0 { 0.0 } else { a.atan2(b) }
+        25 => if a > 0.0 { 1.0 / a.sqrt() } else { 0.0 }
+        26 => sign_of(a)
+        27 => a.exp()
+        28 => a * 0.017453292
+        29 => a * 57.29578
+        30 => a.sinh()
+        31 => a.cosh()
+        32 => a.tanh()
+        33 => a.trunc()
+        34 => snapped(a, b)
+        35 => wrapped(a, b, c)
+        36 => if (a - b).abs() <= c.max(1.1920929e-7) { 1.0 } else { 0.0 }
+        37 => if b != 0.0 { ping_pong(a, b) } else { 0.0 }
+        38 => softer(a, b, c)
+        39 => -softer(-a, -b, c)
+        _ => if b != 0.0 { a - (a / b).floor() * b } else { 0.0 }
+    }
+}
+priv fn modulo(a: f32, b: f32) -> f32 { if b != 0.0 { a - (a / b).trunc() * b } else { 0.0 } }
+priv fn ping_pong(a: f32, b: f32) -> f32 {
+    let k = (a - b) / (b * 2.0)
+    ((k - k.floor()) * b * 2.0 - b).abs()
+}
+priv fn sign_of(a: f32) -> f32 { if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 } }
+priv fn snapped(a: f32, b: f32) -> f32 { if b != 0.0 { (a / b).floor() * b } else { 0.0 } }
+priv fn wrapped(a: f32, most: f32, least: f32) -> f32 {
+    let r = most - least
+    if r != 0.0 { a - r * ((a - least) / r).floor() } else { least }
+}
+priv fn softer(a: f32, b: f32, k: f32) -> f32 {
+    if k == 0.0 { return a.min(b) }
+    let h = (k - (a - b).abs()).max(0.0) / k
+    a.min(b) - h * h * h * k / 6.0
+}
+/// The same with vectors. What gives one number gives it three times.
+priv fn vectors(way: u32, a: [f32; 3], b: [f32; 3], c: [f32; 3], k: f32) -> [f32; 3] {
+    let v = Vec3.of(a)
+    let w = Vec3.of(b)
+    let r: [f32; 3] = match way {
+        4 => three_of(v.cross(w))
+        5 => {
+            let l = w.dot(w)
+            if l != 0.0 { three_of(w.times(v.dot(w) / l)) } else { [0.0; 3] }
+        }
+        6 => {
+            let n = one_long(w)
+            three_of(v.minus(n.times(2.0 * v.dot(n))))
+        }
+        7 => [v.dot(w); 3]
+        8 => [v.minus(w).length(); 3]
+        9 => [v.length(); 3]
+        10 => three_of(v.times(k))
+        11 => three_of(one_long(v))
+        _ => [vector_part(way, a[0], b[0], c[0]), vector_part(way, a[1], b[1], c[1]), vector_part(way, a[2], b[2], c[2])]
+    }
+    for i in 0..3 { if !r[i].is_finite() { r[i] = 0.0 } }
+    r
+}
+priv fn one_long(v: Vec3) -> Vec3 {
+    let l = v.length()
+    if l > 0.0 { v.times(1.0 / l) } else { Vec3.zero() }
+}
+/// Of those that do each of the three by itself: as which sum.
+priv fn vector_part(way: u32, a: f32, b: f32, c: f32) -> f32 {
+    match way {
+        12 => snapped(a, b)
+        20 => wrapped(a, b, c)
+        25 => sum_of(5, a, b, 0.0)
+        _ => sum_raw(match way { 0 => 0, 1 => 1, 2 => 2, 3 => 3, 13 => 14, 14 => 15, 15 => 17, 16 => 16, 17 => 8, 18 => 9, 19 => 10, 21 => 18, 22 => 19, 23 => 20, 24 => 4, 26 => 26, _ => 13 }, a, b, c)
+    }
+}
+/// Two colours in one, in each of Blender's ways.
+priv fn blend(way: u32, k: f32, a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    if way < 15 { return [blend_part(way, k, a[0], b[0]), blend_part(way, k, a[1], b[1]), blend_part(way, k, a[2], b[2])] }
+    let x = hsv(a)
+    let y = hsv(b)
+    let r = 1.0 - k
+    if way == 18 { return rgb([x[0], x[1], r * x[2] + k * y[2]]) }
+    // Without a colour of its own the other has no hue to give.
+    if way == 16 { return if x[1] != 0.0 { rgb([x[0], r * x[1] + k * y[1], x[2]]) } else { a } }
+    if y[1] == 0.0 { return a }
+    mix_all(a, rgb([y[0], if way == 15 { x[1] } else { y[1] }, x[2]]), k)
+}
+priv fn blend_part(way: u32, k: f32, x: f32, y: f32) -> f32 {
+    let r = 1.0 - k
+    match way {
+        0 => x * r + y * k
+        1 => x.min(y) * k + x * r
+        2 => x * (r + k * y)
+        3 => {
+            let t = r + k * y
+            if t <= 0.0 { 0.0 } else { held_in(1.0 - (1.0 - x) / t) }
+        }
+        4 => x.max(y) * k + x * r
+        5 => 1.0 - (r + k * (1.0 - y)) * (1.0 - x)
+        6 => {
+            let t = 1.0 - k * y
+            if x == 0.0 { 0.0 } else if t <= 0.0 { 1.0 } else { (x / t).min(1.0) }
+        }
+        7 => x + k * y
+        8 => if x < 0.5 { x * (r + 2.0 * k * y) } else { 1.0 - (r + 2.0 * k * (1.0 - y)) * (1.0 - x) }
+        9 => {
+            let s = 1.0 - (1.0 - y) * (1.0 - x)
+            r * x + k * ((1.0 - x) * y * x + x * s)
+        }
+        10 => x + k * (2.0 * y - 1.0)
+        11 => mix_of(x, (x - y).abs(), k)
+        12 => mix_of(x, x + y - 2.0 * x * y, k).max(0.0)
+        13 => x - k * y
+        _ => if y != 0.0 { r * x + k * x / y } else { x }
+    }
+}
+priv fn hsv(c: [f32; 3]) -> [f32; 3] {
+    let most = c[0].max(c[1]).max(c[2])
+    let d = most - c[0].min(c[1]).min(c[2])
+    if most == 0.0 || d == 0.0 { return [0.0, 0.0, most] }
+    let h = (if c[0] == most { (c[1] - c[2]) / d } else if c[1] == most { 2.0 + (c[2] - c[0]) / d } else { 4.0 + (c[0] - c[1]) / d }) / 6.0
+    [if h < 0.0 { h + 1.0 } else { h }, d / most, most]
+}
+priv fn rgb_part(c: [f32; 3], k: f32) -> f32 { c[2] * (1.0 - c[1] + c[1] * held_in((rest_of(c[0] * 6.0 + k, 6.0) - 3.0).abs() - 1.0)) }
+priv fn rgb(c: [f32; 3]) -> [f32; 3] { [rgb_part(c, 0.0), rgb_part(c, 4.0), rgb_part(c, 2.0)] }
+
+/// Bob Jenkins' way (lookup3) to make a number of up to three that has nothing to do with them.
+@inline priv fn hash_of(p: u32, q: u32, r: u32, many: u32) -> u32 {
+    let s = (0xdeadbeefu32).wrapping_add(many << 2).wrapping_add(13)
+    let a = s.wrapping_add(p)
+    let b = s.wrapping_add(q)
+    let c = s.wrapping_add(r)
+    c = (c ^ b).wrapping_sub(b.rotate_left(14))
+    a = (a ^ c).wrapping_sub(c.rotate_left(11))
+    b = (b ^ a).wrapping_sub(a.rotate_left(25))
+    c = (c ^ b).wrapping_sub(b.rotate_left(16))
+    a = (a ^ c).wrapping_sub(c.rotate_left(4))
+    b = (b ^ a).wrapping_sub(a.rotate_left(14))
+    (c ^ b).wrapping_sub(b.rotate_left(24))
+}
+priv fn shift_part(n: f32, i: f32) -> f32 { 100.0 + hash_of(n.to_bits(), i.to_bits(), 0, 2).to_f32() / 4294967295.0 * 100.0 }
+/// Where the noise of another distortion or colour is taken from.
+priv fn shift_of(n: u32) -> Vec3 { Vec3.new(shift_part(n.to_f32(), 0.0), shift_part(n.to_f32(), 1.0), shift_part(n.to_f32(), 2.0)) }
+@inline priv fn stirred(v: u32) -> u32 { v ^ (v.to_i32() >> 16).to_u32() }
+/// Three numbers from 0 to 1 for a cell (Jarzynski and Olano's PCG).
+priv fn dots_of(c: Vec3) -> [f32; 3] {
+    let x = c.x.to_i32().to_u32().wrapping_mul(1664525).wrapping_add(1013904223)
+    let y = c.y.to_i32().to_u32().wrapping_mul(1664525).wrapping_add(1013904223)
+    let z = c.z.to_i32().to_u32().wrapping_mul(1664525).wrapping_add(1013904223)
+    x = x.wrapping_add(y.wrapping_mul(z))
+    y = y.wrapping_add(z.wrapping_mul(x))
+    z = z.wrapping_add(x.wrapping_mul(y))
+    x = stirred(x)
+    y = stirred(y)
+    z = stirred(z)
+    x = x.wrapping_add(y.wrapping_mul(z))
+    y = y.wrapping_add(z.wrapping_mul(x))
+    z = z.wrapping_add(x.wrapping_mul(y))
+    [(x & 0x7fffffff).to_f32() / 2147483647.0, (y & 0x7fffffff).to_f32() / 2147483647.0, (z & 0x7fffffff).to_f32() / 2147483647.0]
+}
+priv fn brick_tint(k: u32) -> f32 {
+    let m = k.wrapping_add(1013) & 0x7fffffff
+    let n = (m >> 13) ^ m
+    0.5 * (n.wrapping_mul(n.wrapping_mul(n).wrapping_mul(60493).wrapping_add(19990303)).wrapping_add(1376312589) & 0x7fffffff).to_f32() / 1073741824.0
+}
+@inline priv fn near_zero(v: f32) -> f32 { v % 100000.0 + (if v.abs() >= 1000000.0 { 0.5f32 } else { 0.0f32 }) }
+@inline priv fn soft_step(t: f32) -> f32 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+@inline priv fn noise_corner(x: i32, y: i32, z: i32, a: f32, b: f32, c: f32) -> f32 {
+    let h = hash_of(x.to_u32(), y.to_u32(), z.to_u32(), 3) & 15
+    let p = if h < 8 { a } else { b }
+    let q = if h < 4 { b } else if h == 12 || h == 14 { a } else { c }
+    (if h & 1 != 0 { -p } else { p }) + (if h & 2 != 0 { -q } else { q })
+}
+/// Perlin's noise, from -1 to 1.
+priv fn noise(at: Vec3) -> f32 {
+    let p = Vec3.new(near_zero(at.x), near_zero(at.y), near_zero(at.z))
+    let fx = p.x - p.x.floor()
+    let fy = p.y - p.y.floor()
+    let fz = p.z - p.z.floor()
+    let u = soft_step(fx)
+    let v = soft_step(fy)
+    let w = soft_step(fz)
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let x1 = x.wrapping_add(1)
+    let y1 = y.wrapping_add(1)
+    let z1 = z.wrapping_add(1)
+    let a = mix_of(noise_corner(x, y, z, fx, fy, fz), noise_corner(x1, y, z, fx - 1.0, fy, fz), u)
+    let b = mix_of(noise_corner(x, y1, z, fx, fy - 1.0, fz), noise_corner(x1, y1, z, fx - 1.0, fy - 1.0, fz), u)
+    let c = mix_of(noise_corner(x, y, z1, fx, fy, fz - 1.0), noise_corner(x1, y, z1, fx - 1.0, fy, fz - 1.0), u)
+    let d = mix_of(noise_corner(x, y1, z1, fx, fy - 1.0, fz - 1.0), noise_corner(x1, y1, z1, fx - 1.0, fy - 1.0, fz - 1.0), u)
+    mix_of(mix_of(a, b, v), mix_of(c, d, v), w) * 0.982
+}
+priv fn cloud_layer(p: Vec3, grain: f32, size: f32, much: f32) -> f32 {
+    let k = grain * size.abs()
+    let part = (if k <= 2.0 / 3.0 { 1.0f32 } else if k < 2.0 { 1.0 / k - 0.5 } else { 0.0f32 }).max(held_in((much - 0.15) * 10.0))
+    if part > 0.0 { noise(p.times(size)) * part } else { 0.0 }
+}
+/// Noise in ever smaller steps on top of each other, from 0 to 1. `grain`: how many cells of the first layer what is seen at
+/// once is across, or 0. A layer of which more than two cells are seen at once is one grey there, and isn't worked out;
+/// one of which less than two thirds of a cell is seen is all there; between those it fades, so that nothing shows a line.
+/// But the high layers stay, however fine: down to a fifth of the first one's height, or near it. What comes after the
+/// noise may make black and white of it, or bend another pattern with it, and then the mean of what that gives isn't what
+/// it gives for the mean. The layers below those are a twenty-fifth of how much the noise varies, or less.
+priv fn cloud(p: Vec3, detail: f32, rough: f32, gaps: f32, grain: f32) -> f32 {
+    let size: f32 = 1.0
+    let much: f32 = 1.0
+    let most: f32 = 0.0
+    let sum: f32 = 0.0
+    for _ in 0..detail.to_u32() + 1 {
+        sum += cloud_layer(p, grain, size, much) * much
+        most += much
+        much *= rough
+        size *= gaps
+    }
+    let rest = detail - detail.floor()
+    let one = 0.5 * sum / most + 0.5
+    if rest == 0.0 { return one }
+    mix_of(one, 0.5 * (sum + cloud_layer(p, grain, size, much) * much) / (most + much) + 0.5, rest)
+}

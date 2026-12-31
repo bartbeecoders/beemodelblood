@@ -1,0 +1,409 @@
+/// A net of nodes worked out to a row of orders, that is run for each place of a surface. `net.glsl` runs the same on the GPU.
+namespace bee_scene
+
+/// How many values there can be at the same time, and how long a tape is at most.
+const HELD: u64 = 24
+const ORDERS: u64 = 4096
+const NUMBERS: u64 = 2048
+/// An argument is a place, or one of the numbers, or where on the object it is; and it may have to be made another sort.
+const A_NUMBER: u32 = 65536
+const A_PLACE: u32 = 131072
+const A_GREY: u32 = 262144
+const A_MEAN: u32 = 524288
+/// Or where the surface looks there, or where that is in the mesh's own map.
+const A_NORMAL: u32 = 1048576
+const A_MAPPED: u32 = 2097152
+
+/// `code`: for each order what it does and with how many arguments, where that goes, and its arguments. `outs`: colour,
+/// metallic, roughness and normal of the surface. `pictures`: which of the scene's, and where in the code its number is: that
+/// counts from 1 here, and the GPU has its own.
+pub struct Tape { pub code: Vec<u32>, pub numbers: Vec<[f32; 3]>, pub outs: [u32; 4], pub pictures: Vec<(u64, u64)> }
+
+/// As Blender does it: a colour that is used as a number is how bright it is, and a vector the mean.
+priv fn made_sort(from: Flow, to: Flow) -> u32 { if to != .Number { 0 } else { match from { .Number => 0, .Color => A_GREY, _ => A_MEAN } } }
+priv fn Tape.number(mut t: Tape, v: [f32; 3]) -> u32 {
+    let i = t.numbers.find_index({ n => n[0].to_bits() == v[0].to_bits() && n[1].to_bits() == v[1].to_bits() && n[2].to_bits() == v[2].to_bits() }) ?? t.numbers.len()
+    if i == t.numbers.len() { t.numbers.push(v) }
+    A_NUMBER | i.to_u32()
+}
+
+/// Which nodes give something else a little further on. A normal is only asked for at the place itself.
+priv fn moving_nodes(n: NodeNet) -> Vec<bool> {
+    let moves: Vec<bool> = []
+    for o in n.nodes {
+        let by = o.kind == .Place
+        for i in 0..o.ins.len() { if o.kind.in_place(i) && o.ins[i].from.is_none() { by = true } }
+        moves.push(by && !is_bent(o.kind))
+    }
+    loop {
+        let still = true
+        for k in 0..n.nodes.len() {
+            if moves[k] || is_bent(n.nodes[k].kind) { continue }
+            if has_among(n, k, moves) {
+                moves[k] = true
+                still = false
+            }
+        }
+        if still { return moves }
+    }
+}
+priv fn is_bent(k: NodeKind) -> bool { k == .Bump || k == .Relief }
+/// One of the nodes that it has lines from is among these.
+priv fn has_among(n: NodeNet, k: u64, these: [bool]) -> bool {
+    for i in n.nodes[k].ins { if i.from is .Some(f) && n.index(f.0) is .Some(j) && these[j] { return true } }
+    false
+}
+/// Which nodes have a say in where the surface seems to look: what its Normal comes from, however far back.
+priv fn bending_nodes(n: NodeNet) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(n.nodes.len(), false)
+    let todo: Vec<u64> = []
+    if n.nodes[0].ins[3].from is .Some(f) && n.index(f.0) is .Some(j) { todo.push(j) }
+    while todo.try_pop() is .Some(k) {
+        if out[k] { continue }
+        out[k] = true
+        for i in n.nodes[k].ins { if i.from is .Some(f) && n.index(f.0) is .Some(j) && !out[j] { todo.push(j) } }
+    }
+    out
+}
+priv fn turned_in(v: [f32; 3], i: u64, j: u64, r: f32) -> [f32; 3] {
+    let (s, c) = r.sin_cos()
+    let o = v
+    o[i] = v[i] * c - v[j] * s
+    o[j] = v[i] * s + v[j] * c
+    o
+}
+/// Scaled and turned, as a Mapping does it.
+priv fn mapped_by(v: [f32; 3], turn: [f32; 3], scale: [f32; 3]) -> [f32; 3] { turned_in(turned_in(turned_in([v[0] * scale[0], v[1] * scale[1], v[2] * scale[2]], 1, 2, turn[0]), 2, 0, turn[1]), 0, 1, turn[2]) }
+/// How much finer the place gets on its way to an input, if that can be told without running the net: from where it
+/// comes (1 the object's own space, 2 the box around it, 3 its map), and where a step along each of those axes ends
+/// up. `None`: it is made in another way, and all of it is kept.
+priv fn stretched_to(n: NodeNet, node: u64, input: u64) -> Option<(u32, [[f32; 3]; 3])> {
+    // The Mapping nodes on the way, the last of them first.
+    let chain: Vec<u64> = []
+    let k = node
+    let i = input
+    let from: u32 = 0
+    while from == 0 {
+        let .Some(f) = n.nodes[k].ins[i].from else {
+            if !n.nodes[k].kind.in_place(i) { return .None }
+            from = 2
+            break
+        }
+        let .Some(j) = n.index(f.0) else { return .None }
+        let o: view Node = n.nodes[j]
+        if o.kind == .Place { from = match f.1 { 0 => 2, 1 => 1, 2 => 3, _ => return .None } } else {
+            if o.kind != .Mapping || chain.len() >= n.nodes.len() || o.ins[1].from.is_some() || o.ins[2].from.is_some() || o.ins[3].from.is_some() { return .None }
+            chain.push(j)
+            k = j
+            i = 0
+        }
+    }
+    let m: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    while chain.try_pop() is .Some(j) { for c in 0..3 { m[c] = mapped_by(m[c], n.nodes[j].ins[2].value, n.nodes[j].ins[3].value) } }
+    // Nor is it told of one so large that working with it would leave what numbers can be.
+    for c in m { for x in c { if !(x.abs() < 1.0e6) { return .None } } }
+    .Some((from, m))
+}
+/// Worked out. `Err` if that is more than can be run for each place.
+pub fn NodeNet.tape(n: NodeNet) -> Result<Tape, str> {
+    // Telling each noise how fine it is takes room too: without that, if there isn't enough.
+    if tape_told(n, true) is .Ok(t) { return .Ok(t) }
+    tape_told(n, false)
+}
+priv fn tape_told(n: NodeNet, told: bool) -> Result<Tape, str> {
+    // What a bump shares with the colour has to wait for that. If it is too much, it is worked out twice.
+    match tape_of(n, false, told) {
+        .Ok(t) => .Ok(t)
+        .Err(why) => {
+            for o in n.nodes { if o.kind == .Bump { return tape_of(n, true, told) } }
+            .Err(why)
+        }
+    }
+}
+
+/// A node is run at the place itself (0), or a little further on (1 and 2), as a bump has to know how high it is there; or at
+/// the place itself for a height (3). That and its place in the net are one number here, `node * 4 + near`; and with one of its
+/// outputs, `(node * 4 + near) * 4 + out`.
+priv struct TapeMaker { moves: Vec<bool>, fine: Vec<bool>, bends: Vec<bool>, told: bool, tape: Tape, held: Vec<Option<(u64, u64)>> }
+/// What a node takes: which of its inputs, and where.
+priv fn taken_by(n: NodeNet, at: u64) -> Vec<(u64, u64)> {
+    let k = at / 4
+    let l: Vec<(u64, u64)> = [(i, at % 4) for i in 0..n.nodes[k].ins.len()]
+    if n.nodes[k].kind == .Bump {
+        l[2] = (2, 3)
+        l.push((2, 1))
+        l.push((2, 2))
+    }
+    l
+}
+/// Which node that is, and where that one is run.
+priv fn TapeMaker.source(m: TapeMaker, n: NodeNet, at: u64, t: (u64, u64)) -> Option<u64> {
+    let .Some(f) = n.nodes[at / 4].ins[t.0].from else { return .None }
+    let .Some(j) = n.index(f.0) else { return .None }
+    .Some((j * 4 + (if !m.moves[j] || (t.1 == 3 && !m.fine[j]) { 0u64 } else { t.1 })) * 4 + f.1.to_u64())
+}
+/// From the surface back: what gives a value comes before what needs it. Once for how many values each has to hold on to on
+/// its way, and then with what needs most first: layer on layer, little has to wait then.
+priv fn TapeMaker.ordered(m: TapeMaker, n: NodeNet) -> Vec<u64> {
+    let need: Vec<u64> = Vec.filled(n.nodes.len() * 4, 1)
+    let _ = m.walked(n, mut need, true)
+    m.walked(n, mut need, false)
+}
+priv fn TapeMaker.walked(m: TapeMaker, n: NodeNet, mut need: Vec<u64>, counts: bool) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let had: Vec<bool> = Vec.filled(n.nodes.len() * 4, false)
+    let todo: Vec<(u64, bool)> = [(0, false)]
+    while todo.try_pop() is .Some(next) {
+        let at = next.0
+        let from: Vec<u64> = []
+        for t in taken_by(n, at) { if m.source(n, at, t) is .Some(f) { from.push(f / 4) } }
+        if next.1 {
+            order.push(at)
+            if counts { need[at] = needed_for(from, need) }
+            continue
+        }
+        if had[at] { continue }
+        had[at] = true
+        todo.push((at, true))
+        let more: Vec<u64> = [j for j in from if !had[j]]
+        if !counts { more.sort_by({ (a: u64, b: u64) -> Ordering => need[a].cmp(need[b]) }) }
+        for j in more { todo.push((j, false)) }
+    }
+    order
+}
+priv fn needed_for(from: [u64], need: [u64]) -> u64 {
+    let seen: Vec<u64> = []
+    for j in from { if !seen.contains(j) { seen.push(j) } }
+    let all: Vec<u64> = [need[j] for j in seen]
+    all.sort()
+    let most: u64 = 1
+    for i in 0..all.len() { most = std.num.max(most, i + all[all.len() - 1 - i]) }
+    most
+}
+priv fn tape_of(n: NodeNet, apart: bool, told: bool) -> Result<Tape, str> {
+    let moves = moving_nodes(n)
+    // What a picture is in: for a height it is read more finely than for a colour, also at the place itself.
+    let fine: Vec<bool> = [moves[k] && (apart || (n.nodes[k].kind == .Picture && n.nodes[k].picture.is_some())) for k in 0..n.nodes.len()]
+    loop {
+        let still = true
+        for k in 0..n.nodes.len() { if !fine[k] && moves[k] && has_among(n, k, fine) {
+            fine[k] = true
+            still = false
+        } }
+        if still { break }
+    }
+    let m = TapeMaker { moves, fine, bends: bending_nodes(n), told, tape: Tape { code: [], numbers: [], outs: [0; 4], pictures: [] }, held: Vec.filled(HELD, .None) }
+    let order = m.ordered(n)
+    // Until when each output is needed; after that its place is free.
+    let last: Map<u64, u64> = Map.new()
+    for step in 0..order.len() { for t in taken_by(n, order[step]) { if m.source(n, order[step], t) is .Some(f) { last.insert(f, step) } } }
+    for step in 0..order.len() { if m.add_node(n, order[step], step, last) is .Err(why) { return .Err(why.clone()) } }
+    if m.tape.code.len() > ORDERS || m.tape.numbers.len() >= NUMBERS { return .Err("this net is too large") }
+    let TapeMaker { tape, .. } = move m
+    .Ok(tape)
+}
+/// The arguments for its inputs. `None` if one isn't worked out yet.
+priv fn TapeMaker.arguments(mut m: TapeMaker, n: NodeNet, at: u64) -> Option<Vec<u32>> {
+    let k = at / 4
+    let kind = n.nodes[k].kind
+    let args: Vec<u32> = []
+    for t in taken_by(n, at) {
+        let sort = kind.in_sort(t.0)
+        if m.source(n, at, t) is .Some(f) {
+            let .Some(p) = m.held.find_index({ h => if h is .Some(x) { x.0 == f } else { false } }) else { return .None }
+            args.push(p.to_u32() | made_sort(n.nodes[f / 16].kind.out_sort(f % 4), sort))
+        } else if sort == .Normal { args.push(A_NORMAL) }
+        // Flat on something is by its map, as in Blender.
+        else if kind.in_place(t.0) { args.push(if kind == .Picture && n.nodes[k].way < 2 { A_MAPPED } else { A_PLACE }) }
+        else { args.push(m.tape.number(n.nodes[k].ins[t.0].value)) }
+    }
+    .Some(args)
+}
+priv fn TapeMaker.add_node(mut m: TapeMaker, n: NodeNet, at: u64, step: u64, last: Map<u64, u64>) -> Result<(), str> {
+    let k = at / 4
+    let kind = n.nodes[k].kind
+    let .Some(args) = m.arguments(n, at) else { return .Err("the net goes round in a circle") }
+    if kind == .Surface {
+        for i in 0..4 { m.tape.outs[i] = args[i] }
+        return .Ok(())
+    }
+    if kind == .Ramp {
+        args.push(m.tape.numbers.len().to_u32())
+        for s in n.nodes[k].stops {
+            m.tape.numbers.push([s.0, 0.0, 0.0])
+            m.tape.numbers.push(s.1)
+        }
+        args.push(n.nodes[k].stops.len().to_u32())
+    }
+    let way = n.nodes[k].way
+    // A noise is told how fine its place is, so that it can leave out what is too fine to be seen: see `cloud`.
+    // 4 more: it bends the surface, and leaves out less: see `blur` of a PointOn.
+    if m.told && kind == .Noise && stretched_to(n, k, 0) is .Some(s) {
+        for c in s.1 { args.push(m.tape.number(c)) }
+        way = s.0 | (if m.bends[k] { 4u32 } else { 0u32 })
+    }
+    let picture = n.nodes[k].picture
+    if kind == .Picture { args.push(0) }
+    for h in 0..HELD { if m.held[h] is .Some(x) && x.1 < step { m.held[h] = .None } }
+    for o in 0..kind.outs() {
+        let .Some(until) = last.lookup(at * 4 + o) else { continue }
+        // What it needs itself can go now, but not before it is read: so its own places aren't those.
+        let .Some(to) = m.held.find_index({ h => h.is_none() }) else { return .Err("too much of this net is needed at the same time") }
+        m.held[to] = .Some((at * 4 + o, until))
+        m.tape.code.push(kind.number().to_u32() | (at % 4).to_u32() << 6 | way << 8 | o.to_u32() << 16 | args.len().to_u32() << 24)
+        m.tape.code.push(to.to_u32())
+        for a in args { m.tape.code.push(a) }
+        if picture is .Some(p) {
+            m.tape.pictures.push((m.tape.code.len() - 1, p))
+            m.tape.code[m.tape.code.len() - 1] = m.tape.pictures.len().to_u32()
+        }
+    }
+    .Ok(())
+}
+
+/// Where on a surface it is run.
+@derive(Copy)
+pub struct PointOn {
+    /// In the object's own space, before its scale.
+    pub own: Vec3
+    /// From 0 to 1 in the box around it.
+    pub whole: Vec3
+    pub map: [f32; 2] = [0.0; 2]
+    /// In its own space, one long.
+    pub normal: Vec3
+    /// The same of its triangle, however smooth it is drawn; of any length.
+    pub flat: Vec3
+    /// How many metres a step along each of its axes is, what part of the box around it, and how long that is, or 0 where it is
+    /// flat.
+    pub size: Vec3
+    pub part: Vec3
+    pub long: Vec3
+    /// How the map goes on from there: how much of it a metre in each direction is, across and up.
+    pub lean: [Vec3; 2]
+    /// How many metres across what is seen at once here is: a pixel of a picture, or more for light that comes by way of
+    /// something matt. Of noise that is finer than that the low layers aren't worked out: see `cloud`. 0: all of it is.
+    pub wide: f32 = 0.0
+    /// Of that, about what light being scattered on its way made, without what a pixel is across. For noise that bends the
+    /// surface only this counts: bumps too small for a pixel still spread what it mirrors, and are worked out.
+    pub blur: f32 = 0.0
+}
+pub fn PointOn.none() -> PointOn {
+    let one = Vec3.new(1.0, 1.0, 1.0)
+    let up = Vec3.axis(2)
+    PointOn { own: Vec3.zero(), whole: Vec3.zero(), normal: up, flat: up, size: one, part: one, long: one, lean: [Vec3.zero(); 2] }
+}
+priv fn far_shared(a: f32, b: f32) -> f32 { if b > 1.0e-12 { a / b } else { a * 1.0e12 } }
+priv fn shared(a: f32, b: f32) -> f32 { if b > 1.0e-12 { a / b } else { 0.0 } }
+priv fn most_of(a: Vec3, b: Vec3) -> f32 { (a.x * b.x).abs().max((a.y * b.y).abs()).max((a.z * b.z).abs()) }
+priv fn PointOn.over(p: PointOn, d: Vec3) -> Vec3 {
+    let n = Vec3.new(far_shared(d.x, p.size.x), far_shared(d.y, p.size.y), far_shared(d.z, p.size.z))
+    if n.length() > 0.0 { n.unit() } else { Vec3.axis(2) }
+}
+/// Where it looks, measured in metres along its own axes.
+fn PointOn.looks(p: PointOn) -> Vec3 { p.over(p.normal) }
+/// How far on a bump looks: about two millimetres, but not less than can be told apart in something large, and not too much of
+/// something small.
+fn PointOn.step(p: PointOn) -> f32 {
+    let all = most_of(p.long, p.size)
+    // Far from its own middle numbers are coarser.
+    (0.002f32).max(all / 32768.0).min(all / 8192.0).max(most_of(p.own, p.size) / 262144.0).max(1.0e-12)
+}
+/// How far a metre that way goes where the noise takes its place from, and from there in the noise.
+priv fn PointOn.in_noise(p: PointOn, from: u32, m: [[f32; 3]; 3], d: Vec3) -> Vec3 {
+    let q: [f32; 3] = match from {
+        1 => [shared(d.x, p.size.x), shared(d.y, p.size.y), shared(d.z, p.size.z)]
+        2 => [shared(d.x * p.part.x, p.size.x), shared(d.y * p.part.y, p.size.y), shared(d.z * p.part.z, p.size.z)]
+        3 => [p.lean[0].dot(d), p.lean[1].dot(d), 0.0]
+        _ => [0.0; 3]
+    }
+    Vec3.new(m[0][0] * q[0] + m[1][0] * q[1] + m[2][0] * q[2], m[0][1] * q[0] + m[1][1] * q[1] + m[2][1] * q[2], m[0][2] * q[0] + m[1][2] * q[1] + m[2][2] * q[2])
+}
+/// How many cells of a noise a metre along the surface is at most here, before the node's own scale. `from` and `m`: see
+/// `stretched_to`. Only along the surface: how fine it is through it isn't seen. So by the triangle itself: a smooth normal
+/// leans off it, and would take some of that for what is along it.
+fn PointOn.rate(p: PointOn, from: u32, m: [[f32; 3]; 3]) -> f32 {
+    let (t, b) = lies_beside(p.over(p.flat))
+    let u = p.in_noise(from, m, t)
+    let v = p.in_noise(from, m, b)
+    // The longest that it gets, whichever way along the surface the metre goes.
+    let uu = u.dot(u)
+    let vv = v.dot(v)
+    let uv = u.dot(v)
+    let half = (uu - vv) * 0.5
+    ((uu + vv) * 0.5 + (half * half + uv * uv).sqrt()).max(0.0).sqrt()
+}
+/// The same, `d` metres further on along its axes.
+fn PointOn.beside(p: PointOn, d: Vec3) -> PointOn {
+    let o = Vec3.new(shared(d.x, p.size.x), shared(d.y, p.size.y), shared(d.z, p.size.z))
+    PointOn { own: p.own.plus(o), whole: p.whole.plus(Vec3.new(o.x * p.part.x, o.y * p.part.y, o.z * p.part.z)), map: [p.map[0] + p.lean[0].dot(d), p.map[1] + p.lean[1].dot(d)], ..p }
+}
+/// How a map goes on over a triangle: `e` and `g` are two of its edges in metres, and `a` and `b` how far those go in the map.
+pub fn map_lean(e: Vec3, g: Vec3, a: [f32; 2], b: [f32; 2]) -> [Vec3; 2] {
+    let n = e.cross(g)
+    let far = n.dot(n)
+    let out: [Vec3; 2] = [Vec3.zero(); 2]
+    if !(far > 0.0) { return out }
+    let p = g.cross(n)
+    let q = n.cross(e)
+    for i in 0..2 {
+        let v = p.times(a[i] / far).plus(q.times(b[i] / far))
+        if v.length().is_finite() { out[i] = v }
+    }
+    out
+}
+/// Two directions along a surface that looks to `n`.
+fn lies_beside(n: Vec3) -> (Vec3, Vec3) {
+    let t = (if n.z.abs() < 0.9 { Vec3.axis(2) } else { Vec3.axis(0) }).cross(n).unit()
+    (t, n.cross(t))
+}
+
+/// What the surface is there. `normal`: where it seems to look, in metres along the object's axes; `None` if that is as its shape
+/// says.
+@derive(Copy, Eq)
+pub struct Feel { pub color: Vec3, pub metallic: f32, pub roughness: f32, pub normal: Option<Vec3> }
+fn three_of(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+priv fn grey_of(c: [f32; 3]) -> f32 { c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722 }
+priv fn Tape.read(t: Tape, a: u32, held: [[f32; 3]; 24], p: PointOn) -> [f32; 3] {
+    let i = (a & 65535).to_u64()
+    let v = if a & A_PLACE != 0 { three_of(p.whole) } else if a & A_NORMAL != 0 { three_of(p.looks()) } else if a & A_MAPPED != 0 { [p.map[0], p.map[1], 0.0] } else if a & A_NUMBER != 0 { t.numbers[i] } else { held[i] }
+    if a & A_GREY != 0 { [grey_of(v); 3] } else if a & A_MEAN != 0 { [(v[0] + v[1] + v[2]) / 3.0; 3] } else { v }
+}
+priv fn at_most_one(v: f32) -> f32 { if v > 0.0 { v.min(1.0) } else { 0.0 } }
+/// `pictures`: those of the scene.
+pub fn Tape.run(t: Tape, p: PointOn, pictures: [Picture]) -> Feel {
+    let held: [[f32; 3]; 24] = [[0.0; 3]; 24]
+    let bent = t.outs[3] & A_NORMAL == 0
+    let near: [PointOn; 4] = [p; 4]
+    // Only what has a bump looks further on.
+    if bent {
+        let (a, b) = lies_beside(p.looks())
+        let e = p.step()
+        near[1] = p.beside(a.times(e))
+        near[2] = p.beside(b.times(e))
+    }
+    let i: u64 = 0
+    while i + 1 < t.code.len() {
+        let head = t.code[i]
+        let n = (head >> 24).to_u64()
+        let k = (head >> 6 & 3).to_u64()
+        let a: [[f32; 3]; 14] = [[0.0; 3]; 14]
+        for j in 0..std.num.min(n, 14) { a[j] = t.read(t.code[i + 2 + j], held, near[k]) }
+        let kind = NODE_KINDS[(head & 63).to_u64()]
+        let way = head >> 8 & 255
+        let out = (head >> 16 & 255).to_u64()
+        held[t.code[i + 1].to_u64()] = match kind {
+            .Ramp => ramp_at(t.numbers, t.code[i + 3].to_u64(), t.code[i + 4].to_u64(), way, a[0][0])
+            .Picture => if t.code[i + 3] == 0 { [0.0; 3] } else { picture_at(pictures[t.pictures[t.code[i + 3].to_u64() - 1].1], way, out, Vec3.of(a[0]), near[k].normal) }
+            _ => node_gives(kind, way, out, a, near[k])
+        }
+        i += 2 + n
+    }
+    let c = t.read(t.outs[0], held, p)
+    let normal: Option<Vec3> = .None
+    if bent {
+        let v = Vec3.of(t.read(t.outs[3], held, p))
+        let l = v.length()
+        if l > 1.0e-12 && l.is_finite() { normal = .Some(v.times(1.0 / l)) }
+    }
+    Feel { color: Vec3.new(at_most_one(c[0]), at_most_one(c[1]), at_most_one(c[2])), metallic: at_most_one(t.read(t.outs[1], held, p)[0]), roughness: at_most_one(t.read(t.outs[2], held, p)[0]), normal }
+}
