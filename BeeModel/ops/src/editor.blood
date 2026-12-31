@@ -79,9 +79,14 @@ pub struct Editor {
     priv since: Option<f64> = .None
     /// How many nanoseconds a command may take to follow what falls to the frame that it shows.
     pub most: u64 = 0xffff_ffff_ffff_ffff
+    /// What an AI did: the one that is at it now, and the other. `own`: the first one is the assistant in the window, and not a program
+    /// from outside. See `agent.blood`.
+    priv agent: Agent
+    priv other: Agent
+    priv own: bool = true
 }
 
-pub fn Editor.new(move scene: bee_scene.Scene) -> Editor { Editor { camera: scene.camera ?? bee_scene.Camera.new(), scene, history: bee_scene.History.new(), net: bee_scene.Mesh.empty().topo(), net_of: (0, 0), drafting: no_drafting() } }
+pub fn Editor.new(move scene: bee_scene.Scene) -> Editor { Editor { camera: scene.camera ?? bee_scene.Camera.new(), scene, history: bee_scene.History.new(), net: bee_scene.Mesh.empty().topo(), net_of: (0, 0), drafting: no_drafting(), agent: Agent.new(), other: Agent.new() } }
 /// Another scene in place of this one.
 pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
     e.inside = .None
@@ -104,6 +109,8 @@ pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
     e.ring = []
     e.cutting = .None
     e.behind = false
+    elsewhere(mut e.agent)
+    elsewhere(mut e.other)
 }
 pub fn Editor.sight(e: Editor) -> bee_scene.Sight { e.camera.sight(e.w, e.h) }
 pub fn Editor.say(mut e: Editor, text: str, bad: bool) {
@@ -163,6 +170,23 @@ priv fn undrawn(s: bee_scene.Scene, had: [u64]) -> Option<str> {
 const MOVES: [str; 7] = ["light.set", "camera.set", "object.move", "object.rotate", "object.scale", "object.set", "object.clear"]
 priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
     let (id, rest) = bee_commands.parted(order)
+    if id != "physics.here" && id != "physics.keep" { return run_now(mut e, order) }
+    // Those can be about another frame than the one that is shown.
+    let shown = e.scene.frame()
+    let to = shown
+    if COMMANDS.find_index({ c => c.id == id }) is .Some(k) && COMMANDS[k].read(rest) is .Ok(g) && g.number("frame") is .Some(f) {
+        if !(f >= e.scene.film.first.to_f32() && f <= e.scene.film.last.to_f32()) { return .Err("the film goes from frame ${e.scene.film.first} to ${e.scene.film.last}") }
+        to = f.round().to_i32()
+    }
+    if to == shown || e.transform.is_some() { return run_now(mut e, order) }
+    e.end_open("Edit")
+    let _ = e.scene.show_frame(to, std.u64.MAX)
+    let r = run_now(mut e, order)
+    let _ = e.scene.show_frame(shown, std.u64.MAX)
+    r
+}
+priv fn run_now(mut e: Editor, order: str) -> Result<str, str> {
+    let (id, rest) = bee_commands.parted(order)
     let .Some(k) = COMMANDS.find_index({ c => c.id == id }) else { return .Err("no command \"$id\"") }
     let g = match COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
     if e.transform.is_some() { return .Err("finish or cancel the move first") }
@@ -176,7 +200,7 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
         if e.scene.active is .Some(i) && e.scene.is_there(i) && e.scene.objects[i].sketch.is_some() { return e.draft_start() }
     }
     if id.starts_with("mesh.") { return on_mesh(mut e, id, COMMANDS[k].label, g) }
-    let whole = id.starts_with("object.") || id.starts_with("select.") || id.starts_with("physics.") || id.starts_with("joint.") || id.starts_with("field.") || id.starts_with("particles.") || id.starts_with("liquid.") || id.starts_with("bone.")
+    let whole = id.starts_with("object.") || id.starts_with("modifier.") || id.starts_with("select.") || id.starts_with("physics.") || id.starts_with("joint.") || id.starts_with("field.") || id.starts_with("particles.") || id.starts_with("liquid.") || id.starts_with("bone.")
     if id.starts_with("folder.") || id == "select.folder" {
         if e.is_editing() && id == "select.folder" { return .Err("that is for whole objects: Tab leaves edit mode") }
         let r = folder_order(mut e.scene, id, g)
@@ -188,7 +212,7 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
         if id == "object.duplicate_move" || id == "object.duplicate_linked_move" { return copy_and_move(mut e, id == "object.duplicate_linked_move") }
         if id == "bone.grow_turn" { return grow_and_turn(mut e) }
         let to = e.camera.target
-        let r = if id.starts_with("bone.") { bone_order(mut e.scene, id, g, to) } else if id.starts_with("physics.") { physics(mut e.scene, id, g) } else if id.starts_with("field.") { field_order(mut e.scene, id, g, to) } else if id.starts_with("particles.") { grain_order(mut e.scene, id, g, to) } else if id.starts_with("liquid.") { liquid_order(mut e.scene, id, g, to) } else if id == "joint.add" { add_joints(mut e.scene, g) } else if id == "joint.set" { set_joints(mut e.scene, g) } else { if id == "object.add" { add_object(mut e.scene, e.camera, g) } else { change(mut e.scene, id, g) } }
+        let r = if id.starts_with("modifier.") || id == "object.boolean" { stack_order(mut e.scene, id, g) } else if id.starts_with("bone.") { bone_order(mut e.scene, id, g, to) } else if id.starts_with("physics.") { physics(mut e.scene, id, g) } else if id.starts_with("field.") { field_order(mut e.scene, id, g, to) } else if id.starts_with("particles.") { grain_order(mut e.scene, id, g, to) } else if id.starts_with("liquid.") { liquid_order(mut e.scene, id, g, to) } else if id == "joint.add" { add_joints(mut e.scene, g) } else if id == "joint.set" { set_joints(mut e.scene, g) } else { if id == "object.add" { add_object(mut e.scene, e.camera, g) } else { change(mut e.scene, id, g) } }
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
         return r
     }

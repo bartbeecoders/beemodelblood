@@ -332,6 +332,21 @@ The page shows how large it is going to be. Afterwards BeeModel says what such a
 A file is written as a whole or not at all, and those of other programs beside it stay as they are. In a script:
 `run file.export path=x.stl objects=Selected scale=1000 up=Y replace=true`. `./run.sh exporting` tests it.
 
+## AI
+
+The AI menu opens the assistant: a panel in which you talk with Claude. It is the Claude Code of this computer with your own account, so that has to be
+installed and signed in (`claude`, once, in a terminal). It gets BeeModel's tools and nothing else: no files, no shell and no web. What you write, and what it
+sees of the scene, goes to Anthropic; nothing starts before you send something.
+
+The same menu lets other AI programs of yours into the window: to look, to edit, and to use files, until you turn it off or close it. "Copy the
+command for Claude Code" gives the line that connects it. Any other program that knows MCP can start `build/beemodel --mcp`.
+
+What an AI makes itself it can change at once. What it would change or delete of anything else is a proposal: the views show it, and below them you accept or
+reject it. All that it does is one step to undo for each piece of work. It writes over no file that it didn't write itself, but for the one of the scene.
+
+The packages are `BeeUi/mcp` (the protocol), `BeeUi/link` (the socket, and the program in the background), `BeeModel/ops` (`agent.blood`, `tools.blood`: what an AI may do) and
+`ai.blood` and `assistant.blood` in `BeeModel/app`. `./run.sh ai` tests them.
+
 ## .bee files
 
 `BeeModel/files` reads and writes them as beemodelrt does; `src/form.blood` describes the format. beemodelrt proves that no

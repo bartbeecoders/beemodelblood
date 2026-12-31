@@ -1,0 +1,122 @@
+/// The other side: the program that an AI starts. It says what the tools are by itself, and gives each call to the window that has
+/// its door open.
+namespace bee_link
+
+/// Lines that came in, and whether that is all.
+struct Coming { lines: Vec<str> = [], ended: bool = false }
+
+/// `closed` is what the AI is told if no window has its door open. Ends with its input. `door`: the name of another than the usual one.
+pub fn bridge(server: bee_mcp.Server, folder: str, door: Option<str>, closed: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks } {
+    let name = door ?? SOCKET
+    if !is_name(name) { return 2 }
+    let to = Way { path: place(std.sys.Env.var("XDG_RUNTIME_DIR"), folder, name), closed: closed.clone() }
+    let coming = std.sync.Mutex.new(Coming {})
+    let bell = std.sync.Channel.new<bool>(1)
+    scope {
+        // On a thread of its own, so that a call can be stopped while it waits.
+        let reads = fork { hear_input(coming, bell) }
+        loop {
+            let (line, ended) = coming.with { mut c =>
+                let l: Option<str> = if c.lines.is_empty() { .None } else { (try c.lines.remove(0)).ok() }
+                (l, c.ended)
+            }
+            let .Some(l) = line else {
+                if ended { break }
+                let _ = try bell.recv()
+                continue
+            }
+            let stopped = false
+            let out = server.take(l, { id, tool, given => ask(to, coming, server, id, tool, given, mut stopped) })
+            // Nobody hears it any more; and what reads the input may wait for ever.
+            if out is .Some(o) && !stopped && !tell(o) { std.sys.Process.exit(0) }
+        }
+        std.tasks.Task.join_ok(move reads)
+    }
+    std.sync.Channel.release(move bell)
+    let _ = std.sync.Mutex.into_inner(move coming)
+    0
+}
+struct Way { path: Option<str>, closed: str }
+priv fn is_name(n: str) -> bool {
+    if n.is_empty() || n.len() >= 40 { return false }
+    std.bytes.of_str(n).find_index({ b => !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45 || b == 46) }).is_none()
+}
+priv fn tell(line: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$line\n"))).ok() == .Some(true) }
+priv fn hear_input(to: std.sync.Mutex<Coming>, bell: std.sync.Channel<bool>) needs { std.sys.Stdio } {
+    let came = std.bytes.Bytes.new()
+    let seen = 0u64
+    loop {
+        let n = (try std.sys.Stdio.read_in(mut came)).ok() ?? 0
+        while came.view_range(seen, came.len()).find_index({ b => b == 10 }) is .Some(i) {
+            let line = std.text.from_utf8_lossy(came.view_range(0, seen + i))
+            came.consume(seen + i + 1)
+            seen = 0
+            if !line.trim().is_empty() { to.with { mut c => c.lines.push(line.clone()) } }
+        }
+        seen = came.len()
+        if n == 0 {
+            let rest = std.text.from_utf8_lossy(came.view_range(0, came.len()))
+            to.with { mut c =>
+                if !rest.trim().is_empty() { c.lines.push(rest.clone()) }
+                c.ended = true
+            }
+        }
+        let _ = bell.try_send(true)
+        if n == 0 { return }
+    }
+}
+/// Gives one call to the window. `stopped`: nobody wants the answer any more.
+priv fn ask(to: Way, coming: std.sync.Mutex<Coming>, server: bee_mcp.Server, id: bee_mcp.Json, tool: str, given: bee_mcp.Json, mut stopped: bool) -> bee_mcp.Json needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Unix } {
+    let .Some(path) = to.path else { return wrong("XDG_RUNTIME_DIR isn't set for this program, so it can't find the window. It has to be started from the user's own session.") }
+    let .Some(l) = Line.open(path) else { return wrong(to.closed) }
+    let r = ask_over(mut l, coming, server, id, tool, given, mut stopped)
+    l.close()
+    r
+}
+priv fn wrong(why: str) -> bee_mcp.Json { bee_mcp.answer(why, true, .None) }
+priv fn ask_over(mut l: Line, coming: std.sync.Mutex<Coming>, server: bee_mcp.Server, id: bee_mcp.Json, tool: str, given: bee_mcp.Json, mut stopped: bool) -> bee_mcp.Json needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    if !l.write(bee_mcp.Json.map([("tool", bee_mcp.Json.text(tool)), ("given", given.clone())]).write(), 100) { return wrong("The window didn't take it: nothing was done.") }
+    // With its input at an end nobody waits either; but what was asked last gets a moment.
+    let late: Option<u64> = .None
+    while !l.ready(2) {
+        let (stop, ended, pings) = coming.with { mut c =>
+            let pings: Vec<str> = []
+            let rest: Vec<str> = []
+            let stop = false
+            for t in std.mem.take(mut c.lines) {
+                if stops(t, id) { stop = true }
+                if is_ping(t) { pings.push(t.clone()) } else { rest.push(t.clone()) }
+            }
+            c.lines = move rest
+            (stop, c.ended, pings)
+        }
+        // Whoever closes the line takes back what isn't done yet.
+        if stop {
+            stopped = true
+            return .Null
+        }
+        if ended {
+            if late is .Some(t) {
+                if seconds_from(t) > 2.0 {
+                    stopped = true
+                    return .Null
+                }
+            } else { late = .Some(std.sys.Clock.now()) }
+        }
+        for p in pings { if server.take(p, { _, _, _ => bee_mcp.Json.Null }) is .Some(o) { let _ = tell(o) } }
+    }
+    let .Some(line) = l.read(LONGEST_ANSWER, 100) else { return wrong("The window closed before it answered. Look at the scene before you try again.") }
+    match bee_mcp.Json.read(line) {
+        .Ok(j) => j
+        .Err(_) => wrong("The window's answer can't be read. Look at the scene before you try again.")
+    }
+}
+priv fn is_ping(l: str) -> bool { l.len() < 1000 && l.contains("ping") && says_method(l, "ping") is .Some(_) }
+/// The message, if it is this one.
+priv fn says_method(l: str, method: str) -> Option<bee_mcp.Json> { if (bee_mcp.Json.read(l)).ok() is .Some(j) && j.word("method") == method { .Some(j) } else { .None } }
+/// It says that the request `id` isn't wanted any more.
+priv fn stops(l: str, id: bee_mcp.Json) -> bool {
+    if l.len() >= 10000 || !l.contains("cancelled") { return false }
+    let .Some(j) = says_method(l, "notifications/cancelled") else { return false }
+    if j.get("params") is .Some(p) { p.get("requestId") == .Some(id.clone()) } else { false }
+}

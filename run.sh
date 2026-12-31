@@ -46,6 +46,7 @@
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
 #   ./run.sh importing          test importing Blender, Rhino, OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh exporting          test exporting GLB, OBJ, STL and STEP files from BeeModel, without a window (tools/test_exporting.sh)
+#   ./run.sh ai [PART...]       test the assistant, and other AI programs at the controls, without a window (tools/test_ai.sh)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
@@ -118,6 +119,7 @@ case "$what" in
     weaving) build_model; tools/test_nodes.sh "$@" ;;
     importing) build_model; tools/test_importing.sh ;;
     exporting) build_model; tools/test_exporting.sh ;;
+    ai) build_model; tools/test_ai.sh "$@" ;;
     together) build_model; tools/test_together.sh ;;
     files) exec tools/test_files.sh "$@" ;;
     modifiers) exec tools/test_modifiers.sh "$@" ;;

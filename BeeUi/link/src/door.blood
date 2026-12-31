@@ -1,0 +1,234 @@
+/// The door for an AI: other programs of the same user ask the open window for something, and the app answers when it suits.
+/// Nobody can come in before the app opens it.
+namespace bee_link
+
+const SOCKET: str = "ai.sock"
+/// The longest line that is read.
+const MOST: u64 = 8_388_608
+const LONGEST_ANSWER: u64 = 67_108_864
+/// For how many seconds the user may be busy with something before the AI is told so.
+const PATIENCE: f64 = 45.0
+/// So many may be inside at once.
+const CROWD: u32 = 64
+
+/// What the app says to what was asked. `picture`: a PNG.
+pub struct Answer { pub text: str, pub wrong: bool, pub picture: Option<Vec<u8>> }
+pub fn Answer.of(r: Result<str, str>) -> Answer {
+    match r {
+        .Ok(t) => Answer { text: t.clone(), wrong: false, picture: .None }
+        .Err(t) => Answer { text: t.clone(), wrong: true, picture: .None }
+    }
+}
+pub struct Asked { pub number: u64, pub tool: str, pub given: bee_mcp.Json }
+@derive(Eq)
+pub enum State { Shut, Opens, Open, Refused(str) }
+/// `only`: none but the assistant of the window may come in, and that isn't there yet.
+struct Wish { path: Option<str>, only: bool, turn: u64 }
+/// `turn`: how often it was opened. `only`: this process and those that it started; 0: nobody yet.
+struct Inside {
+    state: State = .Shut
+    turn: u64 = 0
+    queue: Vec<Asked> = []
+    last: u64 = 0
+    now: u32 = 0
+    only: Option<i32> = .None
+    waiting: Vec<u64> = []
+    said: Vec<(u64, Answer)> = []
+}
+pub linear struct Porch { wishes: std.sync.Channel<Wish>, inside: std.sync.Mutex<Inside> }
+/// The same for whoever works with it.
+pub struct Door { wishes: view std.sync.Channel<Wish>, inside: view std.sync.Mutex<Inside> }
+pub fn Porch.new() -> Porch { Porch { wishes: std.sync.Channel.unbounded<Wish>(), inside: std.sync.Mutex.new(Inside {}) } }
+pub fn Porch.door(p: Porch) -> Door { Door { wishes: p.wishes, inside: p.inside } }
+pub fn Porch.close(move p: Porch) {
+    let Porch { wishes, inside } = p
+    std.sync.Channel.release(move wishes)
+    let _ = std.sync.Mutex.into_inner(move inside)
+}
+
+/// `path`: see `place`. What comes of it is in `state`.
+pub fn Door.open(d: Door, path: Option<str>) { d.wish(path, false) }
+/// One of its own, for a program that is told the name. Nobody else can come in: `only` says which it is.
+pub fn Door.open_for_one(d: Door, path: Option<str>) { d.wish(path, true) }
+priv fn Door.wish(d: Door, path: Option<str>, only: bool) {
+    let turn = d.inside.with { mut i =>
+        i.turn += 1
+        i.state = .Opens
+        i.queue.clear()
+        i.only = if only { .Some(0) } else { .None }
+        i.turn
+    }
+    let _ = d.wishes.try_send(Wish { path: path.clone(), only, turn })
+}
+pub fn Door.only(d: Door, pid: i32) { d.inside.with { mut i => i.only = .Some(pid) } }
+pub fn Door.state(d: Door) -> State { d.inside.with { mut i => i.state.clone() } }
+/// Who waits for an answer is told that AI was turned off.
+pub fn Door.shut(d: Door) {
+    d.inside.with { mut i =>
+        i.turn += 1
+        i.state = .Shut
+        i.queue.clear()
+    }
+}
+/// The program ends.
+pub fn Door.finish(d: Door) {
+    d.shut()
+    std.sync.Channel.close(d.wishes)
+}
+/// The next that is asked. Take it only when it can be answered: who asks waits, and is told so in the end.
+pub fn Door.next(d: Door) -> Option<Asked> { d.inside.with { mut i => if i.queue.is_empty() { .None } else { (try i.queue.remove(0)).ok() } } }
+/// There is one.
+pub fn Door.has_any(d: Door) -> bool { d.inside.with { mut i => !i.queue.is_empty() } }
+/// It can't be answered yet after all: it is the next again, unless nobody waits for it any more.
+pub fn Door.put_back(d: Door, a: Asked) { d.inside.with { mut i => if i.waiting.find_index({ n => n == a.number }).is_some() {
+    let all: Vec<Asked> = [Asked { number: a.number, tool: a.tool.clone(), given: a.given.clone() }]
+    for q in move std.mem.take(mut i.queue) { all.push(move q) }
+    i.queue = all
+} } }
+/// Somebody still waits for the answer.
+pub fn Door.waits(d: Door, number: u64) -> bool { d.inside.with { mut i => i.waiting.find_index({ n => n == number }).is_some() } }
+pub fn Door.reply(d: Door, number: u64, move a: Answer) {
+    let one: Option<Answer> = .Some(move a)
+    d.inside.with { mut i => if i.waiting.find_index({ n => n == number }).is_some() && std.mem.take(mut one) is .Some(b) { i.said.push((number, b)) } }
+}
+
+// ---- on threads of their own
+/// Keeps the door until `finish`.
+pub fn keep_door(d: Door) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix, std.tasks.Tasks } {
+    loop {
+        let .Ok(w) = try d.wishes.recv() else { return }
+        if !d.is_on(w.turn) { continue }
+        let why = match w.path {
+            .None => "this system has no folder for it: XDG_RUNTIME_DIR isn't set"
+            .Some(p) => stand_at(d, p, w.turn)
+        }
+        if why.is_empty() { continue }
+        d.inside.with { mut i => if i.turn == w.turn { i.state = .Refused(why.clone()) } }
+        bee_window.wake()
+    }
+}
+priv fn Door.is_on(d: Door, turn: u64) -> bool { d.inside.with { mut i => i.turn == turn } }
+/// Why it can't be opened, or nothing once it is shut again.
+priv fn stand_at(d: Door, path: str, turn: u64) -> str needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix, std.tasks.Tasks } {
+    let folder = (try std.path.parent(path)).ok() ?? "/"
+    let why = "the socket for it can't be made: $folder has to be a folder that only you can open"
+    let _ = try std.sys.Fs.create_dir_mode(folder, 0o700)
+    let .Ok(s) = try std.sys.Fs.lstat(folder) else { return why }
+    if s.kind != .Dir || s.mode & 0o077 != 0 { return why }
+    let .Ok(lock) = move try std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow) else { return why }
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { return "another window has it on: turn it off there first" }
+    // Of one that ended badly: we have the lock.
+    let _ = try std.sys.Fs.remove(path)
+    let .Ok(f) = move try std.sys.Unix.listen_with_mode(path, 16, 0o600) else { return why }
+    defer std.sys.Net.close_quiet(move f)
+    defer { let _ = try std.sys.Fs.remove(path) }
+    if (try std.sys.Net.set_nonblocking(f, true)).is_err() { return why }
+    let .Some(poll) = open_poll(f) else { return why }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    d.inside.with { mut i => if i.turn == turn { i.state = .Open } }
+    bee_window.wake()
+    let out: Vec<std.sys.PollEvent> = []
+    scope {
+        let inside = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while d.is_on(turn) {
+            if (try std.sys.Poll.wait(mut poll, mut out, .Some(100 * MS))).ok() == .Some(0) { continue }
+            match move try std.sys.Unix.accept(f) {
+                .Ok(c) => {
+                    let raw = std.os.into_raw(move c)
+                    let room = d.inside.with { mut i =>
+                        if i.now < CROWD { i.now += 1 }
+                        i.now < CROWD
+                    }
+                    if !room {
+                        std.sys.Net.close_quiet(std.os.from_raw(raw))
+                        continue
+                    }
+                    inside = still_in(move inside)
+                    inside.push_linear(fork { let_in(d, raw, turn) })
+                }
+                .Err(e) => if e.kind != .WouldBlock { std.sys.Clock.sleep(std.time.millis(50)) }
+            }
+        }
+        Vec.drain_with(move inside, { move v => std.tasks.Task.join_ok(move v) })
+    }
+    ""
+}
+/// Those that have gone make room.
+priv fn still_in(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let still = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    while move (try all.pop_linear()).ok() is .Some(v) { if v.is_finished() { std.tasks.Task.join_ok(move v) } else { still.push_linear(move v) } }
+    Vec.drain_with(move all, { move v => std.tasks.Task.join_ok(move v) })
+    still
+}
+priv fn let_in(d: Door, raw: i32, turn: u64) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    let line = Line.of(std.os.from_raw(raw))
+    if move line is .Some(l) {
+        attend(d, mut l, turn)
+        l.close()
+    }
+    d.inside.with { mut i => i.now -= 1 }
+}
+priv fn no(why: str) -> str { bee_mcp.answer(why, true, .None).write() }
+const OFF: str = "The user has turned AI off."
+priv fn attend(d: Door, mut l: Line, turn: u64) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    if d.inside.with({ mut i => i.only }) is .Some(p) && !l.is_from(p) {
+        let _ = l.write(no("This door is for the assistant of the window alone."), 5)
+        return
+    }
+    // It has its line ready.
+    let .Some(line) = l.read(MOST, 5) else { return }
+    let said: Option<str> = match bee_mcp.Json.read(line) {
+        .Ok(j) => wait_for(d, j, mut l, turn)
+        .Err(e) => .Some(no(e))
+    }
+    if said is .Some(s) { let _ = l.write(s, 5) }
+}
+/// `None`: nobody waits for it any more.
+priv fn wait_for(d: Door, j: bee_mcp.Json, mut l: Line, turn: u64) -> Option<str> needs { bee_window.Waker, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let tool = j.word("tool")
+    if tool.is_empty() { return .Some(no("which tool?")) }
+    let given = j.get("given") ?? bee_mcp.Json.empty()
+    let asked: Option<u64> = d.inside.with { mut i =>
+        if i.turn != turn { .None } else {
+            i.last += 1
+            i.queue.push(Asked { number: i.last, tool: tool.clone(), given: given.clone() })
+            i.waiting.push(i.last)
+            .Some(i.last)
+        }
+    }
+    let .Some(number) = asked else { return .Some(no(OFF)) }
+    bee_window.wake()
+    let began = std.sys.Clock.now()
+    loop {
+        // Before the reply is looked at: one that came just before it was turned off still counts.
+        let on = d.is_on(turn)
+        if d.taken(number) is .Some(a) {
+            d.give_up(number)
+            return .Some(bee_mcp.answer(a.text, a.wrong, a.picture).write())
+        }
+        if !on {
+            d.give_up(number)
+            return .Some(no(OFF))
+        }
+        if l.gone(2) {
+            // Taken back, so that it isn't done after all.
+            let _ = d.give_up(number)
+            return .None
+        }
+        if seconds_from(began) > PATIENCE && d.is_queued(number) && d.give_up(number) { return .Some(no("The user is in the middle of something in the window, so nothing was done. Try again, or ask the user to finish it.")) }
+    }
+}
+priv fn Door.taken(d: Door, number: u64) -> Option<Answer> { d.inside.with { mut i => if i.said.find_index({ a => a.0 == number }) is .Some(k) { if (try i.said.remove(k)).ok() is .Some(a) { .Some(a.1) } else { .None } } else { .None } } }
+priv fn Door.is_queued(d: Door, number: u64) -> bool { d.inside.with { mut i => i.queue.find_index({ a => a.number == number }).is_some() } }
+/// Nobody waits for it any more. `true` if the app hadn't taken it yet.
+priv fn Door.give_up(d: Door, number: u64) -> bool {
+    d.inside.with { mut i =>
+        if i.waiting.find_index({ n => n == number }) is .Some(k) { let _ = try i.waiting.remove(k) }
+        if i.said.find_index({ a => a.0 == number }) is .Some(k) { let _ = try i.said.remove(k) }
+        if i.queue.find_index({ a => a.number == number }) is .Some(k) {
+            let _ = try i.queue.remove(k)
+            true
+        } else { false }
+    }
+}

@@ -74,6 +74,11 @@ pub struct Files {
     priv saved: u64 = 0
     priv work: Work = .None
     priv began: f64 = 0.0
+    /// Nobody chose what is being done, but a program did: nothing is asked, and `came` says how it ended. `copy`: what is saved is another
+    /// file, and the document's own stays the one it was.
+    priv quiet: bool = false
+    priv copy: bool = false
+    priv came: Option<Result<str, str>> = .None
     /// What is being done was chosen in the browser: if it fails, the page comes back.
     priv chosen: bool = false
     /// What waits until the question about unsaved changes is answered; and what the save that goes on was for.
@@ -200,6 +205,44 @@ priv fn browse(mut f: Files, mut u: bee_ui.Ui, saving: bool, name: str) {
 }
 priv fn usual_folder(f: Files) -> str { if f.path is .Some(p) { folder_of(p) } else if !f.was.is_empty() { folder_of(f.was) } else if !f.recent.is_empty() { folder_of(f.recent[0]) } else if f.home.is_empty() { "/" } else { f.home.clone() } }
 
+// ---- without questions, for a program that asks for it
+/// Something is read or written now.
+pub fn Files.works(f: Files) -> bool { !(f.work is .None) }
+/// Nobody is to be asked about what is being done.
+pub fn Files.is_quiet(f: Files) -> bool { f.quiet }
+/// `begin_other` was for a program.
+pub fn Files.be_quiet(mut f: Files) {
+    f.quiet = true
+    f.came = .None
+}
+/// How the last of those ended, once.
+pub fn Files.take_came(mut f: Files) -> Option<Result<str, str>> { std.mem.take(mut f.came) }
+/// Saving has a file to write, and asks for no other.
+pub fn Files.may_save(f: Files) -> bool { f.path.is_some() && !f.guarded }
+/// What isn't saved is lost: ask `unsaved` before.
+pub fn Files.start_quietly<D: Document>(mut f: Files, mut d: D) { begin_anew(mut f, mut d) }
+/// The same.
+pub fn Files.open_quietly<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, path: str) {
+    begin_open(mut f, mut u, mut d, .Some(path.clone()))
+    f.be_quiet()
+}
+/// `keeps`: the one before stays beside it.
+pub fn Files.save_quietly<D: Document>(mut f: Files, u: bee_ui.Ui, mut d: D, path: str, keeps: bool) -> Result<(), str> {
+    if f.works() { return .Err("Wait: ${doing_of(f)}") }
+    let own = f.path == .Some(path.clone())
+    if own && f.guarded { return .Err("that file holds more than this program can keep: choose another name") }
+    start_save(mut f, u, mut d, path, if own { .Some(f.stamp) } else { .None }, keeps)
+    f.be_quiet()
+    f.copy = !own && f.path.is_some()
+    .Ok(())
+}
+priv fn told(mut f: Files, how: Result<str, str>) {
+    if !f.quiet { return }
+    f.quiet = false
+    f.copy = false
+    f.came = .Some(how.clone())
+}
+
 // ---- what the app does with other files
 /// Asks for a file for something of the app's own: then `page` gives it. `folder`: where to begin, if not as for the app's files.
 pub fn Files.ask<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, move asks: Asks, folder: Option<str>) {
@@ -233,6 +276,7 @@ pub fn Files.over<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, how: Re
     f.work = .None
     match how {
         .Ok(t) => {
+            told(mut f, how)
             d.say(t, false)
             let after = std.mem.replace(mut f.after, .None)
             if after != .None && f.unsaved(d) { let _ = may_lose(mut f, mut u, d, after) } else { go_on(mut f, mut u, mut d, after) }
@@ -253,7 +297,7 @@ pub fn Files.start_with<D: Document>(mut f: Files, mut d: D, path: str, l: Loade
 }
 pub fn Files.save<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
     if !is_free(mut f, mut u, mut d) { return }
-    if f.path.clone() is .Some(p) && !f.guarded { start_save(mut f, u, mut d, p, .Some(f.stamp)) } else { choose_name(mut f, mut u, mut d) }
+    if f.path.clone() is .Some(p) && !f.guarded { start_save(mut f, u, mut d, p, .Some(f.stamp), true) } else { choose_name(mut f, mut u, mut d) }
 }
 pub fn Files.save_as<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) { if is_free(mut f, mut u, mut d) { choose_name(mut f, mut u, mut d) } }
 priv fn choose_name<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
@@ -270,12 +314,12 @@ priv fn choose_name<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
     browse(mut f, mut u, true, name)
 }
 /// `only`: not if the file there is another one.
-priv fn start_save<D: Document>(mut f: Files, u: bee_ui.Ui, mut d: D, path: str, only: Option<Option<Stamp>>) {
+priv fn start_save<D: Document>(mut f: Files, u: bee_ui.Ui, mut d: D, path: str, only: Option<Option<Stamp>>, keeps: bool) {
     f.last += 1
     f.work = .Saving { id: f.last, path: path.clone(), state: d.state() }
     f.began = u.now
     let never: Option<str> = if f.guarded { f.path.clone() } else { .None }
-    f.wants.push(Ask.Write { id: f.last, what: Write { path: path.clone(), data: d.write(""), only, never, rules: f.called.rules.clone() } })
+    f.wants.push(Ask.Write { id: f.last, what: Write { path: path.clone(), data: d.write(""), only, never, rules: f.called.rules.clone(), keeps } })
 }
 /// Someone wants to end the app: then `quit` is `true`, now or after a question or a save.
 pub fn Files.leave<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
@@ -348,21 +392,30 @@ priv fn opened<D: Document>(mut f: Files, mut d: D, path: str, stamp: Stamp, los
     f.lost = std.text.join(lost.what, ", ")
     f.old = lost.old
     became(mut f, d, .Some(path.clone()), .Some(stamp), lost.old || !f.lost.is_empty() || !std.text.lower(path).ends_with(f.called.end))
-    f.warns = f.guarded
+    f.warns = f.guarded && !f.quiet
+    told(mut f, .Ok("Opened ${name_of(path)}${if f.guarded { ". It holds more than can be kept, so it can only be saved as another file" } else { "" }}"))
     d.say("Opened ${name_of(path)}", false)
 }
 priv fn failed<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, why: str) {
     f.after = .None
+    told(mut f, .Err(why.clone()))
     // What was chosen in the browser: the page comes back, with the reason.
     if f.chosen { f.browser.again(mut u, why) } else { d.say(why, true) }
 }
 priv fn written<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, path: str, state: u64, how: Wrote) {
     match how {
         .Failed(why) => failed(mut f, mut u, mut d, "${name_of(path)} wasn't saved: $why")
+        .Changed if f.quiet => failed(mut f, mut u, mut d, "${name_of(path)} wasn't saved: another program has changed or moved it")
         .Changed => {
             d.say("${name_of(path)} wasn't saved: another program has changed or moved it", true)
             f.asks_changed = false
             u.open_dialog("changed", 420.0)
+        }
+        .Done { .. } if f.copy => {
+            d.say("Saved ${name_of(path)}", false)
+            told(mut f, .Ok("Saved ${name_of(path)}. The ${f.called.what}'s own file stays the one it was"))
+            let after = std.mem.replace(mut f.after, .None)
+            if after != .None && f.unsaved(d) { let _ = may_lose(mut f, mut u, d, after) } else { go_on(mut f, mut u, mut d, after) }
         }
         .Done { stamp, kept } => {
             used(mut f, path)
@@ -373,6 +426,7 @@ priv fn written<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, path: str
             f.was = ""
             let n = name_of(path)
             d.say(if kept { "Saved $n" } else { "Saved $n. The one before it couldn't be kept as ${n}1" }, false)
+            told(mut f, .Ok("Saved $n"))
             let after = std.mem.replace(mut f.after, .None)
             // There may be changes since.
             if after != .None && f.unsaved(d) { let _ = may_lose(mut f, mut u, d, after) } else { go_on(mut f, mut u, mut d, after) }
@@ -391,7 +445,7 @@ pub fn Files.page<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D, r: bee_
         .Yes(p) => {
             f.chosen = true
             if f.other { return .Some(p) }
-            if saving { start_save(mut f, u, mut d, p, .None) } else { begin_open(mut f, mut u, mut d, .Some(p)) }
+            if saving { start_save(mut f, u, mut d, p, .None, true) } else { begin_open(mut f, mut u, mut d, .Some(p)) }
         }
     }
     .None
@@ -431,7 +485,7 @@ pub fn Files.questions<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
         if other || over || stay { f.asks_changed = false }
         if stay { f.after = .None }
         if other { f.save_as(mut u, mut d) }
-        if over && f.path.clone() is .Some(p) && is_free(mut f, mut u, mut d) { start_save(mut f, u, mut d, p, .None) }
+        if over && f.path.clone() is .Some(p) && is_free(mut f, mut u, mut d) { start_save(mut f, u, mut d, p, .None, true) }
     } else if f.asks_changed && !u.again {
         f.asks_changed = false
         f.after = .None
@@ -449,6 +503,7 @@ pub fn Files.questions<D: Document>(mut f: Files, mut u: bee_ui.Ui, mut d: D) {
             f.work = .None
             f.after = .None
             f.chosen = false
+            told(mut f, .Err("the user stopped it"))
             d.say("$doing was stopped", true)
         }
     }

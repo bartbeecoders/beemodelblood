@@ -1,0 +1,473 @@
+/// What an AI is told of the scene.
+namespace bee_ops
+
+/// Objects in one answer.
+pub const MANY_TOLD: u64 = 200
+priv fn v3_json(v: bee_scene.Vec3) -> bee_mcp.Json { .List([bee_mcp.Json.short(v.x), bee_mcp.Json.short(v.y), bee_mcp.Json.short(v.z)]) }
+priv fn named_or(s: bee_scene.Scene, i: Option<u64>, none: str) -> str { if i is .Some(k) && s.is_there(k) { bee_commands.quoted(s.objects[k].name) } else { none.clone() } }
+
+/// What is special about what a slot is made of.
+priv fn special(s: bee_scene.Scene, i: u64, k: u64) -> str {
+    let o = s.objects[i]
+    let l = o.looks[k]
+    let out: Vec<str> = []
+    if !o.material(k).is_empty() { out.push("material=${bee_commands.quoted(o.material(k))}") }
+    if l.strength > 0.0 { out.push("glow=${three(bee_scene.Vec3.of(l.glow))}") }
+    let v = l.values()
+    let usual = bee_scene.Look { color: l.color }.values()
+    // Those two are told by themselves.
+    for n in 2..v.len() { if v[n] != usual[n] { out.push("${bee_scene.PAINTS[n].0}=${in_short(v[n])}") } }
+    if l.cover is .Some(c) {
+        let wrap = ""
+        for w in bee_scene.WRAPS { if w.1 == c.wrap { wrap = w.0.clone() } }
+        out.push("picture=${bee_commands.quoted(s.pictures[c.picture].name)} wrap=$wrap picture_size=${in_short(c.size)} picture_turn=${in_short(c.turn)}")
+    }
+    if s.net_at(i, k) is .Some(n) { out.push("nodes=${n.nodes.len()}") }
+    std.text.join(out, " ")
+}
+/// A line for each slot, if there are several: how many faces are of it, and what it is.
+priv fn slots_told(s: bee_scene.Scene, i: u64) -> Vec<str> {
+    let n = s.objects[i].looks.len()
+    if n < 2 { return [] }
+    let faces = s.slot_faces(i)
+    let out: Vec<str> = []
+    for k in 0..n {
+        let line = "slot ${k + 1}: faces=${if k < faces.len() { faces[k] } else { 0u64 }}"
+        let l = s.objects[i].looks[k]
+        if k > 0 { line.push(" color=${three(bee_scene.Vec3.of(l.color))} metallic=${in_short(l.metallic)} roughness=${in_short(l.roughness)} ${special(s, i, k)}") }
+        out.push(line.trim())
+    }
+    out
+}
+/// What a light, a camera, an empty or a bone is, in a line.
+priv fn kind_told(o: bee_scene.Object) -> str {
+    if o.light() is .Some(l) {
+        let how = match l.lamp { .Area => "size=${in_short(l.size)} height=${in_short(l.height)}", .Spot => "size=${in_short(l.size)} cone=${in_short(l.cone)} soft=${in_short(l.soft)}", _ => "size=${in_short(l.size)}" }
+        return "${l.lamp.name()} light power=${in_short(l.power)} $how"
+    }
+    if o.lens() is .Some(l) {
+        let t = "camera length=${in_short(l.length)} stop=${in_short(l.stop)} focus=${in_short(l.focus)}"
+        if l.wide > 0.0 { t.push(" wide=${in_short(l.wide)}") }
+        if l.near > 0.0 { t.push(" near=${in_short(l.near)}") }
+        if l.shift[0] != 0.0 || l.shift[1] != 0.0 { t.push(" right=${in_short(l.shift[0])} up=${in_short(l.shift[1])}") }
+        return t
+    }
+    if o.bone() is .Some(b) { return "bone length=${in_short(b.long)}${if b.rest.is_none() { " unbound" } else { "" }}" }
+    "empty"
+}
+/// A line for each value of it that has keys.
+priv fn keys_told(o: bee_scene.Object) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in o.motion.tracks {
+        let l: Vec<str> = []
+        for k in 0..std.num.min(t.keys.len(), 200) {
+            let q = t.keys[k]
+            l.push("${in_short(q.at)}:${in_short(q.value)}${match q.between { .Constant => " jumps", .Linear => " evenly", .Bezier => "" }}")
+        }
+        let line = "${bee_scene.prop_name(t.prop)} ${std.text.join(l, ", ")}"
+        if t.keys.len() > 200 { line.push(" and ${t.keys.len() - 200} more") }
+        if t.before != .Hold || t.after != .Hold { line.push("; before ${t.before.name()}, after ${t.after.name()}") }
+        out.push(line)
+    }
+    out
+}
+
+// ---- physics
+priv fn field_told(s: bee_scene.Scene, w: bee_scene.Field) -> str {
+    let out = "${bee_scene.FIELDS[w.kind]} field strength=${in_short(w.strength)}"
+    if w.kind == bee_scene.WIND {
+        out.push(" gusts=${in_short(w.gusts)} gust_size=${in_short(w.grain)}")
+        if w.width > 0.0 { out.push(" width=${in_short(w.width)}") }
+    } else if w.kind == bee_scene.WHIRL { out.push(" inward=${in_short(w.inward)} lift=${in_short(w.lift)}") } else { out.push(" falloff=${in_short(w.falls)}") }
+    if w.reach > 0.0 { out.push(" reach=${in_short(w.reach)}") }
+    out
+}
+priv fn joint_told(s: bee_scene.Scene, i: u64, j: bee_scene.Joint) -> str {
+    let (who, on) = s.joins(i)
+    let out = "${bee_scene.JOINTS[j.kind]} joint holds=${named_or(s, who, "nothing")} to=${if on.is_none() { "the world" } else { named_or(s, on, "nothing") }}"
+    if j.has_way() {
+        if j.ends { out.push(" low=${in_short(j.low)} high=${in_short(j.high)}") }
+        if j.force > 0.0 { out.push(" speed=${in_short(j.speed)} force=${in_short(j.force)}") }
+    }
+    if j.is_spring() { out.push(" stiffness=${in_short(j.stiff)} damping=${in_short(j.damp)}") }
+    if j.has_length() { out.push(if j.length > 0.0 { " length=${in_short(j.length)}" } else { " length=as at the beginning" }) }
+    if j.breaks > 0.0 { out.push(" breaks=${in_short(j.breaks)}") }
+    if j.meet { out.push(" collide=true") }
+    if s.idle(i) is .Some(why) { out.push("; does nothing: $why") } else if s.is_broken(i) { out.push("; broken by now") }
+    out
+}
+priv fn grains_told(s: bee_scene.Scene, i: u64, k: u64) -> str {
+    let m = s.objects[i].modifiers[k]
+    let out = "sprays particles, by its modifier ${k + 1}:"
+    for v in GRAIN_VALUES { if ["count", "start", "end", "life", "speed", "size", "air"].find_index({ n => n == v.0 }).is_some() { out.push(" ${v.0}=${in_short(m.values[v.1])}") } }
+    out.push(" hits=${bee_scene.MEETS[std.num.min(m.values[10].to_u64(), bee_scene.MEETS.len() - 1)]}")
+    if m.object is .Some(o) && s.is_there(o) { out.push(" as=${bee_commands.quoted(s.objects[o].name)}") }
+    if !m.shows_itself() { out.push("; only they are seen, and not the object") }
+    out.push(if s.trouble(i) is .Some(w) { "; takes no part: $w" } else { "; ${s.motes(i)} are there at this frame" })
+    out
+}
+priv fn liquid_told(s: bee_scene.Scene, i: u64, k: u64) -> str {
+    let m = s.objects[i].modifiers[k]
+    let out = "${if m.pours() { "pours liquid" } else { "is full of liquid" }}, by its modifier ${k + 1}: fine=${in_short(m.values[1])}"
+    if m.values[2] > 0.0 { out.push(" thick=${in_short(m.values[2])}") }
+    if m.pours() { out.push(" start=${in_short(m.values[3])} end=${in_short(m.values[4])} speed=${in_short(m.values[5])}") }
+    if m.object is .Some(o) && s.is_there(o) { out.push(" into=${bee_commands.quoted(s.objects[o].name)}") }
+    if s.trouble(i) is .Some(w) { out.push("; takes no part: $w") } else if s.sea(i) is .Some(n) { out.push("; $n drops at this frame, whose surface is seen ${if m.shows_itself() { "with" } else { "in place of" }} the object") }
+    out
+}
+/// How it takes part in physics, in a few words, or "" if it doesn't.
+pub fn physics_told(s: bee_scene.Scene, i: u64) -> str {
+    let o = s.objects[i]
+    if s.joint(i) is .Some(j) { return joint_told(s, i, j) }
+    if o.field is .Some(w) { return field_told(s, w) }
+    if o.what != .Mesh { return "" }
+    if o.bender() is .Some(k) {
+        let out = "${if o.modifiers[k].is_cloth() { "cloth" } else { "soft" }}: its modifier ${k + 1}"
+        if s.trouble(i) is .Some(why) { out.push("; takes no part: $why") }
+        if s.frame() > s.film.first { out.push("; its box is that of the shape at this frame") }
+        return out
+    }
+    let both: Vec<str> = [falls_told(s, i)]
+    if o.sprayer() is .Some(k) { both.push(if o.modifiers[k].is_liquid() { liquid_told(s, i, k) } else { grains_told(s, i, k) }) }
+    std.text.join([t.clone() for t in both if !t.is_empty()], "; ")
+}
+priv fn falls_told(s: bee_scene.Scene, i: u64) -> str {
+    if s.part_of(i) is .Some(p) { return "part of ${s.objects[p].name}, which has the shape Children" }
+    let .Some(r) = s.objects[i].rigid else { return "" }
+    let out = "${if r.falls { "Active" } else { "Passive" }} shape=${bee_scene.RIGIDS[r.shape]} mass=${in_short(r.mass)} friction=${in_short(r.friction)} bounce=${in_short(r.bounce)}"
+    if r.falls && r.until > s.film.first.to_f32() { out.push(" until=${in_short(r.until)} (carried up to that frame, then let go)") }
+    if r.is_brittle() {
+        out.push(" breaks=${in_short(r.breaks)}")
+        if r.burst > 0.0 { out.push(" burst=${in_short(r.burst)}") }
+        out.push("; ${s.shards(i).len()} parts, ${s.loose(i)} loose at this frame")
+    }
+    if r.falls && s.frame() > s.film.first { out.push("; begins at ${three(s.objects[i].at)}") }
+    if r.falls && !s.rigids().any({ k => s.objects[k].rigid is .Some(q) && !q.falls }) { out.push("; nothing is there to fall on") }
+    if s.left_out(i) is .Some(why) { out.push("; takes no part: $why") }
+    out
+}
+
+// ---- objects
+/// What an AI is told of one: in short, or all of it.
+priv fn one_told(s: bee_scene.Scene, i: u64, all: bool, f: Option<view Fact>) -> bee_mcp.Json {
+    let o = s.objects[i]
+    let yes = bee_mcp.Json.Bool(true)
+    let no = bee_mcp.Json.Bool(false)
+    let (low, high) = box_around(s, i)
+    let m: Vec<(str, bee_mcp.Json)> = [("name", bee_mcp.Json.text(o.name)), ("low", v3_json(low)), ("high", v3_json(high))]
+    if !o.group.is_empty() { m.push(("group", bee_mcp.Json.text(o.group))) }
+    if o.hung is .Some(h) && s.is_there(h.to) { m.push(("parent", bee_mcp.Json.text(s.objects[h.to].name))) }
+    if s.folder(o.folder) is .Some(k) { m.push(("folder", bee_mcp.Json.text(s.folders[k].name))) }
+    let falls = physics_told(s, i)
+    if !falls.is_empty() { m.push(("physics", bee_mcp.Json.text(falls))) }
+    if all {
+        let t = s.stand(i)
+        m.push(("at", v3_json(t.at)))
+        if t.turn != bee_scene.Vec3.zero() { m.push(("turn", v3_json(t.turn))) }
+        m.push(("scale", v3_json(t.scale)))
+        if !o.looks.is_empty() && (o.what == .Mesh || o.light().is_some()) {
+            let l = o.looks[0]
+            m.push(("color", v3_json(bee_scene.Vec3.of(l.color))))
+            if o.what == .Mesh {
+                if l.metallic != 0.0 { m.push(("metallic", bee_mcp.Json.short(l.metallic))) }
+                if l.roughness != 0.5 { m.push(("roughness", bee_mcp.Json.short(l.roughness))) }
+                let t = special(s, i, 0)
+                if !t.is_empty() { m.push(("surface", bee_mcp.Json.text(t))) }
+                let l = slots_told(s, i)
+                if !l.is_empty() { m.push(("slots", .List([bee_mcp.Json.text(t) for t in l]))) }
+            }
+        }
+        if o.what != .Mesh && s.joint(i).is_none() && o.field.is_none() { m.push(("is", bee_mcp.Json.text(kind_told(o)))) }
+        if !o.modifiers.is_empty() { m.push(("modifiers", .List([bee_mcp.Json.text(stack_told(s, k)) for k in o.modifiers]))) }
+        if o.sketch.is_some() { m.push(("sketch", yes.clone())) }
+        let keys = keys_told(o)
+        if !keys.is_empty() { m.push(("keys", .List([bee_mcp.Json.text(k) for k in keys]))) }
+        if o.what == .Mesh {
+            for w in o.said { if w is .Some(why) {
+                m.push((if why.starts_with(bee_scene.SHARP) { "modifierSays" } else { "modifierFailed" }, bee_mcp.Json.text(why)))
+                break
+            } }
+            m.push(("faces", .Number(s.meshes[o.shown].count().to_f64())))
+            let n = s.linked(i)
+            if n > 1 { m.push(("sharesMeshWith", .Number(n.to_f64() - 1.0))) }
+        }
+        if o.selected { m.push(("selected", yes.clone())) }
+        if s.active == .Some(i) { m.push(("active", yes.clone())) }
+        if o.locked { m.push(("locked", yes.clone())) }
+    }
+    if f is .Some(f) {
+        if f.volume is .Some(v) { m.push(("volume", .Number(three_figures(v)))) }
+        if !f.closed { m.push(("open", yes.clone())) }
+        if f.inside_out { m.push(("insideOut", yes.clone())) }
+        if !f.unsure || !f.touches.is_empty() { m.push(("touches", .List([bee_mcp.Json.text(n) for n in f.touches]))) }
+        if !f.gaps.is_empty() { m.push(("gaps", .List([bee_mcp.Json.map([("to", bee_mcp.Json.text(g.0)), ("metres", bee_mcp.Json.short(g.1))]) for g in f.gaps]))) }
+        if f.unsure { m.push(("incomplete", bee_mcp.Json.text("not all that it touches could be found"))) }
+    }
+    if !o.visible { m.push(("hidden", yes.clone())) }
+    if o.absent { m.push(("inPictures", no.clone())) }
+    if o.unseen { m.push(("cameraSees", no.clone())) }
+    if o.shadowless { m.push(("shadow", no.clone())) }
+    let kept: [(str, u32); 3] = [("lightSees", 1), ("mirrorsSee", 2), ("glassSees", 4)]
+    for k in kept { if o.kept_from & k.1 != 0 { m.push((k.0.clone(), no.clone())) } }
+    .Map(m)
+}
+priv fn three_figures(v: f32) -> f64 {
+    let x = v.to_f64()
+    if !(x > 0.0) || !x.is_finite() { return 0.0 }
+    let k: f64 = 1.0
+    while x * k < 100.0 && k < 1.0e30 { k *= 10.0 }
+    if k > 1.0 { return (x * k).round() / k }
+    while x / k >= 1000.0 { k *= 10.0 }
+    (x / k).round() * k
+}
+pub fn told_all(s: bee_scene.Scene, all_ids: [u64], all: bool, with_facts: bool) -> bee_mcp.Json {
+    let ids = [i for i in all_ids[..std.num.min(all_ids.len(), MANY_TOLD)] if s.is_there(i)]
+    let known: Vec<Fact> = if with_facts { facts(s, ids) } else { [] }
+    let out: Vec<bee_mcp.Json> = []
+    for i in ids { out.push(one_told(s, i, all, if known.find_index({ f => f.id == i }) is .Some(k) { .Some(known[k]) } else { .None })) }
+    .List(out)
+}
+/// The groups that these are in, each with the box around all of it.
+priv fn groups_of(s: bee_scene.Scene, ids: [u64]) -> Vec<bee_mcp.Json> {
+    let names: Vec<str> = []
+    let had: Set<str> = Set.new()
+    for i in ids { if s.is_there(i) && !s.objects[i].group.is_empty() && names.len() < MANY_TOLD && had.insert(s.objects[i].group.clone()) { names.push(s.objects[i].group.clone()) } }
+    if names.is_empty() { return [] }
+    let at: Map<str, u64> = Map.new()
+    for k in 0..names.len() { at.insert(names[k].clone(), k) }
+    let boxes: Vec<(u64, bee_scene.Vec3, bee_scene.Vec3)> = Vec.filled(names.len(), (0, bee_scene.Vec3.zero(), bee_scene.Vec3.zero()))
+    for i in 0..s.objects.len() {
+        if !s.is_there(i) || s.objects[i].group.is_empty() { continue }
+        let .Some(k) = at.lookup(s.objects[i].group) else { continue }
+        let (l, h) = box_around(s, i)
+        let b = boxes[k]
+        boxes[k] = if b.0 == 0 { (1, l, h) } else { (b.0 + 1, bee_scene.Vec3.new(b.1.x.min(l.x), b.1.y.min(l.y), b.1.z.min(l.z)), bee_scene.Vec3.new(b.2.x.max(h.x), b.2.y.max(h.y), b.2.z.max(h.z))) }
+    }
+    [bee_mcp.Json.map([("name", bee_mcp.Json.text(names[k])), ("parts", .Number(boxes[k].0.to_f64())), ("low", v3_json(boxes[k].1)), ("high", v3_json(boxes[k].2))]) for k in 0..names.len()]
+}
+
+// ---- what is different
+/// As in "2 added, 1 changed".
+pub fn Done.counts(d: Done) -> str {
+    let l: [(u64, str); 3] = [(d.added.len(), "added"), (d.changed.len(), "changed"), (d.removed.len(), "removed")]
+    std.text.join(["${p.0} ${p.1}" for p in l if p.0 > 0], ", ")
+}
+priv fn few(names: [str]) -> str {
+    let out = std.text.join([shorter(n, 40) for n in names[..std.num.min(names.len(), 4)]], ", ")
+    if names.len() > 4 { out.push(" and ${names.len() - 4} more") }
+    out
+}
+/// No longer than so many letters, with an ellipsis if some of it is gone.
+pub fn shorter(t: str, most: u64) -> str {
+    let s = bee_mcp.short_of(t, most)
+    if s.len() == t.len() { s } else { "${bee_mcp.short_of(t, most - 1)}…" }
+}
+/// Their names; a group that is all there by its own. `comes`: into another scene.
+priv fn things(s: bee_scene.Scene, ids: [u64], comes: bool) -> Vec<str> {
+    let own: Map<str, u64> = Map.new()
+    let all: Map<str, u64> = Map.new()
+    for i in ids { if s.is_there(i) { own.insert(s.objects[i].group.clone(), (own.lookup(s.objects[i].group) ?? 0) + 1) } }
+    for i in 0..s.objects.len() { if s.is_there(i) { all.insert(s.objects[i].group.clone(), (all.lookup(s.objects[i].group) ?? 0) + 1) } }
+    let out: Vec<str> = []
+    let had: Set<str> = Set.new()
+    for i in ids {
+        if !s.is_there(i) { continue }
+        let o = s.objects[i]
+        if o.group.is_empty() || own.lookup(o.group) != all.lookup(o.group) { out.push("${o.name}${if comes && !o.group.is_empty() { " to ${o.group}" } else { "" }}${if o.visible { "" } else { " (hidden)" }}") }
+        else if had.insert(o.group.clone()) { out.push(o.group.clone()) }
+    }
+    out
+}
+priv fn differs_by(p: bee_scene.Vec3, q: bee_scene.Vec3, least: f32) -> bool { p.minus(q).length() > least.max(p.length() * 1.0e-5) }
+/// What would be different about one, or "" if nothing can be said of it.
+priv fn difference(now: bee_scene.Scene, after: bee_scene.Scene, i: u64) -> str {
+    let a = now.objects[i]
+    let b = after.objects[i]
+    let how: Vec<str> = []
+    if a.visible && !b.visible { how.push("hides") }
+    if !a.visible && b.visible { how.push("shows") }
+    if a.group != b.group { how.push(if b.group.is_empty() { "takes out of ${a.group}" } else { "puts in ${b.group}" }) }
+    if a.folder != b.folder { how.push(if after.folder(b.folder) is .Some(k) { "puts in the folder ${after.folders[k].name}" } else { "takes out of its folder" }) }
+    let pa: Option<u64> = if a.hung is .Some(h) { .Some(h.to) } else { .None }
+    let pb: Option<u64> = if b.hung is .Some(h) { .Some(h.to) } else { .None }
+    if pa != pb { how.push(if pb is .Some(p) { "hangs on ${after.objects[p].name}" } else { "takes off its parent" }) }
+    // As it is seen: with what its parents do to it.
+    let f = now.stand(i)
+    let g = after.stand(i)
+    if differs_by(f.at, g.at, 1.0e-5) { how.push("moves") }
+    if differs_by(f.turn, g.turn, 1.0e-2) { how.push("turns") }
+    if differs_by(f.scale, g.scale, 1.0e-5) { how.push("resizes") }
+    if a.joint != b.joint { how.push("changes what holds, in") }
+    if a.field != b.field { how.push("changes how it blows or pulls, of") }
+    if a.rigid != b.rigid { how.push("changes the physics of") }
+    if a.looks != b.looks || a.called != b.called { how.push("colours") }
+    if a.smooth != b.smooth { how.push("shades") }
+    if a.locked != b.locked { how.push(if b.locked { "locks" } else { "unlocks" }) }
+    if a.modifiers != b.modifiers { how.push("changes the modifiers of") }
+    if a.motion != b.motion { how.push("changes the keys of") }
+    if a.absent != b.absent || a.unseen != b.unseen || a.shadowless != b.shadowless || a.kept_from != b.kept_from { how.push("changes how pictures show") }
+    if a.what == .Mesh && now.meshes[a.mesh].mark() != after.meshes[b.mesh].mark() { how.push("gives another shape to") }
+    if a.name != b.name { how.push("renames to ${b.name}:") }
+    if how.is_empty() { how.push("changes") }
+    std.text.join(how, " and ")
+}
+/// What would be different about these: those with the same differences together, and what can't be seen in the view first.
+priv fn differences(now: bee_scene.Scene, after: bee_scene.Scene, ids: [u64]) -> Vec<(str, Vec<u64>)> {
+    let l: Vec<(str, Vec<u64>)> = []
+    for i in ids {
+        let how = difference(now, after, i)
+        if l.find_index({ x => x.0 == how }) is .Some(k) { l[k].1.push(i) } else { l.push((how, [i])) }
+    }
+    let out: Vec<(str, Vec<u64>)> = []
+    for first in [true, false] { for x in l {
+        let hidden = ["hides", "renames", "puts in", "hangs on", "its parent", "takes out"].find_index({ t => x.0.contains(t) }).is_some()
+        if hidden == first { out.push((x.0.clone(), x.1.clone())) }
+    } }
+    let more = out.len().saturating_sub(6)
+    if more > 0 {
+        out.truncate(6)
+        out.push(("and $more other changes", []))
+    }
+    out
+}
+/// What the proposal that waits is about, in a line, for the user.
+pub fn Editor.proposal_told(e: Editor) -> Option<str> {
+    let .Some(p) = e.proposal() else { return .None }
+    let parts: Vec<str> = []
+    let gone = [i for i in 0..e.scene.objects.len() if e.scene.is_there(i) && !p.scene.is_there(i)]
+    if !gone.is_empty() { parts.push("deletes ${few(things(e.scene, gone, false))}") }
+    for d in differences(e.scene, p.scene, p.done.changed) { parts.push("${d.0} ${few(things(e.scene, d.1, false))}".trim()) }
+    if !p.done.added.is_empty() { parts.push("adds ${few(things(p.scene, p.done.added, true))}") }
+    .Some("AI: ${if parts.is_empty() { "changes the scene" } else { std.text.join(parts, "; ") }}   (${step_name(p.step)})")
+}
+/// Without what the undo history has before it.
+pub fn step_name(step: str) -> str { if step.starts_with("AI: ") { step[4..].clone() } else { step.clone() } }
+
+// ---- answers
+/// The scene at the frame that is asked for, if it is another one than is shown.
+pub fn at_frame(s: bee_scene.Scene, given: bee_mcp.Json) -> Result<Option<bee_scene.Scene>, str> {
+    let .Some(f) = (given.get("frame") ?? .Null).as_number() else { return .Ok(.None) }
+    if !(f >= s.film.first.to_f64() && f <= s.film.last.to_f64()) { return .Err("the film goes from frame ${s.film.first} to ${s.film.last}: \"time.set\" makes it longer") }
+    let to = f.round().to_i32()
+    if to == s.frame() { return .Ok(.None) }
+    let c = s.clone()
+    c.plays = false
+    let _ = c.show_frame(to, std.u64.MAX)
+    .Ok(.Some(c))
+}
+priv fn names_given(given: bee_mcp.Json, name: str) -> Vec<str> { if given.get(name) is .Some(j) { if j is .Text(t) { [t.clone()] } else { j.as_texts() ?? [] } } else { [] } }
+priv fn text_json(t: str) -> bee_mcp.Json { bee_mcp.Json.text(t) }
+const CHANGED_SINCE: str = "The user changed the scene since you were here last."
+/// For the tool that looks.
+pub fn Editor.looked(mut e: Editor, given: bee_mcp.Json) -> Result<str, str> {
+    let m = match move at_frame(e.scene, given) {
+        .Err(why) => return .Err(why)
+        .Ok(other) => if other is .Some(c) { seen_in(e, c, given) } else { seen_in(e, e.scene, given) }
+    }
+    match move m {
+        .Err(why) => .Err(why)
+        .Ok(m) => {
+            if e.verdict() is .Some(v) { m.push(("proposal", text_json(verdict_told(v.0, v.1)))) }
+            e.agent_saw()
+            .Ok(bee_mcp.Json.Map(m).write())
+        }
+    }
+}
+priv fn seen_in(e: Editor, s: bee_scene.Scene, given: bee_mcp.Json) -> Result<Vec<(str, bee_mcp.Json)>, str> {
+    let names = names_given(given, "names")
+    let all = [i for i in 0..s.objects.len() if s.is_there(i)]
+    let ids = all.clone()
+    if !names.is_empty() { ids = match named_all(s, names) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) } }
+    let find = std.text.lower(given.word("find"))
+    if !find.is_empty() { ids.retain({ i => std.text.lower(s.objects[i].name).contains(find) }) }
+    let skip = ((given.get("skip") ?? .Null).as_number() ?? 0.0).max(0.0).min(1.0e9).to_u64()
+    let from = std.num.min(skip, ids.len())
+    let these = ids.slice(from, std.num.min(from + MANY_TOLD, ids.len()))
+    let m: Vec<(str, bee_mcp.Json)> = [("objectsInScene", .Number(all.len().to_f64())), ("found", .Number(ids.len().to_f64())), ("selectedByUser", .Number(s.selected().len().to_f64()))]
+    if e.is_editing() { m.push(("editMode", text_json("The user is changing the shape of an object, in edit mode."))) }
+    if s.has_film() { m.push(("film", text_json("frame ${s.frame()} is shown, of ${s.film.first} to ${s.film.last}, ${in_short(s.film.rate)} in a second; at, turn and what else has keys or falls are those at that frame"))) }
+    if e.changed_since() { m.push(("note", text_json(CHANGED_SINCE))) }
+    if ids.len() > from + these.len() { m.push(("more", text_json("Not all of them are here: use skip, find or names."))) }
+    if e.has_proposal() { m.push(("proposal", text_json("Your proposal still waits for the user's answer. What is here is the scene without it."))) }
+    let groups = groups_of(s, these)
+    if !groups.is_empty() { m.push(("groups", .List(groups))) }
+    m.push(("objects", told_all(s, these, true, given.says("facts"))))
+    .Ok(m)
+}
+/// For the tool that changes the scene: runs what is asked, and tells what came of it. What the user reads of it is said.
+pub fn Editor.changed_by(mut e: Editor, given: bee_mcp.Json) -> Result<str, str> {
+    let step = given.word("step")
+    if step.trim().is_empty() { return .Err("\"step\" should say in a few words what this work is") }
+    let list = (given.get("commands") ?? .Null).as_list()
+    if list.is_empty() || list.len() > 1000 { return .Err("1 to 1000 commands at once") }
+    let all = for_agents()
+    let orders: Vec<bee_mcp.Order> = []
+    for n in 0..list.len() { match bee_mcp.order(list[n], all) {
+        .Ok(o) => orders.push(o.clone())
+        .Err(why) => return .Err("Command ${n + 1}: $why. Nothing was changed.")
+    } }
+    let since = e.changed_since()
+    let before = ""
+    if e.verdict() is .Some(v) { before = verdict_told(v.0, v.1) }
+    let d = match move e.act(step, orders) {
+        .Ok(d) => d
+        .Err(why) => {
+            if !e.has_proposal() { e.say("AI: $why", true) }
+            // It wouldn't hear this again.
+            return .Err(if before.is_empty() { why } else { "$why $before" })
+        }
+    }
+    let m: Vec<(str, bee_mcp.Json)> = []
+    if d.proposed { m.push(("proposed", text_json("This would change or delete what isn't yours, so nothing is done yet. The user sees it in the window, and accepts or rejects it. Wait for that with `proposal`, or say what you propose and end your turn. This is what would be:"))) }
+    if d.proposed && e.proposal() is .Some(p) { tell_done(mut m, p.scene, d) } else { tell_done(mut m, e.scene, d) }
+    // What those that tell something had to say, such as a list; and why something does nothing.
+    let said: Vec<bee_mcp.Json> = []
+    for n in 0..std.num.min(d.said.len(), orders.len()) { if !d.said[n].is_empty() && !d.said[n].starts_with("Added ") && said.len() < 100 { said.push(text_json("${bee_commands.parted(orders[n].text).0}: ${shorter(d.said[n], 20_000)}")) } }
+    if !said.is_empty() { m.push(("said", .List(said))) }
+    if m.is_empty() { m.push(("changed", text_json("no object"))) }
+    if !before.is_empty() { m.push(("proposal", text_json(before))) }
+    if since { m.push(("note", text_json(CHANGED_SINCE))) }
+    let name = on_a_line(step, 60)
+    let what = d.counts()
+    e.say(if d.proposed { "AI proposes: $name. Accept or reject it below" } else { "AI: $name${if what.is_empty() { "" } else { ": $what" }}" }, false)
+    .Ok(bee_mcp.Json.Map(m).write())
+}
+priv fn tell_done(mut m: Vec<(str, bee_mcp.Json)>, s: bee_scene.Scene, d: Done) {
+    if !d.added.is_empty() { m.push(("added", told_all(s, d.added, false, true))) }
+    if !d.changed.is_empty() { m.push(("changed", told_all(s, d.changed, false, true))) }
+    if !d.removed.is_empty() { m.push(("removed", .List([bee_mcp.Json.text(n) for n in d.removed[..std.num.min(d.removed.len(), MANY_TOLD)]]))) }
+    let all = d.added.clone()
+    all.append_copy(d.changed)
+    let groups = groups_of(s, all)
+    if !groups.is_empty() { m.push(("groups", .List(groups))) }
+    if d.added.len() > MANY_TOLD || d.changed.len() > MANY_TOLD || d.removed.len() > MANY_TOLD { m.push(("more", bee_mcp.Json.text("These lists are cut off at $MANY_TOLD."))) }
+}
+/// What the user said to a proposal, for who made it.
+pub fn verdict_told(step: str, v: Verdict) -> str {
+    let step = step_name(step)
+    match v {
+        .Accepted => "The user accepted your proposal \"$step\": it is done."
+        .Rejected => "The user rejected your proposal \"$step\": nothing was changed. Don't try the same in another way. Ask what the user would like instead."
+        .Fell(why) => "Your proposal \"$step\" doesn't fit any more, so it is gone and nothing was changed: $why."
+    }
+}
+
+/// Where a picture is taken from that an AI asks for, of this scene: `e.scene`, that at another frame, or what is proposed.
+pub fn Editor.camera_for(e: Editor, s: bee_scene.Scene, given: bee_mcp.Json) -> Result<bee_scene.Camera, str> {
+    let from = given.word("from")
+    if from.is_empty() { from = "here" }
+    if FROM.find_index({ f => f == from }).is_none() { return .Err("\"from\" is one of ${std.text.join(FROM.to_vec(), ", ")}") }
+    let names = names_given(given, "of")
+    let of = match named_all(s, names) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let c = e.camera
+    if from != "here" { c = bee_scene.Camera.new() }
+    let (yaw, pitch, flat): (f32, f32, bool) = match from { "front" => (-90.0, 0.0, true), "back" => (90.0, 0.0, true), "right" => (0.0, 0.0, true), "left" => (180.0, 0.0, true), "top" => (-90.0, 90.0, true), "bottom" => (-90.0, -90.0, true), _ => (c.yaw, c.pitch, c.flat) }
+    c.yaw = yaw
+    c.pitch = pitch
+    c.flat = flat
+    if from != "here" || !of.is_empty() {
+        let (middle, radius) = s.ball(if of.is_empty() { .None } else { .Some(of) })
+        c.frame(middle, radius, 4.0 / 3.0)
+    }
+    .Ok(c)
+}

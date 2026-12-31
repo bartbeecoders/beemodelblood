@@ -1,0 +1,213 @@
+/// How near two objects are: whether they meet, or leave a small gap.
+namespace bee_scene
+
+/// `Gap`: in metres. `Meets`: they touch, cross, or one is in the other. `Unknown`: it would take too long to say.
+@derive(Copy, Eq, Show)
+pub enum Near { Far, Gap(f32), Meets, Unknown }
+
+/// Objects with more faces than this aren't looked into.
+const MOST_NEAR: u64 = 60_000
+
+/// A mesh cut in triangles, and those in a tree: what every object with that mesh has in common.
+pub struct Halved { priv triangles: Vec<[u32; 3]>, priv tree: Vec<Bough>, priv whole: bool }
+/// The triangles from `from` to `to`; and the first of the two boughs that they are divided over, or 0.
+@derive(Copy)
+priv struct Bough { from: u64, to: u64, first: u64 }
+const LEAF_NEAR: u64 = 4
+priv fn place_along(p: [Vec3], t: [u32; 3], axis: u64) -> f32 { p[t[0].to_u64()].get(axis) + p[t[1].to_u64()].get(axis) + p[t[2].to_u64()].get(axis) }
+pub fn Halved.of(m: Mesh) -> Halved {
+    let c = Halved { triangles: [], tree: [Bough { from: 0, to: 0, first: 0 }], whole: m.count() <= MOST_NEAR }
+    if !c.whole { return c }
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        cut.clear()
+        let _ = m.cut(f, mut cut)
+        for t in cut { c.triangles.push([m.corner(f, t[0]), m.corner(f, t[1]), m.corner(f, t[2])]) }
+    }
+    c.tree[0].to = c.triangles.len()
+    let i: u64 = 0
+    while i < c.tree.len() {
+        let b = c.tree[i]
+        if b.to - b.from > LEAF_NEAR {
+            // In halves, along its longest side.
+            let low = m.points[c.triangles[b.from][0].to_u64()]
+            let high = low
+            for k in b.from..b.to { for v in c.triangles[k] {
+                low = lowest_of(low, m.points[v.to_u64()])
+                high = highest_of(high, m.points[v.to_u64()])
+            } }
+            let long = high.minus(low)
+            let axis: u64 = if long.x >= long.y && long.x >= long.z { 0 } else if long.y >= long.z { 1 } else { 2 }
+            let part = [(place_along(m.points, c.triangles[k], axis), c.triangles[k]) for k in b.from..b.to]
+            part.sort_by({ x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } })
+            for k in 0..part.len() { c.triangles[b.from + k] = part[k].1 }
+            let half = b.from + (b.to - b.from) / 2
+            c.tree[i].first = c.tree.len()
+            c.tree.push(Bough { from: b.from, to: half, first: 0 })
+            c.tree.push(Bough { from: half, to: b.to, first: 0 })
+        }
+        i += 1
+    }
+    c
+}
+/// An object as triangles in the scene, with the box around them.
+pub struct Firm { pub low: Vec3, pub high: Vec3, priv triangles: Vec<[Vec3; 3]>, priv whole: bool, priv boxes: Vec<Bound> }
+@derive(Copy)
+priv struct Bound { low: Vec3, high: Vec3, from: u64, to: u64, first: u64 }
+/// `cut` is of what it shows.
+pub fn Firm.of(s: Scene, i: u64, cut: Halved) -> Firm {
+    let to = s.stands_at(i)
+    let points = [to.point(p) for p in s.meshes[s.objects[i].shown].points]
+    let low = if points.is_empty() { to.point(Vec3.zero()) } else { points[0] }
+    let high = low
+    for p in points {
+        low = lowest_of(low, p)
+        high = highest_of(high, p)
+    }
+    let triangles = [[points[t[0].to_u64()], points[t[1].to_u64()], points[t[2].to_u64()]] for t in cut.triangles]
+    let boxes = [Bound { low, high, from: b.from, to: b.to, first: b.first } for b in cut.tree]
+    // A bough comes before what is in it.
+    let k = boxes.len()
+    while k > 0 {
+        k -= 1
+        let b = boxes[k]
+        if b.first != 0 {
+            b.low = lowest_of(boxes[b.first].low, boxes[b.first + 1].low)
+            b.high = highest_of(boxes[b.first].high, boxes[b.first + 1].high)
+        } else { for n in b.from..b.to {
+            let t = triangles[n]
+            let l = lowest_of(lowest_of(t[0], t[1]), t[2])
+            let h = highest_of(highest_of(t[0], t[1]), t[2])
+            b.low = if n == b.from { l } else { lowest_of(b.low, l) }
+            b.high = if n == b.from { h } else { highest_of(b.high, h) }
+        } }
+        boxes[k] = b
+    }
+    Firm { low, high, triangles, whole: cut.whole, boxes }
+}
+/// The size of its box from corner to corner.
+pub fn Firm.across(f: Firm) -> f32 { f.high.minus(f.low).length() }
+priv fn holds_point(f: Firm, p: Vec3) -> bool {
+    if boxes_apart(p, p, f.low, f.high) > 0.0 { return false }
+    // Not along an axis, so that it seldom meets an edge.
+    let dir = Vec3.new(0.5377, 0.2871, 0.7927)
+    let odd = false
+    for t in f.triangles { if line_meets(p, dir, std.f32.INFINITY, t) { odd = !odd } }
+    odd
+}
+priv fn lowest_of(a: Vec3, b: Vec3) -> Vec3 { Vec3.new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) }
+priv fn highest_of(a: Vec3, b: Vec3) -> Vec3 { Vec3.new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) }
+/// Between two boxes, squared.
+priv fn boxes_apart(al: Vec3, ah: Vec3, bl: Vec3, bh: Vec3) -> f32 {
+    let d: f32 = 0.0
+    for i in 0..3 {
+        let g = (bl.get(i) - ah.get(i)).max(al.get(i) - bh.get(i)).max(0.0)
+        d += g * g
+    }
+    d
+}
+priv fn how_long(b: Bound) -> f32 { if b.first == 0 { -1.0 } else { squared(b.high.minus(b.low)) } }
+
+/// A gap wider than `most` is far. `left` is how much may still be compared, and goes down.
+pub fn nearness(a: Firm, b: Firm, most: f32, mut left: u64) -> Near {
+    // Numbers of 32 bits are this coarse out there.
+    let far: f32 = 0.0
+    for p in [a.low, a.high, b.low, b.high] { for i in 0..3 { far = far.max(p.get(i).abs()) } }
+    // And what counts as touching goes with their size: a tenth of a millimetre is a gap between screws.
+    let slack = (a.across().min(b.across()) * 0.002).min(1.0e-4) + far * 5.0e-7
+    let reach = most.max(slack)
+    if boxes_apart(a.low, a.high, b.low, b.high) > reach * reach { return .Far }
+    if !a.whole || !b.whole { return .Unknown }
+    if a.triangles.is_empty() || b.triangles.is_empty() { return .Far }
+    let best = reach * reach
+    let any = false
+    // Pairs of boxes: those that are too far apart go with all that is in them.
+    let list: Vec<(u64, u64)> = [(0, 0)]
+    while list.try_pop() is .Some(two) {
+        if left == 0 { return .Unknown }
+        left -= 1
+        let p = a.boxes[two.0]
+        let q = b.boxes[two.1]
+        if boxes_apart(p.low, p.high, q.low, q.high) > best { continue }
+        if p.first == 0 && q.first == 0 {
+            for i in p.from..p.to { for k in q.from..q.to {
+                let d = triangles_apart(a.triangles[i], b.triangles[k])
+                if d <= slack * slack { return .Meets }
+                if d <= best {
+                    best = d
+                    any = true
+                }
+            } }
+            left = left.saturating_sub(30)
+            continue
+        }
+        let (c, d) = if how_long(p) >= how_long(q) { ((p.first, two.1), (p.first + 1, two.1)) } else { ((two.0, q.first), (two.0, q.first + 1)) }
+        let fc = boxes_apart(a.boxes[c.0].low, a.boxes[c.0].high, b.boxes[c.1].low, b.boxes[c.1].high)
+        let fd = boxes_apart(a.boxes[d.0].low, a.boxes[d.0].high, b.boxes[d.1].low, b.boxes[d.1].high)
+        // The nearer of the two first.
+        list.push(if fc <= fd { d } else { c })
+        list.push(if fc <= fd { c } else { d })
+    }
+    if holds_point(b, a.triangles[0][0]) || holds_point(a, b.triangles[0][0]) { return .Meets }
+    if any { .Gap(best.sqrt()) } else { .Far }
+}
+
+/// Between two triangles, squared.
+priv fn triangles_apart(a: [Vec3; 3], b: [Vec3; 3]) -> f32 {
+    let d = std.f32.INFINITY
+    for i in 0..3 {
+        let p = a[i]
+        let q = a[(i + 1) % 3]
+        if line_meets(p, q.minus(p), 1.0, b) { return 0.0 }
+        let r = b[i]
+        let s = b[(i + 1) % 3]
+        if line_meets(r, s.minus(r), 1.0, a) { return 0.0 }
+        d = d.min(from_triangle(p, b)).min(from_triangle(r, a))
+        for j in 0..3 { d = d.min(pieces_apart(p, q, b[j], b[(j + 1) % 3])) }
+    }
+    d
+}
+/// A line from `from` over `dir`, up to `end` times that, goes through it.
+priv fn line_meets(from: Vec3, dir: Vec3, end: f32, t: [Vec3; 3]) -> bool {
+    let e = t[1].minus(t[0])
+    let g = t[2].minus(t[0])
+    let p = dir.cross(g)
+    let det = e.dot(p)
+    if det == 0.0 { return false }
+    let k = 1.0 / det
+    let s = from.minus(t[0])
+    let u = s.dot(p) * k
+    if !(u >= 0.0 && u <= 1.0) { return false }
+    let q = s.cross(e)
+    let v = dir.dot(q) * k
+    if !(v >= 0.0 && u + v <= 1.0) { return false }
+    let at = g.dot(q) * k
+    at >= 0.0 && at <= end
+}
+priv fn squared(v: Vec3) -> f32 { v.dot(v) }
+priv fn part_of_one(a: f32, b: f32) -> f32 { if b > 0.0 { (a / b).max(0.0).min(1.0) } else { 0.0 } }
+/// From a point to a triangle, squared. Its edges are left to `pieces_apart`.
+priv fn from_triangle(p: Vec3, t: [Vec3; 3]) -> f32 {
+    let n = t[1].minus(t[0]).cross(t[2].minus(t[0]))
+    let long = squared(n)
+    if !(long > 0.0) { return std.f32.INFINITY }
+    for i in 0..3 { if n.cross(t[(i + 1) % 3].minus(t[i])).dot(p.minus(t[i])) < 0.0 { return std.f32.INFINITY } }
+    let d = n.dot(p.minus(t[0]))
+    d * d / long
+}
+/// Between two pieces of line, squared.
+priv fn pieces_apart(p: Vec3, q: Vec3, r: Vec3, s: Vec3) -> f32 {
+    let d = q.minus(p)
+    let e = s.minus(r)
+    let w = p.minus(r)
+    let a = squared(d)
+    let b = d.dot(e)
+    let c = squared(e)
+    let f = d.dot(w)
+    let g = e.dot(w)
+    let k = a * c - b * b
+    let i = if k > 1.0e-7 * a * c { part_of_one(b * g - c * f, k) } else { 0.0 }
+    let j = part_of_one(b * i + g, c)
+    i = part_of_one(b * j - f, a)
+    squared(w.plus(d.times(i)).minus(e.times(j)))
+}
