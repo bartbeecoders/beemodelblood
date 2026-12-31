@@ -1,0 +1,132 @@
+/// What becomes of the actions of a face: moods, blinking and speaking, as keys of its dials.
+namespace bee_scene
+
+/// The mood that an action is, by its place among `MOODS`.
+priv fn mood_of(kind: u32) -> Option<u64> { if kind == SAY || kind == BLINK || !is_face(kind) { .None } else { mood_named(action_name(kind)) } }
+
+/// The moments at which somebody blinks, in seconds: never quite as long after each other, and otherwise than their neighbours.
+priv fn blinks_in(who: u32, from: f32, to: f32, often: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    // Each stretch of time has its own, so what comes later changes nothing before it.
+    let every = 3.4 / often.max(0.2)
+    let k = (from / every).floor().max(0.0)
+    while k * every < to {
+        let a = chance(who, k.to_u32(), 1)
+        let t = (k + 0.12 + 0.7 * a) * every
+        if t >= from && t < to {
+            out.push(t)
+            // Now and then twice.
+            if chance(who, k.to_u32(), 2) < 0.16 { out.push(t + 0.32) }
+        }
+        k += 1.0
+    }
+    out
+}
+/// From 0 to 1, the same for the same numbers.
+priv fn chance(a: u32, b: u32, c: u32) -> f32 {
+    let h = (a.to_u64() * 0x9e37 + b.to_u64() * 0x5bd1e995 + c.to_u64() * 0x1b873593 + 77) % 0xffff_ffff
+    for _ in 0..3 { h = (h ^ h >> 15) * 0x2c1b3c6d % 0xffff_ffff }
+    (h % 100_000).to_f32() / 100_000.0
+}
+/// How shut the eyes are so long after a blink began.
+priv fn blink_at(t: f32) -> f32 { if t < 0.0 || t > 0.26 { 0.0 } else if t < 0.08 { smooth(t / 0.08) } else if t < 0.12 { 1.0 } else { 1.0 - smooth((t - 0.12) / 0.14) } }
+
+/// A mouth begins to move a moment before the first sound, and shuts a moment after the last one.
+priv const BESIDE_WORDS: i32 = 3
+/// How long a blink takes, and a little more.
+priv const BLINKING: f32 = 0.3
+/// Where the actions of a face have keys: a little further than they last, so that the face is as it was before and after them.
+priv fn face_spans(acts: [bee_files.Act], rate: f32) -> Vec<(i32, i32)> {
+    spans_of([bee_files.Act { start: a.start - BESIDE_WORDS, length: a.length + BESIDE_WORDS + std.num.max(BESIDE_WORDS, (rate * BLINKING).ceil().to_i32()), ..a } for a in acts if is_face(a.kind)])
+}
+/// All keys that the actions of a face make: for each dial.
+priv fn face_keys(s: Scene, p: bee_files.Player, spans: [(i32, i32)]) -> Vec<Vec<Key>> {
+    let rate = s.film.rate
+    let acts = [a for a in s.acts_of(p.folder) if is_face(a.kind)]
+    let none = bee_files.Said { id: 0 }
+    let talks: Vec<Option<Speech>> = []
+    for a in acts { talks.push(if a.kind == SAY { .Some(speech_of(if p.says.find_index({ t => t.id == a.id }) is .Some(i) { p.says[i] } else { none }, a.length.to_f32() / rate)) } else { .None }) }
+    let keys: Vec<Vec<Key>> = [[] for _ in 0..DIALS]
+    for span in spans {
+        let often: f32 = 1.0
+        for a in acts { if a.kind == BLINK && a.start <= span.1 && act_end(a) >= span.0 { often = a.much } }
+        let blinks = blinks_in(p.folder, span.0.to_f32() / rate, span.1.to_f32() / rate - BLINKING, often)
+        // One that is asked for alone is there in any case.
+        for a in acts { if a.kind == BLINK && a.start >= span.0 && a.start <= span.1 && a.length.to_f32() / rate < 1.5 { blinks.push(a.start.to_f32() / rate) } }
+        let all: Vec<Vec<f32>> = [[] for _ in 0..DIALS]
+        for f in span.0..span.1 + 1 {
+            let t = f.to_f32()
+            let d = p.look
+            for a in acts {
+                if a.start > f || act_end(a) + a.blend < f { continue }
+                let .Some(m) = mood_of(a.kind) else { continue }
+                let to = mood_dials(m, a.much)
+                if a.kind == WINK && a.side == 2 {
+                    for k in [(LID_L, LID_R), (BROW_L, BROW_R)] {
+                        let one = to[k.0]
+                        to[k.0] = to[k.1]
+                        to[k.1] = one
+                    }
+                }
+                let w = comes(a, t) * remains(a, t)
+                // Who laughs shakes.
+                if action_name(a.kind) == "Laugh" { to[OPEN] = to[OPEN] * (0.82 + 0.18 * ((t - a.start.to_f32()) / rate * 2.0 * std.f32.PI * 4.5).sin()) }
+                for k in 0..DIALS { d[k] = d[k] + (to[k] - d[k]) * w }
+            }
+            for i in 0..acts.len() {
+                let a = acts[i]
+                if a.start - BESIDE_WORDS > f || act_end(a) + BESIDE_WORDS < f { continue }
+                let w = (((t - a.start.to_f32()) / BESIDE_WORDS.to_f32() + 1.0).min((act_end(a).to_f32() - t) / BESIDE_WORDS.to_f32() + 1.0)).max(0.0).min(1.0)
+                let had = d
+                if talks[i] is .Some(talk) {
+                    let m = talk.mouth((t - a.start.to_f32()) / rate, 1.0 / rate)
+                    let open = (m.open * (0.55 + 0.45 * a.much)).min(1.0)
+                    // The mood stays in the corners of the mouth, but speaking comes first.
+                    d[WIDE] = m.wide + d[WIDE] * 0.4
+                    d[SMILE] = d[SMILE] * (1.0 - 0.45 * open)
+                    d[TEETH] = m.teeth
+                    d[TONGUE] = m.tongue
+                    d[OPEN] = open
+                    // The brows go along a little.
+                    let lift = 0.12 * open * a.much.min(2.0)
+                    d[BROW_L] = d[BROW_L] + lift
+                    d[BROW_R] = d[BROW_R] + lift
+                    for k in 0..DIALS { d[k] = had[k] + (d[k] - had[k]) * w }
+                }
+            }
+            for b in blinks {
+                let w = blink_at(t / rate - b)
+                for k in [LID_L, LID_R] { d[k] = d[k].max(w) }
+            }
+            for k in 0..DIALS { all[k].push(dial_within(k, d[k])) }
+        }
+        for k in 0..DIALS { keys[k].append_copy(thinned(span.0, all[k], 0.012)) }
+    }
+    keys
+}
+/// The face of a character gets the keys of what it does, in place of those that it had for what it did (`had`). `true`: it looks otherwise.
+priv fn face_out(mut s: Scene, folder: u32, had: [bee_files.Act]) -> bool {
+    let spans = face_spans(had, s.film.rate)
+    let p = if s.player_of(folder) is .Some(k) { s.movie.players[k].clone() } else { bee_files.Player { folder } }
+    let new = face_spans(p.acts, s.film.rate)
+    if spans.is_empty() && new.is_empty() { return false }
+    let .Some(i) = s.face_in(folder) else { return false }
+    let keys = face_keys(s, p, new)
+    for q in new { spans.push(q) }
+    let m = s.objects[i].motion.clone()
+    for d in 0..DIALS {
+        let prop = DIALS_FROM + d.to_u32()
+        let t = Track { prop }
+        if m.of(prop) is .Some(j) { t = m.tracks[j].clone() }
+        t.keys.retain({ q => !in_spans(spans, q.at) })
+        for q in keys[d] { t.keys.push(q) }
+        put_in_order(mut t)
+        m.tracks.retain({ o => o.prop != prop })
+        // What never changes needs no keys but the first.
+        m.tracks.push(move t)
+    }
+    m.tracks.sort_by({ (a: Track, b: Track) -> Ordering => a.prop.cmp(b.prop) })
+    let any = s.set_motion(i, move m)
+    if any && s.objects[i].motion.is_empty() { s.set_dials(i, p.look) }
+    any
+}

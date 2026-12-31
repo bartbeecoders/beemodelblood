@@ -1,0 +1,345 @@
+/// The parts of a face, laid on the front of a head: a mouth with lips, teeth and a tongue, eyes, brows and cheeks. Ready characters have
+/// them, and `Scene.give_face` makes them for any other head.
+namespace bee_scene
+
+/// The front of a head, looked at from -Y: round bodies that are `k` times larger than they are told, or triangles.
+struct Front { blobs: Vec<Blob> = [], k: f32 = 1.0, faces: Vec<[Vec3; 3]> = [] }
+/// Where it is there, or `None` if nothing is.
+fn Front.at(f: Front, x: f32, z: f32) -> Option<Vec3> {
+    if !f.blobs.is_empty() {
+        let p = face_at(f.blobs, x / f.k, z / f.k)
+        return if lumps_far(f.blobs, p) < 1.0e-3 { .Some(p.times(f.k)) } else { .None }
+    }
+    let y = std.f32.INFINITY
+    for t in f.faces {
+        let (a, b, c) = (t[0], t[1], t[2])
+        let all = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)
+        if all.abs() < 1.0e-12 { continue }
+        let u = ((x - a.x) * (c.z - a.z) - (c.x - a.x) * (z - a.z)) / all
+        let v = ((b.x - a.x) * (z - a.z) - (x - a.x) * (b.z - a.z)) / all
+        if u < -1.0e-4 || v < -1.0e-4 || u + v > 1.0002 { continue }
+        y = y.min(a.y + (b.y - a.y) * u + (c.y - a.y) * v)
+    }
+    if y.is_finite() { .Some(at3(x, y, z)) } else { .None }
+}
+/// How it is bent around a place, for a part that is so wide and high.
+fn Front.bend(f: Front, mid: Vec3, wide: f32, high: f32) -> Bend {
+    let l: Vec<Vec3> = []
+    for i in 0..9 { for j in 0..9 {
+        let (u, w) = ((i.to_f32() / 4.0 - 1.0) * 1.35, (j.to_f32() / 4.0 - 1.0) * 1.35)
+        if f.at(mid.x + u * wide, mid.z + w * high) is .Some(p) {
+            let d = p.minus(mid)
+            // What is far behind is no part of it: the ground, or a shoulder.
+            if d.y.abs() < 2.0 * wide.max(high) { l.push(d) }
+        }
+    } }
+    bend_through(wide, high, l)
+}
+
+/// Squares, `nu` to the right and `nv` up, seen from -Y; `to` says where each of their corners is, from 0 to 1 each way.
+priv fn face_sheet(nu: u64, nv: u64, to: (f32, f32) -> Vec3) -> Mesh {
+    let points: Vec<Vec3> = []
+    let corners: Vec<u32> = []
+    for j in 0..nv + 1 { for i in 0..nu + 1 { points.push(to(i.to_f32() / nu.to_f32(), j.to_f32() / nv.to_f32())) } }
+    for j in 0..nv { for i in 0..nu {
+        let a = (j * (nu + 1) + i).to_u32()
+        let up = (nu + 1).to_u32()
+        for c in [a, a + 1, a + 1 + up, a + up] { corners.push(c) }
+    } }
+    parted(move points, corners)
+}
+/// A mouth at rest, which is open: lips so thick, what is inside, and teeth and a tongue if it is `full`. Each has its own slot.
+priv fn mouth_mesh(b: Bend, thick: f32, full: bool) -> Mesh {
+    let (w, h) = (b.wide, b.high)
+    let (half, mid) = (rest_half(h), rest_mid(h))
+    let rings: u64 = 52
+    let round: u64 = 9
+    let points: Vec<Vec3> = []
+    let corners: Vec<u32> = []
+    for i in 0..rings {
+        // Closer together at the corners, which are sharp when it is shut.
+        let t = i.to_f32() / rings.to_f32() * 2.0 * std.f32.PI
+        let (s, c) = (t - 0.35 * (2.0 * t).sin() * 0.5).sin_cos()
+        let far = (c * c * w * w + s * s * half * half).sqrt()
+        for j in 0..round {
+            let (up, out) = (j.to_f32() / round.to_f32() * 2.0 * std.f32.PI).sin_cos()
+            let r = 1.0 + thick * out / far
+            let (x, z) = (w * c * r, mid + half * s * r)
+            points.push(at3(x, b.back(x, z) - thick * up, z))
+        }
+    }
+    for i in 0..rings { for j in 0..round {
+        let (a, n) = (i * round, (i + 1) % rings * round)
+        let k = (j + 1) % round
+        for c in [a + j, n + j, n + k, a + k] { corners.push(c.to_u32()) }
+    } }
+    let lips = parted(move points, corners)
+    let inside = face_sheet(28, 8, { (i: f32, j: f32) -> Vec3 =>
+        let u = -(i * std.f32.PI).cos() * 0.997
+        let z = mid + half * (j * 2.0 - 1.0) * (1.0 - u * u).sqrt()
+        at3(w * u, b.back(w * u, z) - thick * 0.12, z)
+    })
+    if !full { return all_in_one([lips, inside]) }
+    let teeth = face_sheet(20, 5, { (i: f32, j: f32) -> Vec3 =>
+        let u = (i * 2.0 - 1.0) * TEETH_WIDE
+        let z = ABOVE * h - (1.0 - j) * TEETH_REST * h
+        at3(w * u, b.back(w * u, z) - thick * (0.45 + 0.3 * (j * 2.2).min(1.0)), z)
+    })
+    let tongue = face_sheet(18, 7, { (i: f32, j: f32) -> Vec3 =>
+        let t = i * 2.0 - 1.0
+        let u = t * TONGUE_WIDE
+        let z = -BELOW * h + j * 0.5 * h
+        at3(w * u, b.back(w * u, z) - thick * (0.2 + 0.4 * (1.0 - t * t) * (1.0 - j * j)), z)
+    })
+    all_in_one([lips, inside, teeth, tongue])
+}
+/// A dark eye with a light in it, around its middle.
+priv fn eye_mesh(size: f32, high: f32) -> Mesh {
+    let dark = skin_around([ball(Vec3.zero(), at3(size, size * 0.6, high), 0.0)], size * 0.2)
+    let glint = skin_around([ball(at3(size * 0.32, -size * 0.47, high * 0.38), at3(size * 0.27, size * 0.14, size * 0.3), 0.0)], size * 0.1)
+    all_in_one([dark, glint])
+}
+
+/// Someone who gets a face: who that is, which Expression it has, on what it hangs, and from where all this is told to the scene.
+priv struct Faced { who: str, face: u64, on: u64, go: Mat4 }
+/// An object that is a part of the face.
+priv fn put_feature(mut s: Scene, f: Faced, name: str, move mesh: Mesh, at: Vec3, looks: [(str, Look)], kind: u64, bend: Bend, curve: f32) -> u64 {
+    let names = Names.of(s)
+    let place = new_place(mut s, move mesh)
+    s.shares += 1
+    let stand = f.go.times(Mat4.placed(at, Vec3.zero(), at3(1.0, 1.0, 1.0))).parted(Vec3.zero())
+    let called: Vec<str> = ["${f.who} ${l.0}" for l in looks]
+    // A material of that name that is there already looks as it does.
+    let made: Vec<Look> = [worn_as(s, called[k]) ?? looks[k].1 for k in 0..looks.len()]
+    let i = put_in(mut s, Object { name: names.take("${f.who} $name"), mesh: place, share: s.shares, shown: place, at: stand.at, turn: stand.turn, scale: stand.scale, smooth: true, looks: made, called, place: Mat4.identity() })
+    let _ = s.hang(i, f.on)
+    follow_face(mut s, i, f.face, kind, bend, curve)
+    i
+}
+priv fn worn_as(s: Scene, name: str) -> Option<Look> {
+    for o in s.objects { if o.what == .Mesh { for k in 0..std.num.min(o.called.len(), o.looks.len()) { if o.called[k] == name { return .Some(o.looks[k]) } } } }
+    .None
+}
+priv fn follow_face(mut s: Scene, i: u64, face: u64, kind: u64, bend: Bend, curve: f32) {
+    let m = Modifier.new(FACE)
+    m.object = .Some(face)
+    m.values[0] = kind.to_f32()
+    m.values[FACE_WIDE] = bend.wide
+    m.values[FACE_HIGH] = bend.high
+    m.values[FACE_CURVE] = curve
+    for k in 0..9 { m.values[FACE_BEND + k] = bend.c[k] }
+    s.touch_shape(i)
+    s.objects[i].modifiers.push(m)
+}
+/// The twelve numbers of a face, on the head.
+priv fn put_expression(mut s: Scene, who: str, on: u64, at: Vec3) -> u64 {
+    let i = add_lamp(mut s, "$who Expression", EXPRESSION, Vec.filled(DIALS, 0.0), at, Vec3.zero())
+    let _ = s.hang(i, on)
+    i
+}
+
+const INSIDE: Look = Look { color: [0.09, 0.012, 0.016], roughness: 0.85 }
+const TOOTH: Look = Look { color: [0.9, 0.88, 0.82], roughness: 0.35 }
+const TONGUE_LOOK: Look = Look { color: [0.62, 0.15, 0.15], roughness: 0.5 }
+const LIP: Look = Look { color: [0.16, 0.025, 0.025], roughness: 0.5 }
+/// `wide`: from its middle to a corner; `high`: how far it opens; `up`: how much higher the corners are; `thick`: the lips. Without looks for
+/// what is in it, that has teeth and a tongue.
+priv fn put_mouth(mut s: Scene, f: Faced, front: Front, x: f32, z: f32, wide: f32, high: f32, up: f32, thick: f32, light: Option<(Look, Look)>) -> Option<u64> {
+    let .Some(mid) = front.at(x, z) else { return .None }
+    let b = front.bend(mid, wide, high)
+    let mesh = mouth_mesh(b, thick, light.is_none())
+    .Some(if light is .Some(l) { put_feature(mut s, f, "Mouth", mesh, mid, [("Lights", l.0), ("Mouth inside", l.1)], MOUTH_PART, b, up) } else { put_feature(mut s, f, "Mouth", mesh, mid, [("Mouth", LIP), ("Mouth inside", INSIDE), ("Teeth", TOOTH), ("Tongue", TONGUE_LOOK)], MOUTH_PART, b, up) })
+}
+priv const LEFT_RIGHT: [(f32, str); 2] = [(1.0, ".L"), (-1.0, ".R")]
+/// Both eyes, so far from the middle; each is so wide and high from its own middle.
+priv fn put_eyes(mut s: Scene, f: Faced, front: Front, apart: f32, z: f32, size: f32, high: f32) {
+    for k in 0..2 {
+        let side = LEFT_RIGHT[k].0
+        let .Some(on) = front.at(side * apart, z) else { continue }
+        let mid = on.plus(at3(0.0, size * 0.22, 0.0))
+        let _ = put_feature(mut s, f, "Eye${LEFT_RIGHT[k].1}", eye_mesh(size, high), mid, [("Eyes", Look { color: DARK, roughness: 0.12 }), ("Glint", Look { color: [0.95, 0.95, 0.95], strength: 0.6 })], EYE_L + k, front.bend(mid, size, high), 0.0)
+    }
+}
+priv fn put_brows(mut s: Scene, f: Faced, front: Front, apart: f32, z: f32, wide: f32, thick: f32, high: f32, look: Look) {
+    for k in 0..2 {
+        let side = LEFT_RIGHT[k].0
+        let x = side * apart
+        let l: Vec<Vec3> = []
+        for i in 0..7 {
+            let u = i.to_f32() / 3.0 - 1.0
+            if front.at(x + u * wide, z + wide * (0.25 - 0.37 * u * u)) is .Some(p) { l.push(p) }
+        }
+        if l.len() < 2 { continue }
+        let .Some(mid) = front.at(x, z) else { continue }
+        let mesh = skin_around([limb(l[i - 1].minus(mid), l[i].minus(mid), thick, thick, thick * 0.3) for i in 1..l.len()], thick * 0.85)
+        let _ = put_feature(mut s, f, "Brow${LEFT_RIGHT[k].1}", mesh, mid, [("Hair", look)], BROW_PART + k, front.bend(mid, wide, high.max(wide * 0.5)).as_high(high), 0.0)
+    }
+}
+/// The same, told with another height.
+fn Bend.as_high(b: Bend, high: f32) -> Bend {
+    let r = high / b.high
+    let c = b.c
+    for i in 0..3 {
+        c[i * 3 + 1] = c[i * 3 + 1] * r
+        c[i * 3 + 2] = c[i * 3 + 2] * r * r
+    }
+    Bend { wide: b.wide, high, c }
+}
+priv fn put_cheeks(mut s: Scene, f: Faced, front: Front, apart: f32, z: f32, size: f32, color: [f32; 3]) {
+    for k in 0..2 {
+        let .Some(on) = front.at(LEFT_RIGHT[k].0 * apart, z) else { continue }
+        let mesh = skin_around([ball(at3(0.0, size * 0.32, 0.0), at3(size, size * 0.45, size * 0.75), 0.0)], size * 0.3)
+        let _ = put_feature(mut s, f, "Cheek${LEFT_RIGHT[k].1}", mesh, on, [("Cheeks", Look { color, roughness: 0.8 })], CHEEK_PART + k, front.bend(on, size, size * 0.75), 0.0)
+    }
+}
+
+// ---- a face for any head
+/// What a new face has, and where: `eyes` and `mouth` say how high those are, from 0 at the chin to 1 at the top; `size`: 1 is the usual. `as_before`:
+/// no brows for who had other parts of a face, but none of those.
+pub struct FaceWish { pub has_mouth: bool = true, pub has_eyes: bool = true, pub has_brows: bool = true, pub has_cheeks: bool = false, pub eyes: Option<f32> = .None, pub mouth: Option<f32> = .None, pub size: f32 = 1.0, pub as_before: bool = false }
+/// What parts of a face are called behind the name of who has it.
+priv const FEATURES: [str; 7] = ["Mouth", "Eye.L", "Eye.R", "Brow.L", "Brow.R", "Cheek.L", "Cheek.R"]
+/// The part that an object is by its name, in a folder.
+priv fn feature_named(s: Scene, i: u64) -> Option<u64> {
+    let name = s.objects[i].name.clone()
+    FEATURES.find_index({ f => name == f || name.ends_with(" $f") })
+}
+/// A box around what an object shows, from another space.
+priv fn box_from(s: Scene, i: u64, to: Mat4) -> (Vec3, Vec3) {
+    let low = at3(1.0e9, 1.0e9, 1.0e9)
+    let high = low.times(-1.0)
+    let m = to.times(place_now(s, i))
+    for p in s.meshes[s.objects[i].shown].points {
+        let q = m.point(p)
+        for k in 0..3 {
+            low = low.with(k, low.get(k).min(q.get(k)))
+            high = high.with(k, high.get(k).max(q.get(k)))
+        }
+    }
+    (low, high)
+}
+/// A mouth, eyes and brows that move, on the head of a character with the standard bones, or on an object that looks along -Y. Those that it has by the
+/// usual names make room, and new ones are where they were. Gives the Expression.
+pub fn Scene.give_face(mut s: Scene, folder: u32, on: Option<u64>, wish: FaceWish) -> Result<u64, str> {
+    let (bone, go, chin, who, all): (u64, Mat4, f32, str, Vec<u64>) = (0, Mat4.identity(), -1.0e9, "", [])
+    if on is .Some(i) {
+        if s.objects[i].what != .Mesh { return .Err("${s.objects[i].name} has no surface for a face") }
+        bone = i
+        who = s.objects[i].name.clone()
+        all = [i]
+    } else {
+        let b = match s.build_of(folder) { .Ok(b) => move b, .Err(why) => return .Err("$why. Or say with on which object is the head") }
+        bone = b.limbs[HEAD_BONE].i
+        let .Some(back) = b.limbs[HEAD_BONE].rest.inverse() else { return .Err("the head is flat") }
+        go = place_now(s, bone).times(back)
+        chin = b.joint(HEAD_BONE).z
+        who = s.name_of_folder(folder)
+        all = [i for i in s.in_folder(folder) if s.objects[i].what == .Mesh && s.objects[i].visible]
+    }
+    let .Some(from) = go.inverse() else { return .Err("the head is flat") }
+    let old: Vec<u64> = if on.is_some() { [i for i in s.with_children(all) if i != bone && feature_named(s, i).is_some()] } else { [i for i in all if feature_named(s, i).is_some()] }
+    let had: Option<u64> = if on is .Some(i) { s.parts_of_face_on(i) } else { s.face_in(folder) }
+    if had.is_some() { return .Err("$who has a face that moves already") }
+    let beak = all.any({ i => s.objects[i].name.ends_with(" Beak") })
+    let front = Front {}
+    let low = at3(1.0e9, 1.0e9, 1.0e9)
+    let high = low.times(-1.0)
+    let face: Option<u64> = .None
+    for i in all { if s.objects[i].name == "$who Face" || s.objects[i].name == "$who Head" { face = .Some(i) } }
+    for i in all {
+        if has_id_of(old, i) { continue }
+        let m = from.times(place_now(s, i))
+        let of: view Mesh = s.meshes[s.objects[i].shown]
+        let counts = face.is_none() || face == .Some(i)
+        for f in 0..of.count() {
+            let l = [m.point(of.points[c.to_u64()]) for c in of.corners[of.starts[f].to_u64()..of.starts[f + 1].to_u64()]]
+            if !l.any({ p => p.z > chin }) { continue }
+            for k in 2..l.len() { front.faces.push([l[0], l[k - 1], l[k]]) }
+            if counts { for p in l { if p.z > chin { for k in 0..3 {
+                low = low.with(k, low.get(k).min(p.get(k)))
+                high = high.with(k, high.get(k).max(p.get(k)))
+            } } } }
+        }
+    }
+    if front.faces.is_empty() || high.x - low.x < 1.0e-4 { return .Err("there is no head to see above the chin of $who") }
+    let (mid, half) = (low.plus(high).times(0.5), high.minus(low).times(0.5))
+    let height = high.z - low.z
+    let red = s.objects[face ?? all[0]].looks[0].color
+    let (eye_z, apart, eye, tall) = (low.z + height * (wish.eyes ?? 0.52), half.x * 0.4, half.x * 0.14 * wish.size, half.x * 0.19 * wish.size)
+    let (mouth_z, wide) = (low.z + height * (wish.mouth ?? 0.25), half.x * 0.26 * wish.size)
+    let (brow_z, brow) = (eye_z + tall + half.z * 0.14, half.x * 0.16 * wish.size)
+    for i in old {
+        let b = box_from(s, i, from)
+        let (c, r) = (b.0.plus(b.1).times(0.5), b.1.minus(b.0).times(0.5))
+        match feature_named(s, i) ?? 9 {
+            0 => {
+                if wish.mouth.is_none() { mouth_z = b.0.z + r.x * 0.05 }
+                wide = r.x * wish.size
+            }
+            1 | 2 => {
+                if wish.eyes.is_none() {
+                    eye_z = c.z
+                    brow_z = c.z + r.z + half.z * 0.14
+                }
+                apart = (c.x - mid.x).abs()
+                eye = r.x * wish.size
+                tall = r.z * wish.size
+            }
+            _ => {}
+        }
+    }
+    for i in old { if feature_named(s, i) == .Some(3) || feature_named(s, i) == .Some(4) {
+        let b = box_from(s, i, from)
+        if wish.eyes.is_none() { brow_z = (b.0.z + b.1.z) * 0.5 }
+        brow = (b.1.x - b.0.x) * 0.5
+    } }
+    let browed = old.any({ i => feature_named(s, i) == .Some(3) || feature_named(s, i) == .Some(4) })
+    // Eyes keep their colour, and a mouth that is made of light stays so.
+    let (glows, eyed): (Option<Look>, Option<(str, Look)>) = (.None, .None)
+    for i in old { match feature_named(s, i) ?? 9 {
+        0 => if s.objects[i].looks[0].strength > 0.0 { glows = .Some(s.objects[i].looks[0]) }
+        1 | 2 => eyed = .Some((s.objects[i].called[0].clone(), s.objects[i].looks[0]))
+        _ => {}
+    } }
+    // Only what there is a new one for goes.
+    let cheeks = wish.has_cheeks || old.any({ i => (feature_named(s, i) ?? 0) >= 5 })
+    s.remove([i for i in old if (match feature_named(s, i) ?? 9 { 0 => wish.has_mouth && !beak, 1 | 2 => wish.has_eyes, 3 | 4 => wish.has_brows, _ => true })])
+    let brows = wish.has_brows && (!wish.as_before || old.is_empty() || browed)
+    let f = Faced { who: who.clone(), face: 0, on: bone, go }
+    f.face = put_expression(mut s, who, bone, go.point(mid))
+    let first = s.objects.len()
+    front.shifted(mid.x)
+    let shift = Mat4.placed(at3(mid.x, 0.0, 0.0), Vec3.zero(), at3(1.0, 1.0, 1.0))
+    f.go = go.times(shift)
+    let hair = Look { color: [red[0] * 0.25, red[1] * 0.2, red[2] * 0.2], roughness: 0.75 }
+    if wish.has_mouth && !beak {
+        let light: Option<(Look, Look)> = if glows is .Some(l) { .Some((l, Look { color: [l.color[0] * 0.15, l.color[1] * 0.23, l.color[2] * 0.25], glow: l.glow, strength: l.strength * 0.05 })) } else { .None }
+        let thick = (wide * 0.13).min(half.z * 0.05)
+        if put_mouth(mut s, f, front, 0.0, mouth_z, wide, (half.z * 0.36 * wish.size).min((mouth_z - low.z) * 1.1).max(thick * 4.0), wide * 0.38, thick, light).is_none() { return .Err("there is no surface where the mouth would be: say with mouth how high it is, from 0 to 1") }
+    }
+    if wish.has_eyes { put_eyes(mut s, f, front, apart, eye_z, eye, tall) }
+    if eyed is .Some(e) { for i in first..s.objects.len() { if feature_named(s, i) is .Some(k) && (k == 1 || k == 2) {
+        s.objects[i].looks[0] = e.1
+        s.objects[i].called[0] = e.0.clone()
+        // Eyes of light shine themselves.
+        if e.1.strength > 0.0 && s.objects[i].looks.len() > 1 { s.objects[i].looks[1] = e.1 }
+    } } }
+    if brows { put_brows(mut s, f, front, apart * 1.03, brow_z, brow, brow * 0.2, half.z * 0.1, hair) }
+    if cheeks { put_cheeks(mut s, f, front, half.x * 0.58, eye_z - (eye_z - mouth_z) * 0.55, half.x * 0.17, [red[0], red[1] * 0.74, red[2] * 0.74]) }
+    let made: Vec<u64> = [i for i in first..s.objects.len()]
+    made.push(f.face)
+    s.put_in_folder(made, s.objects[bone].folder)
+    s.select_only([f.face])
+    .Ok(f.face)
+}
+priv fn has_id_of(ids: [u64], id: u64) -> bool {
+    for i in ids { if i == id { return true } }
+    false
+}
+/// The Expression that hangs on an object.
+fn Scene.parts_of_face_on(s: Scene, i: u64) -> Option<u64> {
+    for k in s.with_children([i]) { if s.objects[k].is_expression() { return .Some(k) } }
+    .None
+}
+/// Seen from elsewhere along X.
+fn Front.shifted(mut f: Front, x: f32) { for i in 0..f.faces.len() { for k in 0..3 { f.faces[i][k] = at3(f.faces[i][k].x - x, f.faces[i][k].y, f.faces[i][k].z) } } }

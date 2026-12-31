@@ -274,6 +274,19 @@ made anew whenever an action changes; so keys that you put within an action are 
 In a script of the window, and for the assistant, that is `run action.add who=Mika act=Walk to=Bench`, with `start`, `end` or `seconds`, `at=x,y,z` in place of `to`, `facing`, `side`, `much` and `blend`; `run action.set who=Mika id=2 …`,
 `run action.remove`, `run action.home who=Mika at=0,1,0` for where the first one begins, `run action.keys` and `run action.list`. `./run.sh acting` tests all this.
 
+### Faces
+
+`./run.sh faces` opens a little film in which three characters talk. In the Actions each character has two more lines, for its face: moods, blinking and winking, and what it says. The + at a name adds them. Say has
+its words in Properties, and the mouth follows how they are written; what stands in brackets, as (whispers), isn't said. How much is how far the mouth opens, or how strong a mood is.
+
+With lines in the script, Say all the lines on the script page does it for every shot; in a script of the window that is `run shot.speak all=true`. After a line is changed, do it again: it takes the place of what was said in that shot.
+
+Follow a voice takes a WAV file, plain PCM as any program for sound writes, and the mouth opens as the voice gets louder. With the words given as well it goes through their sounds in that time. Rhubarb Lip Sync finds the mouth shapes in a
+recording more exactly; its TSV or JSON file can be chosen in the same place: `run file.voice path=hello.wav who=Mika start=48 words="Hello"`. The sound isn't played, and isn't in films yet.
+
+What holds a face together is its Expression, an object on the head with twelve values. Select it, or a part of the face, for the sliders in Properties, or say `run face.set who=Mika mood=Happy` or `open=0.5 smile=1`, and `key=true` for a
+key at this frame. While an action has the face, the sliders say how it looks between the actions. `run face.give` puts a face on a character without a moving one, or with `on=Ball` on anything. `./run.sh talking` tests all this.
+
 ### A film of it
 
 Render, Make a film… renders the shots in their order; its choice "Of" takes all frames of the scene instead. In a script that is `run render.film path=~/x.mp4`, with

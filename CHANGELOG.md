@@ -2,6 +2,23 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.14.0] - 2026-12-31
+
+Talking faces. `./run.sh faces` opens a little film in which three characters talk about a cookie: Shift+Space plays it.
+
+### Faces
+
+- All eight characters of the library have faces that move: a mouth with lips, teeth and a tongue, eyelids that shut and open wide, brows and cheeks. Pip's beak opens, Otto's moustache goes along, and Nib's face is made of light.
+- Twelve sliders in Properties for whoever has a face, each with keys: how open and broad the mouth is, the smile, the lids, the brows, and where the eyes look. Eleven moods set them all at once, as Happy, Angry, Surprised or Sleepy.
+- Moods, blinking and winking are actions too, on two lines of their own in the Actions, and mix with walking and waving.
+- Say, a new action: the mouth goes through the sounds of the words, shuts for an m, a b or a p, and is round for an o. It works from how words are written, so it does for any language, and takes as long as saying them does.
+- On the script page, Say all the lines has everybody say their lines in their shots, one after the other.
+- Follow a voice takes a WAV file: the mouth opens as the voice gets louder, rests where it is silent, and the action lasts as long. The mouth shapes of Rhubarb Lip Sync (TSV or JSON) are taken as well. The sound itself isn't played yet.
+- Give a face, in the library, puts a moving face on a character of your own, on one that was made with an earlier version, or on any other thing.
+- The assistant gives moods, has characters say their lines, and sets faces.
+
+A GLB file has faces as they are at the frame that is shown. Earlier versions of BeeModel show them at rest, and say that the file has more than they know.
+
 ## [0.13.0] - 2026-12-31
 
 Ready actions. `./run.sh actions` opens a scene with three friends who do everything by them.
