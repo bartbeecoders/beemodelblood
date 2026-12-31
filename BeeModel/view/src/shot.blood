@@ -1,0 +1,148 @@
+/// A picture that the GPU makes of a scene that stays as it is, in the frames from now on, whatever the views show meanwhile.
+/// What it needs has slots of its own there; and what the one before it needed too, as in a film, isn't sent again.
+namespace bee_view
+
+/// In place of a picture of the scene: one that a picture needs that is being made.
+const HELD: u64 = std.u64.MAX - 1
+struct Shot {
+    scene: Option<bee_scene.Scene> = .None
+    desk: bee_render.Desk
+    loaded: Vec<Loaded> = []
+    /// Those that are cut in pieces.
+    known: Set<(u64, bool)> = Set.new()
+    /// Its pictures, and which slot each has.
+    held: Vec<(u64, u32)> = []
+    /// The photograph all around that the GPU has.
+    sky: Option<(u64, u64)> = .None
+}
+/// So many numbers a frame are taken, or the window would stand still.
+const PORTION: u64 = 8388608
+
+/// Whether the GPU has such a scene still.
+pub fn View.has_shot(v: View) -> bool { v.shot.scene.is_some() }
+/// Begins one, in place of the one before. Gives whether the scene had to be lit; `None` if there is no room. `eye`: how to look if the scene
+/// has no camera. `keeps`: more of the same size follow, as in a film.
+pub fn View.shot_start(mut v: View, move scene: bee_scene.Scene, eye: bee_scene.Camera, keeps: bool) -> Option<bool> needs { Shim } {
+    Shim.trace_keep(if keeps { 1 } else { 0 })
+    if std.mem.take(mut v.shot.scene) is .Some(old) { let_go(mut v, old, scene) }
+    let p = bee_render.Plan.of(scene, eye, mut v.shot.desk)
+    let fits = v.traced.can && shot_sent(mut v, scene, p) && Shim.trace_picture(p.framed(scene, eye), scene.setup.width, scene.setup.height, if scene.setup.denoise { 1 } else { 0 }, scene.setup.noise) != 0
+    v.shot.scene = .Some(move scene)
+    if fits { .Some(p.lit) } else { .None }
+}
+/// Ends it, and gives its scene back.
+pub fn View.shot_end(mut v: View) -> Option<bee_scene.Scene> needs { Shim } {
+    let _ = Shim.trace_picture([], 0, 0, 0, 0.0)
+    let _ = Shim.trace_sky(1, [], 0, 0, 0, [], [])
+    Shim.trace_keep(0)
+    for l in v.shot.loaded {
+        Shim.drop(l.slot)
+        v.free.push(l.slot)
+    }
+    for h in v.shot.held {
+        Shim.picture_drop(h.1)
+        v.pictures[h.1.to_u64()] = .None
+    }
+    let s = std.mem.replace(mut v.shot, Shot { desk: bee_render.Desk.new() })
+    let Shot { scene, .. } = move s
+    scene
+}
+/// How many samples it has, and whether what was asked for is there; `None` if it ran out of room.
+pub fn View.shot_goes(v: View) -> Option<(u32, bool)> needs { Shim } {
+    let s: [u32; 5] = [0; 5]
+    Shim.trace_goes(mut s)
+    if s[2] != 0 { .None } else { .Some((s[0], s[3] != 0)) }
+}
+/// Asks for what there is of it, which is there some frames later.
+pub fn View.shot_ask(v: View) needs { Shim } { Shim.trace_ask() }
+/// How many numbers a pixel that is then: see `Exposed.take`.
+pub fn View.shot_numbers(v: View) -> u64 needs { Shim } {
+    let s: [u32; 5] = [0; 5]
+    Shim.trace_goes(mut s)
+    match s[4] { 4 => 4, 8 => 8, _ => 16 }
+}
+/// The next portion of it. `out` has as many numbers as all of it, and `from` is how many are there. Gives how many are there now, and
+/// how many rays each half has.
+pub fn View.shot_take(v: View, mut out: Vec<f32>, from: u64) -> Option<(u64, (u32, u32))> needs { Shim } {
+    let to = std.num.min(from + PORTION, out.len())
+    let s: [u32; 2] = [0; 2]
+    if Shim.trace_read(mut out[from..to], from, mut s) == 0 { return .None }
+    .Some((to, (s[0], s[1])))
+}
+
+/// What another scene doesn't have in the same way goes.
+priv fn let_go(mut v: View, old: bee_scene.Scene, new: bee_scene.Scene) needs { Shim } {
+    let same: Map<u64, bool> = Map.new()
+    let left: Vec<Loaded> = []
+    for l in v.shot.loaded {
+        let stays = if same.lookup(l.mesh) is .Some(b) { b } else { l.mesh < new.meshes.len() && old.meshes[l.mesh] == new.meshes[l.mesh] }
+        same.insert(l.mesh, stays)
+        if stays && l.fits {
+            left.push(l)
+            continue
+        }
+        Shim.drop(l.slot)
+        v.free.push(l.slot)
+    }
+    v.shot.loaded = left
+    for m in 0..std.num.max(old.meshes.len(), new.meshes.len()) {
+        if same.lookup(m) == .Some(true) { continue }
+        v.shot.desk.renew(m)
+        let _ = v.shot.known.remove((m, false))
+        let _ = v.shot.known.remove((m, true))
+    }
+    let alike = old.pictures.len() == new.pictures.len()
+    for i in 0..std.num.min(old.pictures.len(), new.pictures.len()) { alike = alike && old.pictures[i].image.w == new.pictures[i].image.w && old.pictures[i].image.light == new.pictures[i].image.light && old.pictures[i].image.dots == new.pictures[i].image.dots }
+    if alike { return }
+    for h in v.shot.held {
+        Shim.picture_drop(h.1)
+        v.pictures[h.1.to_u64()] = .None
+    }
+    v.shot.held.clear()
+    v.shot.desk.forget()
+    v.shot.sky = .None
+}
+/// `false` if there is no room for all of it.
+priv fn shot_sent(mut v: View, s: bee_scene.Scene, p: bee_render.Plan) -> bool needs { Shim } {
+    let things: Vec<u32> = Vec.with_capacity(p.things.len() * bee_render.THING)
+    for t in p.things {
+        if v.shot.known.insert((t.mesh, t.smooth)) {
+            for q in s.meshes[t.mesh].pieces(t.smooth) {
+                let slot = v.free.pop() ?? v.next
+                if slot == v.next { v.next += 1 }
+                let fits = Shim.mesh(slot, q.vertices, q.triangles, q.lines, q.map) != 0
+                v.shot.loaded.push(Loaded { mesh: t.mesh, smooth: t.smooth, part: q.slot, slot, fits })
+                if !fits { return false }
+            }
+        }
+        let picture: Option<u32> = if t.picture is .Some(k) { held(mut v, s, k) } else { .Some(0u32) }
+        let .Some(n) = picture else { return false }
+        push_thing(t, n, v.shot.loaded, mut things)
+    }
+    let nets = p.nets.clone()
+    for n in p.net_pictures {
+        let .Some(k) = held(mut v, s, n.1) else { return false }
+        nets[n.0] = k
+    }
+    let key: Option<(u64, u64)> = if p.sky is .Some(a) { .Some((a.picture, a.state)) } else { .None }
+    if v.shot.sky != key {
+        v.shot.sky = .None
+        let fits = if p.sky is .Some(a) && v.shot.desk.sky is .Some(t) {
+            let q: view bee_scene.Picture = s.pictures[a.picture]
+            Shim.trace_sky(1, q.image.dots, q.image.w, q.image.h, if q.is_light() { 1 } else { 0 }, t.parts, t.rows) != 0
+        } else { Shim.trace_sky(1, [], 0, 0, 0, [], []) != 0 }
+        if !fits { return false }
+        v.shot.sky = key
+    }
+    Shim.trace_scene(1, things, p.matters, p.lamps, p.numbers, nets, ways_of(p)) != 0
+}
+/// Which one a picture of the scene is for the shader, from 1; `None` if there is no room.
+priv fn held(mut v: View, s: bee_scene.Scene, k: u64) -> Option<u32> needs { Shim } {
+    for h in v.shot.held { if h.0 == k { return .Some(h.1 + 1) } }
+    let free = v.pictures.find_index({ p => p.is_none() }) ?? v.pictures.len()
+    if free >= PICTURES || !picture_sent(s.pictures[k], free.to_u32()) { return .None }
+    if free == v.pictures.len() { v.pictures.push(.None) }
+    v.pictures[free] = .Some(Pictured { picture: HELD, fits: true, seen: true, strokes: 0 })
+    v.shot.held.push((k, free.to_u32()))
+    .Some(free.to_u32() + 1)
+}

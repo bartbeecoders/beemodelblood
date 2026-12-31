@@ -1,0 +1,144 @@
+/// A photograph all around as light: how bright it is that way, and ways to where it is bright. The picture itself is given each
+/// time: these are only its tables. `shaders/sky.glsl` of the view does the same.
+namespace bee_render
+
+/// How finely it knows where it is bright.
+const AROUND_WIDE: u64 = 1024
+const AROUND_HIGH: u64 = 512
+/// Between two pixels their light is blended: each gives some to those beside it, as much as is best for the choice (the root of
+/// the mean square of its share). Else a small sun would be missed all around its middle.
+const BESIDE: f32 = 0.175
+
+pub struct Around {
+    /// Sine and cosine of its turn about the way up.
+    turn: (f32, f32)
+    strength: f32
+    gw: u64
+    gh: u64
+    /// Each part's share with those before it: of its row, and of each row in all.
+    pub parts: Vec<f32>
+    pub rows: Vec<f32>
+    /// Its mean over all directions, before its strength.
+    even: f32
+}
+priv fn bright_row(p: bee_scene.Picture, y: u64) -> Vec<f32> {
+    let w = p.image.w.to_u64()
+    let one: Vec<f32> = Vec.with_capacity(w)
+    for x in 0..w {
+        let c = p.at(x, y)
+        one.push(c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722)
+    }
+    let out: Vec<f32> = Vec.with_capacity(w)
+    for x in 0..w { out.push(one[x] * (1.0 - 2.0 * BESIDE) + (one[if x > 0 { x - 1 } else { w - 1 }] + one[if x + 1 < w { x + 1 } else { 0 }]) * BESIDE) }
+    out
+}
+priv fn turn_of(degrees: f32) -> (f32, f32) { (degrees * bee_scene.RAD).sin_cos() }
+/// `turn` in degrees, about the way up.
+pub fn Around.of(p: bee_scene.Picture, turn: f32, strength: f32) -> Around {
+    let w = p.image.w.to_u64()
+    let h = p.image.h.to_u64()
+    let gw = std.num.min(w, AROUND_WIDE)
+    let gh = std.num.min(h, AROUND_HIGH)
+    let parts: Vec<f32> = Vec.with_capacity(gw * gh)
+    let rows: Vec<f32> = Vec.with_capacity(gh)
+    let all: f64 = 0.0
+    let area: f64 = 0.0
+    // The row before, the one it is at, and the next.
+    let before = bright_row(p, 0)
+    let here = bright_row(p, 0)
+    let next = bright_row(p, std.num.min(1, h - 1))
+    let at: u64 = 0
+    for j in 0..gh {
+        let a = j * h / gh
+        let b = std.num.max((j + 1) * h / gh, a + 1)
+        let round = ((j.to_f32() + 0.5) / gh.to_f32() * PI).sin()
+        let row: Vec<f32> = Vec.filled(gw, 0.0)
+        for y in a..b {
+            while at < y {
+                at += 1
+                before = move here
+                here = move next
+                next = bright_row(p, std.num.min(at + 1, h - 1))
+            }
+            for i in 0..gw {
+                let c = i * w / gw
+                let d = std.num.max((i + 1) * w / gw, c + 1)
+                let s: f32 = 0.0
+                for x in c..d { s += here[x] * (1.0 - 2.0 * BESIDE) + (before[x] + next[x]) * BESIDE }
+                row[i] += s / ((b - a) * (d - c)).to_f32()
+            }
+        }
+        let mean: f32 = 0.0
+        for v in row { mean += v }
+        mean /= gw.to_f32()
+        let sum: f32 = 0.0
+        for v in row {
+            sum += v + mean * 0.01 + 1.0e-9
+            parts.push(sum)
+        }
+        for i in j * gw..(j + 1) * gw { parts[i] /= sum }
+        all += (sum * round).to_f64()
+        area += (gw.to_f32() * round).to_f64()
+        rows.push(all.to_f32())
+    }
+    for j in 0..gh { rows[j] /= all.to_f32() }
+    Around { turn: turn_of(turn), strength, gw, gh, parts, rows, even: (all / area).to_f32() }
+}
+/// The same with another turn and strength.
+pub fn Around.set(mut a: Around, turn: f32, strength: f32) {
+    a.turn = turn_of(turn)
+    a.strength = strength
+}
+pub fn Around.mean(a: Around) -> f32 { a.even * a.strength }
+/// Where a way is in the picture, both from 0 to 1.
+priv fn Around.place(a: Around, d: bee_scene.Vec3) -> (f32, f32) {
+    let (s, c) = a.turn
+    let x = d.x * c + d.y * s
+    let y = d.y * c - d.x * s
+    let u = 0.5 - y.atan2(x) / (2.0 * PI)
+    (if u >= 1.0 { u - 1.0 } else { u }, d.z.max(-1.0).min(1.0).acos() / PI)
+}
+pub fn Around.light(a: Around, p: bee_scene.Picture, d: bee_scene.Vec3) -> bee_scene.Vec3 {
+    let (u, v) = a.place(d)
+    let w = p.image.w.to_u64()
+    let h = p.image.h.to_u64()
+    let x = u * w.to_f32() - 0.5
+    if x < 0.0 { x += w.to_f32() }
+    let y = (v * h.to_f32() - 0.5).max(0.0)
+    let i = std.num.min(x.to_u64(), w - 1)
+    let j = std.num.min(y.to_u64(), h - 1)
+    let k = x - i.to_f32()
+    let l = y - j.to_f32()
+    let i2: u64 = if i + 1 < w { i + 1 } else { 0 }
+    let j2 = std.num.min(j + 1, h - 1)
+    let up = p.at(i, j).times(1.0 - k).plus(p.at(i2, j).times(k))
+    let low = p.at(i, j2).times(1.0 - k).plus(p.at(i2, j2).times(k))
+    up.times(1.0 - l).plus(low.times(l)).times(a.strength)
+}
+priv fn Around.chance(a: Around, i: u64, j: u64, v: f32) -> f32 {
+    let row = a.rows[j] - (if j > 0 { a.rows[j - 1] } else { 0.0f32 })
+    let k = j * a.gw + i
+    let part = a.parts[k] - (if i > 0 { a.parts[k - 1] } else { 0.0f32 })
+    row * part * (a.gw * a.gh).to_f32() / (2.0 * PI * PI * (v * PI).sin().max(1.0e-6))
+}
+/// How often `sample` goes that way.
+pub fn Around.often(a: Around, d: bee_scene.Vec3) -> f32 {
+    let (u, v) = a.place(d)
+    a.chance(std.num.min((u * a.gw.to_f32()).to_u64(), a.gw - 1), std.num.min((v * a.gh.to_f32()).to_u64(), a.gh - 1), v)
+}
+/// In which part of the list `u` is, and how far on in that.
+priv fn within_sums(list: [f32], u: f32) -> (u64, f32) {
+    let i = std.num.min(first_over(list, u), list.len() - 1)
+    let before: f32 = if i > 0 { list[i - 1] } else { 0.0 }
+    (i, ((u - before) / (list[i] - before).max(1.0e-12)).max(0.0).min(0.9999))
+}
+pub fn Around.sample(a: Around, u: (f32, f32)) -> (bee_scene.Vec3, f32) {
+    let (j, b) = within_sums(a.rows, u.1)
+    let (i, c) = within_sums(a.parts[j * a.gw..(j + 1) * a.gw], u.0)
+    let v = (j.to_f32() + b) / a.gh.to_f32()
+    let (s, k) = ((0.5 - (i.to_f32() + c) / a.gw.to_f32()) * 2.0 * PI).sin_cos()
+    let (r, z) = (v * PI).sin_cos()
+    let x = k * r
+    let y = s * r
+    (vec(x * a.turn.1 - y * a.turn.0, y * a.turn.1 + x * a.turn.0, z), a.chance(i, j, v))
+}

@@ -1,0 +1,82 @@
+namespace bee_ops
+
+priv fn lens_there(e: Editor, name: str) -> bee_scene.Optics { if e.scene.named(name) is .Some(i) { e.scene.objects[i].lens() ?? bee_scene.Optics {} } else { bee_scene.Optics {} } }
+test "lights are added and changed" {
+    let e = new_editor()
+    let n = e.scene.objects.len()
+    for k in ["Light", "Sun", "Spot", "Area", "Camera", "Empty"] { assert e.run("object.add kind=$k") == .Ok("Added $k") }
+    assert e.scene.objects.len() == n + 6
+    let .Some(i) = e.scene.named("Light") else { assert false
+        return }
+    assert e.scene.objects[i].light() == .Some(bee_scene.Light.new(.Point)) && e.scene.objects[i].at == e.camera.target.plus(bee_scene.Vec3.new(0.0, 0.0, 4.0))
+    assert e.run("light.set name=Light power=20 kind=Area size=2").is_ok()
+    assert e.scene.objects[i].light() == .Some(bee_scene.Light { power: 20.0, size: 2.0, height: 2.0, ..bee_scene.Light.new(.Area) })
+    assert e.run("object.set name=Light color=1,0.5,0.2").is_ok() && e.scene.objects[i].looks[0].color == [1.0, 0.5, 0.2]
+    let state = e.history.state()
+    for bad in ["light.set name=Light power=-1", "light.set name=Light cone=0", "light.set name=Camera power=1", "object.add kind=Cube power=3", "object.add kind=Sun power=-1", "object.add kind=Camera color=1,1,1", "object.add kind=Light color=2,0,0", "object.set name=Camera color=1,0,0", "object.set name=Light metallic=1", "camera.set name=Light length=20", "camera.set name=Camera length=0.5"] { assert e.run(bad).is_err() && e.history.state() == state && !e.scene.is_open() }
+    let _ = e.run("edit.undo")
+    let _ = e.run("edit.undo")
+    assert e.scene.objects[i].light() == .Some(bee_scene.Light.new(.Point))
+    // The first camera is the one for pictures; another one only if it is said.
+    let first = e.scene.eye()
+    assert e.run("object.add kind=Camera name=Other").is_ok() && e.scene.eye() == first
+    assert e.run("camera.set name=Other use=true").is_ok() && e.scene.eye() == e.scene.named("Other")
+}
+test "a view looks through the camera, and is led by it" {
+    let e = new_editor()
+    e.look_by(1, 900.0, 600.0)
+    assert e.run("view.camera").is_err()
+    let was = e.camera
+    // As one sees now: what the camera shows is what the view shows.
+    assert e.run("camera.here") == .Ok("Made a camera here") && e.inside == e.scene.eye()
+    let a = e.camera
+    assert a.eye().minus(was.eye()).length() < 1.0e-3 && a.axes().up.minus(was.axes().up).length() < 1.0e-4 && (a.fov - was.fov).abs() < 0.01
+    let f = e.framed()
+    assert (f[2] / f[3] - 16.0 / 9.0).abs() < 1.0e-3 && f[0] >= 0.0 && f[0] + f[2] <= 900.0 && f[3] <= 600.0
+    let .Some(i) = e.inside else { assert false
+        return }
+    // It goes along with the camera, and turning the view leaves that where it is.
+    let _ = e.run("select.object name=Camera")
+    assert e.run("object.set name=Camera at=0,-9,2 turn=90,0,0").is_ok()
+    e.follow()
+    assert e.camera.eye().minus(bee_scene.Vec3.new(0.0, -9.0, 2.0)).length() < 1.0e-3
+    // A turn about the way it looks is in the view too.
+    assert e.run("object.rotate axis=0,1,0 degrees=20").is_ok()
+    e.follow()
+    assert (e.camera.roll.abs() - 20.0).abs() < 0.01
+    e.orbit(10.0, 0.0)
+    assert e.inside.is_none() && e.camera.roll == 0.0 && e.scene.objects[i].at.y == -9.0
+    // Again, and back.
+    assert e.run("view.camera").is_ok() && e.inside == .Some(i) && e.run("view.camera").is_ok() && e.inside.is_none()
+    // Moved there once more it is the same one.
+    e.camera = was
+    assert e.run("camera.here") == .Ok("Moved the camera here") && e.scene.eye() == .Some(i)
+    // Each view for itself; and one that is gone isn't looked through.
+    assert e.focus(2, 400.0, 300.0) && e.run("view.top").is_ok() && e.inside.is_none()
+    e.look_by(1, 900.0, 600.0)
+    assert e.inside == .Some(i)
+    let _ = e.run("object.delete")
+    e.follow()
+    assert e.inside.is_none()
+}
+test "cameras without perspective, and pictures that lie to the side" {
+    let e = new_editor()
+    e.look_by(1, 900.0, 600.0)
+    let was = e.camera
+    assert e.run("object.add kind=Camera name=Eye").is_ok() && e.run("camera.set name=Eye wide=6 right=0.1 up=-0.2 near=1.5").is_ok()
+    let l = lens_there(e, "Eye")
+    assert l.wide == 6.0 && l.shift == [0.1, -0.2] && l.near == 1.5
+    for bad in ["wide=-1", "right=11", "near=-1", "wide=1000000000"] { assert e.run("camera.set name=Eye $bad").is_err() }
+    assert lens_there(e, "Eye") == l && e.run("view.camera").is_ok() && e.camera.flat && e.camera.near == 1.5
+    // The picture is in the view as a whole.
+    let f = e.framed()
+    assert f[0] >= 0.0 && f[1] >= 0.0 && f[0] + f[2] <= 900.0 && f[1] + f[3] <= 600.0 && f[0] + f[2] * 0.5 > 450.0 && f[1] + f[3] * 0.5 > 300.0
+    // Six metres are as wide as the picture.
+    let a = e.camera.axes()
+    let s = e.sight()
+    if s.pixel(e.camera.target) is .Some(p) && s.pixel(e.camera.target.plus(a.right.times(6.0))) is .Some(q) { assert (q.0 - p.0 - f[2]).abs() < 0.5 } else { assert false }
+    // A file keeps the view's own, and leaving gives that back.
+    let own = e.own_camera()
+    e.leave()
+    assert e.camera == own && own.flat == was.flat && own.near == 0.0 && own.fov == was.fov
+}

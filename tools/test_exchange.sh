@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Whether BeeModel/exchange and BeeModel/step find the same in OBJ, STL, MTL, STEP, PNG and JPEG files as beemodelrt does: both read some
+# Whether BeeModel/exchange and BeeModel/step find the same in OBJ, STL, MTL, STEP, PNG, JPEG, HDR and EXR files as beemodelrt does: both read some
 # thousands of made ones, whole and damaged, and the results are compared to the last bit; of STEP to a hundred thousandth, as
 # cosines and roots aren't rounded alike everywhere (for the same reason 1 in 100 of the damaged STEP files may differ more).
 #
@@ -23,9 +23,9 @@ for c in BeeUi/wire BeeModel/exchange; do
 done
 rustc --edition 2024 -O BeeModel/exchange_interop/rattle/run.rs "${libs[@]}" -o "$tmp/rattle"
 wait $one
-python3 -I BeeModel/exchange_interop/cases.py make "$tmp/files" 3000 BeeModel/step/samples
+"${PYTHON:-python3}" -I BeeModel/exchange_interop/cases.py make "$tmp/files" 3000 BeeModel/step/samples
 if [[ -n "$more" ]]; then find "$more" -type f \( -name '*.obj' -o -name '*.stl' -o -name '*.mtl' -o -name '*.step' \) -exec cp -t "$tmp/files" {} +; fi
 "$tmp/rattle" "$tmp/files" "$tmp/by_rattle" & one=$!
 "$tmp/blood" "$tmp/files" "$tmp/by_blood"
 wait $one
-python3 -I BeeModel/exchange_interop/cases.py compare "$tmp/by_rattle" "$tmp/by_blood"
+"${PYTHON:-python3}" -I BeeModel/exchange_interop/cases.py compare "$tmp/by_rattle" "$tmp/by_blood"

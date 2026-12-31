@@ -190,7 +190,17 @@ you watch; Escape or F12 goes back to the model, and F11 shows the last one agai
 how many rays each point gets, taking noise out, brightness, colours and the light all around: they belong to the scene, so undo and Save cover
 them. Save there writes a PNG. `./run.sh render` starts with a scene that has lights, glass and metal.
 
-`BeeModel/render` follows the rays, on all cores and without the graphics card. Not yet: a photograph as the light all around, and films. A light or a camera can't be added here yet, but one that came with a file is used.
+Made by says who follows the rays: the graphics card, if it can, or all cores of the processor; without a choice it is whichever is faster. Both make the
+same picture. Sky, under Light all around, puts a photograph around the scene for its light: `.hdr` and `.exr` files have the most of that. Sky turn turns it.
+
+The menu Add has lights and cameras, and Properties has their values. 0 looks through the camera and back, and Ctrl+Alt+0 puts it where you look from, or
+makes one there.
+
+Make a film…, in the menu Render or beside the picture, makes a picture of each frame of the timeline, with all that falls and moves. By how its name ends it becomes
+an MP4, WebM, GIF or MKV, for which `ffmpeg` has to be installed, or with `.png` a folder of numbered pictures. Stop keeps what there is, and such a folder goes on
+where it was stopped. In a script that is `run render.film path=~/x.mp4 start=1 end=50`, and `render.start device=GPU` or `CPU` says who makes a picture.
+
+`BeeModel/render` follows the rays on the processor, and `BeeModel/view` has the graphics card do it.
 `./run.sh rendering` makes the same pictures here and in beemodelrt and compares them, which needs `rustc` and a checkout of beemodelrt beside
 this one; `./run.sh rendering quick` tests the rest.
 
@@ -206,7 +216,7 @@ copies and X deletes. T says how it goes on to the next key (it jumps, goes even
 and after the last, such as the same again. The right button has a menu of all that. Ctrl+Tab shows the same keys as curves, whose handles can be dragged while the
 view follows. What has keys pushes what falls. `./run.sh timeline` tests it.
 
-Not yet: films as files.
+Render, Make a film… makes a film of it: see Pictures.
 
 ## Bones
 
@@ -288,8 +298,8 @@ the sky and the settings of pictures, collections as folders, copies, modifiers,
 file has from other files comes too, if those lie where it says. An older file has to be saved again with a newer Blender. In a scene that
 has something already the sky, the film and the settings stay as they are. `./run.sh FILE.blend` opens one, and `./run.sh blender` a
 sample: F12 makes a picture of it, as Blender does. Bones come with their weights and
-movement, and bend here as they do there, and normals that were set by hand stay. Not yet: a photograph all around, and
-modifiers that aren't here.
+movement, and bend here as they do there, normals that were set by hand stay, and a photograph all around gives its light.
+Not yet: modifiers that aren't here.
 
 GLB and glTF files (.glb, .gltf) bring a whole scene too: meshes, materials, pictures, lights, cameras, and what moves, with a key for each
 frame. Data beside a .gltf comes along if it is in the same folder. `./run.sh toys` opens a sample from Blender. Not yet: bones that bend

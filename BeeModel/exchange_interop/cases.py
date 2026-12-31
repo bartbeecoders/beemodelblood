@@ -1,9 +1,13 @@
 """`make OUT N STEPS`: OBJ, STL and MTL files as other programs write them, and as nobody should, N of each and as many damaged;
-half as many pictures, PNG and, if Python has Pillow, JPEG; and what is in the STEP files of the folder STEPS, 40 times damaged for each.
+half as many pictures, PNG and HDR and, if Python has them, JPEG by Pillow and EXR by OpenEXR; and what is in the STEP files of the folder STEPS, 40 times damaged for each.
 `compare A B`: whether two runs found the same in them."""
-import io, os, random, re, struct, sys, zlib
+import io, os, random, re, struct, sys, tempfile, zlib
 try: from PIL import Image
 except ImportError: Image = None
+try:
+    import OpenEXR
+    import numpy
+except ImportError: OpenEXR = None
 
 def num(r):
     k = r.randrange(12)
@@ -104,6 +108,64 @@ def jpeg(r):
     small.resize((w, h), Image.BICUBIC).save(out, "JPEG", quality=r.randrange(5, 100), progressive=r.random() < .5, optimize=r.random() < .3, **more)
     return out.getvalue()
 
+def hdr(r):
+    w, h = r.choice([r.randrange(1, 12), r.randrange(8, 300)]), r.randrange(1, 20)
+    out = b"#?RADIANCE\n" + r.choice([b"", b"# by hand\n"]) + r.choice([b"FORMAT=32-bit_rle_rgbe\n"] * 9 + [b"FORMAT=32-bit_rle_xyze\n"]) + b"EXPOSURE=1\n\n" + r.choice([b"-Y %d +X %d\n"] * 9 + [b"+Y %d +X %d\n"]) % (h, w)
+    how = r.randrange(3)
+    for y in range(h):
+        row = [bytes(r.randrange(2, 256) for _ in range(4))]
+        while len(row) < w: row.append(row[-1] if r.random() < .8 else bytes(r.randrange(2, 256) for _ in range(4)))
+        if how == 0 or how == 2 and w < 8: out += b"".join(row)
+        elif how == 1:
+            i = 0
+            while i < w:
+                n = 1
+                while i + n < w and row[i + n] == row[i]: n += 1
+                out += row[i]
+                k = n - 1
+                while k: out, k = out + bytes([1, 1, 1, k & 255]), k >> 8
+                i += n
+        else:
+            out += bytes([2, 2, w >> 8, w & 255])
+            for k in range(4):
+                line, i = bytes(p[k] for p in row), 0
+                while i < w:
+                    n = 1
+                    while i + n < w and n < 127 and line[i + n] == line[i]: n += 1
+                    if n > 2: out += bytes([128 + n, line[i]])
+                    else: n = min(w - i, r.randrange(1, 129)); out += bytes([n]) + line[i:i + n]
+                    i += n
+    return out
+
+def exr(r):
+    parts = []
+    many = r.choice([1, 1, 1, 2, 3])
+    for part in range(many):
+        w, h = r.randrange(1, 90), r.randrange(1, 90)
+        n = numpy.random.default_rng(r.randrange(1 << 30))
+        names = r.choice([["R", "G", "B"]] * 4 + [["R", "G", "B", "A", "Z"], ["Y"], ["ViewLayer.Combined.R", "ViewLayer.Combined.G", "ViewLayer.Combined.B", "ViewLayer.Depth.Z"], ["a.r", "a.g", "a.b", "R", "G", "B"], ["Depth", "id"]])
+        channels = {}
+        smooth = r.random() < .6
+        for name in names:
+            kind = r.choice([numpy.float16] * 3 + [numpy.float32] * 2 + [numpy.uint32]) if r.random() < .3 else (numpy.float16 if part % 2 == 0 else numpy.float32)
+            y, x = numpy.mgrid[0:h, 0:w]
+            v = numpy.sin(x * n.uniform(0, .3) + n.uniform(0, 6)) * numpy.cos(y * n.uniform(0, .3)) + 1 if smooth else n.random((h, w)) * 10.0 ** n.integers(-3, 4)
+            if r.random() < .2: v = v - 1
+            v = numpy.array(v if kind != numpy.uint32 else abs(v) * 9, kind)
+            if kind != numpy.uint32 and r.random() < .1: v[n.integers(h), n.integers(w)] = r.choice([numpy.inf, -numpy.inf, numpy.nan, 6e4, 1e-7])
+            channels[name] = OpenEXR.Channel(name, v)
+        pack = r.choice([OpenEXR.NO_COMPRESSION, OpenEXR.RLE_COMPRESSION, OpenEXR.ZIPS_COMPRESSION, OpenEXR.ZIP_COMPRESSION, OpenEXR.PIZ_COMPRESSION, OpenEXR.PIZ_COMPRESSION, OpenEXR.PXR24_COMPRESSION, OpenEXR.B44_COMPRESSION, OpenEXR.B44A_COMPRESSION, OpenEXR.DWAA_COMPRESSION, OpenEXR.DWAB_COMPRESSION])
+        header = {"compression": pack, "type": OpenEXR.scanlineimage, "displayWindow": ((0, 0), (89, 89))}
+        if r.random() < .3: header |= {"type": OpenEXR.tiledimage, "tiles": OpenEXR.TileDescription()}; header["tiles"].xSize, header["tiles"].ySize = r.randrange(1, 40), r.randrange(1, 40)
+        if r.random() < .2:
+            x, y = r.randrange(-50, 50), r.randrange(-50, 50)
+            header["dataWindow"] = ((x, y), (x + w - 1, y + h - 1))
+        if many > 1: header["name"] = f"part{part}"
+        parts.append(OpenEXR.Part(header, channels, f"part{part}"))
+    with tempfile.TemporaryDirectory() as t:
+        OpenEXR.File(parts).write(t + "/a.exr")
+        return open(t + "/a.exr", "rb").read()
+
 def hurt(r, d):
     d = bytearray(d)
     for i in range(r.randrange(1, 6)):
@@ -161,11 +223,12 @@ if sys.argv[1] == "make":
             open(f"{sys.argv[2]}/{i:05} hurt.{end}", "wb").write(hurt(r, whole))
     p = random.Random(6)
     for i in range(int(sys.argv[3]) // 2):
-        for make in (png, jpeg) if Image else (png,):
+        for make in [png, hdr] + [jpeg] * bool(Image) + [exr] * bool(OpenEXR):
             whole = make(p)
             open(f"{sys.argv[2]}/{i:05} {make.__name__}.pic", "wb").write(whole)
             open(f"{sys.argv[2]}/{i:05} {make.__name__} hurt.pic", "wb").write(hurt(p, whole))
     if not Image: print("no JPEG files: Python has no Pillow")
+    if not OpenEXR: print("no EXR files: Python has no OpenEXR (pip install OpenEXR)")
     for name in sorted(os.listdir(sys.argv[4])):
         d = open(f"{sys.argv[4]}/{name}", "rb").read()
         end = b"END-ISO-10303-21;\n"
@@ -182,7 +245,11 @@ else:
     seam = [i for i in bad if re.match(rb"[^\n]* hurt \d+\.step\n", a[i])]
     few = sum(bool(re.match(rb"[^\n]* hurt \d+\.step\n", x)) for x in a) // 100
     if len(seam) <= few: bad = [i for i in bad if i not in seam]
+    # Of a damaged EXR the packed bytes can end in the middle of the last number: beemodelrt gives those up, and here it is read.
+    short = [i for i in bad if re.match(rb"[^\n]* exr hurt\.pic\n", a[i]) and b"\nno: " in a[i] and b"\nno: " not in b[i]]
+    some = sum(bool(re.match(rb"[^\n]* exr hurt\.pic\n", x)) for x in a) // 200
+    if len(short) <= some: bad = [i for i in bad if i not in short]
     read = sum(b"\nno: " not in x for x in a)
-    print(f"{len(a)} files, {read} of them read, {len(bad)} differ, {len(near)} only in the last bits of a place, and {len(seam)} damaged STEP files (of which {few} may)")
+    print(f"{len(a)} files, {read} of them read, {len(bad)} differ, {len(near)} only in the last bits of a place, and {len(seam)} damaged STEP files (of which {few} may) and {len(short)} damaged EXR files (of which {some} may)")
     for i in bad[:5]: print(a[i][:600], b[i][:600], sep="\n  -- and --\n")
     sys.exit(len(a) != len(b) or bool(bad) or not a)

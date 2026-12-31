@@ -1,0 +1,186 @@
+/// Lights and cameras by commands, and views that look through a camera.
+namespace bee_ops
+
+const EMPTIES: [str; 6] = ["Light", "Sun", "Spot", "Area", "Camera", "Empty"]
+priv fn colour_of(g: bee_commands.Given, mut s: bee_scene.Scene, i: u64) -> Result<bool, str> {
+    let .Some(c) = g.vector("color") else { return .Ok(false) }
+    for v in c { if !(v >= 0.0 && v <= 1.0) { return .Err("a colour is from 0 to 1") } }
+    s.touch(i)
+    s.objects[i].looks[0].color = c
+    .Ok(true)
+}
+/// `seen`: from where one looks, for what has to be seen, or to see.
+priv fn add_object(mut s: bee_scene.Scene, seen: bee_scene.Camera, g: bee_commands.Given) -> Result<str, str> {
+    let kind = g.text("kind") ?? "Cube"
+    let name = (g.text("name") ?? kind.clone()).clone()
+    if !is_name(name) { return .Err("a name needs 1 to 200 characters") }
+    let turn = vector(g, "turn")
+    let lamp = bee_scene.lamp_named(if kind == "Light" { "Point" } else { kind })
+    if lamp.is_none() && g.number("power").is_some() { return .Err("only a light has power") }
+    if kind == "Empty" && g.vector("color").is_some() || kind == "Camera" && g.vector("color").is_some() { return .Err("only a shape or a light has a colour") }
+    // A light is of no use inside of what is looked at.
+    let i = if lamp is .Some(k) {
+        let l = bee_scene.Light.new(k)
+        l.power = g.number("power") ?? l.power
+        if !l.is_sound() { return .Err("a power is from 0 to a billion") }
+        s.add_light(name.trim(), l, vector(g, "at") ?? seen.target.plus(bee_scene.Vec3.new(0.0, 0.0, 4.0)), turn ?? if k == .Sun { bee_scene.Vec3.new(35.0, 0.0, 35.0) } else { bee_scene.Vec3.zero() })
+    } else if kind == "Camera" {
+        s.add_camera(name.trim(), bee_scene.Optics {}, vector(g, "at") ?? seen.eye(), turn ?? bee_scene.turned_from(seen.axes().back))
+    } else if kind == "Empty" {
+        s.add_empty(name.trim(), 1.0, vector(g, "at") ?? seen.target, turn ?? bee_scene.Vec3.zero())
+    } else {
+        let i = s.add(kind, name.trim(), vector(g, "at") ?? bee_scene.Vec3.zero())
+        if turn is .Some(t) { s.objects[i].turn = t }
+        i
+    }
+    if colour_of(g, mut s, i) is .Err(why) { return .Err(why.clone()) }
+    .Ok("Added ${s.objects[i].name}")
+}
+/// The one of that name, or those that are selected.
+priv fn asked(s: bee_scene.Scene, g: bee_commands.Given) -> Result<Vec<u64>, str> {
+    let .Some(name) = g.text("name") else { return some(s) }
+    if s.named(name) is .Some(i) { .Ok([i]) } else { .Err("no object \"$name\"") }
+}
+priv fn set_light(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let ids = match asked(s, g) { .Ok(l) => [i for i in l if s.objects[i].light().is_some()], .Err(why) => return .Err(why.clone()) }
+    if ids.is_empty() { return .Err("that isn't a light") }
+    for i in ids {
+        let .Some(l) = s.objects[i].light() else { continue }
+        if g.text("kind") is .Some(name) && bee_scene.lamp_named(name) is .Some(k) && k != l.lamp { l = bee_scene.Light.new(k) }
+        l.power = g.number("power") ?? l.power
+        // One side given: a square.
+        if g.number("size") is .Some(v) {
+            l.size = v
+            if l.lamp == .Area { l.height = v }
+        }
+        l.height = g.number("height") ?? l.height
+        l.cone = g.number("cone") ?? l.cone
+        l.soft = g.number("soft") ?? l.soft
+        if !l.is_sound() { return .Err("a power is 0 or more, a size too, a cone from 1 to 180 degrees, and soft from 0 to 1") }
+        s.set_light(i, l)
+    }
+    .Ok("")
+}
+/// Without a name: the one that pictures are made with.
+priv fn set_camera(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let i: u64 = 0
+    if g.text("name") is .Some(name) {
+        let .Some(k) = s.named(name) else { return .Err("no object \"$name\"") }
+        i = k
+    } else {
+        let .Some(k) = s.eye() else { return .Err("there is no camera") }
+        i = k
+    }
+    let .Some(l) = s.objects[i].lens() else { return .Err("that isn't a camera") }
+    let new = bee_scene.Optics {
+        length: g.number("length") ?? l.length, stop: g.number("stop") ?? l.stop, focus: g.number("focus") ?? l.focus, wide: g.number("wide") ?? l.wide,
+        shift: [g.number("right") ?? l.shift[0], g.number("up") ?? l.shift[1]], near: g.number("near") ?? l.near,
+    }
+    if !new.is_sound() { return .Err("a lens is from 1 to 5000 mm, a stop 0 or from 0.1 to 128, what is in focus more than 1 mm away, what is seen without perspective 1 mm or wider, a shift at most 10, and what is too near to be seen 0 or more") }
+    s.set_lens(i, new)
+    if g.flag("use") == .Some(true) { s.use_camera(i) }
+    .Ok("")
+}
+/// The camera goes to where one looks from; or a new one is there.
+priv fn camera_here(mut e: Editor) -> Result<str, str> {
+    let c = e.camera
+    let a = c.axes()
+    // From far away for a flat view, as a camera has perspective.
+    let to = bee_scene.Mat4.identity()
+    let k: u64 = 0
+    for v in [a.right, a.up, a.back] {
+        for n in 0..3 { to.m[k * 4 + n] = v.get(n) }
+        k += 1
+    }
+    let focus = c.distance.max(0.01)
+    if e.scene.eye() is .Some(i) {
+        // Through itself it is there already.
+        if e.inside == .Some(i) { return .Ok("") }
+        e.scene.use_camera(i)
+        let was = e.scene.stand(i)
+        e.scene.touch_place(i)
+        e.scene.stand_at(i, bee_scene.Stand { at: c.eye(), turn: to.euler(was.turn), ..was })
+        if e.scene.objects[i].lens() is .Some(l) { e.scene.set_lens(i, bee_scene.Optics { focus, ..l }) }
+        return .Ok("Moved the camera here")
+    }
+    let fov = ((c.fov * 0.5 * bee_scene.RAD).tan() * e.room()).atan() * 2.0 / bee_scene.RAD
+    let _ = e.scene.add_camera("Camera", bee_scene.Optics { length: bee_scene.lens_of(fov, e.scene.setup.aspect()), focus }, c.eye(), to.euler(bee_scene.Vec3.zero()))
+    .Ok("Made a camera here")
+}
+
+/// How far the camera's picture lies to the side of where it looks, and above that, in heights of the picture.
+priv fn askew(s: bee_scene.Scene) -> (f32, f32) {
+    let .Some(i) = s.eye() else { return (0.0, 0.0) }
+    let .Some(l) = s.objects[i].lens() else { return (0.0, 0.0) }
+    let k = s.setup.aspect().max(1.0)
+    (l.shift[0] * k, l.shift[1] * k)
+}
+/// Part of the view's height that the picture takes when it looks through a camera.
+pub fn Editor.room(e: Editor) -> f32 {
+    let aspect = e.scene.setup.aspect()
+    // One that lies to the side has to be in the view as well.
+    let (x, y) = askew(e.scene)
+    0.9 * (e.w / e.h.max(1.0) / aspect / (1.0 + x.abs() * 2.0 / aspect)).min(1.0 / (1.0 + y.abs() * 2.0))
+}
+/// Where the picture is in the view: from the left and from the top, how wide and how high.
+pub fn Editor.framed(e: Editor) -> [f32; 4] {
+    let h = e.room() * e.h
+    let w = h * e.scene.setup.aspect()
+    let (x, y) = askew(e.scene)
+    [(e.w - w) * 0.5 + x * h, (e.h - h) * 0.5 - y * h, w, h]
+}
+/// Through the camera from now on, wherever that goes.
+fn Editor.look_through(mut e: Editor) {
+    e.inside = e.scene.eye()
+    e.follow()
+}
+/// Keeps to the camera that the view looks through. It may be another one now, or be gone.
+pub fn Editor.follow(mut e: Editor) {
+    if e.inside.is_none() { return }
+    let .Some(i) = e.scene.eye() else {
+        e.leave()
+        return
+    }
+    let .Some(c) = e.scene.through(i, e.camera.distance.min(50.0), e.room()) else { return }
+    if e.before.is_none() { e.before = .Some((e.camera.fov, e.camera.flat)) }
+    e.inside = .Some(i)
+    e.camera = c
+}
+/// From here on it goes its own way.
+pub fn Editor.leave(mut e: Editor) {
+    if e.inside.is_none() { return }
+    e.camera = e.own_camera()
+    e.inside = .None
+    e.before = .None
+}
+/// The view's own, as it would be if it didn't look through a camera of the scene.
+pub fn Editor.own_camera(e: Editor) -> bee_scene.Camera {
+    let c = e.camera
+    if e.inside.is_none() { return c }
+    c.roll = 0.0
+    c.near = 0.0
+    if c.flat && e.before is .Some(b) {
+        // What is in the middle stays as large as it was.
+        c.distance = c.distance * (c.fov * 0.5 * bee_scene.RAD).tan() / (b.0 * 0.5 * bee_scene.RAD).tan()
+        c.fov = b.0
+        c.flat = b.1
+    }
+    c.fov = c.fov.max(10.0).min(100.0)
+    c
+}
+/// The view is turned, moved or brought closer with the pointer: that leaves the camera where it is.
+pub fn Editor.orbit(mut e: Editor, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 { return }
+    e.leave()
+    e.camera.orbit(dx, dy)
+}
+pub fn Editor.pan(mut e: Editor, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 { return }
+    e.leave()
+    e.camera.pan(dx, dy, e.h)
+}
+pub fn Editor.zoom(mut e: Editor, steps: f32) {
+    if steps == 0.0 { return }
+    e.leave()
+    e.camera.zoom(steps)
+}

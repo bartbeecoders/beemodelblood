@@ -126,7 +126,10 @@ fn Model.end_all(mut m: Model) {
 fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim, bee_window.Shim } {
     if !m.render.show(scale) { m.doc.ed.say("The graphics card has no room to show the picture; it can be saved", true) }
     if !send_picture(mut m) { m.doc.ed.say("The graphics card has no room to show the picture in the UV editor", true) }
-    if m.blind { return }
+    if m.blind {
+        m.render.trace_not()
+        return
+    }
     if !m.view.open() {
         m.blind = true
         return
@@ -136,6 +139,7 @@ fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim, bee_window.Shim }
         m.view.changed()
         m.doc.other = false
     }
+    m.render.trace(mut m.view)
     if m.doc.ed.scene.is_open() { m.view.changed() }
     let nudged = m.doc.ed.scene.take_nudged()
     let stale = m.doc.ed.scene.take_stale()
@@ -144,11 +148,19 @@ fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim, bee_window.Shim }
     let _ = m.doc.ed.edited()
     if m.doc.ed.chisels() && m.doc.ed.mask_on() is .Some(i) { m.view.mask(m.doc.ed.scene, i, m.doc.ed.mask(), m.doc.ed.masked, scale.max(1.0)) } else { m.view.edit(m.doc.ed.scene, m.doc.ed.net, m.doc.ed.sees_through(), scale.max(1.0)) }
     let tinted = show_weights(mut m)
+    // What was moved since a camera was looked through may be that one.
+    if !m.render.open {
+        for a in m.desk.shown { if a.kind == VIEW && m.doc.ed.eye_of(a.id) is .Some(e) && e.inside.is_some() {
+            m.doc.ed.look_by(a.id, inner(a).w, inner(a).h)
+            m.doc.ed.follow()
+        } }
+        m.doc.ed.look_by(m.desk.main, m.at.w, m.at.h)
+    }
     // Behind the page of a picture there is nothing to draw.
     let views: Vec<bee_view.Shown> = []
     if !m.render.open { for a in m.desk.shown { if a.kind == VIEW && m.doc.ed.eye_of(a.id) is .Some(e) {
         let r = inner(a)
-        views.push(bee_view.Shown { camera: e.camera, x: (r.x * scale).round(), y: (r.y * scale).round(), w: (r.w * scale).round(), h: (r.h * scale).round(), shading: if tinted { .Material } else { e.shading } })
+        views.push(bee_view.Shown { camera: e.camera, x: (r.x * scale).round(), y: (r.y * scale).round(), w: (r.w * scale).round(), h: (r.h * scale).round(), shading: if tinted { .Material } else { e.shading }, inside: e.inside })
     } } }
     m.view.show(m.doc.ed.scene, views, m.doc.ed.grid, scale)
 }
@@ -164,7 +176,7 @@ priv fn command(mut m: Model, mut u: bee_ui.Ui, name: str) {
         "Import…" => ask_import(mut m, mut u)
         "Export…" => ask_export(mut m, mut u)
         "Recover…" => m.files.recover(mut u, mut m.doc)
-        _ => m.files.leave(mut u, mut m.doc)
+        _ => if !film_holds(mut m) { m.files.leave(mut u, mut m.doc) }
     }
 }
 priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
@@ -186,13 +198,7 @@ priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
     }
     let edits = m.doc.ed.is_editing()
     if !edits && u.menu("Add") {
-        let icons: [bee_ui.Icon; 6] = [.Cube, .Sphere, .Cylinder, .Cone, .Plane, .Torus]
-        for k in 0..6 {
-            u.picture(icons[k])
-            if u.item(bee_scene.PRIMITIVES[k], "") { let _ = m.run(u, "object.add kind=${bee_scene.PRIMITIVES[k]}") }
-        }
-        new_sketches(mut m, mut u)
-        add_moving(mut m, mut u)
+        of_adding(mut m, mut u)
         u.end_menu()
     }
     if m.doc.ed.drafts() {
@@ -215,12 +221,17 @@ priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
     if u.menu("Render") {
         for c in RENDER_COMMANDS[..3] { if u.item_if(c.label, bee_commands.key_for(RENDER_KEYS, c.id), c.id != "render.stop" || m.render.works(), false) { let _ = m.run(u, c.id) }
             u.tip(c.about) }
+        if u.item_if("Make a film…", "", !m.render.works(), false) { ask_film(mut m, mut u) }
+        u.tip("A picture of each frame, and a film of those")
         u.end_menu()
     }
     if u.menu("View") {
         entry(mut m, mut u, "view.all", true)
         entry(mut m, mut u, "view.selected", !m.doc.ed.scene.selected().is_empty())
         for c in ["view.front", "view.back", "view.right", "view.left", "view.top", "view.bottom"] { entry(mut m, mut u, c, true) }
+        if u.item_if("Through the camera", bee_ops.hint("view.camera"), m.doc.ed.scene.eye().is_some(), m.doc.ed.inside.is_some()) { let _ = m.run(u, "view.camera") }
+        u.tip("Shows what a picture will have")
+        entry(mut m, mut u, "camera.here", true)
         if u.item_if("Perspective", bee_ops.hint("view.flat"), true, !m.doc.ed.camera.flat) { let _ = m.run(u, "view.flat") }
         if u.item_if("Grid", "", true, m.doc.ed.grid) { let _ = m.run(u, "view.grid") }
         u.group("Areas")
@@ -246,6 +257,28 @@ priv fn entry(mut m: Model, mut u: bee_ui.Ui, order: str, on: bool) {
     if u.item_if(bee_ops.COMMANDS[k].label, bee_ops.hint(order), on, false) { let _ = m.run(u, order) }
     if !bee_ops.COMMANDS[k].about.is_empty() { u.tip(bee_ops.COMMANDS[k].about) }
 }
+/// The menu Add: in the bar, and where the pointer is with Shift+A.
+priv fn of_adding(mut m: Model, mut u: bee_ui.Ui) {
+    let icons: [bee_ui.Icon; 6] = [.Cube, .Sphere, .Cylinder, .Cone, .Plane, .Torus]
+    for k in 0..6 {
+        u.picture(icons[k])
+        if u.item(bee_scene.PRIMITIVES[k], "") { let _ = m.run(u, "object.add kind=${bee_scene.PRIMITIVES[k]}") }
+    }
+    u.group("Lights and cameras")
+    for l in LAMPS {
+        u.picture(l.1)
+        if u.item(l.0, "") { let _ = m.run(u, "object.add kind=${l.2}") }
+        u.tip(l.3)
+    }
+    new_sketches(mut m, mut u)
+    add_moving(mut m, mut u)
+}
+const LAMPS: [(str, bee_ui.Icon, str, str); 6] = [
+    ("Light", .Light, "Light", "It shines to all sides, as a bulb. Lights are seen in the shading Rendered, and in pictures: F12"), ("Sun", .World, "Sun", "Light from one side that is as strong everywhere. Only how it is turned matters"),
+    ("Spot", .Cone, "Spot", "A cone of light"), ("Area light", .Plane, "Area", "A bright rectangle: soft light and soft shadows"),
+    ("Camera", .Camera, "Camera", "It is put where you look from. The first is the one that pictures are made with; 0 looks through it"), ("Empty", .Empty, "Empty", "A place for others to hang on. Pictures don't have it"),
+]
+const ADDING: str = "adding"
 /// What blows, sprays and pours, in the menu Add.
 priv fn add_moving(mut m: Model, mut u: bee_ui.Ui) {
     if u.item("Bone", "") { let _ = m.run(u, "bone.add") }
@@ -339,8 +372,9 @@ priv fn over(m: Model, mut u: bee_ui.Ui) {
     u.draw.push_clip(r)
     lines(m, mut u)
     sketch_ghosts(m, mut u)
+    if m.doc.ed.inside.is_some() { mask(m, mut u) }
     let w = (r.w - 120.0).max(0.0)
-    let name = if m.doc.ed.camera.flat { "Orthographic" } else { "Perspective" }
+    let name = "${if m.doc.ed.inside.is_some() { "Camera " } else { "" }}${if m.doc.ed.camera.flat { "Orthographic" } else { "Perspective" }}"
     if m.doc.ed.scene.editing is .Some(i) {
         let c = m.doc.ed.chosen()
         name = "$name    Edit mode: ${m.doc.ed.scene.objects[i].name}, ${c.on.len()} of ${m.doc.ed.how_many_there()} ${bee_ops.level_name(c.level).lower()}"
@@ -377,6 +411,17 @@ priv fn over(m: Model, mut u: bee_ui.Ui) {
     if m.doc.ed.view == m.desk.main { brush_ring(m, mut u, r) }
     u.draw.pop_clip()
 }
+/// What the picture won't have is darker.
+priv fn mask(m: Model, mut u: bee_ui.Ui) {
+    let r = m.at
+    let p = m.doc.ed.framed()
+    let f = bee_ui.Rect.new(r.x + p[0], r.y + p[1], p[2], p[3])
+    let dark = bee_ui.Color.hex(0).fade(0.45)
+    for b in [bee_ui.Rect.new(r.x, r.y, r.w, f.y - r.y), bee_ui.Rect.new(r.x, f.y + f.h, r.w, r.y + r.h - f.y - f.h), bee_ui.Rect.new(r.x, f.y, f.x - r.x, f.h), bee_ui.Rect.new(f.x + f.w, f.y, r.x + r.w - f.x - f.w, f.h)] {
+        if b.w > 0.0 && b.h > 0.0 { u.draw.rect(b, 0.0, dark) }
+    }
+    u.draw.border(f, 0.0, 1.0, bee_ui.Color.hex(0xffffff).fade(0.35))
+}
 /// Which way X, Y and Z go, in the corner. A click on one looks along it, and again from the other side.
 priv fn axes(mut m: Model, mut u: bee_ui.Ui) {
     let r = m.at
@@ -404,6 +449,12 @@ priv fn axes(mut m: Model, mut u: bee_ui.Ui) {
         let b = bee_ui.Rect.new(x + right[i] * 30.0 - 8.0, y - up[i] * 30.0 - 8.0, 16.0, 16.0)
         if u.spot(b, "Along ${names[i]}##${m.doc.ed.view}").clicked { let _ = m.run(u, if back[i].abs() > 0.999 { "view.opposite" } else { ["view.right", "view.back", "view.top"][i] }) }
     }
+    if m.doc.ed.scene.eye().is_none() { return }
+    let b = bee_ui.Rect.new(x - 13.0, y + 44.0, 26.0, 26.0)
+    u.draw.rect(b, 13.0, bee_ui.Color.hex(0).fade(0.28))
+    u.cover(b)
+    if u.switch_in(b, "Camera view##${m.doc.ed.view}", .Camera, m.doc.ed.inside.is_some()) { let _ = m.run(u, "view.camera") }
+    u.tip("Through the camera, and back: ${bee_ops.hint("view.camera")}")
 }
 
 impl bee_shell.App for Model {
@@ -445,6 +496,10 @@ impl bee_shell.App for Model {
         folder_menus(mut m, mut u)
         if u.popup(OBJECT) {
             if m.doc.ed.is_editing() { of_mesh(mut m, mut u) } else { of_object(mut m, mut u) }
+            u.end_menu()
+        }
+        if u.popup(ADDING) {
+            of_adding(mut m, mut u)
             u.end_menu()
         }
         if u.popup(DELETE) {
@@ -489,7 +544,7 @@ impl bee_shell.App for Model {
                 sketch_move(mut m)
             }
             .Scroll { x, .. } => {
-                if m.doc.ed.transform.is_some() { wheel(mut m, -x / 15.0) } else { m.doc.ed.camera.zoom(-x / 15.0) }
+                if m.doc.ed.transform.is_some() { wheel(mut m, -x / 15.0) } else { m.doc.ed.zoom(-x / 15.0) }
                 m.point(m.x, m.y)
             }
             .Leave => {
@@ -528,21 +583,28 @@ impl bee_shell.App for Model {
             _ => {}
         }
     }
-    fn busy(m: Self) -> bool { m.doc.ed.scene.plays || (m.doc.ed.scene.is_behind() && !m.render.open && !m.files.browser.is_open()) || m.view.traced.more }
+    fn busy(m: Self) -> bool { m.doc.ed.scene.plays || (m.doc.ed.scene.is_behind() && !m.render.open && !m.files.browser.is_open()) || m.view.traced.more || m.render.hurries() }
     fn done(m: Self) -> bool { m.files.quit }
     fn title(m: Self) -> str { m.files.title(m.doc) }
     fn grabs(m: Self) -> bool { m.doc.ed.transform.is_some() || m.time.floats() || m.curve.floats() || m.nodes.floats() || m.brush.gauge.is_some() }
     fn command(mut m: Self, text: str, mut u: bee_ui.Ui) -> Result<str, str> {
         let (id, rest) = bee_commands.parted(text)
-        if id == IMPORT.id { order_import(mut m, mut u, rest) } else if id == EXPORT.id { order_export(mut m, mut u, rest) } else if id == PICTURE.id { order_picture(mut m, mut u, rest) } else { m.run(u, text) }
+        if id == IMPORT.id { order_import(mut m, mut u, rest) } else if id == EXPORT.id { order_export(mut m, mut u, rest) } else if id == PICTURE.id { order_picture(mut m, mut u, rest) } else if id == SKY.id { order_sky(mut m, mut u, rest) } else { m.run(u, text) }
     }
     fn close(mut m: Self, mut u: bee_ui.Ui) -> bool {
+        if film_holds(mut m) { return false }
         m.end_all()
         m.files.leave(mut u, mut m.doc)
         m.files.quit
     }
-    fn preferences(m: Self) -> str { "${m.files.write()}${m.trade.write()}" }
-    fn prefer(mut m: Self, line: str) -> bool { m.trade.read(line) || m.files.read(line) }
+    fn preferences(m: Self) -> str { "render ${if m.render.device is .Some(g) { if g { "GPU" } else { "CPU" } } else { "Automatic" }}\n${m.files.write()}${m.trade.write()}" }
+    fn prefer(mut m: Self, line: str) -> bool {
+        if line.starts_with("render ") {
+            m.render.device = device_of(.Some(line[7..].clone()))
+            return true
+        }
+        m.trade.read(line) || m.files.read(line)
+    }
     fn wants(mut m: Self) -> Vec<bee_shell.Ask> { m.files.take_wants() }
     fn hear(mut m: Self, move t: bee_shell.Told, mut u: bee_ui.Ui) { if t is .Other { .. } { hear_import(mut m, mut u) } else { m.files.hear(mut u, mut m.doc, move t) } }
     fn holds(m: Self) -> bool { m.files.holds() }
@@ -552,6 +614,7 @@ impl bee_shell.App for Model {
         m.files.end(mut m.doc)
     }
     fn works(m: Self) -> bool { m.render.waits() }
+    fn hurries(m: Self) -> bool { m.render.hurries() }
     fn layout(m: Self) -> str { m.desk.kept() }
     fn restore(mut m: Self, text: str) { m.desk.read(text) }
 }
@@ -564,7 +627,7 @@ priv fn wheel(mut m: Model, by: f32) {
     while m.wheel.abs() >= 1.0 {
         let up = m.wheel > 0.0
         m.wheel -= if up { 1.0 } else { -1.0 }
-        if !m.doc.ed.wheel(up) { m.doc.ed.camera.zoom(if up { 1.0 } else { -1.0 }) }
+        if !m.doc.ed.wheel(up) { m.doc.ed.zoom(if up { 1.0 } else { -1.0 }) }
     }
     m.view.changed()
 }
@@ -584,6 +647,8 @@ fn Model.fall(mut m: Model, work: (mut bee_physics.World, f32, [bee_physics.Led]
 fn Model.carry(mut m: Model, p: Pier, t: Tray) {
     m.trade.carry(p)
     if m.render.carry(t, m.doc.nth, m.doc.ed.scene.setup) is .Some(r) { hear_saved(mut m, r) }
+    let note = std.mem.replace(mut m.render.note, "")
+    if !note.is_empty() { m.doc.ed.say(note, false) }
 }
 /// So far the pointer goes before a press is a drag.
 const NEAR: f32 = 4.0
@@ -633,9 +698,9 @@ priv fn button(mut m: Model, mut u: bee_ui.Ui, which: i32, down: bool, mods: i32
 }
 priv fn drag(mut m: Model, dx: f32, dy: f32) {
     match m.drag {
-        .Orbit => m.doc.ed.camera.orbit(dx, dy)
-        .Pan => m.doc.ed.camera.pan(dx, dy, m.at.h)
-        .Zoom => m.doc.ed.camera.zoom(-dy * 0.05)
+        .Orbit => m.doc.ed.orbit(dx, dy)
+        .Pan => m.doc.ed.pan(dx, dy)
+        .Zoom => m.doc.ed.zoom(-dy * 0.05)
         .Paint => m.doc.ed.stroke_to(m.x - m.at.x, m.y - m.at.y)
         .Press { x, y, alt } => {
             if (m.x - x).abs() < NEAR && (m.y - y).abs() < NEAR { return }
@@ -709,6 +774,10 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
                     return
                 }
             }
+            if c == "shift+A" && !m.doc.ed.is_editing() {
+                u.open_popup(ADDING)
+                return
+            }
             if c == "K" && !m.doc.ed.is_editing() {
                 let _ = m.run(u, "app.key_menu")
                 return
@@ -729,7 +798,7 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
 }
 
 /// What `main` does with the command line: a file may come first, ours or another program's.
-fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
     // A word for a scene to try something with: see `run.sh`.
     let word = if args.is_empty() { "" } else { args[0].clone() }
@@ -765,6 +834,8 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     let m = Model.new(Doc.new(file), new_files(bee_shell.home_folder()))
     m.scripted = args.find_index({ a => a == "--do" }).is_some()
     m.home = bee_shell.home_folder()
+    m.render.programs = std.sys.Env.var_non_empty("BEE_FFMPEG") ?? std.sys.Env.var("PATH") ?? ""
+    m.render.has_ffmpeg = find_ffmpeg(m.render.programs).is_some()
     m.doc.sample = args.is_empty() || (path.is_none() && word.starts_with("--") && !still)
     m.desk.animates = word == "moving" || word == "bones" || word == "weights"
     m.desk.weaves = word == "nodes"
