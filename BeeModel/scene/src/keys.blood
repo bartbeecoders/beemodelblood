@@ -1,0 +1,475 @@
+/// Keys: which value something has at which frame, and what comes between them. See `pose.blood` for what they do.
+namespace bee_scene
+
+/// How it goes on from a key to the next one: it jumps there, goes evenly, or starts and stops gently.
+@derive(Copy, Eq, Show)
+pub enum Between { Constant, Linear, Bezier }
+pub const BETWEEN: [str; 3] = ["Constant", "Linear", "Bezier"]
+const ALL_BETWEEN: [Between; 3] = [.Constant, .Linear, .Bezier]
+pub fn Between.named(name: str) -> Option<Between> { if BETWEEN.find_index({ n => n == name }) is .Some(i) { .Some(ALL_BETWEEN[i]) } else { .None } }
+pub fn Between.place(b: Between) -> u64 { match b { .Constant => 0, .Linear => 1, .Bezier => 2 } }
+pub fn Between.name(b: Between) -> str { BETWEEN[b.place()].clone() }
+
+/// How a key's handles are made: to fit its neighbours; by hand, but in one line; each straight to the key next to it; or both by hand.
+@derive(Copy, Eq, Show)
+pub enum Hand { Auto, Aligned, Vector, Free }
+pub const HANDS: [str; 4] = ["Automatic", "Aligned", "Vector", "Free"]
+const ALL_HANDS: [Hand; 4] = [.Auto, .Aligned, .Vector, .Free]
+pub fn Hand.named(name: str) -> Option<Hand> { if HANDS.find_index({ n => n == name }) is .Some(i) { .Some(ALL_HANDS[i]) } else { .None } }
+pub fn Hand.name(h: Hand) -> str { match h { .Auto => HANDS[0].clone(), .Aligned => HANDS[1].clone(), .Vector => HANDS[2].clone(), .Free => HANDS[3].clone() } }
+
+/// What there is before the first key and after the last: it stays as it is there, goes on in a straight line, does the
+/// same again, does it again from where it came to, or goes to and fro.
+@derive(Copy, Eq, Show)
+pub enum Beyond { Hold, Straight, Repeat, Onward, Mirror }
+pub const BEYONDS: [str; 5] = ["Hold", "Straight", "Repeat", "Onward", "Mirror"]
+/// By its number in a file; what isn't known holds.
+pub fn Beyond.at(n: u64) -> Beyond { match n { 1 => .Straight, 2 => .Repeat, 3 => .Onward, 4 => .Mirror, _ => .Hold } }
+pub fn Beyond.named(name: str) -> Option<Beyond> { if BEYONDS.find_index({ n => n == name }) is .Some(i) { .Some(Beyond.at(i)) } else { .None } }
+pub fn Beyond.place(b: Beyond) -> u64 { match b { .Hold => 0, .Straight => 1, .Repeat => 2, .Onward => 3, .Mirror => 4 } }
+pub fn Beyond.name(b: Beyond) -> str { BEYONDS[b.place()].clone() }
+
+/// Values that belong together, and from where to where they go. `first`: the number of the first one; these numbers are in
+/// files, so they stay as they are. `parts`: what each is called, or "" for a value that is one number.
+pub struct Values { pub name: str, pub first: u32, pub count: u32, pub parts: str = "", pub low: f32, pub high: f32 }
+pub const VALUES: [Values; 14] = [
+    Values { name: "Location", first: 0, count: 3, parts: "XYZ", low: -1.0e6, high: 1.0e6 },
+    Values { name: "Rotation", first: 3, count: 3, parts: "XYZ", low: -1.0e6, high: 1.0e6 },
+    Values { name: "Scale", first: 6, count: 3, parts: "XYZ", low: -1.0e6, high: 1.0e6 },
+    Values { name: "Colour", first: 9, count: 3, parts: "RGB", low: 0.0, high: 1.0 },
+    Values { name: "Metallic", first: 12, count: 1, low: 0.0, high: 1.0 },
+    Values { name: "Roughness", first: 13, count: 1, low: 0.0, high: 1.0 },
+    Values { name: "Glow", first: 14, count: 1, low: 0.0, high: 1.0e6 },
+    Values { name: "Opacity", first: 15, count: 1, low: 0.0, high: 1.0 },
+    Values { name: "Power", first: 16, count: 1, low: 0.0, high: 1.0e9 },
+    Values { name: "Size", first: 17, count: 1, low: 0.0, high: 1.0e4 },
+    Values { name: "Lens", first: 18, count: 1, low: 1.0, high: 5000.0 },
+    Values { name: "f-stop", first: 19, count: 1, low: 0.0, high: 128.0 },
+    Values { name: "Focus", first: 20, count: 1, low: 0.001, high: 1.0e6 },
+    Values { name: "Visible", first: 21, count: 1, low: 0.0, high: 1.0 },
+]
+/// It is there or not: it only jumps.
+pub const VISIBLE: u32 = 21
+/// How many numbers there are. A file can have others, as the strength of a wind, which this version doesn't know.
+pub const PROPS: u32 = 22
+/// Those that all have which are made of one material: from here, before there.
+const LOOKS_FROM: u32 = 9
+const LOOKS_END: u32 = 16
+priv fn is_look(prop: u32) -> bool { prop >= LOOKS_FROM && prop < LOOKS_END }
+
+/// Which of `VALUES` this number is one of.
+pub fn values_with(prop: u32) -> Option<u64> { VALUES.find_index({ v => v.first <= prop && prop < v.first + v.count }) }
+pub fn values_named(name: str) -> Option<u64> { VALUES.find_index({ v => v.name == name }) }
+pub fn Values.props(v: Values) -> Vec<u32> { [p for p in v.first..v.first + v.count] }
+/// As in "Location X".
+pub fn prop_name(prop: u32) -> str {
+    let .Some(k) = values_with(prop) else { return "" }
+    let i = (prop - VALUES[k].first).to_u64()
+    if VALUES[k].count == 1 { return VALUES[k].name.clone() }
+    if VALUES[k].parts == "RGB" { return "${VALUES[k].name} ${["Red", "Green", "Blue"][i]}" }
+    "${VALUES[k].name} ${["X", "Y", "Z"][i]}"
+}
+
+@derive(Copy, Eq)
+pub struct Key {
+    pub at: f32
+    pub value: f32
+    pub between: Between = .Bezier
+    pub hand: Hand = .Auto
+    /// From the key to its handles, in frames and in what the value is measured in. Only Bezier uses them.
+    pub left: [f32; 2] = [0.0, 0.0]
+    pub right: [f32; 2] = [0.0, 0.0]
+    /// It is selected.
+    pub on: bool = false
+}
+priv fn key_like(a: Key, b: Key) -> bool { a.at == b.at && a.value == b.value && a.between == b.between && a.hand == b.hand && a.left == b.left && a.right == b.right }
+/// The keys of one number, in the order of their frames. No two are at the same one.
+@derive(Eq)
+pub struct Track { pub prop: u32, pub keys: Vec<Key> = [], pub before: Beyond = .Hold, pub after: Beyond = .Hold }
+/// All that moves of an object, in the order of their numbers. None of them is empty.
+@derive(Eq)
+pub struct Motion { pub tracks: Vec<Track> = [] }
+
+/// Keys nearer than this are at the same frame.
+const SAME_FRAME: f32 = 1.0e-3
+/// More than anybody needs on one number, and few enough for a file that is wrong.
+const KEYS_MOST: u64 = 1_000_000
+
+/// What it is at a frame.
+pub fn Track.at(t: Track, f: f32) -> f32 {
+    let n = t.keys.len()
+    if n == 0 { return 0.0 }
+    let a = t.keys[0]
+    let b = t.keys[n - 1]
+    if f >= a.at && f <= b.at { return t.inside(f) }
+    let early = f < a.at
+    let how = if early { t.before } else { t.after }
+    let end = if early { a } else { b }
+    if n == 1 || how == .Hold { return end.value }
+    let near = if early { t.keys[1] } else { t.keys[n - 2] }
+    let long = b.at - a.at
+    // How many times it was there already: less than none before the first key.
+    let times = ((f - a.at) / long).floor()
+    let on = (f - a.at - times * long).max(0.0).min(long)
+    if how == .Straight {
+        let h = if early { end.left } else { end.right }
+        // The first key says how it goes on after it, and the last is reached as the one before it says.
+        let slope: f32 = match if early { end.between } else { near.between } {
+            .Constant => 0.0
+            .Linear => (end.value - near.value) / (end.at - near.at)
+            .Bezier => if h[0].abs() > 1.0e-6 { h[1] / h[0] } else { 0.0 }
+        }
+        return end.value + slope * (f - end.at)
+    }
+    // Where one round ends and the next begins it is at its end, as in Blender.
+    if how == .Repeat { return if f > b.at && on <= 1.0e-4 { b.value } else { t.inside(a.at + on) } }
+    if how == .Onward { return t.inside(a.at + on) + times * (b.value - a.value) }
+    let back = (times * 0.5).floor() * 2.0 != times
+    t.inside(if back { b.at - on } else { a.at + on })
+}
+/// The place of the first key after a frame.
+priv fn after_frame(l: [Key], f: f32) -> u64 {
+    let low: u64 = 0
+    let high = l.len()
+    while low < high {
+        let k = (low + high) / 2
+        if l[k].at <= f { low = k + 1 } else { high = k }
+    }
+    low
+}
+/// The same, but where its keys are.
+fn Track.inside(t: Track, f: f32) -> f32 {
+    let n = after_frame(t.keys, f)
+    if n == 0 { return t.keys[0].value }
+    let a = t.keys[n - 1]
+    if n >= t.keys.len() { return a.value }
+    let b = t.keys[n]
+    let long = b.at - a.at
+    if a.between == .Constant || !(long > 0.0) { return a.value }
+    let u = (f - a.at) / long
+    if a.between == .Linear { return a.value + (b.value - a.value) * u }
+    // One that reaches beyond the other key would turn back in time: it gets shorter, as in Blender.
+    let r: [f32; 2] = [a.right[0].max(0.0), a.right[1]]
+    let l: [f32; 2] = [b.left[0].min(0.0), b.left[1]]
+    if r[0] > long { r = [long, r[1] * long / r[0]] }
+    if -l[0] > long { l = [-long, l[1] * long / -l[0]] }
+    let x1 = r[0] / long
+    let x2 = 1.0 + l[0] / long
+    let v = if (x1 - 1.0 / 3.0).abs() < 1.0e-4 && (x2 - 2.0 / 3.0).abs() < 1.0e-4 { u } else { solve_curve(x1, x2, u) }
+    curve(a.value, a.value + r[1], b.value + l[1], b.value, v)
+}
+priv fn curve(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    a * u * u * u + 3.0 * b * u * u * t + 3.0 * c * u * t * t + d * t * t * t
+}
+/// Where on a curve from 0 to 1, with these two between, `x` is.
+priv fn solve_curve(x1: f32, x2: f32, x: f32) -> f32 {
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    let t = x
+    for _ in 0..40 {
+        let far = curve(0.0, x1, x2, 1.0, t) - x
+        if far.abs() < 1.0e-6 { break }
+        if far > 0.0 { high = t } else { low = t }
+        let u = 1.0 - t
+        let steep = 3.0 * (u * u * x1 + 2.0 * u * t * (x2 - x1) + t * t * (1.0 - x2))
+        let next = t - far / steep
+        t = if next > low && next < high { next } else { (low + high) * 0.5 }
+    }
+    t
+}
+/// The same, but for what is selected.
+pub fn Track.is_like(t: Track, o: Track) -> bool {
+    if t.prop != o.prop || t.before != o.before || t.after != o.after || t.keys.len() != o.keys.len() { return false }
+    for i in 0..t.keys.len() { if !key_like(t.keys[i], o.keys[i]) { return false } }
+    true
+}
+/// The place of the key at that frame.
+pub fn Track.find(t: Track, f: f32) -> Option<u64> {
+    let n = after_frame(t.keys, f)
+    if n > 0 && (t.keys[n - 1].at - f).abs() < SAME_FRAME { return .Some(n - 1) }
+    if n < t.keys.len() && (t.keys[n].at - f).abs() < SAME_FRAME { return .Some(n) }
+    .None
+}
+/// A key there: the one that is there gets another value, and keeps the rest.
+pub fn Track.put(mut t: Track, f: f32, value: f32, between: Option<Between>) {
+    if t.find(f) is .Some(i) {
+        t.keys[i].value = value
+        if between is .Some(b) { t.keys[i].between = b }
+    } else {
+        let i = after_frame(t.keys, f)
+        // It goes on as the one before it does.
+        let as_there: Between = if i > 0 { t.keys[i - 1].between } else if !t.keys.is_empty() { t.keys[0].between } else { .Bezier }
+        let b: Between = if t.prop == VISIBLE { .Constant } else { between ?? as_there }
+        let _ = try t.keys.insert(i, Key { at: f, value, between: b })
+    }
+    t.fit()
+}
+/// Whether the end goes over into the beginning; and by how much it is higher there.
+priv fn comes_round(t: Track) -> Option<f32> {
+    if t.keys.len() < 3 { return .None }
+    let a = t.keys[0].value
+    let b = t.keys[t.keys.len() - 1].value
+    if t.before == .Onward || t.after == .Onward { return .Some(b - a) }
+    if (t.before == .Repeat || t.after == .Repeat) && (a - b).abs() <= 1.0e-4 * a.abs().max(1.0) { return .Some(0.0) }
+    .None
+}
+/// The handles that aren't put by hand: a third of the way to each neighbour, flat where the value turns back, and
+/// never so steep that it goes past a neighbour. What repeats has neighbours at its ends too.
+pub fn Track.fit(mut t: Track) {
+    let n = t.keys.len()
+    if n == 0 { return }
+    let up = comes_round(t)
+    let long = t.keys[n - 1].at - t.keys[0].at
+    for i in 0..n {
+        let k = t.keys[i]
+        if k.hand == .Aligned || k.hand == .Free { continue }
+        let before: Option<Key> = .None
+        if i > 0 { before = .Some(t.keys[i - 1]) } else if up is .Some(u) { before = .Some(Key { at: t.keys[n - 2].at - long, value: t.keys[n - 2].value - u }) }
+        let after: Option<Key> = .None
+        if i + 1 < n { after = .Some(t.keys[i + 1]) } else if up is .Some(u) { after = .Some(Key { at: t.keys[1].at + long, value: t.keys[1].value + u }) }
+        let (l, r) = if k.hand == .Vector { straight_to(k, before, after) } else { fitted(t, k, before, after) }
+        t.keys[i].left = l
+        t.keys[i].right = r
+    }
+}
+priv fn straight_to(k: Key, before: Option<Key>, after: Option<Key>) -> ([f32; 2], [f32; 2]) {
+    let l: [f32; 2] = [-1.0, 0.0]
+    let r: [f32; 2] = [1.0, 0.0]
+    if before is .Some(b) { l = [(b.at - k.at) / 3.0, (b.value - k.value) / 3.0] }
+    if after is .Some(b) { r = [(b.at - k.at) / 3.0, (b.value - k.value) / 3.0] }
+    if before.is_none() && after.is_some() { l = [-r[0], -r[1]] }
+    if after.is_none() && before.is_some() { r = [-l[0], -l[1]] }
+    (l, r)
+}
+priv fn fitted(t: Track, k: Key, before: Option<Key>, after: Option<Key>) -> ([f32; 2], [f32; 2]) {
+    let slope: f32 = 0.0
+    if before is .Some(a) && after is .Some(b) {
+        let p = (k.value - a.value) / (k.at - a.at)
+        let q = (b.value - k.value) / (b.at - k.at)
+        if p * q > 0.0 {
+            let most = 3.0 * p.abs().min(q.abs())
+            slope = ((b.value - a.value) / (b.at - a.at)).max(-most).min(most)
+        }
+    } else if after is .Some(b) {
+        // What goes straight on from there does so from here.
+        if t.before == .Straight { slope = (b.value - k.value) / (b.at - k.at) }
+    } else if before is .Some(a) { if t.after == .Straight { slope = (k.value - a.value) / (k.at - a.at) } }
+    if !slope.is_finite() { slope = 0.0 }
+    // At the ends as far as on the other side.
+    let l: f32 = -3.0
+    if before is .Some(a) { l = a.at - k.at } else if after is .Some(b) { l = k.at - b.at }
+    let r = -l
+    if after is .Some(b) { r = b.at - k.at }
+    l = l / 3.0
+    r = r / 3.0
+    ([l, l * slope], [r, r * slope])
+}
+/// Its handles are of that kind from now on.
+pub fn Track.hands(mut t: Track, i: u64, h: Hand) {
+    if i >= t.keys.len() { return }
+    t.keys[i] = t.keys[i].with_hand(h)
+    t.fit()
+}
+/// Only one that is put in line changes at once; the others are made to fit after this.
+pub fn Key.with_hand(k: Key, h: Hand) -> Key {
+    let out = Key { hand: h, ..k }
+    if h == .Aligned && k.right[0] > 1.0e-6 { out.left = [k.left[0], k.left[0] * (k.right[1] / k.right[0])] }
+    out
+}
+/// One of its handles is there now, seen from the key. What was made to fit is put by hand then.
+pub fn Track.handle(mut t: Track, i: u64, right: bool, to: [f32; 2]) {
+    if i >= t.keys.len() { return }
+    let k = t.keys[i]
+    let x = if right { to[0].max(0.0).min(1.0e6) } else { to[0].min(0.0).max(-1.0e6) }
+    let y = to[1].max(-1.0e9).min(1.0e9)
+    k.hand = if k.hand == .Auto || k.hand == .Aligned { .Aligned } else { .Free }
+    if right { k.right = [x, y] } else { k.left = [x, y] }
+    if k.hand == .Aligned && x.abs() > 1.0e-3 {
+        let slope = (y / x).max(-1.0e9).min(1.0e9)
+        if right { k.left = [k.left[0], k.left[0] * slope] } else { k.right = [k.right[0], k.right[0] * slope] }
+    }
+    t.keys[i] = k
+}
+/// In their order again, after some were moved. Of two at one frame the selected one stays.
+priv fn put_in_order(mut t: Track) {
+    t.keys.sort_by({ (a: Key, b: Key) -> Ordering => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } })
+    let out: Vec<Key> = Vec.with_capacity(t.keys.len())
+    for k in t.keys {
+        let n = out.len()
+        if n > 0 && (k.at - out[n - 1].at).abs() < SAME_FRAME {
+            if k.on || !out[n - 1].on { out[n - 1] = k }
+        } else { out.push(k) }
+    }
+    t.keys = out
+    t.fit()
+}
+priv fn any_on(t: Track) -> bool {
+    for k in t.keys { if k.on { return true } }
+    false
+}
+pub fn Track.is_sound(t: Track) -> bool {
+    let .Some(v) = values_with(t.prop) else { return false }
+    if t.keys.is_empty() || t.keys.len() > KEYS_MOST { return false }
+    for i in 0..t.keys.len() {
+        let k = t.keys[i]
+        if !(k.at.abs() <= LIMIT && k.value >= VALUES[v].low && k.value <= VALUES[v].high) { return false }
+        for h in [k.left, k.right] { if !(h[0].abs() <= 1.0e7 && h[1].abs() <= 1.0e12) { return false } }
+        if i > 0 && !(k.at > t.keys[i - 1].at) { return false }
+    }
+    true
+}
+
+pub fn Motion.is_empty(m: Motion) -> bool { m.tracks.is_empty() }
+/// The same, but for what is selected.
+pub fn Motion.is_like(m: Motion, o: Motion) -> bool {
+    if m.tracks.len() != o.tracks.len() { return false }
+    for i in 0..m.tracks.len() { if !m.tracks[i].is_like(o.tracks[i]) { return false } }
+    true
+}
+/// Where the keys of a number are among its tracks.
+pub fn Motion.of(m: Motion, prop: u32) -> Option<u64> { m.tracks.find_index({ t => t.prop == prop }) }
+/// One of the numbers from `first` on, before `end`, has keys.
+pub fn Motion.has(m: Motion, first: u32, end: u32) -> bool {
+    for t in m.tracks { if t.prop >= first && t.prop < end { return true } }
+    false
+}
+/// A key for a number.
+pub fn Motion.put(mut m: Motion, prop: u32, f: f32, value: f32, between: Option<Between>) {
+    let i: u64 = 0
+    while i < m.tracks.len() && m.tracks[i].prop < prop { i += 1 }
+    if i == m.tracks.len() || m.tracks[i].prop != prop { let _ = try m.tracks.insert(i, Track { prop }) }
+    m.tracks[i].put(f, value, between)
+}
+pub fn Motion.count(m: Motion) -> u64 {
+    let n: u64 = 0
+    for t in m.tracks { n += t.keys.len() }
+    n
+}
+/// How many are selected.
+pub fn Motion.chosen(m: Motion) -> u64 {
+    let n: u64 = 0
+    for t in m.tracks { for k in t.keys { if k.on { n += 1 } } }
+    n
+}
+/// The keys for which that isn't true go, and tracks without any.
+pub fn Motion.keep(mut m: Motion, yes: (u32, Key) -> bool) {
+    for i in 0..m.tracks.len() {
+        let prop = m.tracks[i].prop
+        let left = [k for k in m.tracks[i].keys if yes(prop, k)]
+        if left.len() == m.tracks[i].keys.len() { continue }
+        m.tracks[i].keys = left
+        m.tracks[i].fit()
+    }
+    m.tracks.retain({ t => !t.keys.is_empty() })
+}
+/// Changes each key that is selected.
+pub fn Motion.change(mut m: Motion, to: Key -> Key) {
+    for i in 0..m.tracks.len() {
+        if !any_on(m.tracks[i]) { continue }
+        for k in 0..m.tracks[i].keys.len() { if m.tracks[i].keys[k].on { m.tracks[i].keys[k] = to(m.tracks[i].keys[k]) } }
+        put_in_order(mut m.tracks[i])
+    }
+}
+/// The selected keys go to other frames and values, as far as those can be.
+pub fn Motion.raise(mut m: Motion, by: f32, up: f32) {
+    if up != 0.0 { m.revalue({ (_p: u32, v: f32) -> f32 => v + up }) }
+    if by != 0.0 { m.change({ k => Key { at: k.at + by, ..k } }) }
+}
+/// The selected keys get other values, as far as those can be.
+pub fn Motion.revalue(mut m: Motion, to: (u32, f32) -> f32) {
+    for i in 0..m.tracks.len() {
+        let prop = m.tracks[i].prop
+        let .Some(v) = values_with(prop) else { continue }
+        if prop == VISIBLE || !any_on(m.tracks[i]) { continue }
+        for k in 0..m.tracks[i].keys.len() {
+            if !m.tracks[i].keys[k].on { continue }
+            let new = to(prop, m.tracks[i].keys[k].value)
+            if !new.is_nan() { m.tracks[i].keys[k].value = new.max(VALUES[v].low).min(VALUES[v].high) }
+        }
+        m.tracks[i].fit()
+    }
+}
+/// More of those that are selected, `by` frames further; these are selected then.
+pub fn Motion.repeat(mut m: Motion, by: f32) {
+    for i in 0..m.tracks.len() {
+        let new = [Key { at: k.at + by, ..k } for k in m.tracks[i].keys if k.on]
+        if new.is_empty() { continue }
+        for k in 0..m.tracks[i].keys.len() { m.tracks[i].keys[k].on = false }
+        for k in new { m.tracks[i].keys.push(k) }
+        put_in_order(mut m.tracks[i])
+    }
+}
+pub fn Motion.choose(mut m: Motion, yes: (u32, Key) -> bool) {
+    for i in 0..m.tracks.len() {
+        let prop = m.tracks[i].prop
+        for k in 0..m.tracks[i].keys.len() { m.tracks[i].keys[k].on = yes(prop, m.tracks[i].keys[k]) }
+    }
+}
+/// Its material's keys, in place of those that it has.
+fn Motion.give_looks(mut m: Motion, new: [Track]) {
+    m.tracks.retain({ t => !is_look(t.prop) })
+    for t in new { m.tracks.push(t.clone()) }
+    m.tracks.sort_by({ (a: Track, b: Track) -> Ordering => a.prop.cmp(b.prop) })
+}
+fn Motion.looks(m: Motion) -> Vec<Track> { [t.clone() for t in m.tracks if is_look(t.prop)] }
+
+// ---- in files
+/// What a key is like, in one word: see `form.blood` of the files.
+priv fn marks_of(t: Track, i: u64) -> u32 {
+    let k = t.keys[i]
+    let m = k.between.place().to_u32() | (match k.hand { .Auto => 0u32, .Aligned => 80u32, .Vector => 64u32, .Free => 16u32 }) | (if k.on { 32u32 } else { 0u32 })
+    if i == 0 { m | (t.before.place().to_u32() << 8) | (t.after.place().to_u32() << 12) } else { m }
+}
+fn Track.to_file(t: Track, thing: u32) -> bee_files.Track {
+    bee_files.Track { thing, prop: t.prop, keys: [bee_files.Key { at: t.keys[i].at, value: t.keys[i].value, marks: marks_of(t, i), left: t.keys[i].left, right: t.keys[i].right } for i in 0..t.keys.len()] }
+}
+/// `None` if this version can't do it, or it is wrong.
+priv fn track_from(t: bee_files.Track) -> Option<Track> {
+    if t.prop >= PROPS || t.keys.is_empty() { return .None }
+    let out = Track { prop: t.prop, before: Beyond.at((t.keys[0].marks >> 8 & 15).to_u64()), after: Beyond.at((t.keys[0].marks >> 12 & 15).to_u64()) }
+    for k in t.keys {
+        let between: Between = match k.marks & 15 { 0 => .Constant, 1 => .Linear, _ => .Bezier }
+        let hand: Hand = match k.marks & 80 { 0 => .Auto, 80 => .Aligned, 64 => .Vector, _ => .Free }
+        out.keys.push(Key { at: k.at, value: k.value, between, hand, left: k.left, right: k.right, on: k.marks & 32 != 0 })
+    }
+    out.fit()
+    if out.is_sound() { .Some(out) } else { .None }
+}
+/// The keys of each thing of a file, and which of the file's tracks this version can't do.
+priv fn motions_in(all: [bee_files.Track]) -> (Map<u32, Motion>, Set<u64>) {
+    let out: Map<u32, Motion> = Map.new()
+    let odd: Set<u64> = Set.new()
+    for i in 0..all.len() {
+        let m = out.remove(all[i].thing) ?? Motion {}
+        let got = track_from(all[i])
+        if got is .Some(t) && m.of(t.prop).is_none() { m.tracks.push(t.clone()) } else { let _ = odd.insert(i) }
+        out.insert(all[i].thing, m)
+    }
+    let sorted: Map<u32, Motion> = Map.new()
+    for k in out.keys_view() {
+        let m = out.lookup(k) ?? Motion {}
+        m.tracks.sort_by({ (a: Track, b: Track) -> Ordering => a.prop.cmp(b.prop) })
+        sorted.insert(k, m)
+    }
+    (sorted, odd)
+}
+/// What moves, for a file. `to`: see `thing_of`. What nobody changed is there as it was, also what this version can't do.
+priv fn tracks_to(s: Scene, base: [bee_files.Track], had: u64, to: [Option<u32>]) -> Vec<bee_files.Track> {
+    let (were, odd) = motions_in(base)
+    let same: Vec<bool> = []
+    for o in s.objects { same.push(if o.origin is .Some(k) { (were.lookup(k.to_u32()) ?? Motion {}) == o.motion } else { false }) }
+    let out: Vec<bee_files.Track> = []
+    for i in 0..base.len() {
+        let k = base[i].thing.to_u64()
+        if k < s.objects.len() && to[k] is .Some(n) && (same[k] || odd.contains(i)) { out.push(bee_files.Track { thing: n, prop: base[i].prop, keys: base[i].keys.clone() }) }
+    }
+    for i in 0..s.objects.len() {
+        let .Some(n) = to[i] else { continue }
+        if i >= had && s.objects[i].origin is .Some(k) { for j in 0..base.len() {
+            if base[j].thing.to_u64() == k && (same[i] || odd.contains(j)) { out.push(bee_files.Track { thing: n, prop: base[j].prop, keys: base[j].keys.clone() }) }
+        } }
+        if !same[i] { for t in s.objects[i].motion.tracks { out.push(t.to_file(n)) } }
+    }
+    out
+}

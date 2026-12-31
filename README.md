@@ -123,12 +123,26 @@ materials, and films. A light or a camera can't be added here yet, but one that 
 `./run.sh rendering` makes the same pictures here and in beemodelrt and compares them, which needs `rustc` and a checkout of beemodelrt beside
 this one; `./run.sh rendering quick` tests the rest.
 
+## Animation
+
+`./run.sh moving` opens a scene to try it with, and the Timeline below the view; the menu Animation shows that for any scene. Select an object, press I
+to put a key for its place, rotation and size at this frame, go to another frame, move it, and press I again: Space plays it. K asks for other values, such as a
+colour. The mark behind a value in Properties shows whether it has keys, and a click makes one here or takes it away. With auto key, the red dot in
+the Timeline, whatever you move or set gets a key by itself. Up and Down go from key to key.
+
+In the Timeline a drag in the numbers goes through time, and keys are dragged, or selected with a box. G moves them, S scales them about this frame, Shift+D
+copies and X deletes. T says how it goes on to the next key (it jumps, goes evenly or gently), V what its handles are like, and Shift+E what comes before the first key
+and after the last, such as the same again. The right button has a menu of all that. Ctrl+Tab shows the same keys as curves, whose handles can be dragged while the
+view follows. What has keys pushes what falls. `./run.sh timeline` tests it.
+
+Not yet: films as files, and keys of bones, winds and liquids, which stay in the file.
+
 ## Physics
 
 Things fall, slide, roll, pile up, hang on joints and break. `./run.sh falling` and `./run.sh breaking` open scenes to try it with: Space plays and stops, Left and Right go a
 frame back and on, and with Shift to the first and last one. Select an object, and Physics in Properties says
 whether it falls (Active) or is fallen on (Passive), what shape it is taken for, its mass, friction and bounce. The Object menu has it for all
-that are selected, and "Begin here", which leaves them where they have fallen to. A change goes back to the first frame. Undo and saving know of it all.
+that are selected, and "Begin here", which leaves them where they have fallen to. After a change it falls anew, up to the frame that is shown. Undo and saving know of it all.
 
 "Break into pieces" cuts an object that falls into as many pieces as you say, held together until something hits it hard enough. "Breaks at" is
 how hard; "Falls apart by itself" needs no hit. The pieces are folded under the object in the list. On smooth round things faint cracks may show
@@ -141,7 +155,7 @@ The joint is an object of its own, which can be moved and turned, and its panel 
 `./run.sh physics` plays fifteen worlds here and in beemodelrt, and wants every place to be the same to the last bit after every frame.
 It needs `rustc` and a checkout of beemodelrt beside this one.
 
-Not yet: cloth, soft bodies, particles, liquid, wind and fields, and changing gravity or the last frame. The window follows what falls on one thread; the engine can use more.
+Not yet: cloth, soft bodies, particles, liquid, wind and fields, and changing gravity. The window follows what falls on one thread; the engine can use more.
 
 ## Opening and saving
 

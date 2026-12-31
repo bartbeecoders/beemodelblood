@@ -22,7 +22,7 @@ number() { grep "^number \"$1\"" <<<"$said" | sed -n "${2}p"; }
 
 # ---- areas
 usual="below 0.36 area 2 Outliner area 3 Properties"
-said="$(do_it --do "run app.areas; move 300 300; key ctrl+Space; dump; key ctrl+Space; run app.areas; click Split below; run app.areas; click Close area; run app.areas; click View; click Four views; run app.areas; click View; click Standard layout; wait 1; run app.areas; run app.split; run app.split; run app.split; try app.split")"
+said="$(do_it --do "run app.areas; move 300 300; key ctrl+Space; dump; key ctrl+Space; run app.areas; click Split below; run app.areas; click Close area; run app.areas; click View; click Four views; run app.areas; click View; click Standard layout; wait 1; run app.areas; run app.split; run app.split; run app.split; try app.split; try app.split")"
 [[ "$(areas 1)" == "beside 0.75 area 1 3D_View $usual" && "$(areas 2)" == "$(areas 1)" ]] || fail "how it begins, and filled: $said"
 hasnt "nowhere"; [[ "$(grep -c '^menu "Editor 2"' <<<"$said")" == 0 ]] || fail "one fills the window, and the Outliner is there: $said"
 [[ "$(areas 3)" == "beside 0.75 below 0.5 area 1 3D_View area 4 3D_View $usual" && "$(areas 4)" == *"3D_View $usual" && "$(areas 4)" != *3D_View*3D_View* ]] || fail "split and closed: $said"

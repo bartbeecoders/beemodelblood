@@ -1,0 +1,576 @@
+/// The curves: how each value goes from key to key, with the handles that bend it. It shares the names, the ruler and the
+/// keys with the Timeline. What is dragged here moves in the view at once.
+namespace beemodel
+
+/// More of them at once is slow, and nobody can tell them apart.
+const CURVES_MOST: u64 = 200
+
+/// The value in the middle, and how many points one is high.
+@derive(Copy)
+struct High { mid: f32, tall: f32 }
+/// Which key of which curve.
+@derive(Copy, Eq)
+struct Knot { i: u64, prop: u32, key: u64 }
+@derive(Copy, Eq)
+enum Grip { Key, Left, Right }
+/// What a button that is down does there. `Handle`: one of a key, the right one or the left. `Carry`: from where; whether the
+/// button is down, or a click ends it; what it does; and along which way only: 0 any, 1 time, 2 value.
+@derive(Copy, Eq)
+enum Tug { None, Pan, Scrub, Press { x: f32, y: f32, mods: i32, hit: Option<(Knot, Grip)> }, Box { x: f32, y: f32, mods: i32 }, Handle { at: Knot, right: bool }, Carry { x: f32, y: f32, held: bool, does: Does, way: u32 } }
+/// A curve that is shown: whose, which number, and how its values are put in the picture: `(value - off) * by`.
+@derive(Copy)
+struct Bent { i: u64, prop: u32, off: f32, by: f32 }
+
+struct Curves {
+    sights: Map<u32, High> = Map.new()
+    pull: Tug = .None
+    on: u32 = 0
+    /// Only these are shown; all if it is empty.
+    only: Set<(u64, u32)> = Set.new()
+    /// Each is as high as the others, whatever its values are.
+    even: bool = false
+    /// The keys as they were when a drag began, and how each curve was put in the picture.
+    was: Map<u64, bee_scene.Motion> = Map.new()
+    held: Map<(u64, u32), (f32, f32)> = Map.new()
+}
+fn Curves.floats(c: Curves) -> bool { c.pull is .Carry { held, .. } && !held }
+
+/// Which handles of a key do something.
+priv fn bends(t: bee_scene.Track, i: u64) -> (bool, bool) { (if i > 0 { t.keys[i - 1].between == .Bezier } else { t.keys[i].between == .Bezier }, t.keys[i].between == .Bezier) }
+/// Lines at values that are easy to read, at least so many points apart.
+priv fn value_step(tall: f32) -> f32 {
+    let least = 34.0 / tall.max(1.0e-12)
+    let ten = (10.0f32).pow(least.log10().floor())
+    for k in [1.0f32, 2.0, 5.0] { if k * ten >= least { return k * ten } }
+    ten * 10.0
+}
+const CURVE_COLORS: [u32; 6] = [0xd9a441, 0x5fb8c9, 0xb07fd8, 0x8fc46a, 0xe08a5b, 0xd06a92]
+priv fn curve_color(u: bee_ui.Ui, prop: u32, n: u64) -> bee_ui.Color {
+    if bee_scene.values_with(prop) is .Some(v) && bee_scene.VALUES[v].count == 3 { return u.theme.axes[(prop - bee_scene.VALUES[v].first).to_u64()].mix(u.theme.text, if prop < 3 { 0.1 } else { 0.35 }) }
+    bee_ui.Color.hex(CURVE_COLORS[n % 6])
+}
+/// The lowest and highest that it is, with what its handles make of it.
+priv fn reach_of(t: bee_scene.Track) -> (f32, f32) {
+    let low: f32 = 1.0e30
+    let high: f32 = -1.0e30
+    for i in 0..t.keys.len() {
+        let k = t.keys[i]
+        low = low.min(k.value)
+        high = high.max(k.value)
+        if k.between == .Bezier && k.hand != .Auto && i + 1 < t.keys.len() { for j in 1..8 {
+            let v = t.at(k.at + (t.keys[i + 1].at - k.at) * j.to_f32() / 8.0)
+            low = low.min(v)
+            high = high.max(v)
+        } }
+    }
+    (low, high)
+}
+/// Where the keys of a number of an object are among its tracks.
+priv fn track_at(m: Model, i: u64, prop: u32) -> Option<u64> { if i < m.doc.ed.scene.objects.len() { m.doc.ed.scene.objects[i].motion.of(prop) } else { .None } }
+priv fn knot_key(m: Model, k: Knot) -> Option<bee_scene.Key> {
+    let .Some(t) = track_at(m, k.i, k.prop) else { return .None }
+    if k.key < m.doc.ed.scene.objects[k.i].motion.tracks[t].keys.len() { .Some(m.doc.ed.scene.objects[k.i].motion.tracks[t].keys[k.key]) } else { .None }
+}
+/// The curves that are shown.
+priv fn curve_lines(m: Model) -> Vec<Bent> {
+    let out: Vec<Bent> = []
+    let all = m.doc.ed.keyed()
+    let some_only = false
+    for i in all { for t in m.doc.ed.scene.objects[i].motion.tracks { if m.curve.only.contains((i, t.prop)) { some_only = true } } }
+    for i in all { for t in m.doc.ed.scene.objects[i].motion.tracks {
+        if some_only && !m.curve.only.contains((i, t.prop)) { continue }
+        if out.len() >= CURVES_MOST { return out }
+        let off: f32 = 0.0
+        let by: f32 = 1.0
+        if m.curve.even {
+            if m.curve.held.lookup((i, t.prop)) is .Some(h) {
+                off = h.0
+                by = h.1
+            } else {
+                let (low, high) = reach_of(t)
+                let far = (high - low) * 0.5
+                off = (low + high) * 0.5
+                if far > 1.0e-9 { by = 1.0 / far }
+            }
+        }
+        out.push(Bent { i, prop: t.prop, off, by })
+    } }
+    out
+}
+/// High enough for all that is shown.
+priv fn curve_whole(m: Model, lines: [Bent], tall: f32) -> High {
+    let low: f32 = 1.0e30
+    let high: f32 = -1.0e30
+    for l in lines { if track_at(m, l.i, l.prop) is .Some(t) {
+        let (a, b) = reach_of(m.doc.ed.scene.objects[l.i].motion.tracks[t])
+        low = low.min((a - l.off) * l.by)
+        high = high.max((b - l.off) * l.by)
+    } }
+    if low > high {
+        low = -1.0
+        high = 1.0
+    }
+    let far = if high - low < 1.0e-6 { 2.0 } else { (high - low).max(high.abs().max(low.abs()) * 1.0e-4).max(1.0e-4) }
+    High { mid: (low + high) * 0.5, tall: (tall - 44.0).max(20.0) / far }
+}
+priv fn curve_sight(mut m: Model, area: u32, r: bee_ui.Rect, lines: [Bent]) -> High {
+    if m.curve.sights.lookup(area) is .Some(h) { return h }
+    let h = curve_whole(m, lines, r.h - RULER)
+    if !lines.is_empty() { m.curve.sights.insert(area, h) }
+    h
+}
+/// The numbers of the one key that is selected, and how high each curve is.
+fn curve_head(mut m: Model, mut u: bee_ui.Ui) {
+    if u.switch("Each as high", .Scale, m.curve.even) {
+        m.curve.even = !m.curve.even
+        m.curve.sights.clear()
+    }
+    u.tip("Each curve is drawn as high as the others, so a small movement can be seen beside a large turn")
+    if m.curve.pull != .None { return }
+    let found: Option<Knot> = .None
+    for l in curve_lines(m) { if track_at(m, l.i, l.prop) is .Some(t) { for k in 0..m.doc.ed.scene.objects[l.i].motion.tracks[t].keys.len() { if m.doc.ed.scene.objects[l.i].motion.tracks[t].keys[k].on {
+        if found.is_some() { return }
+        found = .Some(Knot { i: l.i, prop: l.prop, key: k })
+    } } } }
+    let .Some(at) = found else { return }
+    let .Some(k) = knot_key(m, at) else { return }
+    let .Some(v) = bee_scene.values_with(at.prop) else { return }
+    let edge = curve_color(u, at.prop, 0)
+    let f = k.at
+    let value = k.value
+    let r = u.slot(58.0)
+    if u.number_in(r, "Key frame", mut f, "", 0.2, -1.0e6, 1.0e6, edge) { f = f.round() }
+    u.tip("At which frame the selected key is")
+    let q = u.slot(76.0)
+    let _ = u.number_in(q, "Key value", mut value, "", if bee_scene.VALUES[v].high <= 1.0 { 0.005 } else if at.prop >= 3 && at.prop < 6 { 0.5 } else { 0.02 }, bee_scene.VALUES[v].low, bee_scene.VALUES[v].high, edge)
+    u.tip("What the value is at the selected key")
+    if f == k.at && value == k.value { return }
+    let new = m.doc.ed.scene.objects[at.i].motion.clone()
+    new.raise(f - k.at, value - k.value)
+    let all: Map<u64, bee_scene.Motion> = Map.new()
+    all.insert(at.i, move new)
+    m.doc.ed.carry_keys(all)
+    m.tweak = "Set key"
+    m.view.changed()
+}
+
+/// How places of the picture and values belong together.
+@derive(Copy)
+struct Frame { x: f32, mid: f32, s: Sight, h: High }
+priv fn frame_for(r: bee_ui.Rect, s: Sight, h: High) -> Frame { Frame { x: halves(r).1.x, mid: r.y + RULER + (r.h - RULER) * 0.5, s, h } }
+fn Frame.x_of(f: Frame, at: f32) -> f32 { f.x + (at - f.s.from) * f.s.wide }
+fn Frame.y_of(f: Frame, l: Bent, v: f32) -> f32 { (f.mid - ((v - l.off) * l.by - f.h.mid) * f.h.tall).max(-20000.0).min(20000.0) }
+fn Frame.at(f: Frame, x: f32) -> f32 { f.s.from + (x - f.x) / f.s.wide }
+/// From a point of a curve to the pointer.
+fn Frame.far(f: Frame, l: Bent, at: f32, v: f32, m: Model) -> f32 {
+    let dx = f.x_of(at) - m.x
+    let dy = f.y_of(l, v) - m.y
+    (dx * dx + dy * dy).sqrt()
+}
+/// As it is drawn, before `off` and `by`.
+fn Frame.value(f: Frame, y: f32) -> f32 { f.h.mid - (y - f.mid) / f.h.tall }
+
+fn curve_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    let r = inner(a)
+    renew_rows(mut m)
+    let s = time_sight(mut m, a.id, r)
+    let lines = curve_lines(m)
+    let h = curve_sight(mut m, a.id, r, lines)
+    let f = frame_for(r, s, h)
+    let right = halves(r).1
+    let body = bee_ui.Rect.new(right.x, r.y + RULER, right.w, (r.h - RULER).max(0.0))
+    u.draw.push_clip(r)
+    time_ground(m, mut u, r, s)
+    u.draw.push_clip(body)
+    value_lines(m, mut u, f, body)
+    let gap: f32 = if lines.len() > 40 { 5.0 } else { 2.0 }
+    for n in 0..lines.len() { draw_curve(m, mut u, f, body, lines[n], curve_color(u, lines[n].prop, n), gap) }
+    for n in 0..lines.len() { draw_knots(m, mut u, f, body, lines[n], curve_color(u, lines[n].prop, n)) }
+    if m.curve.pull is .Box { x, y, .. } && m.curve.on == a.id { draw_box(m, mut u, x, y) }
+    u.draw.pop_clip()
+    if m.time.rows.is_empty() { u.text_middle(bee_ui.Rect.new(body.x + 8.0, body.y, body.w - 16.0, body.h), "No keys here: select something that moves, or make a key with I in the view", u.theme.dim) }
+    if time_names(mut m, mut u, a, r) is .Some(c) {
+        show_only(mut m, c.0, c.1)
+        u.again = true
+    }
+    time_ruler(m, mut u, r, s)
+    if m.curve.pull != .None && m.curve.on == a.id { time_help(mut u, r, curve_hint(m)) }
+    place_for(mut u, "Ruler", bee_ui.Rect.new(right.x, r.y, right.w, RULER))
+    place_for(mut u, "Curves", body)
+    u.draw.pop_clip()
+}
+/// Lines at values, with what they are.
+priv fn value_lines(m: Model, mut u: bee_ui.Ui, f: Frame, body: bee_ui.Rect) {
+    let step = value_step(f.h.tall)
+    let bottom = ((f.h.mid - body.h * 0.5 / f.h.tall) / step).floor()
+    let digits: u64 = if step >= 1.0 { 0 } else { (-step.log10()).ceil().max(1.0).min(6.0).to_u64() }
+    for i in 0..80 {
+        let v = (bottom + i.to_f32()) * step
+        let y = f.mid - (v - f.h.mid) * f.h.tall
+        if y < body.y { break }
+        u.draw.rect(bee_ui.Rect.new(body.x, y - 0.5, body.w, 1.0), 0.0, if v.abs() < step * 0.5 { shade_of(u, 0x707070, 0x4a4a4a) } else { shade_of(u, 0xa0a0a0, 0x1a1a1a).fade(0.8) })
+        if !m.curve.even { u.text_fit(bee_ui.Rect.new(body.x + 4.0, y - 15.0, 70.0, 14.0), std.text.fmt_f32_fixed_ties_even(v, digits), u.theme.dim) }
+    }
+}
+priv fn draw_curve(m: Model, mut u: bee_ui.Ui, f: Frame, body: bee_ui.Rect, l: Bent, c: bee_ui.Color, gap: f32) {
+    let .Some(t) = track_at(m, l.i, l.prop) else { return }
+    let n = m.doc.ed.scene.objects[l.i].motion.tracks[t].keys.len()
+    if n == 0 { return }
+    let from = m.doc.ed.scene.objects[l.i].motion.tracks[t].keys[0].at
+    let to = m.doc.ed.scene.objects[l.i].motion.tracks[t].keys[n - 1].at
+    let wx: f32 = 0.0
+    let wy: f32 = 0.0
+    let low = body.y + body.h + 5.0
+    for i in 0..(body.w / gap).to_u64() + 2 {
+        let x = body.x + i.to_f32() * gap
+        let at = f.at(x)
+        let y = f.y_of(l, m.doc.ed.scene.objects[l.i].motion.tracks[t].at(at))
+        // Fainter where there are no keys any more.
+        if i > 0 && (wy > body.y - 5.0 || y > body.y - 5.0) && (wy < low || y < low) { u.draw.line(wx, wy, x, y, 1.6, if at < from || at > to { c.fade(0.4) } else { c }) }
+        wx = x
+        wy = y
+    }
+}
+priv fn draw_knots(m: Model, mut u: bee_ui.Ui, f: Frame, body: bee_ui.Rect, l: Bent, c: bee_ui.Color) {
+    let .Some(t) = track_at(m, l.i, l.prop) else { return }
+    let last: f32 = -1.0e30
+    let last_on = false
+    for i in 0..m.doc.ed.scene.objects[l.i].motion.tracks[t].keys.len() {
+        let k = m.doc.ed.scene.objects[l.i].motion.tracks[t].keys[i]
+        let x = f.x_of(k.at)
+        if x < body.x - 200.0 { continue }
+        if x > body.x + body.w + 200.0 { break }
+        if x - last < 3.0 && (!k.on || last_on) { continue }
+        last = x
+        last_on = k.on
+        let y = f.y_of(l, k.value)
+        if k.on {
+            let (le, ri) = bends(m.doc.ed.scene.objects[l.i].motion.tracks[t], i)
+            let ink = bee_ui.Color.hex(if k.hand == .Free || k.hand == .Vector { 0xc46a4a } else { 0xa8a860 })
+            for q in [(le, k.left), (ri, k.right)] { if q.0 {
+                let ex = f.x_of(k.at + q.1[0])
+                let ey = f.y_of(l, k.value + q.1[1])
+                u.draw.line(x, y, ex, ey, 1.2, ink)
+                u.draw.rect(bee_ui.Rect.new(ex - 3.0, ey - 3.0, 6.0, 6.0), 3.0, ink)
+            } }
+        }
+        diamond(mut u, x, y, HALF + 1.2, bee_ui.Color.hex(0x101010).fade(0.7))
+        diamond(mut u, x, y, HALF, if k.on { u.theme.gold } else { c })
+    }
+}
+/// Only this one is shown, or one more; again, and all are.
+priv fn show_only(mut m: Model, w: Whose, more: bool) {
+    let these: Vec<(u64, u32)> = match w {
+        .Number { i, prop } => [(i, prop)]
+        .Thing(i) => [(i, t.prop) for t in m.doc.ed.scene.objects[i].motion.tracks]
+        .All => []
+    }
+    let there = true
+    for t in these { if !m.curve.only.contains(t) { there = false } }
+    if more { for t in these { if there { let _ = m.curve.only.remove(t) } else { let _ = m.curve.only.insert(t) } } } else {
+        let same = there && m.curve.only.len() == these.len()
+        m.curve.only.clear()
+        if !same { for t in these { let _ = m.curve.only.insert(t) } }
+    }
+    m.curve.sights.clear()
+}
+
+// ---- the pointer
+/// What is under a place: a handle of a selected key, or a key.
+priv fn curve_hit(m: Model, r: bee_ui.Rect, f: Frame, lines: [Bent]) -> Option<(Knot, Grip)> {
+    if m.x < f.x || m.y < r.y + RULER { return .None }
+    let best: Option<(f32, Knot, Grip)> = .None
+    for l in lines {
+        let .Some(t) = track_at(m, l.i, l.prop) else { continue }
+        for i in 0..m.doc.ed.scene.objects[l.i].motion.tracks[t].keys.len() {
+            let k = m.doc.ed.scene.objects[l.i].motion.tracks[t].keys[i]
+            let at = Knot { i: l.i, prop: l.prop, key: i }
+            // A key that lies on its own handle goes first, and a selected one before another.
+            let tell: Vec<(f32, Grip)> = [(f.far(l, k.at, k.value, m) - (if k.on { 1.5 } else { 1.0 }), .Key)]
+            if k.on {
+                let (le, ri) = bends(m.doc.ed.scene.objects[l.i].motion.tracks[t], i)
+                if le { tell.push((f.far(l, k.at + k.left[0], k.value + k.left[1], m), .Left)) }
+                if ri { tell.push((f.far(l, k.at + k.right[0], k.value + k.right[1], m), .Right)) }
+            }
+            for q in tell { if q.0 <= 8.0 && (if best is .Some(b) { q.0 < b.0 } else { true }) { best = .Some((q.0, at, q.1)) } }
+        }
+    }
+    if best is .Some(b) { .Some((b.1, b.2)) } else { .None }
+}
+/// From now on the selected keys are carried: it keeps how they were.
+priv fn curve_begin(mut m: Model) {
+    m.doc.ed.end_open(m.tweak)
+    m.curve.was.clear()
+    for i in m.doc.ed.keyed() { if m.doc.ed.scene.objects[i].motion.chosen() > 0 { m.curve.was.insert(i, m.doc.ed.scene.objects[i].motion.clone()) } }
+    let lines = curve_lines(m)
+    m.curve.held.clear()
+    for l in lines { m.curve.held.insert((l.i, l.prop), (l.off, l.by)) }
+}
+fn curve_carry(mut m: Model, a: bee_ui.Area, does: Does) {
+    m.curve.on = a.id
+    curve_begin(mut m)
+    m.curve.pull = .Carry { x: m.x, y: m.y, held: false, does, way: if does == .Scale { 1 } else { 0 } }
+}
+/// How far it is carried: frames, what is drawn as a value, and how many times larger.
+priv fn curve_offset(m: Model) -> (f32, f32, f32) {
+    let .Carry { x, y, does, way, .. } = m.curve.pull else { return (0.0, 0.0, 1.0) }
+    let .Some(s) = m.time.sights.lookup(m.curve.on) else { return (0.0, 0.0, 1.0) }
+    let .Some(h) = m.curve.sights.lookup(m.curve.on) else { return (0.0, 0.0, 1.0) }
+    if does == .Scale { return (0.0, 0.0, if way == 2 { ((1.0 + (y - m.y) / 100.0) * 100.0).round() / 100.0 } else { time_factor(m, m.curve.on, s, x) }) }
+    (if way == 2 { 0.0 } else { ((m.x - x) / s.wide).round() }, if way == 1 { 0.0 } else { (y - m.y) / h.tall }, 1.0)
+}
+/// Shows it as it would be if it were let go here.
+priv fn curve_show(mut m: Model) {
+    let .Carry { does, way, .. } = m.curve.pull else { return }
+    let (by, up, times) = curve_offset(m)
+    let f = m.doc.ed.scene.frame().to_f32()
+    // The middle of the values, for a scale of those.
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    let new: Map<u64, bee_scene.Motion> = Map.new()
+    for i in m.curve.was.keys_view() { if m.curve.was.lookup(i) is .Some(o) { for t in o.tracks { for k in t.keys { if k.on {
+        sum += k.value.to_f64()
+        n += 1.0
+    } } } } }
+    let middle = if n > 0.0 { (sum / n).to_f32() } else { 0.0 }
+    for i in m.curve.was.keys_view() {
+        let .Some(o) = m.curve.was.lookup(i) else { continue }
+        let q = o.clone()
+        match does {
+            .Scale => if way == 2 { q.revalue({ (_p: u32, v: f32) -> f32 => middle + (v - middle) * times }) } else { q.change({ k => bee_scene.Key { at: (f + (k.at - f) * times).round(), left: [k.left[0] * times, k.left[1]], right: [k.right[0] * times, k.right[1]], ..k } }) }
+            // On its own place it is no copy yet.
+            .Copy => if by != 0.0 {
+                q.repeat(by)
+                q.revalue({ (p: u32, v: f32) -> f32 => v + up / high_of(m, i, p) })
+            }
+            .Move => {
+                q.change({ k => bee_scene.Key { at: k.at + by, ..k } })
+                q.revalue({ (p: u32, v: f32) -> f32 => v + up / high_of(m, i, p) })
+            }
+        }
+        new.insert(i, move q)
+    }
+    m.doc.ed.carry_keys(new)
+    m.view.changed()
+}
+priv fn high_of(m: Model, i: u64, p: u32) -> f32 { if m.curve.held.lookup((i, p)) is .Some(h) { h.1 } else { 1.0 } }
+priv fn curve_put(mut m: Model) {
+    let name = match m.curve.pull { .Carry { does, .. } => match does { .Scale => "Scale keys", .Copy => "Copy keys", .Move => "Move keys" }, _ => "Move handle" }
+    let same = m.curve.pull is .Carry { .. } && curve_offset(m) == (0.0, 0.0, 1.0)
+    if same { m.doc.ed.drop_keys() } else { m.doc.ed.keep_keys(name) }
+    curve_over(mut m)
+}
+priv fn curve_over(mut m: Model) {
+    m.curve.pull = .None
+    m.curve.was.clear()
+    m.curve.held.clear()
+    m.view.changed()
+}
+/// What is carried goes back.
+fn curve_drop(mut m: Model) {
+    if m.curve.pull is .Carry { .. } || m.curve.pull is .Handle { .. } { m.doc.ed.drop_keys() }
+    curve_over(mut m)
+}
+/// The end of a handle is where the pointer is.
+priv fn curve_bend(mut m: Model, k: Knot, right: bool, f: Frame) {
+    if k.prop == bee_scene.VISIBLE { return }
+    let (off, by) = m.curve.held.lookup((k.i, k.prop)) ?? (0.0, 1.0)
+    let .Some(o) = m.curve.was.lookup(k.i) else { return }
+    let q = o.clone()
+    let .Some(t) = q.of(k.prop) else { return }
+    if k.key >= q.tracks[t].keys.len() { return }
+    let key = q.tracks[t].keys[k.key]
+    q.tracks[t].handle(k.key, right, [f.at(m.x) - key.at, f.value(m.y) / by + off - key.value])
+    let all: Map<u64, bee_scene.Motion> = Map.new()
+    all.insert(k.i, move q)
+    m.doc.ed.carry_keys(all)
+    m.view.changed()
+}
+/// Selects the key at a place of a curve.
+priv fn take_knot(mut m: Model, k: Knot, more: bool, less: bool) {
+    let .Some(key) = knot_key(m, k) else { return }
+    choose_marks(mut m, [.Number { i: k.i, prop: k.prop }], { q => q.at == key.at }, more, less)
+}
+/// `true` if it was for the curves.
+fn curve_event(mut m: Model, e: bee_window.Event, mut u: bee_ui.Ui) -> bool {
+    if is_taken(m) || m.time.pull != .None { return false }
+    let busy = m.curve.pull != .None
+    let found: Option<bee_ui.Area> = .None
+    if busy { found = shown_area(m, m.curve.on) } else { for a in m.desk.shown { if a.kind == CURVES && inner(a).has(m.x, m.y) { found = .Some(a) } } }
+    let .Some(a) = found else {
+        if busy { curve_drop(mut m) }
+        return busy
+    }
+    if a.kind != CURVES {
+        if busy { curve_drop(mut m) }
+        return busy
+    }
+    let r = inner(a)
+    renew_rows(mut m)
+    let s = time_sight(mut m, a.id, r)
+    let lines = curve_lines(m)
+    let f = frame_for(r, s, curve_sight(mut m, a.id, r, lines))
+    match e {
+        .Move { x, y } => {
+            if !busy { return false }
+            let dx = x - m.x
+            let dy = y - m.y
+            m.x = x
+            m.y = y
+            curve_drag(mut m, a, r, f, dx, dy)
+            true
+        }
+        .Button { which, down, mods } => {
+            if !down { return curve_up(mut m, f, lines, which) }
+            curve_down(mut m, mut u, a, r, f, lines, which, mods)
+            true
+        }
+        .Scroll { x, y, mods } => {
+            // Shift: only the values, Ctrl: only the frames; or else both.
+            if mods & bee_window.SHIFT == 0 {
+                if y != 0.0 { m.time.sights.insert(a.id, Sight { from: s.from + y * 2.0 / s.wide, ..s }) }
+                time_zoom(mut m, a.id, r, x)
+            }
+            if mods & bee_window.CTRL == 0 {
+                let v = f.value(m.y)
+                let tall = (f.h.tall * (1.15f32).pow(-x / 15.0)).max(1.0e-6).min(1.0e8)
+                if !tall.is_nan() { m.curve.sights.insert(a.id, High { mid: v + (m.y - f.mid) / tall, tall }) }
+            }
+            true
+        }
+        .Leave => {
+            if !m.curve.floats() && busy { if m.curve.pull is .Carry { .. } || m.curve.pull is .Handle { .. } { curve_put(mut m) } else { curve_over(mut m) } }
+            false
+        }
+        .Key { sym, down, mods } => {
+            if busy && down { curve_key(mut m, mut u, bee_commands.chord(sym, mods)) }
+            busy
+        }
+        .Repeat { .. } => busy
+        _ => false
+    }
+}
+priv fn curve_key(mut m: Model, mut u: bee_ui.Ui, c: str) {
+    if c == "Escape" {
+        u.let_go()
+        curve_drop(mut m)
+        return
+    }
+    let .Carry { x, y, held, does, way } = m.curve.pull else { return }
+    if c == "Enter" { curve_put(mut m) }
+    if c != "X" && c != "Y" { return }
+    let new: u32 = if c == "X" { 1 } else { 2 }
+    m.curve.pull = .Carry { x, y, held, does, way: if way == new && does != .Scale { 0 } else { new } }
+    curve_show(mut m)
+}
+priv fn curve_drag(mut m: Model, a: bee_ui.Area, r: bee_ui.Rect, f: Frame, dx: f32, dy: f32) {
+    match m.curve.pull {
+        .Pan => {
+            m.time.sights.insert(a.id, Sight { from: f.s.from - dx / f.s.wide, ..f.s })
+            m.curve.sights.insert(a.id, High { mid: f.h.mid + dy / f.h.tall, tall: f.h.tall })
+        }
+        .Scrub => time_scrub(mut m, r, f.s)
+        .Press { x, y, mods, hit } => {
+            if (m.x - x).abs() <= NEAR && (m.y - y).abs() <= NEAR { return }
+            let .Some(h) = hit else {
+                m.curve.pull = .Box { x, y, mods }
+                return
+            }
+            if h.1 == .Key {
+                let .Some(key) = knot_key(m, h.0) else {
+                    curve_over(mut m)
+                    return
+                }
+                if !key.on { take_knot(mut m, h.0, mods & bee_window.SHIFT != 0, false) }
+                curve_begin(mut m)
+                m.curve.pull = .Carry { x, y, held: true, does: .Move, way: 0 }
+                curve_show(mut m)
+            } else {
+                curve_begin(mut m)
+                m.curve.pull = .Handle { at: h.0, right: h.1 == .Right }
+                curve_bend(mut m, h.0, h.1 == .Right, f)
+            }
+        }
+        .Handle { at, right } => curve_bend(mut m, at, right, f)
+        .Carry { .. } => curve_show(mut m)
+        _ => {}
+    }
+}
+priv fn curve_down(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, r: bee_ui.Rect, f: Frame, lines: [Bent], which: i32, mods: i32) {
+    let busy = m.curve.pull != .None
+    if which == 0 {
+        if m.curve.floats() {
+            curve_put(mut m)
+            return
+        }
+        if busy { return }
+        m.doc.ed.end_open(m.tweak)
+        m.curve.on = a.id
+        if m.y < r.y + RULER {
+            m.curve.pull = .Scrub
+            time_scrub(mut m, r, f.s)
+        } else { m.curve.pull = .Press { x: m.x, y: m.y, mods, hit: curve_hit(m, r, f, lines) } }
+    } else if which == 2 {
+        if !busy {
+            m.curve.on = a.id
+            m.curve.pull = .Pan
+        }
+    } else if !busy {
+        if curve_hit(m, r, f, lines) is .Some(h) && knot_key(m, h.0) is .Some(k) && !k.on { take_knot(mut m, h.0, false, false) }
+        u.open_popup(TIME_MENU)
+    } else if m.curve.pull != .Pan { curve_drop(mut m) }
+}
+priv fn curve_up(mut m: Model, f: Frame, lines: [Bent], which: i32) -> bool {
+    let was = m.curve.pull
+    if which != (if was == .Pan { 2 } else { 0 }) { return was != .None }
+    match was {
+        .None => return false
+        .Carry { held, .. } => {
+            if held { curve_put(mut m) }
+            return true
+        }
+        .Handle { .. } => {
+            curve_put(mut m)
+            return true
+        }
+        .Press { mods, hit, .. } => {
+            if hit is .Some(h) {
+                if h.1 == .Key && knot_key(m, h.0) is .Some(k) { take_knot(mut m, h.0, adds(mods), adds(mods) && k.on) }
+            } else if !adds(mods) && any_key_on(mut m) { choose_marks(mut m, [], { _q => false }, false, false) }
+        }
+        .Box { x, y, mods } => pick_in_box(mut m, f, lines, x, y, mods)
+        _ => {}
+    }
+    curve_over(mut m)
+    true
+}
+/// Each curve by how it is drawn: which of its keys are in the box.
+priv fn pick_in_box(mut m: Model, f: Frame, lines: [Bent], x: f32, y: f32, mods: i32) {
+    let from = f.at(x.min(m.x))
+    let to = f.at(x.max(m.x))
+    let low = f.value(y.max(m.y))
+    let high = f.value(y.min(m.y))
+    let hit: Set<(u64, u32, u32)> = Set.new()
+    for l in lines { if track_at(m, l.i, l.prop) is .Some(t) { for k in m.doc.ed.scene.objects[l.i].motion.tracks[t].keys {
+        let v = (k.value - l.off) * l.by
+        if k.at >= from && k.at <= to && v >= low && v <= high { let _ = hit.insert((l.i, l.prop, k.at.to_bits())) }
+    } } }
+    let less = mods & bee_window.CTRL != 0
+    m.doc.ed.pick_keys({ (i: u64, p: u32, k: bee_scene.Key) -> bool => {
+        let mine = hit.contains((i, p, k.at.to_bits()))
+        if less { k.on && !mine } else { mine || (adds(mods) && k.on) }
+    } })
+}
+fn curve_hint(m: Model) -> str {
+    let ways = "X: only in time    Y: only its value    Esc: leave it"
+    match m.curve.pull {
+        .None => "Drag a key or its handles: the view follows    Click a name: only that one    Wheel: zoom, with Shift only values, with Ctrl only time"
+        .Handle { .. } => "Let go: put it here    Esc: leave it"
+        .Carry { held, does, .. } => {
+            let (by, up, times) = curve_offset(m)
+            let how = "${if held { "Let go" } else { "Click" }}: put it here    $ways"
+            if does == .Scale { "× ${bee_ops.short(times)}      $how" } else if m.curve.even { "${bee_ops.short(by)} frames      $how" } else { "${bee_ops.short(by)} frames, ${bee_ops.short(up)}      $how" }
+        }
+        _ => ""
+    }
+}

@@ -1,0 +1,269 @@
+/// What keys do: the frame that is shown, and what each object is like at it.
+///
+/// What a key says is written into the object when the frame changes. That is no change of the document: it isn't undone, and
+/// isn't saved as one. `posed` tells for which frame an object was set last, so that one which comes back by undo is set
+/// anew, and one that was moved by hand stays where it is until the frame changes.
+namespace bee_scene
+
+/// Something of it has keys.
+pub fn Object.is_moving(o: Object) -> bool { !o.motion.is_empty() }
+/// Which of a lamp's values a number is, if it has that.
+priv fn lamp_place(o: Object, prop: u32) -> Option<u64> {
+    let .Some(l) = o.lamp else { return .None }
+    let k: Option<u64> = if l.kind < 4 { match prop { 16 => .Some(0), 17 => .Some(1), _ => .None } } else if l.kind == 16 { match prop { 18 => .Some(0), 19 => .Some(1), 20 => .Some(2), _ => .None } } else if l.kind == 17 && prop == 17 { .Some(0) } else { .None }
+    if k is .Some(i) && i < l.values.len() { k } else { .None }
+}
+/// One of its numbers, if it has that.
+pub fn Object.value(o: Object, prop: u32) -> Option<f32> {
+    if prop < 3 { return .Some(o.at.get(prop.to_u64())) }
+    if prop < 6 { return .Some(o.turn.get((prop - 3).to_u64())) }
+    if prop < 9 { return .Some(o.scale.get((prop - 6).to_u64())) }
+    if prop == VISIBLE { return .Some(if o.visible { 1.0 } else { 0.0 }) }
+    if is_look(prop) {
+        if o.looks.is_empty() { return .None }
+        let l = o.looks[0]
+        if prop < 12 { return if o.what == .Mesh || o.light().is_some() { .Some(l.color[(prop - 9).to_u64()]) } else { .None } }
+        if o.what != .Mesh { return .None }
+        return .Some(match prop { 12 => l.metallic, 13 => l.roughness, 14 => l.strength, _ => l.alpha })
+    }
+    if lamp_place(o, prop) is .Some(k) && o.lamp is .Some(l) { .Some(l.values[k]) } else { .None }
+}
+/// What it can't be becomes the nearest that it can.
+pub fn Object.set_value(mut o: Object, prop: u32, to: f32) {
+    let .Some(k) = values_with(prop) else { return }
+    let .Some(was) = o.value(prop) else { return }
+    let v = to.max(VALUES[k].low).min(VALUES[k].high)
+    if v == was || v.is_nan() { return }
+    if prop < 3 { o.at = o.at.with(prop.to_u64(), v) } else if prop < 6 { o.turn = o.turn.with((prop - 3).to_u64(), v) } else if prop < 9 { o.scale = o.scale.with((prop - 6).to_u64(), v) } else if prop == VISIBLE { o.visible = v >= 0.5 } else if is_look(prop) {
+        let l = o.looks[0]
+        match prop {
+            12 => l.metallic = v
+            13 => l.roughness = v
+            14 => l.strength = v
+            15 => l.alpha = v
+            _ => l.color[(prop - 9).to_u64()] = v
+        }
+        o.looks[0] = l
+    } else { set_lamp(mut o, prop, v) }
+}
+priv fn set_lamp(mut o: Object, prop: u32, to: f32) {
+    let .Some(k) = lamp_place(o, prop) else { return }
+    let .Some(l) = std.mem.take(mut o.lamp) else { return }
+    let was = l.values[k]
+    let empty = l.kind == 17
+    // The nearest that it can be: a stop below 0.1 is none, and an empty has some size.
+    l.values[k] = if prop == 19 && to < 0.1 { if to < 0.05 { 0.0 } else { 0.1 } } else if empty { to.max(0.001) } else { to }
+    o.lamp = .Some(l)
+    if empty || o.light().is_some() || o.lens().is_some() { return }
+    if std.mem.take(mut o.lamp) is .Some(b) {
+        b.values[k] = was
+        o.lamp = .Some(b)
+    }
+}
+/// As its keys say it is at a frame, but for what this frame was set for already.
+priv fn pose_one(mut o: Object, frame: i32) {
+    if o.motion.is_empty() || o.posed == .Some(frame) { return }
+    for i in 0..o.motion.tracks.len() {
+        let v = o.motion.tracks[i].at(frame.to_f32())
+        let p = o.motion.tracks[i].prop
+        o.set_value(p, v)
+    }
+    o.posed = .Some(frame)
+}
+priv fn has_looks(o: Object) -> bool { o.motion.has(LOOKS_FROM, LOOKS_END) }
+
+/// The frame that is shown.
+pub fn Scene.frame(s: Scene) -> i32 { s.now }
+/// Sets what has keys as it is at the frame that is shown. Those that it moves are worked out by `bring_along`.
+priv fn pose(mut s: Scene) {
+    let moved: Vec<u64> = []
+    let any = false
+    for i in 0..s.objects.len() {
+        if s.objects[i].motion.is_empty() || s.objects[i].gone { continue }
+        any = true
+        if s.objects[i].posed == .Some(s.now) { continue }
+        let was = s.objects[i].own()
+        pose_one(mut s.objects[i], s.now)
+        if s.objects[i].own() != was { moved.push(i) }
+    }
+    if !any { return }
+    wear(mut s)
+    bring_along(mut s, moved, [], true)
+}
+/// All that is made of a material whose looks have keys looks as those say, in every slot.
+priv fn wear(mut s: Scene) {
+    let worn: Map<str, Look> = Map.new()
+    for o in s.objects { if !o.gone && has_looks(o) {
+        let name = o.material(0)
+        if !name.is_empty() && !worn.contains(name) { worn.insert(name, o.looks[0]) }
+    } }
+    if worn.len() == 0 { return }
+    for i in 0..s.objects.len() {
+        if s.objects[i].gone || s.objects[i].what != .Mesh { continue }
+        for k in 0..s.objects[i].looks.len() { if worn.lookup(s.objects[i].material(k)) is .Some(l) { s.objects[i].looks[k] = l } }
+    }
+}
+/// What was given another material in the open transaction, or is new, gets the keys of that; so all that is made of a
+/// material has the same.
+priv fn agree(mut s: Scene) {
+    let any = false
+    for o in s.objects { if has_looks(o) { any = true } }
+    let old: Map<u64, str> = Map.new()
+    if s.open is .Some(o) { for k in o.was {
+        if has_looks(k.object) { any = true }
+        old.insert(k.at, if k.object.gone { "" } else { k.object.material(0) })
+    } }
+    if !any { return }
+    let new: Vec<u64> = []
+    for i in old.keys_view() {
+        let name = s.objects[i].material(0)
+        if !s.objects[i].gone && !name.is_empty() && old.lookup(i) != .Some(name) { new.push(i) }
+    }
+    if new.is_empty() { return }
+    let is_new = marked(s, new)
+    let keys: Map<str, Vec<Track>> = Map.new()
+    for i in 0..s.objects.len() {
+        let name = s.objects[i].material(0)
+        if !s.objects[i].gone && !is_new[i] && !name.is_empty() && !keys.contains(name) { keys.insert(name, s.objects[i].motion.looks()) }
+    }
+    // Of a material that is new, the active one says how it is.
+    let order: Vec<u64> = if s.active is .Some(a) && is_new[a] { [a] } else { [] }
+    order.append_copy(new)
+    for i in order {
+        let name = s.objects[i].material(0)
+        if !keys.contains(name) { keys.insert(name, s.objects[i].motion.looks()) }
+    }
+    for i in new {
+        let want: Vec<Track> = keys.lookup(s.objects[i].material(0)) ?? []
+        if want == s.objects[i].motion.looks() { continue }
+        s.touch(i)
+        s.objects[i].motion.give_looks(want)
+        s.objects[i].posed = .Some(s.now)
+    }
+}
+/// The keys that an object has, with those of its material, which may be on another one that is made of it.
+priv fn motion_with_looks(s: Scene, i: u64) -> Motion {
+    let m = s.objects[i].motion.clone()
+    let name = s.objects[i].material(0)
+    if name.is_empty() || has_looks(s.objects[i]) { return m }
+    for o in s.objects { if !o.gone && has_looks(o) && o.material(0) == name {
+        m.give_looks(o.motion.looks())
+        break
+    } }
+    m
+}
+/// Gives an object other keys. The numbers whose keys that changes are as they say, at this frame. `false`: they are the same.
+pub fn Scene.set_motion(mut s: Scene, i: u64, move m: Motion) -> bool {
+    let old = s.objects[i].motion.clone()
+    m.tracks.retain({ t => !t.keys.is_empty() })
+    if m == old { return false }
+    let f = s.now.to_f32()
+    let moved: Vec<(u32, f32)> = []
+    let places = false
+    for t in m.tracks {
+        let had: Option<u64> = old.of(t.prop)
+        if had is .Some(k) && old.tracks[k].is_like(t) { continue }
+        if t.prop < 9 { places = true }
+        // What was set by hand and has no key yet stays, unless one is put at this frame.
+        if had is .Some(k) && s.objects[i].value(t.prop) is .Some(v) && (v - old.tracks[k].at(f)).abs() > 1.0e-5 * v.abs().max(1.0) && key_value(t, f) == key_value(old.tracks[k], f) { continue }
+        moved.push((t.prop, t.at(f)))
+    }
+    for t in old.tracks { if t.prop < 9 && m.of(t.prop).is_none() { places = true } }
+    let share = m.looks()
+    let name = s.objects[i].material(0)
+    let differs = !name.is_empty() && old.looks() != share
+    if places { s.touch_place(i) } else { s.touch(i) }
+    s.objects[i].motion = m
+    s.objects[i].posed = .Some(s.now)
+    for p in moved { s.objects[i].set_value(p.0, p.1) }
+    if !differs { return true }
+    for k in s.made_of(name) {
+        if k == i || s.objects[k].material(0) != name { continue }
+        s.touch(k)
+        s.objects[k].motion.give_looks(share)
+        s.objects[k].posed = .Some(s.now)
+    }
+    // In every other slot too.
+    s.paint(i, 0, s.objects[i].looks[0])
+    true
+}
+priv fn key_value(t: Track, f: f32) -> Option<f32> { if t.find(f) is .Some(k) { .Some(t.keys[k].value) } else { .None } }
+/// Changes the keys of all of these. Those of a material that several are made of are changed once.
+pub fn Scene.edit_keys(mut s: Scene, ids: [u64], to: (u64, mut Motion) -> ()) {
+    let had: Set<str> = Set.new()
+    for i in ids {
+        let name = s.objects[i].material(0)
+        let again = !name.is_empty() && !had.insert(name)
+        let m = motion_with_looks(s, i)
+        let kept: Vec<Track> = if again { m.looks() } else { [] }
+        to(i, mut m)
+        if again { m.give_looks(kept) }
+        let _ = s.set_motion(i, move m)
+    }
+}
+/// The numbers that the open transaction changed of what was there before it; and of a new one, as a copy, those that aren't as
+/// their keys say.
+pub fn Scene.changed_values(s: Scene) -> Vec<(u64, Vec<u32>)> {
+    let out: Vec<(u64, Vec<u32>)> = []
+    let .Some(o) = s.open else { return out }
+    for k in o.was {
+        let now = s.objects[k.at]
+        if now.gone { continue }
+        let l: Vec<u32> = []
+        for p in 0..PROPS {
+            let .Some(v) = now.value(p) else { continue }
+            if k.object.gone {
+                if now.motion.of(p) is .Some(t) && (v - now.motion.tracks[t].at(s.now.to_f32())).abs() > 1.0e-5 * v.abs().max(1.0) { l.push(p) }
+            } else if k.object.value(p) is .Some(w) && w != v { l.push(p) }
+        }
+        if !l.is_empty() { out.push((k.at, l)) }
+    }
+    out
+}
+/// The frames at which one of these has a key, in their order.
+pub fn Scene.key_frames(s: Scene, ids: [u64]) -> Vec<f32> {
+    let all: Vec<f32> = []
+    for i in ids { for t in s.objects[i].motion.tracks { for k in t.keys { all.push(k.at) } } }
+    all.sort_by({ (a: f32, b: f32) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let out: Vec<f32> = []
+    for f in all { if out.is_empty() || f - out[out.len() - 1] >= SAME_FRAME { out.push(f) } }
+    out
+}
+/// All that has keys.
+pub fn Scene.moving_ones(s: Scene) -> Vec<u64> { [i for i in 0..s.objects.len() if s.is_there(i) && s.objects[i].is_moving()] }
+/// Something changes while it plays.
+pub fn Scene.has_film(s: Scene) -> bool {
+    if s.has_falls() { return true }
+    for i in 0..s.objects.len() { if s.is_there(i) && s.objects[i].is_moving() { return true } }
+    false
+}
+
+// ---- where things are at another frame, without showing it
+priv fn own_at(o: Object, f: i32) -> Stand {
+    let out = o.own()
+    for t in o.motion.tracks {
+        if t.prop >= 9 { break }
+        let v = t.at(f.to_f32()).max(-LIMIT).min(LIMIT)
+        let k = (t.prop % 3).to_u64()
+        if t.prop < 3 { out.at = out.at.with(k, v) } else if t.prop < 6 { out.turn = out.turn.with(k, v) } else { out.scale = out.scale.with(k, v) }
+    }
+    out
+}
+/// Where its keys, and those of all above it, have it at a frame. Without keys it is where it is now.
+priv fn place_at(s: Scene, i: u64, f: i32) -> Mat4 {
+    let m = own_at(s.objects[i], f).place()
+    let at = i
+    for _ in 0..DEEPEST {
+        let .Some(h) = s.objects[at].hung else { break }
+        if h.to >= s.objects.len() { break }
+        m = own_at(s.objects[h.to], f).place().times(h.fix.times(m))
+        at = h.to
+    }
+    m
+}
+/// Keys say where it is, or where something above it is.
+pub fn Scene.is_led(s: Scene, i: u64) -> bool {
+    if s.objects[i].motion.has(0, 9) { return true }
+    for k in s.above(i) { if s.objects[k].motion.has(0, 9) { return true } }
+    false
+}

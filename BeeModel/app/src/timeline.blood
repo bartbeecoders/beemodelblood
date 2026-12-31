@@ -1,0 +1,793 @@
+/// The Timeline: which frame is shown, when the film begins and ends, and the keys of what is selected, to be moved in time.
+namespace beemodel
+
+const RULER: f32 = 22.0
+const LINE: f32 = 20.0
+/// How wide the names at the left are, where there is room for them.
+const NAMES: f32 = 160.0
+/// A key's size, from its middle.
+const HALF: f32 = 4.5
+
+/// The frame at the left edge, how many points a frame is wide, and how far it is scrolled down.
+@derive(Copy)
+struct Sight { from: f32, wide: f32, down: f32 }
+/// Where a frame is, if the lines begin at `x`.
+fn Sight.place(s: Sight, x: f32, f: f32) -> f32 { x + (f - s.from) * s.wide }
+/// Keys at one frame: whether all of them are selected, or some.
+@derive(Copy)
+struct Mark { at: f32, all: bool, some: bool }
+/// What a line is of: everything, an object, or one of its numbers.
+@derive(Copy, Eq)
+enum Whose { All, Thing(u64), Number { i: u64, prop: u32 } }
+struct Row { of: Whose, name: str, keys: Vec<Mark> }
+@derive(Copy, Eq)
+enum Does { Move, Copy, Scale }
+/// What a button that is down does there. `Press`: from where, with which modifiers, and on which key of which line.
+/// `Carry`: from where; whether the button is down, or a click ends it; and what it does.
+@derive(Copy, Eq)
+enum Pull { None, Pan, Scrub, Press { x: f32, y: f32, mods: i32, hit: Option<(u64, u64)> }, Box { x: f32, y: f32, mods: i32 }, Carry { x: f32, y: f32, held: bool, does: Does } }
+
+struct Timeline {
+    sights: Map<u32, Sight> = Map.new()
+    pull: Pull = .None
+    /// The area in which that is.
+    on: u32 = 0
+    /// Objects of which only one line is shown, and how often that changed.
+    shut: Set<u64> = Set.new()
+    turns: u64 = 0
+    /// The lines, and what they were made of.
+    rows: Vec<Row> = []
+    of: Option<(u64, u64, u64, bool)> = .None
+    /// The menu that a command wants to open.
+    asks: str = ""
+}
+/// It follows the pointer without a button, until a click.
+fn Timeline.floats(t: Timeline) -> bool { t.pull is .Carry { held, .. } && !held }
+
+fn has_keys(kind: u32) -> bool { kind == TIMELINE || kind == CURVES }
+/// Where the lines' names are, and where their keys.
+fn halves(r: bee_ui.Rect) -> (bee_ui.Rect, bee_ui.Rect) {
+    let w: f32 = if r.w >= 420.0 { NAMES } else { 0.0 }
+    (bee_ui.Rect.new(r.x, r.y, w, r.h), bee_ui.Rect.new(r.x + w, r.y, (r.w - w).max(1.0), r.h))
+}
+fn diamond(mut u: bee_ui.Ui, x: f32, y: f32, k: f32, c: bee_ui.Color) {
+    u.draw.triangle(x - k, y, x, y - k, x + k, y, c)
+    u.draw.triangle(x - k, y, x + k, y, x, y + k, c)
+}
+/// Between two numbers of the ruler, as many frames as leave room for them.
+fn stride(wide: f32) -> f32 {
+    for s in [1.0f32, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 50000.0] { if s * wide >= 46.0 { return s } }
+    200000.0
+}
+/// For scripts: something that is drawn here, by its name.
+fn place_for(mut u: bee_ui.Ui, name: str, r: bee_ui.Rect) { u.widgets.push(bee_ui.Widget { kind: "place", label: name.clone(), value: "", rect: r, seen: r.w > 0.0 && r.h > 0.0, within: r }) }
+/// How many of these are before that frame.
+priv fn marks_before(l: [Mark], f: f32) -> u64 {
+    let low: u64 = 0
+    let high = l.len()
+    while low < high {
+        let k = (low + high) / 2
+        if l[k].at < f { low = k + 1 } else { high = k }
+    }
+    low
+}
+/// Each frame once.
+priv fn gathered(move all: Vec<(f32, bool)>) -> Vec<Mark> {
+    all.sort_by({ (a: (f32, bool), b: (f32, bool)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    let out: Vec<Mark> = []
+    for k in all {
+        let n = out.len()
+        if n > 0 && k.0 - out[n - 1].at < 1.0e-3 {
+            out[n - 1].all = out[n - 1].all && k.1
+            out[n - 1].some = out[n - 1].some || k.1
+        } else { out.push(Mark { at: k.0, all: k.1, some: k.1 }) }
+    }
+    out
+}
+/// What the lines show now. They are made anew only when a step was done, and not at every frame.
+fn renew_rows(mut m: Model) {
+    let of = (m.doc.nth, m.doc.ed.history.now(), m.time.turns, m.doc.ed.all_keys)
+    if !m.doc.ed.scene.is_open() && m.time.of == .Some(of) { return }
+    let rows: Vec<Row> = []
+    let every: Vec<(f32, bool)> = []
+    for i in m.doc.ed.keyed() {
+        let mine: Vec<(f32, bool)> = []
+        for t in m.doc.ed.scene.objects[i].motion.tracks { for k in t.keys { mine.push((k.at, k.on)) } }
+        every.append_copy(mine)
+        rows.push(Row { of: .Thing(i), name: m.doc.ed.scene.objects[i].name.clone(), keys: gathered(move mine) })
+        if m.time.shut.contains(i) { continue }
+        for t in m.doc.ed.scene.objects[i].motion.tracks { rows.push(Row { of: .Number { i, prop: t.prop }, name: bee_scene.prop_name(t.prop), keys: gathered([(k.at, k.on) for k in t.keys]) }) }
+    }
+    if !rows.is_empty() { let _ = try rows.insert(0, Row { of: .All, name: "All", keys: gathered(move every) }) }
+    m.time.rows = rows
+    m.time.of = if m.doc.ed.scene.is_open() { .None } else { .Some(of) }
+}
+/// Some key that the lines show is selected.
+fn any_key_on(mut m: Model) -> bool {
+    renew_rows(mut m)
+    if m.time.rows.is_empty() { return false }
+    for k in m.time.rows[0].keys { if k.some { return true } }
+    false
+}
+fn whole_film(m: Model, r: bee_ui.Rect) -> Sight {
+    let film = m.doc.ed.scene.film
+    let long = (film.last - film.first).to_f32() + 1.0
+    let wide = ((halves(r).1.w - 40.0) / long).max(0.002).min(60.0)
+    Sight { from: film.first.to_f32() - 20.0 / wide, wide, down: 0.0 }
+}
+/// How an area looks at time. It doesn't scroll past its last line.
+fn time_sight(mut m: Model, area: u32, r: bee_ui.Rect) -> Sight {
+    let s = m.time.sights.lookup(area) ?? whole_film(m, r)
+    s.down = s.down.min(m.time.rows.len().to_f32() * LINE - (r.h - RULER)).max(0.0)
+    m.time.sights.insert(area, s)
+    s
+}
+fn is_light(u: bee_ui.Ui) -> bool { u.theme.panel.g > 0.5 }
+fn shade_of(u: bee_ui.Ui, light: u32, dark: u32) -> bee_ui.Color { bee_ui.Color.hex(if is_light(u) { light } else { dark }) }
+/// The ground, with what belongs to the film, and a line at each number of the ruler.
+fn time_ground(m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, s: Sight) {
+    let right = halves(r).1
+    u.draw.rect(r, 0.0, shade_of(u, 0xb4b4b4, 0x1f1f1f))
+    let film = m.doc.ed.scene.film
+    let p = (right.x + (film.first.to_f32() - s.from) * s.wide).max(right.x)
+    let q = (right.x + (film.last.to_f32() + 1.0 - s.from) * s.wide).min(right.x + right.w)
+    if q > p { u.draw.rect(bee_ui.Rect.new(p, r.y, q - p, r.h), 0.0, shade_of(u, 0xcfcfcf, 0x2c2c2c)) }
+    u.draw.push_clip(right)
+    let step = stride(s.wide)
+    let first = (s.from / step).floor()
+    let c = shade_of(u, 0xa0a0a0, 0x1a1a1a).fade(0.8)
+    for i in 0..std.num.min((right.w / s.wide / step).to_u64() + 2, 400u64) {
+        let x = right.x + ((first + i.to_f32()) * step - s.from) * s.wide
+        u.draw.rect(bee_ui.Rect.new(x - 0.5, r.y + RULER, 1.0, r.h - RULER), 0.0, c)
+    }
+    u.draw.pop_clip()
+}
+/// A box that selects.
+fn draw_box(m: Model, mut u: bee_ui.Ui, x: f32, y: f32) {
+    let b = bee_ui.Rect.new(x.min(m.x), y.min(m.y), (m.x - x).abs(), (m.y - y).abs())
+    u.draw.rect(b, 0.0, u.theme.accent.fade(0.12))
+    u.draw.border(b, 0.0, 1.0, u.theme.accent)
+}
+
+fn time_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    let r = inner(a)
+    renew_rows(mut m)
+    let s = time_sight(mut m, a.id, r)
+    let right = halves(r).1
+    let lines = bee_ui.Rect.new(right.x, r.y + RULER, right.w, (r.h - RULER).max(0.0))
+    u.draw.push_clip(r)
+    time_ground(m, mut u, r, s)
+    u.draw.push_clip(lines)
+    let end = std.num.min(((s.down + lines.h) / LINE).to_u64() + 1, m.time.rows.len())
+    for i in std.num.min((s.down / LINE).to_u64(), end)..end { draw_keys(m, mut u, a.id, i, lines, s) }
+    if m.time.pull is .Box { x, y, .. } && m.time.on == a.id { draw_box(m, mut u, x, y) }
+    u.draw.pop_clip()
+    if m.time.rows.is_empty() && lines.h > 24.0 { u.text_middle(bee_ui.Rect.new(lines.x + 8.0, lines.y, lines.w - 16.0, lines.h), no_keys(m), u.theme.dim) }
+    if time_names(mut m, mut u, a, r) is .Some(c) {
+        let i = match c.0 { .Thing(i) => i, .Number { i, .. } => i, _ => 0 }
+        if c.0 is .Number { .. } { choose_marks(mut m, [c.0], { _k => true }, c.1, false) }
+        if m.doc.ed.scene.active != .Some(i) && m.doc.ed.all_keys { m.doc.ed.choose(i, [i], c.1) }
+        m.view.changed()
+        u.again = true
+    }
+    time_ruler(m, mut u, r, s)
+    if m.time.pull != .None && m.time.on == a.id { time_help(mut u, r, time_hint(m)) }
+    place_for(mut u, "Ruler", bee_ui.Rect.new(right.x, r.y, right.w, RULER))
+    place_for(mut u, "Keys", lines)
+    u.draw.pop_clip()
+}
+priv fn no_keys(m: Model) -> str {
+    let play = bee_commands.pretty(bee_ops.hint("time.play"))
+    if !m.doc.ed.scene.moving_ones().is_empty() { "What is selected has no keys. The button All objects, above, shows those of the others" } else if m.doc.ed.scene.has_falls() { "Things fall by physics: $play plays it. Nothing has keys yet" } else { "No keys yet: select an object and press I in the view, go to another frame, move it, and press I again" }
+}
+/// What can be done while something is dragged, at the bottom of the area.
+fn time_help(mut u: bee_ui.Ui, r: bee_ui.Rect, text: str) {
+    if text.is_empty() || r.h < 60.0 { return }
+    u.draw.rect(bee_ui.Rect.new(r.x, r.y + r.h - 24.0, r.w, 24.0), 0.0, u.theme.panel)
+    u.text_fit(bee_ui.Rect.new(r.x + 12.0, r.y + r.h - 23.0, (r.w - 24.0).max(0.0), 22.0), text, u.theme.text)
+}
+/// The keys on the line `i`. Only those that can be seen, and never two in one place.
+priv fn draw_keys(m: Model, mut u: bee_ui.Ui, area: u32, i: u64, lines: bee_ui.Rect, s: Sight) {
+    let y = lines.y + i.to_f32() * LINE - s.down
+    let of = m.time.rows[i].of
+    let single = of is .Number { .. }
+    let ground = bee_ui.Rect.new(lines.x, y, lines.w, LINE)
+    if i % 2 == 1 { u.draw.rect(ground, 0.0, shade_of(u, 0, 0xffffff).fade(0.025)) }
+    if of is .Thing(_) { u.draw.rect(ground, 0.0, u.theme.accent.fade(0.07)) }
+    let half = if single { HALF } else { HALF + 0.5 }
+    let to: Option<(f32, f32, f32)> = if m.time.on == area { time_offset(m, s) } else { .None }
+    let copies = m.time.pull is .Carry { does, .. } && does == .Copy
+    let last: f32 = -1.0e30
+    let last_on = false
+    let mid = y + LINE * 0.5
+    for k in marks_before(m.time.rows[i].keys, s.from - 400.0 / s.wide)..m.time.rows[i].keys.len() {
+        let q = m.time.rows[i].keys[k]
+        let x = lines.x + (q.at - s.from) * s.wide
+        if x > lines.x + lines.w + 10.0 && to.is_none() { break }
+        if x - last < 1.0 && (!q.some || last_on) { continue }
+        last = x
+        last_on = q.some
+        let c = if q.all { u.theme.gold } else if q.some { u.theme.gold.mix(bee_ui.Color.hex(0xc8c8c8), 0.5) } else { shade_of(u, 0x555555, 0xb8b8b8) }
+        if to is .Some(f) && q.some {
+            // It is drawn where it would go; what is copied stays as well.
+            if !q.all || copies { diamond(mut u, x, mid, half, c.fade(0.5)) }
+            diamond(mut u, lines.x + (f.0 + (q.at - f.0) * f.1 + f.2 - s.from) * s.wide, mid, half + 1.0, u.theme.text)
+        } else {
+            diamond(mut u, x, mid, half + 1.2, bee_ui.Color.hex(0x101010).fade(0.7))
+            diamond(mut u, x, mid, half, c)
+        }
+    }
+}
+/// The colour of a number's name.
+priv fn name_color(u: bee_ui.Ui, prop: u32) -> bee_ui.Color {
+    if bee_scene.values_with(prop) is .Some(v) && bee_scene.VALUES[v].count == 3 { return u.theme.axes[(prop - bee_scene.VALUES[v].first).to_u64()].mix(u.theme.text, 0.55) }
+    u.theme.text.fade(0.85)
+}
+/// The names of the lines at the left, with a triangle to fold an object. Gives which one was clicked, and whether with Shift.
+fn time_names(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, r: bee_ui.Rect) -> Option<(Whose, bool)> {
+    let left = halves(r).0
+    if left.w <= 0.0 { return .None }
+    let s = time_sight(mut m, a.id, r)
+    u.draw.rect(left, 0.0, u.theme.panel)
+    u.draw.rect(bee_ui.Rect.new(left.x + left.w - 1.0, left.y, 1.0, left.h), 0.0, u.theme.outline)
+    let held = bee_ui.Rect.new(left.x, r.y + RULER, left.w - 1.0, (r.h - RULER).max(0.0))
+    u.cover(held)
+    if held.has(u.input.x, u.input.y) && !u.has_menu() && u.input.scroll != 0.0 && !u.input.scroll.is_nan() {
+        s.down = (s.down + u.input.scroll * 3.0).max(0.0)
+        m.time.sights.insert(a.id, s)
+        u.again = true
+    }
+    u.draw.push_clip(held)
+    let press: Option<(Whose, bool)> = .None
+    let end = std.num.min(((s.down + held.h) / LINE).to_u64() + 1, m.time.rows.len())
+    for k in std.num.min((s.down / LINE).to_u64(), end)..end {
+        let y = held.y + k.to_f32() * LINE - s.down
+        let of = m.time.rows[k].of
+        let name = m.time.rows[k].name.clone()
+        let line = bee_ui.Rect.new(left.x, y, held.w, LINE)
+        match of {
+            .All => u.text_fit(bee_ui.Rect.new(left.x + 6.0, y, left.w - 10.0, LINE), name, u.theme.dim)
+            .Thing(i) => {
+                let on = m.doc.ed.scene.active == .Some(i)
+                let at = bee_ui.Rect.new(left.x + 20.0, y, left.w - 21.0, LINE)
+                if u.line_in(at, line, "Keys of $name##time${a.id} $i", on).clicked { press = .Some((of, u.input.shift)) }
+                u.text_fit(bee_ui.Rect.new(at.x + 2.0, y, at.w - 4.0, LINE), name, if on { u.theme.gold } else { u.theme.name })
+                let shut = m.time.shut.contains(i)
+                if u.fold_in(bee_ui.Rect.new(left.x + 2.0, y, 16.0, LINE), "Lines of $name##fold${a.id} $i", !shut) {
+                    if shut { let _ = m.time.shut.remove(i) } else { let _ = m.time.shut.insert(i) }
+                    m.time.turns += 1
+                    u.again = true
+                }
+            }
+            .Number { i, prop } => {
+                let at = bee_ui.Rect.new(left.x + 32.0, y, left.w - 33.0, LINE)
+                if u.line_in(at, line, "Keys of $name##time${a.id} $i", a.kind == CURVES && m.curve.only.contains((i, prop))).clicked { press = .Some((of, u.input.shift)) }
+                u.text_fit(bee_ui.Rect.new(at.x + 2.0, y, at.w - 4.0, LINE), name, name_color(u, prop))
+            }
+        }
+    }
+    u.draw.pop_clip()
+    press
+}
+/// The ruler, over the lines, and the frame that is shown.
+fn time_ruler(m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, s: Sight) {
+    let right = halves(r).1
+    let film = m.doc.ed.scene.film
+    u.draw.rect(bee_ui.Rect.new(r.x, r.y, r.w, RULER), 0.0, u.theme.header)
+    u.draw.rect(bee_ui.Rect.new(r.x, r.y + RULER - 1.0, r.w, 1.0), 0.0, u.theme.outline)
+    u.draw.push_clip(right)
+    let p = s.place(right.x, film.first.to_f32()).max(right.x)
+    let q = s.place(right.x, film.last.to_f32() + 1.0).min(right.x + right.w)
+    if q > p { u.draw.rect(bee_ui.Rect.new(p, r.y + RULER - 3.0, q - p, 2.0), 0.0, u.theme.accent.fade(0.7)) }
+    let step = stride(s.wide)
+    let first = (s.from / step).floor()
+    for i in 0..std.num.min((right.w / s.wide / step).to_u64() + 2, 400u64) {
+        let f = (first + i.to_f32()) * step
+        let inside = f >= film.first.to_f32() && f <= film.last.to_f32()
+        u.text_middle(bee_ui.Rect.new(s.place(right.x, f) - 30.0, r.y, 60.0, RULER - 2.0), "${f.round().to_i64()}", if inside { u.theme.text } else { u.theme.dim })
+    }
+    let frame = m.doc.ed.scene.frame()
+    let x = s.place(right.x, frame.to_f32())
+    // On whole points, or it would be faint at some frames.
+    u.draw.rect(bee_ui.Rect.new(x.round() - 1.0, r.y + RULER - 2.0, 2.0, r.h - RULER + 2.0), 0.0, u.theme.accent)
+    let w = u.text_width("$frame") + 12.0
+    let flag = bee_ui.Rect.new(x - w * 0.5, r.y + 2.0, w, RULER - 5.0)
+    u.draw.rect(flag, 3.0, u.theme.accent)
+    u.text_middle(flag, "$frame", u.theme.bright)
+    u.draw.pop_clip()
+}
+/// What becomes of a frame that is carried: about which one, times what, and by how much.
+priv fn time_offset(m: Model, s: Sight) -> Option<(f32, f32, f32)> {
+    let .Carry { x, does, .. } = m.time.pull else { return .None }
+    if does != .Scale { return .Some((0.0, 1.0, ((m.x - x) / s.wide).round())) }
+    .Some((m.doc.ed.scene.frame().to_f32(), time_factor(m, m.time.on, s, x), 0.0))
+}
+/// How many times further from the frame that is shown the pointer is than it was at `x`.
+fn time_factor(m: Model, area: u32, s: Sight, x: f32) -> f32 {
+    let .Some(a) = shown_area(m, area) else { return 1.0 }
+    let mid = halves(inner(a)).1.x + (m.doc.ed.scene.frame().to_f32() - s.from) * s.wide
+    (((m.x - mid).abs() / (x - mid).abs().max(4.0)) * 100.0).round().max(1.0).min(10000.0) / 100.0
+}
+fn shown_area(m: Model, id: u32) -> Option<bee_ui.Area> {
+    for a in m.desk.shown { if a.id == id { return .Some(a) } }
+    .None
+}
+
+// ---- its header and menus
+const TRANSPORT: [(str, bee_ui.Icon, str, str); 5] = [("First frame", .First, "time.first", "To the first frame"), ("Previous key", .Prev, "time.previous", "To the key before"), ("Play", .Play, "time.play", "Plays the film, or stops there"), ("Next key", .Next, "time.next", "To the next key"), ("Last frame", .Last, "time.last", "To the last frame")]
+fn time_head(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    let plays = m.doc.ed.scene.plays
+    u.space(6.0)
+    for t in TRANSPORT {
+        if u.switch(t.0, if t.0 == "Play" && plays { .Pause } else { t.1 }, t.0 == "Play" && plays) { let _ = m.run(u, t.2) }
+        u.tip("${t.3}: ${bee_commands.pretty(bee_ops.hint(t.2))}")
+    }
+    let red = bee_ui.Color.hex(0xe05252)
+    let r = u.slot(24.0)
+    if m.doc.ed.auto { u.draw.rect(r, u.theme.radius, red.fade(0.25)) }
+    if u.paint_in(r, "Auto key", .Record, if m.doc.ed.auto { red } else { u.theme.text.fade(0.7) }) { let _ = m.run(u, "key.auto") }
+    u.tip("Auto key: what you move, turn, scale or set gets a key at this frame by itself")
+    u.space(6.0)
+    let film = m.doc.ed.scene.film
+    let f = m.doc.ed.scene.frame().to_f32()
+    let at = u.slot(64.0)
+    if u.number_in(at, "Frame", mut f, "", 0.2, film.first.to_f32(), film.last.to_f32(), u.theme.accent) { show_at(mut m, f.round().to_i32()) }
+    u.tip("The frame that is shown. Left and Right: one back or on. Up and Down: from key to key")
+    u.space(6.0)
+    film_fields(mut m, mut u, film)
+    u.space(6.0)
+    if u.switch("All objects", .Scene, m.doc.ed.all_keys) { let _ = m.run(u, "key.all_objects") }
+    u.tip("The keys of all objects, and not only of what is selected")
+    if u.switch("Curves", .Curve, a.kind == CURVES) {
+        m.desk.areas.set_kind(a.id, if a.kind == CURVES { TIMELINE } else { CURVES })
+        u.again = true
+    }
+    u.tip("How the values go from key to key, as curves; or the keys in time: Ctrl+Tab")
+    if a.kind == CURVES { curve_head(mut m, mut u) }
+    if u.menu_button("Keys") {
+        time_items(mut m, mut u)
+        u.end_menu()
+    }
+}
+/// When the film begins and ends, and how fast it goes.
+priv fn film_fields(mut m: Model, mut u: bee_ui.Ui, film: bee_scene.Span) {
+    let to = film
+    let labels: [str; 3] = ["Start", "End", "Rate"]
+    let tips: [str; 3] = ["The first frame of the film", "The last frame of the film", "How many frames there are in a second"]
+    for k in 0..3 {
+        let name = u.slot(u.text_width(labels[k]))
+        u.text(name, labels[k], u.theme.dim)
+        let v = match k { 0 => film.first.to_f32(), 1 => film.last.to_f32(), _ => film.rate }
+        let r = u.slot(if k == 2 { 50.0 } else { 58.0 })
+        if u.number_in(r, labels[k], mut v, "", if k == 2 { 0.05 } else { 0.5 }, if k == 2 { 1.0 } else { 0.0 }, if k == 2 { 1000.0 } else { 1.0e6 }, u.theme.dim) {
+            match k {
+                0 => {
+                    to.first = v.round().to_i32()
+                    to.last = std.num.max(to.last, to.first)
+                }
+                1 => {
+                    to.last = v.round().to_i32()
+                    to.first = std.num.min(to.first, to.last)
+                }
+                _ => to.rate = (v * 100.0).round() / 100.0
+            }
+        }
+        u.tip(tips[k])
+    }
+    if to != film && m.doc.ed.scene.set_film(to) {
+        m.tweak = "Frames of the film"
+        m.view.changed()
+    }
+    // The frame that is shown is one of the film.
+    let f = m.doc.ed.scene.frame()
+    if !m.doc.ed.scene.is_open() && (f < to.first || f > to.last) { show_at(mut m, f) }
+}
+/// Shows a frame, as far as what falls gets there in a moment; the rest comes by and by.
+fn show_at(mut m: Model, frame: i32) {
+    if m.doc.ed.scene.is_open() { return }
+    m.doc.ed.scene.plays = false
+    let _ = m.doc.ed.scene.show_frame(frame, 25_000_000)
+    m.view.changed()
+}
+/// What can be done with keys: in the Timeline's own menu, and under the right button there.
+fn time_items(mut m: Model, mut u: bee_ui.Ui) {
+    let on = any_key_on(mut m)
+    let any = !m.doc.ed.scene.selected().is_empty()
+    keys_entry(mut m, mut u, "Insert keys", "key.insert", any)
+    keys_entry(mut m, mut u, "Insert keys for…", "app.key_menu", any)
+    keys_entry(mut m, mut u, "Delete keys at this frame", "key.delete", any)
+    keys_entry(mut m, mut u, "Clear all keys", "key.clear", any)
+    u.group("")
+    keys_entry(mut m, mut u, "Move", "app.key_move way=Move", on)
+    keys_entry(mut m, mut u, "Copy", "app.key_move way=Copy", on)
+    keys_entry(mut m, mut u, "Scale", "app.key_move way=Scale", on)
+    keys_entry(mut m, mut u, "Delete", "key.remove", on)
+    keys_entry(mut m, mut u, "Between keys…", "app.between_menu", on)
+    keys_entry(mut m, mut u, "Handles…", "app.handles_menu", on)
+    keys_entry(mut m, mut u, "Before and after…", "app.beyond_menu", true)
+    u.group("")
+    keys_entry(mut m, mut u, "Select all", "key.select how=All", true)
+    keys_entry(mut m, mut u, "Select none", "key.select how=None", on)
+    keys_entry(mut m, mut u, "Invert", "key.select how=Invert", true)
+    keys_entry(mut m, mut u, "Select what is before", "key.select how=Before", true)
+    keys_entry(mut m, mut u, "Select what is after", "key.select how=After", true)
+    u.group("")
+    keys_entry(mut m, mut u, "Fit all in view", "app.time_fit", true)
+    let f = m.doc.ed.scene.frame()
+    keys_entry(mut m, mut u, "The film starts here", "time.set start=$f", true)
+    keys_entry(mut m, mut u, "The film ends here", "time.set end=$f", true)
+}
+priv fn keys_entry(mut m: Model, mut u: bee_ui.Ui, label: str, order: str, on: bool) {
+    let key = bee_commands.key_for(bee_ops.TIME_KEYS, order)
+    if key.is_empty() { key = bee_commands.key_for(HAND_KEYS, order) }
+    if key.is_empty() { key = bee_ops.hint(order) }
+    if u.item_if(label, key, on, false) { let _ = m.run(u, order) }
+}
+/// In the menu bar.
+fn animation_items(mut m: Model, mut u: bee_ui.Ui) {
+    let any = !m.doc.ed.scene.selected().is_empty()
+    keys_entry(mut m, mut u, "Insert keys", "key.insert", any)
+    u.tip("Where what is selected is at this frame, how it is turned and its size")
+    keys_entry(mut m, mut u, "Insert keys for…", "app.key_menu", any)
+    if u.item_if("Delete keys at this frame", bee_ops.hint("key.delete"), any, false) { let _ = m.run(u, "key.delete") }
+    keys_entry(mut m, mut u, "Clear all keys", "key.clear", any)
+    if u.item_if("Auto key", "", true, m.doc.ed.auto) { let _ = m.run(u, "key.auto") }
+    u.tip("What you move, turn, scale or set gets a key at this frame by itself")
+    u.group("")
+    keys_entry(mut m, mut u, if m.doc.ed.scene.plays { "Stop" } else { "Play" }, "time.play", true)
+    keys_entry(mut m, mut u, "Next key", "time.next", true)
+    keys_entry(mut m, mut u, "Previous key", "time.previous", true)
+    u.group("")
+    if u.item("Show the Timeline", "") { let _ = m.run(u, "app.layout kind=Animation") }
+    u.tip("Below the view: the keys in time, and the values as curves")
+}
+const GOES: [str; 3] = ["jumps", "evenly", "gently"]
+const FITS: [str; 4] = ["fits its neighbours", "by hand, in one line", "straight to the next", "by hand"]
+const LASTS: [str; 5] = ["stays as it is", "goes straight on", "the same again", "again, from there", "to and fro"]
+const KEY_MENU: str = "keys"
+const TIME_MENU: str = "time"
+const BETWEEN_MENU: str = "between"
+const HANDLES_MENU: str = "handles"
+const BEYOND_MENU: str = "beyond"
+/// The menus of keys that open at the pointer.
+fn time_menus(mut m: Model, mut u: bee_ui.Ui) {
+    let asks = std.mem.take(mut m.time.asks)
+    if !asks.is_empty() { u.open_popup(asks) }
+    if u.popup(TIME_MENU) {
+        time_items(mut m, mut u)
+        u.end_menu()
+    }
+    if u.popup(KEY_MENU) {
+        key_items(mut m, mut u)
+        u.end_menu()
+    }
+    if u.popup(BETWEEN_MENU) {
+        u.group("Between keys")
+        for k in 0..3 { if u.item(bee_scene.BETWEEN[k], GOES[k]) { let _ = m.run(u, "key.between kind=${bee_scene.BETWEEN[k]}") } }
+        u.end_menu()
+    }
+    if u.popup(HANDLES_MENU) {
+        u.group("Handles")
+        for k in 0..4 { if u.item(bee_scene.HANDS[k], FITS[k]) { let _ = m.run(u, "key.handles kind=${bee_scene.HANDS[k]}") } }
+        u.end_menu()
+    }
+    if u.popup(BEYOND_MENU) {
+        u.group("Before the first key and after the last")
+        for k in 0..5 { if u.item(bee_scene.BEYONDS[k], LASTS[k]) { let _ = m.run(u, "key.beyond how=${bee_scene.BEYONDS[k]}") } }
+        u.group("Only after the last key")
+        for n in bee_scene.BEYONDS { if u.item("$n after", "") { let _ = m.run(u, "key.beyond how=$n side=After") } }
+        u.end_menu()
+    }
+}
+/// What can have a key: of what is active.
+priv fn key_items(mut m: Model, mut u: bee_ui.Ui) {
+    let any = !m.doc.ed.scene.selected().is_empty()
+    keys_entry(mut m, mut u, "Location, rotation, scale", "key.insert", any)
+    keys_entry(mut m, mut u, "All that has keys", "key.insert what=Animated", any)
+    u.group("")
+    if active_of(m) is .Some(i) { for v in bee_scene.VALUES { if m.doc.ed.scene.objects[i].value(v.first).is_some() { keys_entry(mut m, mut u, v.name, "key.insert what=${v.name}", any) } } }
+    u.group("")
+    keys_entry(mut m, mut u, "Delete keys at this frame##here", "key.delete", any)
+    keys_entry(mut m, mut u, "Clear all keys##all", "key.clear", any)
+}
+/// The room for `key_mark` behind a row in Properties.
+const MARKED: f32 = 18.0
+/// The diamond behind a value in Properties: whether it has keys, and one here. A click makes one, or takes it away.
+fn key_mark(mut m: Model, mut u: bee_ui.Ui, i: u64, name: str) {
+    let r = u.beside(16.0, 0)
+    let (has, here) = m.doc.ed.key_here(i, name)
+    let its = u.spot(r, "Key of $name")
+    u.tip(if here { "It has a key at this frame: a click takes that away" } else if has { "It has keys, but none at this frame: a click makes one" } else { "A click makes a key at this frame. With another one at another frame it moves" })
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    if has || its.hot {
+        diamond(mut u, x, y, 5.5, if has { u.theme.gold } else { u.theme.text.fade(0.7) })
+        if !here { diamond(mut u, x, y, 3.8, u.theme.panel) }
+    } else { u.draw.rect(bee_ui.Rect.new(x - 1.5, y - 1.5, 3.0, 3.0), 1.5, u.theme.dim.fade(0.6)) }
+    if its.clicked {
+        m.doc.ed.end_open(m.tweak)
+        if m.doc.ed.is_editing() { m.doc.ed.say("keys are for whole objects: Tab leaves edit mode", true) } else { m.doc.ed.turn_key(i, name) }
+        m.view.changed()
+        u.again = true
+    }
+}
+
+// ---- commands
+const TIME_COMMANDS: [bee_commands.Command; 7] = [
+    bee_commands.Command { id: "app.key_menu", label: "Key menu", args: "", about: "asks which values get a key at this frame" },
+    bee_commands.Command { id: "app.between_menu", label: "Between keys", args: "", about: "asks how it goes on from the selected keys to the next ones" },
+    bee_commands.Command { id: "app.handles_menu", label: "Handles", args: "", about: "asks how the curve goes through the selected keys" },
+    bee_commands.Command { id: "app.beyond_menu", label: "Before and after the keys", args: "", about: "asks what a value does before its first key and after its last" },
+    bee_commands.Command { id: "app.curves", label: "Curves or Timeline", args: "", about: "the Timeline shows the values as curves, or the keys in time again" },
+    bee_commands.Command { id: "app.key_move", label: "Carry keys", args: "way:Move|Copy|Scale", about: "the keys that are selected follow the pointer until a click" },
+    bee_commands.Command { id: "app.time_fit", label: "Fit the Timeline", args: "", about: "shows the whole film in the Timeline" },
+]
+/// While the pointer is in the Timeline, beside `bee_ops.TIME_KEYS`.
+const HAND_KEYS: [(str, str); 10] = [
+    ("K", "app.key_menu"), ("T", "app.between_menu"), ("V", "app.handles_menu"), ("shift+E", "app.beyond_menu"), ("ctrl+Tab", "app.curves"),
+    ("G", "app.key_move way=Move"), ("shift+D", "app.key_move way=Copy"), ("S", "app.key_move way=Scale"), ("Home", "app.time_fit"), ("shift+C", "app.time_fit"),
+]
+/// What a key does there; `None` if it does what it does everywhere.
+fn time_key(chord: str) -> Option<str> { if bee_commands.order_for(HAND_KEYS, chord) is .Some(o) { .Some(o.clone()) } else if bee_commands.order_for(bee_ops.TIME_KEYS, chord) is .Some(o) { .Some(o.clone()) } else { .None } }
+/// The Timeline that a command is about: the one under the pointer, or the first one.
+priv fn time_here(m: Model) -> Option<bee_ui.Area> {
+    if shown_area(m, m.desk.here) is .Some(a) && has_keys(a.kind) { return .Some(a) }
+    for a in m.desk.shown { if has_keys(a.kind) { return .Some(a) } }
+    .None
+}
+/// One of `TIME_COMMANDS`; `None` if it is none.
+fn time_order(mut m: Model, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = TIME_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match TIME_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    if m.doc.ed.is_editing() { return .Some(.Err("that is for whole objects: Tab leaves edit mode")) }
+    if id.ends_with("_menu") {
+        if id != "app.key_menu" && id != "app.beyond_menu" && !any_key_on(mut m) { return .Some(.Err("select a key first")) }
+        m.time.asks = match id { "app.key_menu" => KEY_MENU, "app.between_menu" => BETWEEN_MENU, "app.handles_menu" => HANDLES_MENU, _ => BEYOND_MENU }
+        return .Some(.Ok(""))
+    }
+    let .Some(a) = time_here(m) else { return .Some(.Err("no Timeline is open: the menu Animation shows it")) }
+    match id {
+        "app.curves" => m.desk.areas.set_kind(a.id, if a.kind == CURVES { TIMELINE } else { CURVES })
+        "app.time_fit" => {
+            m.time.sights.insert(a.id, whole_film(m, inner(a)))
+            let _ = m.curve.sights.remove(a.id)
+        }
+        _ => {
+            if !any_key_on(mut m) { return .Some(.Err("select a key first")) }
+            let does: Does = match g.text("way") ?? "" { "Copy" => .Copy, "Scale" => .Scale, _ => .Move }
+            if a.kind == CURVES { curve_carry(mut m, a, does) } else {
+                m.time.on = a.id
+                m.time.pull = .Carry { x: m.x, y: m.y, held: false, does }
+            }
+        }
+    }
+    .Some(.Ok(""))
+}
+
+// ---- the pointer
+/// Selects the keys of these lines for which `yes` is true. `more`: beside what is selected; `less`: takes them away from that.
+fn choose_marks(mut m: Model, of: [Whose], yes: bee_scene.Key -> bool, more: bool, less: bool) {
+    let every = false
+    let things: Set<u64> = Set.new()
+    let numbers: Set<(u64, u32)> = Set.new()
+    // The keys of a material are on the line of each that is made of it.
+    let looks: Set<(str, u32)> = Set.new()
+    for w in of {
+        let i: u64 = 0
+        let first: u32 = 0
+        let last: u32 = 0
+        match w {
+            .All => {
+                every = true
+                continue
+            }
+            .Thing(k) => {
+                let _ = things.insert(k)
+                i = k
+                last = bee_scene.PROPS
+            }
+            .Number { i: k, prop } => {
+                let _ = numbers.insert((k, prop))
+                i = k
+                first = prop
+                last = prop + 1
+            }
+        }
+        let name = m.doc.ed.scene.objects[i].material(0)
+        if !name.is_empty() { for p in first..last { if p >= 9 && p < 16 { let _ = looks.insert((name.clone(), p)) } } }
+    }
+    let names: Map<u64, str> = Map.new()
+    for i in m.doc.ed.keyed() { names.insert(i, m.doc.ed.scene.objects[i].material(0)) }
+    m.doc.ed.pick_keys({ (i: u64, p: u32, k: bee_scene.Key) -> bool => {
+        let mine = every || things.contains(i) || numbers.contains((i, p)) || (p >= 9 && p < 16 && looks.contains((names.lookup(i) ?? "", p)))
+        let hit = mine && yes(k)
+        if less { k.on && !hit } else { hit || (more && k.on) }
+    } })
+}
+/// The key that is under a place: its line, and which one there.
+priv fn time_hit(m: Model, r: bee_ui.Rect, s: Sight, x: f32, y: f32) -> Option<(u64, u64)> {
+    let right = halves(r).1
+    if x < right.x || y < r.y + RULER { return .None }
+    let i = ((y - r.y - RULER + s.down) / LINE).to_u64()
+    if i >= m.time.rows.len() { return .None }
+    let n = marks_before(m.time.rows[i].keys, s.from + (x - right.x) / s.wide)
+    let best: Option<(f32, u64)> = .None
+    for k in n.saturating_sub(1)..std.num.min(n + 1, m.time.rows[i].keys.len()) {
+        let far = (right.x + (m.time.rows[i].keys[k].at - s.from) * s.wide - x).abs()
+        if far <= 7.0 && (if best is .Some(b) { far < b.0 } else { true }) { best = .Some((far, k)) }
+    }
+    if best is .Some(b) { .Some((i, b.1)) } else { .None }
+}
+/// Closer or further, about the frame under the pointer.
+fn time_zoom(mut m: Model, area: u32, r: bee_ui.Rect, by: f32) {
+    let .Some(s) = m.time.sights.lookup(area) else { return }
+    let x = m.x - halves(r).1.x
+    let wide = (s.wide * (1.15f32).pow(-by / 15.0)).max(0.002).min(100.0)
+    if wide.is_nan() { return }
+    s.from += x / s.wide - x / wide
+    s.wide = wide
+    m.time.sights.insert(area, s)
+}
+fn time_scrub(mut m: Model, r: bee_ui.Rect, s: Sight) {
+    let f = (s.from + (m.x - halves(r).1.x) / s.wide).round().max(0.0).min(1.0e6)
+    show_at(mut m, f.to_i32())
+}
+/// What was carried stays here.
+priv fn time_put(mut m: Model, u: bee_ui.Ui, s: Sight) {
+    let o = time_offset(m, s)
+    let was = m.time.pull
+    m.time.pull = .None
+    let .Some(to) = o else { return }
+    let .Carry { does, .. } = was else { return }
+    match does {
+        .Scale => if to.1 != 1.0 { let _ = m.run(u, "key.scale by=${bee_ops.short(to.1)}") }
+        .Copy => if to.2 != 0.0 { let _ = m.run(u, "key.copy by=${bee_ops.short(to.2)}") }
+        .Move => if to.2 != 0.0 { let _ = m.run(u, "key.move by=${bee_ops.short(to.2)}") }
+    }
+}
+/// The keys at one place of a line, unless they are selected already.
+priv fn take_mark(mut m: Model, hit: (u64, u64), more: bool) {
+    renew_rows(mut m)
+    if hit.0 >= m.time.rows.len() || hit.1 >= m.time.rows[hit.0].keys.len() { return }
+    let k = m.time.rows[hit.0].keys[hit.1]
+    let of = m.time.rows[hit.0].of
+    if !k.some { choose_marks(mut m, [of], { q => (q.at - k.at).abs() < 1.0e-3 }, more, false) }
+}
+/// Something else follows the pointer, so that the Timeline has to wait.
+fn is_taken(m: Model) -> bool { m.doc.ed.transform.is_some() || m.drag != .None }
+fn adds(mods: i32) -> bool { mods & (bee_window.SHIFT | bee_window.CTRL) != 0 }
+/// `true` if it was for a Timeline.
+fn time_event(mut m: Model, e: bee_window.Event, mut u: bee_ui.Ui) -> bool {
+    if is_taken(m) || m.curve.pull != .None { return false }
+    let busy = m.time.pull != .None
+    let found: Option<bee_ui.Area> = .None
+    if busy { found = shown_area(m, m.time.on) } else { for a in m.desk.shown { if a.kind == TIMELINE && inner(a).has(m.x, m.y) { found = .Some(a) } } }
+    let .Some(a) = found else {
+        m.time.pull = .None
+        return busy
+    }
+    if a.kind != TIMELINE {
+        m.time.pull = .None
+        return busy
+    }
+    let r = inner(a)
+    renew_rows(mut m)
+    let s = time_sight(mut m, a.id, r)
+    match e {
+        .Move { x, y } => {
+            if !busy { return false }
+            let dx = x - m.x
+            let dy = y - m.y
+            m.x = x
+            m.y = y
+            match m.time.pull {
+                .Pan => m.time.sights.insert(a.id, Sight { from: s.from - dx / s.wide, wide: s.wide, down: (s.down - dy).max(0.0) })
+                .Scrub => time_scrub(mut m, r, s)
+                .Press { x: px, y: py, mods, hit } => if (x - px).abs() > NEAR || (y - py).abs() > NEAR {
+                    if hit is .Some(h) {
+                        take_mark(mut m, h, mods & bee_window.SHIFT != 0)
+                        m.time.pull = .Carry { x: px, y: py, held: true, does: .Move }
+                    } else { m.time.pull = .Box { x: px, y: py, mods } }
+                }
+                _ => {}
+            }
+            true
+        }
+        .Button { which, down, mods } => {
+            if down { time_down(mut m, mut u, a, r, s, which, mods) } else { return time_up(mut m, u, r, s, which) }
+            true
+        }
+        .Scroll { x, y, mods } => {
+            if mods & bee_window.SHIFT != 0 { m.time.sights.insert(a.id, Sight { from: s.from, wide: s.wide, down: (s.down + x * 2.0).max(0.0) }) }
+            else if mods & bee_window.CTRL != 0 { m.time.sights.insert(a.id, Sight { from: s.from + x * 3.0 / s.wide, ..s }) }
+            else {
+                if y != 0.0 { m.time.sights.insert(a.id, Sight { from: s.from + y * 2.0 / s.wide, ..s }) }
+                time_zoom(mut m, a.id, r, x)
+            }
+            true
+        }
+        .Leave => {
+            if !m.time.floats() { m.time.pull = .None }
+            false
+        }
+        .Key { sym, down, mods } => {
+            if busy && down {
+                let c = bee_commands.chord(sym, mods)
+                if c == "Escape" {
+                    u.let_go()
+                    m.time.pull = .None
+                }
+                if c == "Enter" && m.time.pull is .Carry { .. } { time_put(mut m, u, s) }
+            }
+            busy
+        }
+        .Repeat { .. } => busy
+        _ => false
+    }
+}
+priv fn time_down(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, r: bee_ui.Rect, s: Sight, which: i32, mods: i32) {
+    let busy = m.time.pull != .None
+    if which == 0 {
+        if m.time.floats() {
+            time_put(mut m, u, s)
+            return
+        }
+        if busy { return }
+        m.time.on = a.id
+        // What a panel changed is a step of its own.
+        m.doc.ed.end_open(m.tweak)
+        if m.y < r.y + RULER {
+            m.time.pull = .Scrub
+            time_scrub(mut m, r, s)
+        } else { m.time.pull = .Press { x: m.x, y: m.y, mods, hit: time_hit(m, r, s, m.x, m.y) } }
+    } else if which == 2 {
+        if !busy {
+            m.time.on = a.id
+            m.time.pull = .Pan
+        }
+    } else if !busy {
+        if time_hit(m, r, s, m.x, m.y) is .Some(h) { take_mark(mut m, h, false) }
+        u.open_popup(TIME_MENU)
+    } else if m.time.pull != .Pan { m.time.pull = .None }
+}
+priv fn time_up(mut m: Model, u: bee_ui.Ui, r: bee_ui.Rect, s: Sight, which: i32) -> bool {
+    let was = m.time.pull
+    // Only the button that began it ends it.
+    if which != (if was == .Pan { 2 } else { 0 }) { return was != .None }
+    match was {
+        .None => return false
+        .Carry { held, .. } => {
+            if held { time_put(mut m, u, s) }
+            return true
+        }
+        .Press { mods, hit, .. } => {
+            if hit is .Some(h) && h.0 < m.time.rows.len() && h.1 < m.time.rows[h.0].keys.len() {
+                let k = m.time.rows[h.0].keys[h.1]
+                let of = m.time.rows[h.0].of
+                choose_marks(mut m, [of], { q => (q.at - k.at).abs() < 1.0e-3 }, adds(mods), adds(mods) && k.all)
+            } else if !adds(mods) && any_key_on(mut m) { choose_marks(mut m, [], { _q => false }, false, false) }
+        }
+        .Box { x, y, mods } => {
+            let left = halves(r).1.x
+            let from = s.from + (x.min(m.x) - left) / s.wide
+            let to = s.from + (x.max(m.x) - left) / s.wide
+            let top = (y.min(m.y) - r.y - RULER + s.down) / LINE
+            let low = (y.max(m.y) - r.y - RULER + s.down) / LINE
+            let of: Vec<Whose> = []
+            for i in 0..m.time.rows.len() { if i.to_f32() + 0.5 >= top && i.to_f32() + 0.5 <= low { of.push(m.time.rows[i].of) } }
+            choose_marks(mut m, of, { q => q.at >= from && q.at <= to }, adds(mods), mods & bee_window.CTRL != 0)
+        }
+        _ => {}
+    }
+    m.time.pull = .None
+    true
+}
+/// What can be done there, for the bar at the top; or while something is dragged, at the bottom of the area.
+fn time_hint(m: Model) -> str {
+    let .Carry { held, does, .. } = m.time.pull else { return if m.time.pull == .None { "Drag in the numbers: go through time    Drag a key: move it    Drag: a box    G, Shift+D, S: move, copy, scale    T: how it goes on" } else { "" } }
+    let how = if held { "Let go: put it here    Esc: leave it" } else { "Click: put it here    Esc: leave it" }
+    let .Some(s) = m.time.sights.lookup(m.time.on) else { return how }
+    let .Some(o) = time_offset(m, s) else { return how }
+    if does == .Scale { "× ${bee_ops.short(o.1)}      $how" } else { "${if o.2 > 0.0 { "+" } else { "" }}${bee_ops.short(o.2)} ${if o.2.abs() == 1.0 { "frame" } else { "frames" }}      $how" }
+}

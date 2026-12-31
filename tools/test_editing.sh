@@ -73,7 +73,7 @@ said="$(do_it falling --do "run app.tab name=Physics; key Right; key Right; dump
 has 'button "Stop"'; has 'number "Frame" 3 '; has 'number "Frame" 250 '; has 'number "Frame" 1 '
 [[ "$(grep -c '^\(([a-z ]*) \)\?button "Play"' <<<"$said")" == 4 ]] || fail "Space plays and stops: $said"
 said="$(do_it --size 1280x1200 --do "$front; run app.tab name=Physics; try time.play; run select.none; run select.object name=Torus; click Let it fall; title; drag Mass 40; run time.go to=30; dump; key ctrl+z; key ctrl+z; title; dump")"
-has 'nothing falls yet'; has 'number "Frame" 30 '; has 'button "Let it fall"'
+has 'nothing moves yet'; has 'number "Frame" 30 '; has 'button "Let it fall"'
 hasnt 'number "Mass" 1.000'
 [[ "$(tail -400 <<<"$said" | grep -c '^\* Untitled')" == 1 ]] || fail "undone, it is as it was: $said"
 echo "ok: what falls is played"
