@@ -1,0 +1,468 @@
+/// How a picture lies on a mesh, by its own map (UV): seams, laying it flat, and moving the places where its corners are.
+/// In edit mode these are for the faces that are selected there; else for all of what is selected.
+namespace bee_ops
+
+/// A mesh whose map is worked on, as one object has it.
+pub struct Target {
+    pub id: u64
+    /// Which faces; and whether that is all of them.
+    pub on: Vec<bool>
+    pub all: bool
+    /// How long a step along each of its axes is.
+    pub long: bee_scene.Vec3
+    /// How wide its picture is for its height.
+    pub wide: f32
+}
+/// A map as it is drawn and chosen from. It is good for as long as the mesh is the same.
+pub struct Charted { priv mesh: u64, priv turn: u64, pub of: bee_scene.Chart }
+
+priv const BARE: str = "it has no map yet: unwrap it first"
+priv const SQUARES: str = "Squares.png"
+/// How well a mesh with more faces than this lies isn't looked at.
+priv const MUCH: u64 = 2_000_000
+
+/// The picture on these faces, as its place among the scene's: that of the first one that has any.
+pub fn Editor.picture_on(e: Editor, i: u64, on: [bool]) -> Option<u64> {
+    let looks: view Vec<bee_scene.Look> = e.scene.objects[i].looks
+    let m: view bee_scene.Mesh = e.scene.meshes[e.scene.objects[i].mesh]
+    let had: Vec<bool> = Vec.filled(looks.len(), false)
+    let left = looks.len()
+    for f in 0..on.len() {
+        if !on[f] { continue }
+        let k = std.num.min(m.slot(f), looks.len() - 1)
+        if had[k] { continue }
+        had[k] = true
+        if looks[k].cover is .Some(c) { return .Some(c.picture) }
+        left -= 1
+        if left == 0 { break }
+    }
+    .None
+}
+/// With `net` as its edges.
+priv fn Editor.target(mut e: Editor, i: u64) -> Option<Target> {
+    if !e.scene.is_there(i) || e.scene.objects[i].what != .Mesh { return .None }
+    e.weave(i)
+    let on: Vec<bool> = Vec.filled(e.scene.meshes[e.scene.objects[i].mesh].count(), true)
+    // By vertices or edges it is what surrounds a part that is selected, and not the part.
+    if e.scene.editing == .Some(i) {
+        let c = e.chosen()
+        if c.level == .Face && !c.on.is_empty() { on = e.faces(i) }
+    }
+    let wide: f32 = 1.0
+    if e.picture_on(i, on) is .Some(p) { wide = e.scene.pictures[p].image.w.to_f32() / e.scene.pictures[p].image.h.to_f32().max(1.0) }
+    // Squashed flat along an axis, there is still something to lay out.
+    let l = e.scene.objects[i].place.lengths()
+    let least = l.x.max(l.y).max(l.z) * 1.0e-6
+    for a in 0..3 { if !(l.get(a) > least) { l = l.with(a, 1.0) } }
+    .Some(Target { id: i, all: !on.contains(false), on, long: l, wide })
+}
+/// The one in edit mode; or all that are selected, each mesh once, the active one first.
+priv fn Editor.targets(mut e: Editor) -> Result<Vec<u64>, str> {
+    let ids: Vec<u64> = []
+    if e.scene.editing is .Some(i) { ids.push(i) } else {
+        if e.scene.active is .Some(a) && e.scene.selected().contains(a) { ids.push(a) }
+        for i in e.scene.selected() { if e.scene.active != .Some(i) { ids.push(i) } }
+    }
+    let had: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for i in ids { if e.scene.is_there(i) && e.scene.objects[i].what == .Mesh && e.scene.meshes[e.scene.objects[i].mesh].count() > 0 && had.insert(e.scene.objects[i].share) { out.push(i) } }
+    if out.is_empty() { .Err("select an object with faces first") } else { .Ok(out) }
+}
+/// The one that an editor shows.
+pub fn Editor.map_target(mut e: Editor) -> Result<Target, str> {
+    let i = if e.scene.editing is .Some(i) { i } else if e.scene.active is .Some(i) { i } else { return .Err("select an object first") }
+    let .Some(t) = e.target(i) else { return .Err("this has no faces for a picture") }
+    if t.on.is_empty() { .Err("this has no faces for a picture") } else { .Ok(t.clone()) }
+}
+/// Makes `chart` that of its map; `false` if it has none.
+pub fn Editor.look_up(mut e: Editor, t: Target) -> bool {
+    let k = e.scene.objects[t.id].mesh
+    if !e.scene.meshes[k].is_mapped() { return false }
+    // While it moves, what hangs together stays that.
+    if e.transform is .Some(f) && f.is_flat() && e.chart.is_some() { return true }
+    if e.chart is .Some(c) && c.mesh == k && c.turn == e.scene.turns() && c.of.on == t.on { return true }
+    e.weave(t.id)
+    let .Some(of) = bee_scene.Chart.of(e.scene.meshes[k], e.net, t.on) else { return false }
+    e.chart = .Some(Charted { mesh: k, turn: e.scene.turns(), of })
+    true
+}
+priv fn Editor.shown_map(mut e: Editor) -> Result<Target, str> {
+    let t = match e.map_target() { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+    if e.look_up(t) { .Ok(t) } else { .Err(BARE) }
+}
+/// The corners that are picked, with where they are; or why there are none.
+priv fn Editor.picked_places(mut e: Editor) -> Result<(Target, Vec<(u32, [f32; 2])>), str> {
+    let t = match e.map_target() { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+    let m: view bee_scene.Mesh = e.scene.meshes[e.scene.objects[t.id].mesh]
+    if !m.is_mapped() { return .Err(BARE) }
+    let out: Vec<(u32, [f32; 2])> = []
+    let on = e.scene.objects[t.id].picked.clone()
+    if on.len() == m.corner_count() { for f in 0..t.on.len() { if t.on[f] { for c in m.first_corner(f)..m.first_corner(f + 1) { if on[c.to_u64()] { out.push((c, m.map_at(c.to_u64()))) } } } } }
+    if out.is_empty() { .Err("nothing is selected in the UV editor") } else { .Ok((t, out)) }
+}
+/// The middle of the box around them.
+priv fn box_middle(l: [(u32, [f32; 2])]) -> [f32; 2] {
+    let low = l[0].1
+    let high = l[0].1
+    for w in l { for i in 0..2 {
+        low[i] = low[i].min(w.1[i])
+        high[i] = high[i].max(w.1[i])
+    } }
+    [(low[0] + high[0]) * 0.5, (low[1] + high[1]) * 0.5]
+}
+/// Which ones are picked now: one for each corner.
+priv fn Editor.picks_of(e: Editor, i: u64) -> Vec<bool> {
+    let n = e.scene.meshes[e.scene.objects[i].mesh].corner_count()
+    if e.scene.objects[i].picked.len() == n { e.scene.objects[i].picked.clone() } else { Vec.filled(n, false) }
+}
+
+/// Lays one flat by one of these.
+@derive(Copy)
+priv enum Laying { By(bee_scene.How), From(bee_scene.Form) }
+priv fn gap_of(g: bee_commands.Given) -> f32 { (g.number("gap") ?? 0.005).max(0.0).min(0.2) }
+/// Lays each one out, packs that, and puts it on. What it says is of all together.
+priv fn lay_out(mut e: Editor, g: bee_commands.Given, how: Laying) -> Result<str, str> {
+    let all = match e.targets() { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    // A ball's is a map of the world: all of the picture, with nothing to pack.
+    let packs = !(how is .From(f) && f is .Ball(_))
+    let islands: u64 = 0
+    let closed: u64 = 0
+    let tubes: u64 = 0
+    let faces: u64 = 0
+    let part = false
+    let poor = false
+    for i in all {
+        let .Some(t) = e.target(i) else { continue }
+        let k = e.scene.objects[i].mesh
+        let laid = match how { .By(h) => bee_scene.unwrap(e.scene.meshes[k], e.net, t.on, t.long, h), .From(f) => bee_scene.project(e.scene.meshes[k], e.net, t.on, t.long, f) }
+        islands += laid.islands
+        closed += laid.closed
+        tubes += laid.tubes
+        for f in t.on { if f { faces += 1 } }
+        if !t.all { part = true }
+        if packs { bee_scene.pack_map(e.scene.meshes[k], mut laid.map, laid.island, laid.islands, t.long, bee_scene.Packing { wide: t.wide, gap: gap_of(g), even: true, turn: g.flag("turn") != .Some(false) }) }
+        for u in laid.map { if !(u[0].abs() < 1.0e6 && u[1].abs() < 1.0e6) { return .Err("these faces can't be laid flat: they are too thin or too large") } }
+        e.scene.put_map(i, laid.map)
+        if packs && t.on.len() < MUCH && e.scene.meshes[e.scene.objects[i].mesh].measure(e.net, t.on, t.long, t.wide) is .Some(q) && (q.angle > 12.0 || q.size > 0.35 || q.twice > 0.03) { poor = true }
+        // What was picked lay elsewhere.
+        e.scene.pick_places(i, [])
+        e.scene.lie_by_map(i)
+    }
+    let out = "${counted(faces, "face")} in ${counted(islands, "island")}"
+    if part { out.push(", of what is selected") }
+    if closed > 0 { out.push(". ${if closed == 1 { "A closed part had no seam to open at, so it was" } else { "$closed closed parts had no seam to open at, so they were" }} cut into patches: select edges and mark them as seams for cuts of your own") }
+    if tubes > 0 { out.push(". ${if tubes == 1 { "A tube was" } else { "$tubes tubes were" }} cut open from one end to the other") }
+    if poor { out.push(". It stretches a lot or lies over itself: another seam would help") }
+    .Ok(out)
+}
+/// As the view shows it, as large as fits in the picture.
+priv fn from_view(mut e: Editor) -> Result<str, str> {
+    let all = match e.targets() { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let eye = e.sight()
+    let n: u64 = 0
+    for i in all {
+        let .Some(t) = e.target(i) else { continue }
+        let to = e.scene.objects[i].place
+        let m = e.scene.meshes[e.scene.objects[i].mesh].clone()
+        let map = m.map_places()
+        if map.is_empty() { map = Vec.filled(m.corner_count(), [0.0, 0.0]) }
+        let had: Vec<(u32, [f32; 2])> = []
+        for f in 0..t.on.len() { if t.on[f] {
+            n += 1
+            for c in m.first_corner(f)..m.first_corner(f + 1) {
+                let .Some(p) = eye.pixel(to.point(m.point_at(m.point_of(c)))) else { return .Err("a part of it is behind you: move the view back first") }
+                had.push((c, [p.0, -p.1]))
+            }
+        } }
+        if had.is_empty() { continue }
+        let mid = box_middle(had)
+        let k: f32 = 1.0e-9
+        for w in had { k = k.max((w.1[0] - mid[0]).abs() * 2.0 / t.wide).max((w.1[1] - mid[1]).abs() * 2.0) }
+        for w in had { map[w.0.to_u64()] = [(w.1[0] - mid[0]) / k / t.wide + 0.5, (w.1[1] - mid[1]) / k + 0.5] }
+        e.scene.put_map(i, map)
+        e.scene.lie_by_map(i)
+    }
+    .Ok("${counted(n, "face")} as the view shows them")
+}
+priv fn pack_all(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let all = match e.targets() { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let n: u64 = 0
+    let any = false
+    for i in all {
+        let .Some(t) = e.target(i) else { continue }
+        if !e.look_up(t) { continue }
+        let .Some(c) = e.chart else { continue }
+        any = true
+        let m: view bee_scene.Mesh = e.scene.meshes[e.scene.objects[i].mesh]
+        let some = c.of.linked(e.picks_of(i))
+        let only = g.flag("chosen") == .Some(true) && some.contains(true)
+        let used: Set<u32> = Set.new()
+        let island: Vec<u32> = []
+        for f in 0..t.on.len() {
+            let mine = t.on[f] && (!only || some[m.first_corner(f).to_u64()])
+            if mine { let _ = used.insert(c.of.island[f]) }
+            island.push(if mine { c.of.island[f] } else { 0xffff_ffff })
+        }
+        n += used.len()
+        let map = m.map_places()
+        for f in 0..t.on.len() { if island[f] != 0xffff_ffff { for k in m.first_corner(f)..m.first_corner(f + 1) { map[k.to_u64()] = [map[k.to_u64()][0] * t.wide, map[k.to_u64()][1]] } } }
+        bee_scene.pack_map(m, mut map, island, c.of.islands, t.long, bee_scene.Packing { wide: t.wide, gap: gap_of(g), even: g.flag("even") != .Some(false), turn: g.flag("turn") != .Some(false) })
+        e.scene.put_map(i, map)
+    }
+    if any { .Ok("Packed ${counted(n, "island")}") } else { .Err(BARE) }
+}
+
+// ---- seams
+priv fn sew_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    if id == "uv.seam" {
+        let .Some(i) = e.edited() else { return .Err("Tab starts edit mode first") }
+        let m = e.scene.meshes[e.scene.objects[i].mesh].clone()
+        let on = e.chosen().edges(m, e.net)
+        if !any_of(on) { return .Err("select one or more edges first") }
+        let seam = g.flag("on") != .Some(false)
+        let new = m.sewn_at(e.net, on, seam)
+        let was = m.seam_count()
+        let now = new.seam_count()
+        if was != now { e.scene.put_seams(i, new.seams_of()) }
+        return .Ok(if seam { "${counted(now - was, "seam")} more, $now in all" } else { "${counted(was - now, "seam")} less, $now left" })
+    }
+    let all = match e.targets() { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let n: u64 = 0
+    let any = false
+    for i in all {
+        let .Some(t) = e.target(i) else { continue }
+        let m = e.scene.meshes[e.scene.objects[i].mesh].clone()
+        let on: Vec<bool> = []
+        if id == "uv.seams_sharp" {
+            on = m.bends(e.net, g.number("angle") ?? 30.0)
+            if !t.all { for k in 0..on.len() { on[k] = on[k] && e.net.is_beside(k.to_u32(), t.on) } }
+        } else {
+            if !e.look_up(t) { continue }
+            if e.chart is .Some(c) { on = c.of.borders(e.net) }
+        }
+        any = true
+        let new = m.sewn_at(e.net, on, true)
+        if new.seam_count() == m.seam_count() { continue }
+        n += new.seam_count() - m.seam_count()
+        e.scene.put_seams(i, new.seams_of())
+    }
+    if !any { .Err(BARE) } else if n == 0 && id == "uv.seams_sharp" { .Ok("It bends nowhere by more than that, or there are seams already") } else { .Ok(counted(n, "new seam")) }
+}
+
+// ---- choosing and moving places
+priv fn what_of(g: bee_commands.Given, usual: bee_scene.Pick) -> bee_scene.Pick { bee_scene.Pick.of(g.text("what") ?? "") ?? usual }
+priv fn pick_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    let t = match e.shown_map() { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+    let i = t.id
+    let .Some(c) = e.chart else { return .Err(BARE) }
+    let m: view bee_scene.Mesh = e.scene.meshes[e.scene.objects[i].mesh]
+    let was = e.picks_of(i)
+    let on: Vec<bool> = Vec.filled(was.len(), false)
+    let x = g.number("x") ?? 0.0
+    let y = g.number("y") ?? 0.0
+    match id {
+        "uv.select" => {
+            let how = g.text("how") ?? ""
+            let linked = if how == "Linked" { c.of.linked(was) } else { [] }
+            for f in 0..t.on.len() { if t.on[f] { for k in m.first_corner(f)..m.first_corner(f + 1) {
+                let j = k.to_u64()
+                on[j] = match how { "None" => false, "Invert" => !was[j], "Linked" => linked[j], _ => true }
+            } } }
+        }
+        "uv.select_at" => {
+            let new = c.of.at(m, [x, y], (g.number("near") ?? 0.02).max(0.0), [t.wide, 1.0], what_of(g, .Island))
+            // Once more on what is picked already takes it away.
+            let less = false
+            if g.flag("extend") == .Some(true) {
+                on = was.clone()
+                less = !new.is_empty()
+                for k in new { if !was[k.to_u64()] { less = false } }
+            }
+            for k in new { on[k.to_u64()] = !less }
+        }
+        _ => {
+            let to: [f32; 2] = [g.number("to_x") ?? 0.0, g.number("to_y") ?? 0.0]
+            let less = g.flag("less") == .Some(true)
+            if less || g.flag("extend") == .Some(true) { on = was.clone() }
+            for k in c.of.inside(m, [x.min(to[0]), y.min(to[1])], [x.max(to[0]), y.max(to[1])], what_of(g, .Place)) { on[k.to_u64()] = !less }
+        }
+    }
+    e.scene.pick_places(i, if any_of(on) { on } else { [] })
+    .Ok("")
+}
+priv fn shift_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    let (t, was) = match e.picked_places() { .Ok(p) => p.clone(), .Err(why) => return .Err(why.clone()) }
+    let m = box_middle(was)
+    let done = ""
+    let to: Vec<(u32, [f32; 2])> = match id {
+        "uv.move" => {
+            let x = g.number("x") ?? 0.0
+            let y = g.number("y") ?? 0.0
+            [(w.0, [w.1[0] + x, w.1[1] + y]) for w in was]
+        }
+        "uv.rotate" => turned_places(was, t.wide, m, g.number("degrees") ?? 0.0)
+        "uv.scale" => scaled_places(was, m, g.number("x") ?? 1.0, g.number("y") ?? 1.0)
+        "uv.line_up" => {
+            let i: u64 = if g.text("axis") == .Some("Y") { 1 } else { 0 }
+            let sum: f64 = 0.0
+            for w in was { sum += w.1[i].to_f64() }
+            let mean = (sum / was.len().to_f64()).to_f32()
+            let there = true
+            for w in was { if w.1[i] != mean { there = false } }
+            if there { return .Err("it is on one line already") }
+            [(w.0, if i == 0 { [mean, w.1[1]] } else { [w.1[0], mean] }) for w in was]
+        }
+        _ => {
+            let (l, n) = joined_places(e.scene.meshes[e.scene.objects[t.id].mesh], was)
+            if n == 0 { return .Err("there is nothing to join: select the same corner in two islands") }
+            done = "${counted(n, "corner")} joined"
+            l
+        }
+    }
+    e.scene.move_places(t.id, to)
+    .Ok(done)
+}
+/// Corners of one point that lie apart come together in their middle. The second: how many points that is.
+priv fn joined_places(m: bee_scene.Mesh, was: [(u32, [f32; 2])]) -> (Vec<(u32, [f32; 2])>, u64) {
+    // For each point: the sum of its places, how many, one of them, and whether another is elsewhere.
+    let at: Map<u32, u64> = Map.new()
+    let all: Vec<(f64, f64, f64, [f32; 2], bool)> = []
+    let of: Vec<u64> = []
+    for w in was {
+        let p = m.point_of(w.0)
+        let k = at.lookup(p) ?? all.len()
+        if k == all.len() {
+            at.insert(p, k)
+            all.push((0.0, 0.0, 0.0, w.1, false))
+        }
+        let a = all[k]
+        all[k] = (a.0 + w.1[0].to_f64(), a.1 + w.1[1].to_f64(), a.2 + 1.0, a.3, a.4 || a.3 != w.1)
+        of.push(k)
+    }
+    let n: u64 = 0
+    for a in all { if a.4 { n += 1 } }
+    let out: Vec<(u32, [f32; 2])> = []
+    for i in 0..was.len() {
+        let a = all[of[i]]
+        out.push((was[i].0, if a.4 { [(a.0 / a.2).to_f32(), (a.1 / a.2).to_f32()] } else { was[i].1 }))
+    }
+    (out, n)
+}
+
+/// Squares by which one sees how a picture lies: each another colour, and a white mark at its lower left.
+pub fn squares(n: u32) -> Result<bee_scene.Picture, str> {
+    let cell = n / 16
+    let rgb: Vec<u8> = Vec.with_capacity((n * n * 3).to_u64())
+    for y in 0..n { for x in 0..n {
+        // From below, as a map counts.
+        let i = x / cell
+        let j = (n - 1 - y) / cell
+        let a = x % cell
+        let b = (n - 1 - y) % cell
+        if a >= cell / 10 && b >= cell / 10 && ((a < cell / 5 && b < cell / 2) || (b < cell / 5 && a < cell * 2 / 5)) {
+            for _k in 0..3 { rgb.push(245) }
+            continue
+        }
+        let hue = i.to_f32() / 16.0 * 6.0
+        let light = (0.38 + 0.5 * j.to_f32() / 15.0) * (if (i + j) % 2 == 0 { 1.0f32 } else { 0.72f32 })
+        for k in [0.0f32, 4.0, 2.0] {
+            let part = (((hue + k) % 6.0 - 3.0).abs() - 1.0).max(0.0).min(1.0)
+            rgb.push(((0.55 + 0.45 * (part * 2.0 - 1.0)) * light * 255.0).max(0.0).min(255.0).to_u8())
+        }
+    } }
+    bee_scene.Picture.of(SQUARES, bee_render.Picture { w: n, h: n, rgb }.to_png())
+}
+/// Puts the squares on what is selected, or takes them off again.
+priv fn put_squares(mut e: Editor) -> Result<str, str> {
+    let ids = [i for i in e.scene.selected() if e.scene.objects[i].what == .Mesh]
+    if ids.is_empty() { return .Err("select an object first") }
+    let all = true
+    for i in ids { for l in e.scene.objects[i].looks {
+        let name = if l.cover is .Some(c) { e.scene.pictures[c.picture].name.clone() } else { "" }
+        if name != SQUARES {
+            all = false
+            if !name.is_empty() { return .Err("there is a picture on it already: take that off first") }
+        }
+    } }
+    let at: Option<u64> = .None
+    if !all { match squares(1024) {
+        .Ok(p) => at = .Some(e.scene.keep_picture(p))
+        .Err(why) => return .Err(why.clone())
+    } }
+    for i in ids { for k in 0..e.scene.objects[i].looks.len() { e.scene.put_picture(i, k, at) } }
+    .Ok(if all { "The squares are gone" } else { "Squares: on the mesh they should look square, and as large everywhere" })
+}
+/// How good a map is, in words.
+pub fn map_says(q: bee_scene.Measure) -> str {
+    let out = "${counted(q.islands, "island")}, ${plain(q.used * 100.0, 0.5, 0)}% of the picture is used, angles are off by ${plain(q.angle, 0.05, 1)}°, sizes by ${plain(q.size * 100.0, 0.5, 0)}%"
+    if q.twice > 0.002 { out.push(", ${plain((q.twice * 100.0).max(1.0), 0.5, 0)}% lies over something else") }
+    if q.flipped > 0 { out.push(", ${counted(q.flipped, "face")} the wrong way round") }
+    out
+}
+/// Of each that is selected, a line.
+priv fn told_maps(mut e: Editor) -> Result<str, str> {
+    let ids = if e.scene.editing is .Some(i) { [i].to_vec() } else { e.scene.selected() }
+    let out: Vec<str> = []
+    for i in ids {
+        if e.scene.objects[i].what != .Mesh { continue }
+        e.weave(i)
+        let m: view bee_scene.Mesh = e.scene.meshes[e.scene.objects[i].mesh]
+        let name = e.scene.objects[i].name.clone()
+        if m.count() > MUCH {
+            out.push("$name: too many faces to look at")
+            continue
+        }
+        let on: Vec<bool> = Vec.filled(m.count(), true)
+        let wide: f32 = 1.0
+        if e.picture_on(i, on) is .Some(p) { wide = e.scene.pictures[p].image.w.to_f32() / e.scene.pictures[p].image.h.to_f32().max(1.0) }
+        let seams = counted(m.seam_count(), "seam")
+        out.push(if m.measure(e.net, on, e.scene.objects[i].place.lengths(), wide) is .Some(q) { "$name: $seams, ${map_says(q)}" } else { "$name: no map, $seams" })
+    }
+    if out.is_empty() { .Err("select an object with faces first") } else { .Ok(std.text.join(out, "\n")) }
+}
+
+/// One of the commands for maps.
+priv fn map_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "uv.unwrap" => lay_out(mut e, g, .By(if g.text("how") == .Some("Angles") { .Angles } else { .Even }))
+        "uv.smart" => lay_out(mut e, g, .By(.Smart((g.number("angle") ?? 66.0).max(1.0).min(89.0))))
+        "uv.project" => {
+            let axis: u64 = match g.text("axis") ?? "" { "X" => 0, "Y" => 1, _ => 2 }
+            lay_out(mut e, g, .From(match g.text("from") ?? "" { "Cylinder" => .Cylinder(axis), "Ball" => .Ball(axis), _ => .Box }))
+        }
+        "uv.view" => from_view(mut e)
+        "uv.pack" => pack_all(mut e, g)
+        "uv.remove" => {
+            let all = match e.targets() { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+            let any = false
+            for i in all { if e.scene.meshes[e.scene.objects[i].mesh].is_mapped() {
+                any = true
+                e.scene.put_map(i, [])
+                e.scene.pick_places(i, [])
+            } }
+            if any { .Ok("The map is gone: pictures lie as on a box") } else { .Err("it has no map") }
+        }
+        "uv.seam" | "uv.seams_sharp" | "uv.seams_islands" => sew_order(mut e, id, g)
+        "uv.select" | "uv.select_at" | "uv.select_in" => pick_order(mut e, id, g)
+        "uv.squares" => put_squares(mut e)
+        "uv.told" => told_maps(mut e)
+        _ => shift_order(mut e, id, g)
+    }
+}
+/// What is picked of the map follows the pointer, as `eye` sees the picture: as high as 1, and lying at Z = 0.
+pub fn Editor.start_flat(mut e: Editor, way: Way, eye: bee_scene.Sight, x: f32, y: f32) -> Result<str, str> {
+    if e.transform.is_some() { return .Err("finish or cancel the move first") }
+    e.end_open("Edit")
+    let (t, was) = match e.picked_places() { .Ok(p) => p.clone(), .Err(why) => return .Err(why.clone()) }
+    let _ = e.look_up(t)
+    e.x = x
+    e.y = y
+    e.transform = .Some(sheet_transform(way, t.id, t.wide, was, box_middle(was), eye, x, y))
+    .Ok("")
+}
+/// A picture that is 1 high, as an area of `w` by `h` points shows it: with that place of it in the middle, and `zoom` points high.
+pub fn over_picture(x: f32, y: f32, zoom: f32, w: f32, h: f32) -> bee_scene.Sight {
+    let c = bee_scene.Camera { flat: true, yaw: -90.0, pitch: 90.0, target: bee_scene.Vec3.new(x, y, 0.0), ..bee_scene.Camera.new() }
+    c.distance = h / zoom / (2.0 * (c.fov * 0.5 * bee_scene.RAD).tan())
+    c.sight(w, h)
+}
