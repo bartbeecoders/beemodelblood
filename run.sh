@@ -4,6 +4,7 @@
 #   ./run.sh                    BeeModel, in a window, with a few shapes
 #   ./run.sh FILE.bee           the same with a file; a .3dm, .blend, .glb, .gltf, .obj, .stl or .step file is imported
 #   ./run.sh film               a small film of a bee: four shots, two sets, two characters; Shift+Space plays it
+#   ./run.sh script             the same film with its script beside the view: change it, or let the assistant write one from an idea
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh cloth              a cloth over a table, a curtain and a net: Space plays it, here and in the next ones
@@ -101,7 +102,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | film | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;

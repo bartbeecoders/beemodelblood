@@ -227,7 +227,7 @@ Render, Make a film… makes a film of it: see Pictures.
 `./run.sh film` opens a small film to try it with: a bee, its friend, two sets and four shots. For any scene, View, With the Film shows the shots below the view.
 
 A film is one `.bee` file. Its characters and sets are folders of the Outliner: the right button on one there, or the tab Film of Properties, makes one of a folder or of
-what is selected. So a character is there once, and a change to it shows in every shot. The tab has the title and the script, too, and the values of the shot that
+what is selected. So a character is there once, and a change to it shows in every shot. The tab has the title, too, and the values of the shot that
 is looked at.
 
 A shot is some frames of the scene, seen by a camera, with one of the sets, and without those who aren't in it. Two shots can show the same frames from two sides, and their
@@ -235,6 +235,14 @@ order in the film doesn't have to be that of the scene. From this view adds one 
 the Film a click looks at a shot, a drag moves it, a drag of its end makes it longer or shorter, and the lines below it say who is in it. C cuts it in two before the frame
 that is shown, and X takes it out; its camera and all that is in it stay. While a shot is looked at, the view, F12 and Space show only that shot. Shift+Space plays all of
 the film, and Shot, All of the scene goes back to everything.
+
+`./run.sh script` opens the same film with its script beside it; elsewhere it is View, With the script. On top is the idea: type what the film is about and how many seconds
+it should last, and Write the script has the assistant write the story, who is in it and the shots, each with what happens and what is said. That needs
+[Claude Code](https://claude.com/claude-code), signed in, as the assistant does. All of it is one step to undo, and all of it can be typed in and changed. Change it, below the idea,
+asks for a change in your own words. What touches something of yours comes as a proposal: the page then shows the script with the changes marked, until you accept or reject it.
+Each line belongs to a shot, and to a character or the narrator; how it is said stands in brackets before it. A shot that is too short for its lines says so, and a click makes
+it as long as they take. The characters and sets of a script are empty folders at first, "still to be made". In a script of the window that is `run script.write`,
+`run script.ask text="…"`, and `run film.script` prints it.
 
 Render, Make a film… renders the shots in their order; its choice "Of" takes all frames of the scene instead. In a script that is `run render.film path=~/x.mp4`, with
 `of=Scene` for the frames. `./run.sh filming` tests all this.

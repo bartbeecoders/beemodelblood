@@ -2,6 +2,26 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.11.0] - 2026-12-31
+
+From an idea to a script. `./run.sh script` opens the page with the small film in it.
+
+### The script page
+
+- The Script, a new editor: the idea, the title and the story of the film, its characters and sets, and below them every shot, by scene. All of it can be typed in.
+- Give it an idea and how long the film should be, and the assistant writes the script and the list of shots. One undo takes all of it back.
+- Change it asks the assistant for a change, of the whole script or the shot that is looked at. What touches your own words comes as a proposal, with what is different marked in the script, to accept or to reject.
+- What is said belongs to a shot, each line to a character or to the narrator.
+- A shot too short for what is said in it says so, and one click makes it long enough.
+- Characters and sets can be in the script before they are made. The page and Properties say which ones still are to be made.
+- As long as nothing moves yet, the shots after a longer one make room for it.
+- Copy as text puts the script on the clipboard.
+
+### Changed
+
+- What the last version called the script of a film is now its story. Films of the last version open; the last version can't read the shots of films of this one.
+- In commands, `film.set script=` is now `film.set story=`.
+
 ## [0.10.0] - 2026-12-31
 
 The first step to making cartoons: a `.bee` file can hold a whole film. `./run.sh film` opens a small one to try.

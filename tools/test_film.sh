@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes films of shots in BeeModel by scripts, without a window: the Film, its keys and drags, Properties, saving, and rendering.
+# Makes films of shots in BeeModel by scripts, without a window: the Film, the Script, its keys and drags, Properties, saving, and rendering.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 model="$PWD/build/beemodel"
@@ -44,9 +44,20 @@ is "who is in it" "$(grep '^"The garden"' <<<"$said" | head -3 | sed 's/.*who="\
 echo "ok: characters come and go, and a shot is cut in two"
 
 # A film from nothing: the first shot, a character of what is selected, a set of a folder, and the script on some lines.
-said="$(do_it --do "run app.layout kind=Film; click Shot from this view; dump; run select.object name=Cube; run app.tab name=Film; reveal New character; click New character; click Of what is selected: Cube; run select.object name=Sphere; run folder.new name=Yard; reveal New set; click New set; click Yard; dump; reveal Script text; click Script text; type One bee; key Enter; type Two bees; key Escape; dump; reveal Title; click Title; type My film; key Enter; key ctrl+s; type ~/mine; key Enter; run shot.list")"
+said="$(do_it --do "run app.layout kind=Film; click Shot from this view; dump; run select.object name=Cube; run app.tab name=Film; reveal New character; click New character; click Of what is selected: Cube; run select.object name=Sphere; run folder.new name=Yard; reveal New set; click New set; click Yard; dump; run app.layout kind=Script; click Story; type One bee; key Enter; type Two bees; key Escape; dump; reveal Title; click Title; type My film; key Enter; key ctrl+s; type ~/mine; key Enter; run shot.list")"
 has 'place "Shot Shot 1"'; has 'choice "Role Cube"'; has 'choice "Role Yard"'; has 'who="Cube"'
-is "the script" "$(grep -A1 'field "Script text" One bee' <<<"$said" | sed 's/ \[.*//' | paste -sd'|')" 'field "Script text" One bee|Two bees'
+is "the story" "$(grep -A1 'field "Story" One bee' <<<"$said" | sed 's/ \[.*//' | paste -sd'|')" 'field "Story" One bee|Two bees'
+
+# The Script: a line for somebody, a shot made as long as that, a scene of its own, a shot in between, who is still to be made, and back.
+said="$(do_it script --layout "$HOME/desk" --do "wait 1; run app.areas; click Add a line to The garden; click Pip; type (humming) A very long song about flying over all the hills there are; key Escape; click Too short to say this: make it 5.25 s; run shot.list; key ctrl+z; run shot.list")"
+has "area 11 Script"
+is "a line, and a shot as long as it" "$(grep '^"The garden"' <<<"$said" | sed 's/.*seconds=\([0-9.]*\).*lines="\(.*\)" speaking.*/\1 \2/' | paste -sd'|')" "5.25 Pip: (humming) A very long song about flying over all the hills there are|3 Pip: (humming) A very long song about flying over all the hills there are"
+said="$(do_it script --do "wait 1; click More of The flower; click A scene begins here; click Scene of The flower; type At the flower; key Enter; click More of The flower; click A shot after it; click Add a character; type Zed; key Enter; dump; run film.script; run shot.list; reveal Look at In the hive; click Look at In the hive; dump; reveal Who says line 1 of In the hive; click Who says line 1 of In the hive; click Zed; click Who says line 1 of In the hive; click Remove the line; dump; key ctrl+z; key ctrl+z; run film.script")"
+is "the order" "$(order 1-5)" "The garden|The flower|Shot 1|Oh!|In the hive"
+has "SCENE 2. At the flower"; has "SCENE 3. In the hive"; has "    PIP: Are you the sun?"
+is "undone, and again Mo's" "$(grep -c "    MO: Take me there!" <<<"$said")" 2
+is "the shot that is looked at" "$(value 'choice "Look at In the hive"' 2)" true
+echo "ok: the script is changed on its page"
 said="$(do_it mine.bee --do "run app.layout kind=Film; run app.tab name=Film; dump; run shot.list; title")"
 has 'field "Title" My film'; has '"Shot 1" start=1 end='; has 'camera="Camera"'; hasnt "* mine"
 echo "ok: a film is made from nothing, saved and opened again"
