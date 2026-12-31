@@ -7,6 +7,7 @@
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh moving             a scene of things that move by keys, with the Timeline below it: Space plays it
 #   ./run.sh nodes              a scene of materials that are made of nodes: bricks, wood, marble, rust
+#   ./run.sh paint              a ball, a mug and a block to paint on, with the brush in your hand and the UV editor beside them
 #   ./run.sh crates             a sample with pictures on materials: try Shading, Rendered
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
 #   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
@@ -28,6 +29,7 @@
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
 #   ./run.sh exchange           compare what is read in OBJ, STL and STEP files with what beemodelrt reads (tools/test_exchange.sh)
 #   ./run.sh unwrapping         compare how meshes are laid flat with what beemodelrt does (tools/test_unwrapping.sh)
+#   ./run.sh painting [quick]   test painting in BeeModel, and compare strokes with beemodelrt's (tools/test_painting.sh)
 #   ./run.sh rendering [quick]  test making pictures in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
 #   ./run.sh physics            compare how things fall with beemodelrt, frame by frame (tools/test_physics.sh)
 set -euo pipefail
@@ -70,7 +72,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | moving | nodes) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | moving | nodes | paint) build_model; exec build/beemodel "$what" "$@" ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
@@ -88,6 +90,7 @@ case "$what" in
     modifiers) exec tools/test_modifiers.sh "$@" ;;
     exchange) exec tools/test_exchange.sh "$@" ;;
     rendering) build_model; tools/test_rendering.sh "$@" ;;
+    painting) build_model; tools/test_painting.sh "$@" ;;
     unwrapping) exec tools/test_unwrapping.sh "$@" ;;
     physics) exec tools/test_physics.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;

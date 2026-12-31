@@ -1,0 +1,382 @@
+/// A stroke of the brush, from where the button goes down to where it is let go.
+namespace bee_scene
+
+/// A picture while it is painted on.
+priv struct Canvas {
+    surface: Surface
+    /// How much the brush has done to each pixel, for the tiles where it was.
+    done: Vec<Vec<u8>>
+    /// Those with something new; and whether each tile is one of those.
+    new: Vec<u64> = []
+    fresh: Vec<bool>
+    /// What was there before the stroke, for those that it changed.
+    was: Vec<Vec<u8>>
+    /// That softened, for as far as it was needed.
+    soft: Vec<Vec<u8>>
+    /// A bit for each pixel that is on a face: what is beside them has a colour that nobody chose. Empty: all count.
+    taken: Vec<u64>
+}
+priv fn canvas(p: Surface, taken: Vec<u64>) -> Canvas {
+    let n = surface_tiles(p)
+    Canvas { surface: p, done: [[] for _ in 0..n], fresh: Vec.filled(n, false), was: [[] for _ in 0..n], soft: [[] for _ in 0..n], taken: taken.clone() }
+}
+@inline
+priv fn had_at(c: Canvas, at: u64) -> u8 { if c.done[at / 4096].is_empty() { 0 } else { c.done[at / 4096][at % 4096] } }
+@inline
+priv fn raise_at(mut c: Canvas, at: u64, much: u8) {
+    let i = at / 4096
+    if c.done[i].is_empty() { c.done[i] = Vec.filled(4096, 0) }
+    if much > c.done[i][at % 4096] {
+        c.done[i][at % 4096] = much
+        if !c.fresh[i] {
+            c.fresh[i] = true
+            c.new.push(i)
+        }
+    }
+}
+/// A pixel as it was before the stroke.
+@inline
+priv fn dot_was(c: Canvas, p: Picture, at: u64, x: u64, y: u64) -> [u8; 4] {
+    let i = at / 4096
+    if c.was[i].is_empty() {
+        let k = (y * c.surface.w.to_u64() + x) * 4
+        return [p.image.dots[k], p.image.dots[k + 1], p.image.dots[k + 2], p.image.dots[k + 3]]
+    }
+    let k = at % 4096 * 4
+    [c.was[i][k], c.was[i][k + 1], c.was[i][k + 2], c.was[i][k + 3]]
+}
+const WEIGHTS: [u32; 5] = [1, 4, 6, 4, 1]
+/// Each pixel with those around it: a large picture has more in the same place.
+priv fn softened(c: Canvas, p: Picture, i: u64) -> Vec<u8> {
+    let w = c.surface.w.to_i32()
+    let h = c.surface.h.to_i32()
+    let across = surface_across(c.surface)
+    let x0 = (i % across * TILE).to_i32()
+    let y0 = (i / across * TILE).to_i32()
+    let step = std.num.max((std.num.max(w, h) + 256) / 512, 1)
+    let out: Vec<u8> = Vec.with_capacity(16384)
+    for y in 0i32..64 { for x in 0i32..64 {
+        if x0 + x >= w || y0 + y >= h {
+            for _ in 0..4 { out.push(0) }
+            continue
+        }
+        let r: u32 = 0
+        let g: u32 = 0
+        let b: u32 = 0
+        let shut: u32 = 0
+        let all: u32 = 0
+        for j in 0i32..5 { for k in 0i32..5 {
+            let px = x0 + x + (k - 2) * step
+            let py = y0 + y + (j - 2) * step
+            let at = dot_place(c.surface, px, py)
+            if !c.taken.is_empty() && c.taken[at / 64] >> (at % 64) & 1 == 0 { continue }
+            let d = dot_was(c, p, at, (((px % w) + w) % w).to_u64(), (((py % h) + h) % h).to_u64())
+            let much = WEIGHTS[j.to_u64()] * WEIGHTS[k.to_u64()]
+            all += much
+            // What is clear has no colour to give.
+            let by = d[3].to_u32() * much
+            r += d[0].to_u32() * by
+            g += d[1].to_u32() * by
+            b += d[2].to_u32() * by
+            shut += by
+        } }
+        let own = dot_was(c, p, dot_place(c.surface, x0 + x, y0 + y), (x0 + x).to_u64(), (y0 + y).to_u64())
+        // Far from all faces it stays as it is.
+        if all == 0 {
+            for v in own { out.push(v) }
+            continue
+        }
+        if shut == 0 { for n in 0..3 { out.push(own[n]) } } else { for v in [r, g, b] { out.push(((v + shut / 2) / shut).to_u8()) } }
+        out.push(((shut + all / 2) / all).to_u8())
+    } }
+    out
+}
+@inline
+priv fn mix_one(x: u8, y: u8, p: u64, q: u64) -> u8 { if p + q == 0 { x } else { ((x.to_u64() * p + y.to_u64() * q + (p + q) / 2) / (p + q)).to_u8() } }
+/// A tile as the brush leaves it. `was`: before the stroke; `soft`: that softened, or empty for the brush's own colour;
+/// `strong`: of 256.
+priv fn mixed_tile(was: [u8], soft: [u8], done: [u8], color: [u8; 3], strong: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16384)
+    for k in 0..4096 {
+        let d: [u8; 4] = [was[k * 4], was[k * 4 + 1], was[k * 4 + 2], was[k * 4 + 3]]
+        if done[k] == 0 {
+            for v in d { out.push(v) }
+            continue
+        }
+        let to: [u8; 4] = if soft.is_empty() { [color[0], color[1], color[2], 255] } else { [soft[k * 4], soft[k * 4 + 1], soft[k * 4 + 2], soft[k * 4 + 3]] }
+        // Of 65280.
+        let a = done[k].to_u32() * strong
+        // By how much there is of each: a clear pixel has no colour to give.
+        let p = (65280 - a).to_u64()
+        let q = a.to_u64()
+        if d[3] != to[3] {
+            p = p * d[3].to_u64()
+            q = q * to[3].to_u64()
+        }
+        for n in 0..3 { out.push(mix_one(d[n], to[n], p, q)) }
+        out.push(((d[3].to_u32() * (65280 - a) + to[3].to_u32() * a + 32640) / 65280).to_u8())
+    }
+    out
+}
+
+pub struct Stroke { priv brush: Brush, priv canvases: Vec<Canvas>, priv skin: bool }
+/// On these pictures; or, with `on`, on those of an object.
+pub fn Stroke.new(brush: Brush, surfaces: [Surface]) -> Stroke { Stroke { brush, canvases: [canvas(p, []) for p in surfaces], skin: false } }
+pub fn Stroke.on(brush: Brush, k: Skin) -> Stroke { Stroke { brush, canvases: [canvas(k.key.surfaces[i], k.taken[i]) for i in 0..k.key.surfaces.len()], skin: true } }
+pub fn Stroke.radius(k: Stroke) -> f32 { k.brush.radius }
+/// How wide and high one of its pictures is.
+pub fn Stroke.size(k: Stroke, which: u64) -> (f32, f32) { (k.canvases[which].surface.w.to_f32(), k.canvases[which].surface.h.to_f32()) }
+/// What the brush did since the last time goes into the pictures, as a part of the transaction. `false`: nothing changed, as
+/// with no strength, or with the colour that was there already.
+pub fn Stroke.settle(mut k: Stroke, mut s: Scene) -> bool {
+    let strong = (k.brush.strength.max(0.0).min(1.0) * 256.0 + 0.5).to_u32()
+    let any = false
+    for n in 0..k.canvases.len() {
+        let list = std.mem.take(mut k.canvases[n].new)
+        let at = k.canvases[n].surface.picture
+        let tiles: Vec<(u64, Vec<u8>)> = []
+        for i in list {
+            k.canvases[n].fresh[i] = false
+            if k.brush.touch == .Soften && k.canvases[n].soft[i].is_empty() { k.canvases[n].soft[i] = softened(k.canvases[n], s.pictures[at], i) }
+        }
+        for i in list {
+            let now = tile_of(s.pictures[at], i)
+            if k.canvases[n].was[i].is_empty() { k.canvases[n].was[i] = now.clone() }
+            let new = mixed_tile(k.canvases[n].was[i], k.canvases[n].soft[i], k.canvases[n].done[i], k.brush.color, strong)
+            if new != now { tiles.push((i, move new)) }
+        }
+        if tiles.is_empty() { continue }
+        any = true
+        put_tiles(mut s, at, move tiles)
+    }
+    any
+}
+
+/// What the brush did since the last time, in the view, and the box around it.
+priv struct Swept { points: Vec<(f32, f32)>, low: (f32, f32), high: (f32, f32) }
+priv fn swept(points: [(f32, f32)], r: f32) -> Swept {
+    let far = std.f32.INFINITY
+    let s = Swept { points: [p for p in points], low: (far, far), high: (-far, -far) }
+    for p in points {
+        s.low = (s.low.0.min(p.0 - r), s.low.1.min(p.1 - r))
+        s.high = (s.high.0.max(p.0 + r), s.high.1.max(p.1 + r))
+    }
+    s
+}
+/// Along a line on a picture itself, in its pixels from the upper left.
+pub fn Stroke.flat(mut k: Stroke, which: u64, line: [(f32, f32)]) {
+    if line.is_empty() || which >= k.canvases.len() { return }
+    let brush = k.brush
+    let p = k.canvases[which].surface
+    let l = swept(line, brush.radius)
+    // Only the picture itself, not where it begins again.
+    let x0 = l.low.0.max(0.0).to_i32()
+    let x1 = (l.high.0 + 1.0).max(0.0).min(p.w.to_f32()).to_i32()
+    let y0 = l.low.1.max(0.0).to_i32()
+    let y1 = (l.high.1 + 1.0).max(0.0).min(p.h.to_f32()).to_i32()
+    for y in y0..y1 { for x in x0..x1 {
+        let at = dot_place(p, x, y)
+        if had_at(k.canvases[which], at) == 255 { continue }
+        let much = brush.at(beside(x.to_f32() + 0.5, y.to_f32() + 0.5, line))
+        if much > 0 { raise_at(mut k.canvases[which], at, much) }
+    } }
+}
+/// All of these faces at once, whatever is seen of them. `on`: by the number of the face.
+pub fn Stroke.fill(mut k: Stroke, skin: Skin, on: [bool]) {
+    for i in 0..skin.of.len() {
+        if skin.face[i].to_u64() >= on.len() || !on[skin.face[i].to_u64()] { continue }
+        let m = skin.map[i]
+        let least = least_of(skin, i)
+        let .Some(e) = flat_sides(m) else { continue }
+        let of = skin.of[i]
+        let more = skin.bleeds[of.to_u64()]
+        let x0 = (least_at(m, 0) - more).floor().to_i32()
+        let x1 = (most_at(m, 0) + more).ceil().to_i32()
+        let y0 = (least_at(m, 1) - more).floor().to_i32()
+        let y1 = (most_at(m, 1) + more).ceil().to_i32()
+        if (x1.to_i64() - x0.to_i64()) * (y1.to_i64() - y0.to_i64()) > 1_073_741_824 { continue }
+        let p = skin.key.surfaces[of.to_u64()]
+        for y in y0..y1 { for x in x0..x1 {
+            let px = x.to_f32() + 0.5
+            let py = y.to_f32() + 0.5
+            let a = e[0][0] * px + e[0][1] * py + e[0][2]
+            let b = e[1][0] * px + e[1][1] * py + e[1][2]
+            let c = e[2][0] * px + e[2][1] * py + e[2][2]
+            if a < least || b < least || c < least { continue }
+            let at = dot_place(p, x, y)
+            if (a >= -1.0e-3 && b >= -1.0e-3 && c >= -1.0e-3) || !is_taken(skin, of, at) { raise_at(mut k.canvases[of.to_u64()], at, 255) }
+        } }
+    }
+}
+/// All of every picture.
+pub fn Stroke.flood(mut k: Stroke) {
+    for n in 0..k.canvases.len() { for i in 0..k.canvases[n].done.len() {
+        k.canvases[n].done[i] = Vec.filled(4096, 255)
+        if !k.canvases[n].fresh[i] {
+            k.canvases[n].fresh[i] = true
+            k.canvases[n].new.push(i)
+        }
+    } }
+}
+
+/// Along a line in the view.
+pub fn Stroke.along(mut k: Stroke, skin: Skin, v: Deep, line: [(f32, f32)]) {
+    if line.is_empty() { return }
+    let l = swept(line, k.brush.radius)
+    let work: Vec<[i32; 4]> = []
+    for i in 0..v.boxes.len() {
+        let b = v.boxes[i]
+        // From so far aside there is nothing to aim at.
+        if !(b[0] <= l.high.0 && b[2] >= l.low.0 && b[1] <= l.high.1 && b[3] >= l.low.1 && v.faces[i] != 0.0) { continue }
+        let .Some(leaf) = leaf_of(skin, v, i) else { continue }
+        work.clear()
+        cut_leaf(leaf, skin.map[i], l, v.lens.near, mut work)
+        for w in work { dab(mut k.canvases[leaf.of.to_u64()], skin, v, k.brush, line, leaf, w) }
+    }
+}
+/// Pixels on a side of what is looked at together.
+const BLOCK: i32 = 16
+/// A triangle as its picture has it: how far within its sides a pixel is, and where that shows. All of it is even over the
+/// picture.
+@derive(Copy)
+priv struct Leaf {
+    of: u16
+    face: f32
+    bleeds: bool
+    more: f32
+    sides: [[f32; 3]; 3]
+    least: f32
+    /// At the picture's corner, and what a pixel to the right and down adds.
+    view: [[f32; 3]; 4]
+}
+@inline
+priv fn shows_at(l: Leaf, x: f32, y: f32) -> [f32; 4] {
+    let v = l.view
+    [v[0][0] + v[0][1] * x + v[0][2] * y, v[1][0] + v[1][1] * x + v[1][2] * y, v[2][0] + v[2][1] * x + v[2][2] * y, v[3][0] + v[3][1] * x + v[3][2] * y]
+}
+priv fn leaf_of(skin: Skin, s: Deep, i: u64) -> Option<Leaf> {
+    let m = skin.map[i]
+    let v = s.corners[i]
+    let .Some(sides) = flat_sides(m) else { return .None }
+    let area = map_area(m)
+    let view: [[f32; 3]; 4] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    for k in 0..4 {
+        let p = v[1][k] - v[0][k]
+        let q = v[2][k] - v[0][k]
+        let x = (p * (m[2][1] - m[0][1]) - q * (m[1][1] - m[0][1])) / area
+        let y = (q * (m[1][0] - m[0][0]) - p * (m[2][0] - m[0][0])) / area
+        view[k] = [v[0][k] - x * m[0][0] - y * m[0][1], x, y]
+    }
+    let bleeds = skin.ends[i]
+    .Some(Leaf { of: skin.of[i], face: s.faces[i], bleeds, more: if bleeds { skin.bleeds[skin.of[i].to_u64()] } else { 0.0 }, sides, least: least_of(skin, i), view })
+}
+/// In pieces of the picture: only those that may have something of it, and of the brush.
+priv fn cut_leaf(l: Leaf, m: [[f32; 2]; 3], line: Swept, near: f32, mut out: Vec<[i32; 4]>) {
+    let fx0 = least_at(m, 0) - l.more
+    let fx1 = most_at(m, 0) + l.more
+    let fy0 = least_at(m, 1) - l.more
+    let fy1 = most_at(m, 1) + l.more
+    if !(fx1 - fx0 < 1.0e5 && fy1 - fy0 < 1.0e5 && fx0.abs() < 1.0e7 && fy0.abs() < 1.0e7) { return }
+    let x0 = fx0.floor().to_i32()
+    let x1 = fx1.ceil().to_i32()
+    let y0 = fy0.floor().to_i32()
+    let y1 = fy1.ceil().to_i32()
+    if x1 - x0 <= BLOCK && y1 - y0 <= BLOCK {
+        out.push([x0, y0, x1, y1])
+        return
+    }
+    // In large pieces first, so that a large triangle under a small brush is soon done.
+    let strip = BLOCK * 16
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let x2 = std.num.min(x + strip, x1)
+            let y2 = std.num.min(y + strip, y1)
+            if (x1 - x0 <= strip && y1 - y0 <= strip) || may_have(l, line, near, x, y, x2, y2) {
+                let j = y
+                while j < y2 {
+                    let i = x
+                    while i < x2 {
+                        let i2 = std.num.min(i + BLOCK, x2)
+                        let j2 = std.num.min(j + BLOCK, y2)
+                        if may_have(l, line, near, i, j, i2, j2) { out.push([i, j, i2, j2]) }
+                        i += BLOCK
+                    }
+                    j += BLOCK
+                }
+            }
+            x += strip
+        }
+        y += strip
+    }
+}
+priv fn may_have(l: Leaf, line: Swept, near: f32, x: i32, y: i32, x2: i32, y2: i32) -> bool {
+    // What lies beyond an end is as the end is, so that a piece is as large as with that.
+    let q: [(f32, f32); 4] = [(x.to_f32() - l.more, y.to_f32() - l.more), (x2.to_f32() + l.more, y.to_f32() - l.more), (x.to_f32() - l.more, y2.to_f32() + l.more), (x2.to_f32() + l.more, y2.to_f32() + l.more)]
+    for k in 0..3 {
+        let e = l.sides[k]
+        let out = true
+        for c in q { if !(e[0] * c.0 + e[1] * c.1 + e[2] < l.least) { out = false } }
+        if out { return false }
+    }
+    !line_apart(line, [shows_at(l, q[0].0, q[0].1), shows_at(l, q[1].0, q[1].1), shows_at(l, q[2].0, q[2].1), shows_at(l, q[3].0, q[3].1)], near)
+}
+/// Nothing between these corners can be under it. Not so if one is behind the eye.
+priv fn line_apart(l: Swept, p: [[f32; 4]; 4], near: f32) -> bool {
+    let behind: u64 = 0
+    let left = true
+    let right = true
+    let above = true
+    let below = true
+    for c in p {
+        if !(c[2] > near) { behind += 1 }
+        if !(c[0] < l.low.0 * c[2]) { left = false }
+        if !(c[0] > l.high.0 * c[2]) { right = false }
+        if !(c[1] < l.low.1 * c[2]) { above = false }
+        if !(c[1] > l.high.1 * c[2]) { below = false }
+    }
+    if behind > 0 { return behind == 4 }
+    left || right || above || below
+}
+/// The pixels of a piece that get more than they had.
+priv fn dab(mut c: Canvas, skin: Skin, v: Deep, brush: Brush, line: [(f32, f32)], l: Leaf, b: [i32; 4]) {
+    let near = v.lens.near
+    let most = (brush.radius + 1.0) * (brush.radius + 1.0)
+    let p = c.surface
+    for j in b[1]..b[3] {
+        let y = j.to_f32() + 0.5
+        let (from, to) = row_within(l.sides, l.least, y, b[0].to_f32(), b[2].to_f32())
+        for i in from..to {
+            let px = i.to_f32() + 0.5
+            let py = y
+            let at = dot_place(p, i, j)
+            let had = had_at(c, at)
+            if had == 255 { continue }
+            if l.bleeds {
+                // Beyond where it ends it is as its edge is: there may be nothing before that place, or something else. What
+                // another face has itself isn't for the paint beyond an end.
+                let out = false
+                for s in l.sides { if s[0] * px + s[1] * py + s[2] < 0.0 { out = true } }
+                if out {
+                    if is_taken(skin, l.of, at) { continue }
+                    for s in l.sides {
+                        let d = s[0] * px + s[1] * py + s[2]
+                        if d < 0.0 {
+                            px -= s[0] * d
+                            py -= s[1] * d
+                        }
+                    }
+                }
+            }
+            let q = shows_at(l, px, py)
+            if !(q[2] > near) { continue }
+            let x = q[0] / q[2]
+            let z = q[1] / q[2]
+            let far = beside(x, z, line)
+            if far > most { continue }
+            let much = brush.at(far)
+            if much > had && sees_past(v, x, z, q[3], l.face) { raise_at(mut c, at, much) }
+        }
+    }
+}

@@ -12,6 +12,7 @@ extern service Shim {
     fn camera(camera: [f32], line: f32) -> i32 = "bee_view_camera"
     fn edit(how: [f32], points: [u32], lines: [u32], tints: [u32], dots: [u32]) -> i32 = "bee_view_edit"
     fn picture(slot: u32, w: u32, h: u32, rgba: [u8]) -> i32 = "bee_view_picture"
+    fn picture_parts(slot: u32, at: [u32], rgba: [u8]) -> i32 = "bee_view_picture_parts"
     fn picture_drop(slot: u32) -> () = "bee_view_picture_drop"
     fn trace_can() -> i32 = "bee_trace_can"
     fn trace_scene(which: u32, things: [u32], matters: [f32], lamps: [f32], numbers: [f32], nets: [u32], how: [f32]) -> i32 = "bee_trace_scene"
@@ -32,8 +33,9 @@ priv struct Loaded { mesh: u64, smooth: bool, part: u16, slot: u32, fits: bool }
 priv struct Drawn { slot: u32, how: u32, object: u64, look: u64 }
 
 /// A picture of the scene that the GPU has, or had no room for: its place in the list of those is its slot there.
+/// `strokes`: how much had been painted when it was sent.
 @derive(Copy)
-priv struct Pictured { picture: u64, fits: bool, seen: bool }
+priv struct Pictured { picture: u64, fits: bool, seen: bool, strokes: u64 }
 /// As many as the shader can choose from, and pixels on a side: larger ones are sent smaller.
 const PICTURES: u64 = 256
 const SIDE: u32 = 4096
@@ -273,6 +275,16 @@ priv fn load(mut v: View, s: bee_scene.Scene, mesh: u64, smooth: bool) needs { S
         v.loaded.push(Loaded { mesh, smooth, part: p.slot, slot, fits })
     }
 }
+/// Into how many of its pixels, across and up, one of them goes there.
+priv fn shrink_of(p: bee_scene.Picture) -> u32 { (std.num.max(p.image.w, p.image.h) + SIDE - 1) / SIDE }
+priv fn picture_sent(p: bee_scene.Picture, slot: u32) -> bool needs { Shim } {
+    let n = shrink_of(p)
+    if n < 2 { return Shim.picture(slot, p.image.w, p.image.h, p.image.dots) != 0 }
+    let small = p.shrunk(n)
+    Shim.picture(slot, small.w, small.h, small.dots) != 0
+}
+/// Only what was painted. `false`: all of it has to go.
+priv fn patched(p: bee_scene.Picture, slot: u32, list: [u64]) -> bool needs { Shim } { if p.parts(list, shrink_of(p)) is .Some(t) { Shim.picture_parts(slot, t.0, t.1) != 0 } else { false } }
 /// Which one it is for the shader, from 1; or 0 if it can't be shown.
 priv fn pictured(mut v: View, s: bee_scene.Scene, k: u64) -> u32 needs { Shim } {
     let free = v.pictures.len()
@@ -282,22 +294,19 @@ priv fn pictured(mut v: View, s: bee_scene.Scene, k: u64) -> u32 needs { Shim } 
             continue
         }
         if p.picture != k { continue }
-        v.pictures[i] = .Some(Pictured { seen: true, ..p })
-        if !p.fits { v.bare += 1 }
-        return if p.fits { i.to_u32() + 1 } else { 0 }
+        let list: Vec<u64> = if p.fits { s.pictures[k].changed(p.strokes) } else { [] }
+        let fits = p.fits && (list.is_empty() || patched(s.pictures[k], i.to_u32(), list) || picture_sent(s.pictures[k], i.to_u32()))
+        v.pictures[i] = .Some(Pictured { picture: k, fits, seen: true, strokes: s.strokes() })
+        if !fits { v.bare += 1 }
+        return if fits { i.to_u32() + 1 } else { 0 }
     }
     if free >= PICTURES {
         v.bare += 1
         return 0
     }
-    let of: view bee_exchange.Image = s.pictures[k].image
-    let n = (std.num.max(of.w, of.h) + SIDE - 1) / SIDE
-    let fits = if n < 2 { Shim.picture(free.to_u32(), of.w, of.h, of.dots) != 0 } else {
-        let small = s.pictures[k].shrunk(n)
-        Shim.picture(free.to_u32(), small.w, small.h, small.dots) != 0
-    }
+    let fits = picture_sent(s.pictures[k], free.to_u32())
     if free == v.pictures.len() { v.pictures.push(.None) }
-    v.pictures[free] = .Some(Pictured { picture: k, fits, seen: true })
+    v.pictures[free] = .Some(Pictured { picture: k, fits, seen: true, strokes: s.strokes() })
     if !fits { v.bare += 1 }
     if fits { free.to_u32() + 1 } else { 0 }
 }

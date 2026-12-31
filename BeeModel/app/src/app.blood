@@ -5,8 +5,9 @@ const BAR: f32 = 28.0
 
 /// What a button that is down does. `Press`: the left one, until it is clear whether that is a click or a drag from there;
 /// `alt` was held. `Tool`: what is selected follows the pointer until it is let go.
+/// `Paint`: a stroke of the brush.
 @derive(Copy, Eq)
-enum Drag { None, Orbit, Pan, Zoom, Press { x: f32, y: f32, alt: bool }, Box { x: f32, y: f32 }, Tool }
+enum Drag { None, Orbit, Pan, Zoom, Press { x: f32, y: f32, alt: bool }, Box { x: f32, y: f32 }, Tool, Paint }
 
 struct Model {
     doc: Doc
@@ -40,6 +41,8 @@ struct Model {
     curve: Curves = Curves {}
     /// Maps, in the UV editor.
     uv: Unfolded = Unfolded {}
+    /// The brush.
+    brush: Brushing = Brushing {}
     /// Nodes of materials, in the node editor.
     nodes: Weaving
 }
@@ -72,6 +75,13 @@ fn Model.run(mut m: Model, u: bee_ui.Ui, order: str) -> Result<str, str> {
         if r is .Err(why) { m.doc.ed.say(why, true) }
         return r
     }
+    if brush_order(mut m, order) is .Some(r) {
+        match r {
+            .Ok(t) => if !t.is_empty() { m.doc.ed.say(t, false) }
+            .Err(t) => m.doc.ed.say(t, true)
+        }
+        return r
+    }
     if node_order(mut m, order) is .Some(r) {
         if r is .Err(why) { m.doc.ed.say(why, true) }
         return r
@@ -91,6 +101,8 @@ fn Model.run(mut m: Model, u: bee_ui.Ui, order: str) -> Result<str, str> {
 fn Model.end_all(mut m: Model) {
     m.time.pull = .None
     m.uv.pull = .None
+    m.doc.ed.paint_end()
+    m.brush.gauge = .None
     m.nodes.leave()
     if m.curve.pull != .None { curve_drop(mut m) }
     m.doc.ed.finish(false)
@@ -250,7 +262,7 @@ priv fn named(m: Model, mut u: bee_ui.Ui, wide: f32) {
     let half = ((wide - x) * 0.5).max(0.0)
     u.text_fit(bee_ui.Rect.new(x, 0.0, (half - 8.0).max(0.0), BAR), m.files.label(m.doc), u.theme.text)
     let ink = if m.doc.ed.bad { u.theme.accent } else { u.theme.dim }
-    let said = if !m.doc.ed.said.is_empty() { m.doc.ed.said.clone() } else if shown_area(m, m.desk.here) is .Some(a) && has_keys(a.kind) { if a.kind == CURVES { curve_hint(m) } else { time_hint(m) } } else if shown_area(m, m.desk.here) is .Some(a) && a.kind == UV { uv_hint() } else if shown_area(m, m.desk.here) is .Some(a) && a.kind == NODES { node_hint(m) } else { HOW }
+    let said = if !m.doc.ed.said.is_empty() { m.doc.ed.said.clone() } else if shown_area(m, m.desk.here) is .Some(a) && has_keys(a.kind) { if a.kind == CURVES { curve_hint(m) } else { time_hint(m) } } else if shown_area(m, m.desk.here) is .Some(a) && (a.kind == UV || a.kind == VIEW) && m.doc.ed.brushes() { PAINT_HINT } else if shown_area(m, m.desk.here) is .Some(a) && a.kind == UV { uv_hint() } else if shown_area(m, m.desk.here) is .Some(a) && a.kind == NODES { node_hint(m) } else { HOW }
     u.text_fit(bee_ui.Rect.new(x + half, 0.0, (half - 8.0).max(0.0), BAR), said, ink)
 }
 /// What is written over the scene.
@@ -264,6 +276,7 @@ priv fn over(m: Model, mut u: bee_ui.Ui) {
         let c = m.doc.ed.chosen()
         name = "$name    Edit mode: ${m.doc.ed.scene.objects[i].name}, ${c.on.len()} of ${m.doc.ed.how_many_there()} ${bee_ops.level_name(c.level).lower()}"
     } else if m.doc.ed.scene.plays || m.doc.ed.scene.frame() != m.doc.ed.scene.film.first { name = "$name      Frame ${m.doc.ed.scene.frame()} of ${m.doc.ed.scene.film.last}      Space: ${if m.doc.ed.scene.plays { "stop" } else { "play" }}" }
+    if m.doc.ed.brushes() && active_of(m) is .Some(i) && m.doc.ed.scene.objects[i].what == .Mesh { name = "$name    Painting: ${m.doc.ed.scene.objects[i].name}" }
     if m.doc.ed.shading == .Rendered && !m.blind {
         let t: view bee_view.Traced = m.view.traced
         name = "$name    ${if !t.can { "As Material: this graphics card can't follow light" } else if t.crowded { "As Material: there is no room on the graphics card to follow light" } else { "${t.rays} of ${t.of} rays${if t.lit { "    No lights in the scene: it is lit as in a studio" } else { "" }}" }}"
@@ -291,6 +304,7 @@ priv fn over(m: Model, mut u: bee_ui.Ui) {
     } else if !m.doc.ed.scene.missing.is_empty() {
         u.text_fit(bee_ui.Rect.new(r.x + 12.0, r.y + r.h - 24.0, (r.w - 24.0).max(0.0), 18.0), "Not shown yet: ${std.text.join(m.doc.ed.scene.missing, ", ")}", u.theme.text)
     }
+    if m.doc.ed.view == m.desk.main { brush_ring(m, mut u, r) }
     u.draw.pop_clip()
 }
 /// Which way X, Y and Z go, in the corner. A click on one looks along it, and again from the other side.
@@ -344,6 +358,7 @@ impl bee_shell.App for Model {
             fit_all(mut m)
             m.doc.fit = false
         }
+        paint_frame(mut m)
         if m.doc.ed.play(u.now) { m.view.changed() }
         m.doc.ed.settle()
         let _ = m.doc.ed.edited()
@@ -368,6 +383,7 @@ impl bee_shell.App for Model {
         }
         time_menus(mut m, mut u)
         uv_menus(mut m, mut u)
+        paint_menus(mut m, mut u)
         node_menus(mut m, mut u)
         missing_list(m, mut u)
         end_step(mut m, mut u)
@@ -383,6 +399,7 @@ impl bee_shell.App for Model {
             hover(mut m)
             m.point(m.x, m.y)
         }
+        if gauge_event(mut m, e) { return }
         if node_event(mut m, e, mut u) || uv_event(mut m, e, mut u) || time_event(mut m, e, mut u) || curve_event(mut m, e, mut u) { return }
         match e {
             .Button { which, down, mods } => button(mut m, mut u, which, down, mods)
@@ -399,9 +416,14 @@ impl bee_shell.App for Model {
                 if m.doc.ed.transform.is_some() { wheel(mut m, -x / 15.0) } else { m.doc.ed.camera.zoom(-x / 15.0) }
                 m.point(m.x, m.y)
             }
-            .Leave => if m.drag != .Tool { m.drag = .None }
+            .Leave => {
+                m.doc.ed.paint_end()
+                if m.drag != .Tool { m.drag = .None }
+            }
             .Key { sym, down, mods } => {
-                if m.doc.ed.transform.is_some() {
+                if m.drag == .Paint {
+                    if down && sym == bee_ui.ESCAPE { paint_button(mut m, 1, true) }
+                } else if m.doc.ed.transform.is_some() {
                     // Shift itself comes with the modifiers from before it changed.
                     let shift = if sym == 0xffe1 || sym == 0xffe2 { down } else { mods & bee_window.SHIFT != 0 }
                     let ctrl = if sym == 0xffe3 || sym == 0xffe4 { down } else { mods & bee_window.CTRL != 0 }
@@ -416,7 +438,7 @@ impl bee_shell.App for Model {
             // Held down, undo goes on; and so does taking back what was typed.
             .Repeat { sym, mods } => {
                 let c = bee_commands.chord(sym, mods)
-                if m.doc.ed.transform.is_some() { if c == "Backspace" { m.doc.ed.transform_key(c) } }
+                if m.drag == .Paint {} else if m.doc.ed.transform.is_some() { if c == "Backspace" { m.doc.ed.transform_key(c) } }
                 else if bee_commands.order_for(bee_ops.KEYS, c) is .Some(o) && (o.starts_with("edit.") || o.contains("way=") || o.starts_with("time.step") || o == "time.next" || o == "time.previous") { let _ = m.run(u, o) }
             }
             _ => {}
@@ -425,7 +447,7 @@ impl bee_shell.App for Model {
     fn busy(m: Self) -> bool { m.doc.ed.scene.plays || (m.doc.ed.scene.is_behind() && !m.render.open && !m.files.browser.is_open()) || m.view.traced.more }
     fn done(m: Self) -> bool { m.files.quit }
     fn title(m: Self) -> str { m.files.title(m.doc) }
-    fn grabs(m: Self) -> bool { m.doc.ed.transform.is_some() || m.time.floats() || m.curve.floats() || m.nodes.floats() }
+    fn grabs(m: Self) -> bool { m.doc.ed.transform.is_some() || m.time.floats() || m.curve.floats() || m.nodes.floats() || m.brush.gauge.is_some() }
     fn command(mut m: Self, text: str, mut u: bee_ui.Ui) -> Result<str, str> {
         let (id, rest) = bee_commands.parted(text)
         if id == IMPORT.id { order_import(mut m, mut u, rest) } else if id == PICTURE.id { order_picture(mut m, mut u, rest) } else { m.run(u, text) }
@@ -464,7 +486,7 @@ priv fn wheel(mut m: Model, by: f32) {
 }
 /// What was dragged or typed in a panel is one step, once it is done.
 fn end_step(mut m: Model, mut u: bee_ui.Ui) {
-    if u.holds() || u.types() || m.curve.pull != .None || m.doc.ed.transform.is_some() || !m.doc.ed.scene.is_open() { return }
+    if u.holds() || u.types() || m.curve.pull != .None || m.doc.ed.paints() || m.doc.ed.transform.is_some() || !m.doc.ed.scene.is_open() { return }
     m.doc.ed.end_open(m.tweak)
     m.view.changed()
     u.again = true
@@ -481,6 +503,10 @@ priv fn button(mut m: Model, mut u: bee_ui.Ui, which: i32, down: bool, mods: i32
     let ctrl = mods & bee_window.CTRL != 0
     let alt = mods & bee_window.ALT != 0
     let was = m.drag
+    if was == .Paint {
+        paint_button(mut m, which, down)
+        return
+    }
     if m.doc.ed.transform is .Some(t) {
         // While an edge is looked for, the view can be turned.
         if which == 2 && t.way == .Ring { m.drag = if !down { .None } else if ctrl { .Zoom } else if shift { .Pan } else { .Orbit } }
@@ -500,12 +526,15 @@ priv fn button(mut m: Model, mut u: bee_ui.Ui, which: i32, down: bool, mods: i32
             _ => return
         }
         m.view.changed()
-    } else if was != .None { return } else if which == 0 {
+    } else if was != .None { return } else if which == 0 && m.doc.ed.brushes() {
+        // For those without a middle button.
+        if alt { m.drag = .Orbit } else { paint_press(mut m, mut u, ctrl, shift) }
+    } else if which == 0 {
         m.drag = .Press { x: m.x, y: m.y, alt }
     } else if which == 2 {
         // As in Blender.
         m.drag = if ctrl { .Zoom } else if shift { .Pan } else { .Orbit }
-    } else {
+    } else if m.doc.ed.brushes() { u.open_popup(PAINT_MENU) } else {
         // What is under the right button, unless that is one of several.
         m.doc.ed.take_here()
         m.view.changed()
@@ -517,6 +546,7 @@ priv fn drag(mut m: Model, dx: f32, dy: f32) {
         .Orbit => m.doc.ed.camera.orbit(dx, dy)
         .Pan => m.doc.ed.camera.pan(dx, dy, m.at.h)
         .Zoom => m.doc.ed.camera.zoom(-dy * 0.05)
+        .Paint => m.doc.ed.paint_to(m.x - m.at.x, m.y - m.at.y)
         .Press { x, y, alt } => {
             if (m.x - x).abs() < NEAR && (m.y - y).abs() < NEAR { return }
             let px = m.x
@@ -551,6 +581,10 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
         "ctrl+Space" => { let _ = m.run(u, "app.fill") }
         _ => {
             let over: Option<bee_ui.Area> = shown_area(m, m.desk.here)
+            if paint_key(m, c) is .Some(o) {
+                if !o.is_empty() { let _ = m.run(u, o) }
+                return
+            }
             if over is .Some(a) && has_keys(a.kind) && time_key(c) is .Some(o) {
                 let _ = m.run(u, o)
                 return
@@ -609,10 +643,12 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     let breaking = !args.is_empty() && args[0] == "breaking"
     // And one with materials that are made of nodes.
     let nodes = !args.is_empty() && args[0] == "nodes"
-    let path: Option<str> = if !falling && !breaking && !moving && !nodes && !args.is_empty() && !args[0].starts_with("--") { .Some(bee_shell.whole_path(args[0])) } else { .None }
+    // And one to paint on.
+    let paint = !args.is_empty() && args[0] == "paint"
+    let path: Option<str> = if !falling && !breaking && !moving && !nodes && !paint && !args.is_empty() && !args[0].starts_with("--") { .Some(bee_shell.whole_path(args[0])) } else { .None }
     // A scene to make a picture of, with lights and a camera.
     let still = !args.is_empty() && args[0] == "--still"
-    let rest = args.slice(if path.is_some() || still || falling || breaking || moving || nodes { 1 } else { 0 }, args.len())
+    let rest = args.slice(if path.is_some() || still || falling || breaking || moving || nodes || paint { 1 } else { 0 }, args.len())
     let brings = if path is .Some(p) { bee_ops.Form.of(p).is_some() } else { false }
     let dock = Dock.new()
     defer dock.close()
@@ -621,11 +657,13 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     defer darkroom.close()
     let t = darkroom.tray()
     // What is imported comes alone.
-    let m = Model.new(Doc.new(if brings { bee_files.File {} } else if still { bee_scene.still_file() } else if falling { bee_scene.falling_file() } else if breaking { bee_scene.breaking_file() } else if moving { bee_scene.moving_file() } else if nodes { bee_scene.patterned_file() } else { bee_scene.sample_file() }), new_files(bee_shell.home_folder()))
+    let m = Model.new(Doc.new(if brings { bee_files.File {} } else if still { bee_scene.still_file() } else if falling { bee_scene.falling_file() } else if breaking { bee_scene.breaking_file() } else if moving { bee_scene.moving_file() } else if nodes { bee_scene.patterned_file() } else if paint { bee_ops.painted_file("2048") } else { bee_scene.sample_file() }), new_files(bee_shell.home_folder()))
     m.home = bee_shell.home_folder()
     m.desk.animates = moving
     m.desk.weaves = nodes
-    if nodes { m.doc.ed.shading = .Material }
+    m.desk.paints = paint
+    if nodes || paint { m.doc.ed.shading = .Material }
+    if paint { m.doc.ed.tool = .Paint }
     m.doc.ed.all_keys = moving
     if brings { m.trade.first = path.clone() } else if path is .Some(at) {
         let why: Option<str> = match bee_shell.read_file(at) {

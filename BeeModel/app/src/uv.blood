@@ -12,15 +12,16 @@ const MEASURED: u64 = 120000
 /// picture is for its height.
 @derive(Copy, Eq)
 struct Gaze { x: f32, y: f32, zoom: f32, wide: f32 }
-/// What a button that is down does there. `Move`: what is selected follows the pointer until it is let go.
+/// What a button that is down does there. `Move`: what is selected follows the pointer until it is let go;
+/// `Paint`: a stroke of the brush.
 @derive(Copy, Eq)
-enum Haul { None, Pan, Press { x: f32, y: f32, mods: i32 }, Box { x: f32, y: f32, mods: i32 }, Move }
+enum Haul { None, Pan, Press { x: f32, y: f32, mods: i32 }, Box { x: f32, y: f32, mods: i32 }, Move, Paint }
 /// All that what is worked out of a map hangs on: which document, its last step, its last change of a mesh, and the object.
 @derive(Copy, Eq)
 struct Sample { nth: u64, step: u64, turns: u64, id: u64 }
 /// All that a drawing hangs on besides.
 @derive(Copy, Eq)
-struct Cast { of: Sample, by: Gaze, r: bee_ui.Rect, scale: f32, level: bee_scene.Pick, stretch: bool, shows: bool }
+struct Cast { of: Sample, by: Gaze, r: bee_ui.Rect, scale: f32, level: bee_scene.Pick, stretch: bool, shows: bool, bare: bool }
 
 struct Unfolded {
     gazes: Map<u32, Gaze> = Map.new()
@@ -32,9 +33,10 @@ struct Unfolded {
     /// The area in which that is, and where that was in the window.
     on: u32 = 0
     at: bee_ui.Rect = bee_ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
-    /// The picture that it shows, as its place among those of a document; and the one that the GPU has, if there was room.
+    /// The picture that it shows, as its place among those of a document; and the one that the GPU has, how much had been painted
+    /// by then, and whether there was room.
     wants: Option<(u64, u64)> = .None
-    sent: Option<((u64, u64), bool)> = .None
+    sent: Option<((u64, u64), u64, bool)> = .None
     strained: Option<(Sample, Vec<f32>)> = .None
     told: Option<(Sample, str)> = .None
     /// What each editor drew last: with a large mesh that takes long, and mostly it is the same again.
@@ -91,18 +93,37 @@ priv fn rgb_of(dots: [u8], w: u32) -> Vec<u8> {
     }
     out
 }
-/// Gives the GPU the picture that the editor shows, if it hasn't got it. `false` if there is no room.
+/// The same for parts of one: x, y, w and h of each, and their pixels one after the other.
+priv fn rgb_parts(at: [u32], dots: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(dots.len() / 4 * 3)
+    let from: u64 = 0
+    for i in 0..at.len() / 4 {
+        let to = from + at[i * 4 + 2].to_u64() * at[i * 4 + 3].to_u64() * 4
+        out.append_copy(rgb_of(dots[from..to], at[i * 4 + 2]))
+        from = to
+    }
+    out
+}
+/// Gives the GPU the picture that the editor shows, or what was painted on it since. `false` if there is no room.
 fn send_picture(mut m: Model) -> bool needs { bee_window.Shim } {
     let .Some(key) = m.uv.wants else { return true }
-    if m.uv.sent is .Some(s) && s.0 == key { return true }
     if key.0 != m.doc.nth || key.1 >= m.doc.ed.scene.pictures.len() { return true }
     let p: view bee_scene.Picture = m.doc.ed.scene.pictures[key.1]
     let n = (std.num.max(p.image.w, p.image.h) + LARGE - 1) / LARGE
+    let strokes = m.doc.ed.scene.strokes()
+    if m.uv.sent is .Some(s) && s.0 == key {
+        let list = p.changed(s.1)
+        if list.is_empty() || !s.2 { return true }
+        if p.parts(list, n) is .Some(t) && bee_window.image_parts(1, t.0, rgb_parts(t.0, t.1)) == .Yes {
+            m.uv.sent = .Some((key, strokes, true))
+            return true
+        }
+    }
     let fits = if n < 2 { bee_window.image(1, rgb_of(p.image.dots, p.image.w), p.image.w, p.image.h) == .Yes } else {
         let small = p.shrunk(n)
         bee_window.image(1, rgb_of(small.dots, small.w), small.w, small.h) == .Yes
     }
-    m.uv.sent = .Some((key, fits))
+    m.uv.sent = .Some((key, strokes, fits))
     fits
 }
 
@@ -122,7 +143,7 @@ fn uv_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
     u.draw.rect(square, 0.0, bee_ui.Color.hex(0x353535))
     m.uv.wants = .None
     if target is .Some(t) && m.doc.ed.picture_on(t.id, t.on) is .Some(k) { m.uv.wants = .Some((m.doc.nth, k)) }
-    let shows = if m.uv.wants is .Some(key) { !(m.uv.sent == .Some((key, false))) } else { false }
+    let shows = if m.uv.wants is .Some(key) { !(if m.uv.sent is .Some(s) { s.0 == key && !s.2 } else { false }) } else { false }
     if shows { u.draw.image(1, square) } else {
         for i in 1..8 {
             let k = i.to_f32() / 8.0
@@ -141,6 +162,7 @@ fn uv_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
         if m.uv.pull is .Box { x, y, .. } { draw_box(m, mut u, x, y) }
         if m.doc.ed.transform is .Some(t) && t.is_flat() { time_help(mut u, r, "${t.says()}      Click or Enter: keep    Right click or Esc: cancel    X Y: lock    0-9: exact    Ctrl: snap    Shift: slow") }
     }
+    brush_ring(m, mut u, r)
     u.draw.pop_clip()
 }
 /// There is no map yet: what makes one.
@@ -160,7 +182,7 @@ priv fn bare_map(mut m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, area: u32) {
     }
 }
 /// What stays the same as long as this does. `None` while a step isn't done.
-priv fn sample_of(m: Model, id: u64) -> Option<Sample> { if m.doc.ed.scene.is_open() { .None } else { .Some(Sample { nth: m.doc.nth, step: m.doc.ed.history.now(), turns: m.doc.ed.scene.turns(), id }) } }
+priv fn sample_of(m: Model, id: u64) -> Option<Sample> { if m.doc.ed.scene.is_open() && !m.doc.ed.paints() { .None } else { .Some(Sample { nth: m.doc.nth, step: m.doc.ed.history.now(), turns: m.doc.ed.scene.turns(), id }) } }
 
 const LIT: u32 = 0xff9d2e
 priv fn draw_map(mut m: Model, mut u: bee_ui.Ui, area: u32, r: bee_ui.Rect, g: Gaze, t: bee_ops.Target, shows: bool) {
@@ -173,7 +195,7 @@ priv fn draw_map(mut m: Model, mut u: bee_ui.Ui, area: u32, r: bee_ui.Rect, g: G
         if m.uv.stretch && !(if m.uv.strained is .Some(s) { s.0 == now } else { false }) { m.uv.strained = .Some((now, m.doc.ed.scene.meshes[k].strain(t.on, t.long, t.wide))) }
         if n <= MEASURED && !(if m.uv.told is .Some(s) { s.0 == now } else { false }) { m.uv.told = if m.doc.ed.scene.meshes[k].measure(m.doc.ed.net, t.on, t.long, t.wide) is .Some(q) { .Some((now, bee_ops.map_says(q))) } else { .None } }
     }
-    let cast: Option<Cast> = if of is .Some(now) { .Some(Cast { of: now, by: g, r, scale: u.draw.scale, level: m.uv.level, stretch: m.uv.stretch, shows }) } else { .None }
+    let cast: Option<Cast> = if of is .Some(now) { .Some(Cast { of: now, by: g, r, scale: u.draw.scale, level: m.uv.level, stretch: m.uv.stretch, shows, bare: m.doc.ed.brushes() }) } else { .None }
     let same = false
     if cast is .Some(c) && m.uv.drawn.get_view(area) is .Some(d) && d.0 == c {
         u.draw.data.append_copy(d.1)
@@ -199,6 +221,8 @@ priv fn draw_faces(m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, g: Gaze, t: bee_o
     let mesh: view bee_scene.Mesh = m.doc.ed.scene.meshes[m.doc.ed.scene.objects[t.id].mesh]
     let picked: view Vec<bool> = m.doc.ed.scene.objects[t.id].picked
     let off: Vec<f32> = if m.uv.stretch && m.uv.strained is .Some(s) && s.0.id == t.id { s.1.clone() } else { [] }
+    // The paint is to be seen, not what is selected.
+    let bare = m.doc.ed.brushes()
     let cut: Vec<[u32; 3]> = []
     let corners: Vec<(f32, f32)> = []
     let drawn: u64 = 0
@@ -207,7 +231,7 @@ priv fn draw_faces(m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, g: Gaze, t: bee_o
         let from = mesh.first_corner(f)
         let end = mesh.first_corner(f + 1)
         let full = true
-        for c in from..end { if !is_on(picked, c) { full = false } }
+        for c in from..end { if bare || !is_on(picked, c) { full = false } }
         let tint = if off.len() == t.on.len() { heat(off[f]).fade(if shows { 0.7 } else { 0.85 }) } else if full { bee_ui.Color.hex(LIT).fade(0.28) } else if shows { continue } else { bee_ui.Color.hex(0x9aa3ad).fade(0.16) }
         corners.clear()
         for c in from..end { corners.push(g.point(r, mesh.map_at(c.to_u64()))) }
@@ -228,10 +252,12 @@ priv fn draw_lines(m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, g: Gaze, t: bee_o
     let picked: view Vec<bool> = m.doc.ed.scene.objects[t.id].picked
     // From where to where, whether an island ends there, and whether it is selected.
     let shown: Vec<((f32, f32), (f32, f32), bool, bool)> = []
+    let bare = m.doc.ed.brushes()
     for l in chart.of.lines {
+        if bare && !l.ends { continue }
         let a = g.point(r, mesh.map_at(l.from.to_u64()))
         let b = g.point(r, mesh.map_at(l.to.to_u64()))
-        if is_seen(r, [a, b]) { shown.push((a, b, l.ends, is_on(picked, l.from) && is_on(picked, l.to))) }
+        if is_seen(r, [a, b]) { shown.push((a, b, l.ends, !bare && is_on(picked, l.from) && is_on(picked, l.to))) }
     }
     let all = shown.len() <= DRAWN
     // Under them something dark, so that they are seen on any picture.
@@ -245,7 +271,7 @@ priv fn draw_lines(m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, g: Gaze, t: bee_o
             u.draw.line(l.0.0, l.0.1, l.1.0, l.1.1, if l.2 { 1.5 } else { 1.0 }, if last { lit } else if l.2 { bee_ui.Color.hex(0xf2f2f2) } else { bee_ui.Color.hex(0xd0d0d0).fade(0.6) })
         }
     }
-    if m.uv.level == .Face || m.uv.level == .Island { return }
+    if bare || m.uv.level == .Face || m.uv.level == .Island { return }
     let near: Vec<(f32, f32, bool)> = []
     for c in chart.of.places {
         let p = g.point(r, mesh.map_at(c.to_u64()))
@@ -286,18 +312,20 @@ fn uv_head(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
     }
     u.space(6.0)
     let icons: [bee_ui.Icon; 4] = [.Vertex, .Edge, .Plane, .Group]
-    for k in 0..4 {
+    if m.doc.ed.brushes() { brush_switches(mut m, mut u) } else { for k in 0..4 {
         let name = LEVELS[k].name()
         if u.switch("$name##uv", icons[k], m.uv.level == LEVELS[k]) { let _ = m.run(u, "app.uv_level kind=$name") }
         u.tip("Clicks select ${name.lower()}: ${k + 1}")
+    } }
+    if !m.doc.ed.brushes() {
+        u.space(6.0)
+        if u.switch("Stretch", .Overlays, m.uv.stretch) { m.uv.stretch = !m.uv.stretch }
+        u.tip("How far each face is from its shape and size on the mesh: blue is right, red is far off")
+        if u.switch("Test squares", .Grid, false) { let _ = m.run(u, "uv.squares") }
+        u.tip("Puts a picture of coloured squares on what is selected, or takes it off: they should look square on the mesh")
     }
     u.space(6.0)
-    if u.switch("Stretch", .Overlays, m.uv.stretch) { m.uv.stretch = !m.uv.stretch }
-    u.tip("How far each face is from its shape and size on the mesh: blue is right, red is far off")
-    if u.switch("Test squares", .Grid, false) { let _ = m.run(u, "uv.squares") }
-    u.tip("Puts a picture of coloured squares on what is selected, or takes it off: they should look square on the mesh")
-    u.space(6.0)
-    let tools: [(str, bee_ui.Icon, bee_ops.Tool, str); 4] = [("Select", .Select, .Select, "tool.select"), ("Move", .Move, .Do(.Move), "tool.move"), ("Rotate", .Rotate, .Do(.Rotate), "tool.rotate"), ("Scale", .Scale, .Do(.Scale), "tool.scale")]
+    let tools: [(str, bee_ui.Icon, bee_ops.Tool, str); 5] = [("Select", .Select, .Select, "tool.select"), ("Move", .Move, .Do(.Move), "tool.move"), ("Rotate", .Rotate, .Do(.Rotate), "tool.rotate"), ("Scale", .Scale, .Do(.Scale), "tool.scale"), ("Paint", .Brush, .Paint, "tool.paint")]
     for t in tools {
         if u.switch("${t.0}##uv", t.1, m.doc.ed.tool == t.2) { let _ = m.run(u, t.3) }
         u.tip("What a drag does: ${t.0.lower()}")
@@ -433,6 +461,7 @@ priv fn uv_drag(mut m: Model, u: bee_ui.Ui, a: bee_ui.Area, x: f32, y: f32, mods
     }
 }
 priv fn uv_done(mut m: Model, keep: bool) {
+    if m.uv.pull == .Paint { if keep { m.doc.ed.paint_end() } else { m.doc.ed.paint_drop() } }
     m.uv.pull = .None
     m.doc.ed.finish(keep)
     m.view.changed()
@@ -462,6 +491,7 @@ fn uv_event(mut m: Model, e: bee_window.Event, mut u: bee_ui.Ui) -> bool {
             m.point(x, y)
             match m.uv.pull {
                 .Pan => if m.uv.gazes.lookup(a.id) is .Some(g) { m.uv.gazes.insert(a.id, Gaze { x: g.x - dx / g.zoom, y: g.y + dy / g.zoom, ..g }) }
+                .Paint => if m.doc.ed.paint_size() is .Some(s) && place_on_map(mut m) is .Some(p) { m.doc.ed.paint_to(p[0] * s.0, (1.0 - p[1]) * s.1) }
                 .Press { x: px, y: py, mods } => if (x - px).abs() > NEAR || (y - py).abs() > NEAR { uv_drag(mut m, u, a, px, py, mods) }
                 _ => {}
             }
@@ -484,6 +514,7 @@ fn uv_event(mut m: Model, e: bee_window.Event, mut u: bee_ui.Ui) -> bool {
             true
         }
         .Leave => {
+            if m.uv.pull == .Paint { uv_done(mut m, true) }
             if !moves { m.uv.pull = .None }
             false
         }
@@ -491,6 +522,7 @@ fn uv_event(mut m: Model, e: bee_window.Event, mut u: bee_ui.Ui) -> bool {
             if moves || m.uv.pull == .None { return false }
             if down && bee_commands.chord(sym, mods) == "Escape" {
                 u.let_go()
+                if m.uv.pull == .Paint { uv_done(mut m, false) }
                 m.uv.pull = .None
             }
             true
@@ -506,17 +538,17 @@ priv fn uv_down(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, which: i32, mods
         return
     }
     if m.uv.pull != .None {
-        if which == 1 && m.uv.pull != .Pan { m.uv.pull = .None }
+        if which == 1 && m.uv.pull == .Paint { uv_done(mut m, false) } else if which == 1 && m.uv.pull != .Pan { m.uv.pull = .None }
         return
     }
     m.uv.on = a.id
-    if which == 0 {
+    if which == 0 && m.doc.ed.brushes() { paint_on_map(mut m, a, mods) } else if which == 0 {
         // What a panel changed is a step of its own.
         m.doc.ed.end_open(m.tweak)
         m.uv.pull = .Press { x: m.x, y: m.y, mods }
     } else if which == 2 { m.uv.pull = .Pan } else {
         m.desk.here = a.id
-        u.open_popup(UV_MENU)
+        u.open_popup(if m.doc.ed.brushes() { PAINT_MENU } else { UV_MENU })
     }
 }
 priv fn uv_up(mut m: Model, u: bee_ui.Ui, a: bee_ui.Area, which: i32) -> bool {
@@ -525,7 +557,7 @@ priv fn uv_up(mut m: Model, u: bee_ui.Ui, a: bee_ui.Area, which: i32) -> bool {
     if which != (if was == .Pan { 2 } else { 0 }) { return was != .None || moves_map(m) }
     match was {
         .None => return moves_map(m)
-        .Move => uv_done(mut m, true)
+        .Move | .Paint => uv_done(mut m, true)
         .Press { x, y, mods } => {
             m.uv.pull = .None
             uv_click(mut m, u, a, x, y, mods)
@@ -542,6 +574,23 @@ priv fn uv_up(mut m: Model, u: bee_ui.Ui, a: bee_ui.Area, which: i32) -> bool {
         .Pan => m.uv.pull = .None
     }
     true
+}
+/// The place of the map under the pointer, or under a stroke that is being made there; `None` if that isn't in a UV editor.
+fn place_on_map(mut m: Model) -> Option<[f32; 2]> {
+    let .Some(a) = shown_area(m, if m.uv.pull == .None { m.desk.here } else { m.uv.on }) else { return .None }
+    if a.kind != UV { return .None }
+    let r = inner(a)
+    let wide = wide_here(mut m)
+    .Some(gaze_of(mut m, a.id, r, wide).place(r, m.x, m.y))
+}
+priv fn paint_on_map(mut m: Model, a: bee_ui.Area, mods: i32) {
+    m.desk.here = a.id
+    m.doc.ed.end_open(m.tweak)
+    let .Some(p) = place_on_map(mut m) else { return }
+    let zoom = if m.uv.gazes.lookup(a.id) is .Some(g) { g.zoom } else { 1.0 }
+    if m.doc.ed.paint_start_flat(p, m.doc.ed.tip.radius / zoom, mods & bee_window.CTRL != 0, mods & bee_window.SHIFT != 0) is .Err(why) { m.doc.ed.say(why, true) }
+    if m.doc.ed.paints() { m.uv.pull = .Paint }
+    m.view.changed()
 }
 /// What can be done there, for the bar at the top.
 fn uv_hint() -> str { "Click or drag: select    Shift: more    1 2 3 4: places, lines, faces, islands    G R S: move, rotate, scale    A: all    P: pack    U: unwrap    Middle drag, wheel: look    Home: all of it" }
