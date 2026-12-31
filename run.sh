@@ -21,6 +21,7 @@
 #   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
 #   ./run.sh uv                 test unwrapping and the UV editor in BeeModel, without a window (tools/test_uv.sh)
 #   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
+#   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
 #   ./run.sh importing          test importing OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
@@ -80,6 +81,7 @@ case "$what" in
     timeline) build_model; tools/test_timeline.sh ;;
     uv) build_model; tools/test_uv.sh ;;
     materials) build_model; tools/test_materials.sh ;;
+    weaving) build_model; tools/test_nodes.sh "$@" ;;
     importing) build_model; tools/test_importing.sh ;;
     together) build_model; tools/test_together.sh ;;
     files) exec tools/test_files.sh "$@" ;;
