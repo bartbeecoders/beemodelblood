@@ -9,6 +9,8 @@ enum Order {
     Develop { turn: u64, tone: bee_scene.Tone, clean: bool },
     /// `replace`: a file that is there may be written over.
     Save { path: str, replace: bool },
+    /// A picture of each frame: see `film.blood`.
+    Film { id: u64, scene: bee_scene.Scene, eye: bee_scene.Camera, wish: Wish },
 }
 /// `Begins`: the scene is made ready.
 @derive(Copy, Eq)
@@ -23,6 +25,8 @@ struct Progress {
     seconds: f32 = 0.0
     /// The scene has no lights: it is lit as in a studio.
     lit: bool = false
+    /// It is one of a film.
+    reel: Option<Reel> = .None
 }
 fn Progress.is_over(p: Progress) -> bool { p.stage == .Done || p.stage == .Stopped }
 struct Board {
@@ -48,6 +52,7 @@ fn Darkroom.close(move d: Darkroom) {
 }
 /// Pictures up to this one are over.
 priv fn end_pictures(a: std.sync.Atomic<u64>, id: u64) { a.store(id, .Relaxed) }
+priv fn number_ended(a: std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) }
 /// Nothing more is asked for. What is being saved is still written.
 fn Tray.shut(t: Tray) {
     end_pictures(t.ended, std.u64.MAX)
@@ -57,8 +62,8 @@ fn Tray.shut(t: Tray) {
 /// More pixels than that on a side aren't shown.
 const WIDEST: u64 = 4096
 /// How the light is made a picture.
-priv struct How { turn: u64, tone: bee_scene.Tone, clean: bool }
-priv fn pin(t: Tray, p: Progress) needs { bee_window.Waker } {
+struct How { turn: u64, tone: bee_scene.Tone, clean: bool }
+fn pin(t: Tray, p: Progress) needs { bee_window.Waker } {
     t.board.with { mut b => b.now = p }
     bee_window.wake()
 }
@@ -75,7 +80,7 @@ priv fn tell_saved(t: Tray, r: Result<str, str>) needs { bee_window.Waker } {
     t.board.with { mut b => b.saved = .Some(r.clone()) }
     bee_window.wake()
 }
-priv fn write_picture(path: str, data: [u8], replace: bool) -> Result<str, str> needs { std.sys.Fs } {
+fn write_picture(path: str, data: [u8], replace: bool) -> Result<str, str> needs { std.sys.Fs } {
     let old = (try std.sys.Fs.stat(path)).ok()
     if old is .Some(s) {
         if s.kind == .Dir { return .Err("$path is a folder") }
@@ -96,7 +101,7 @@ priv fn write_picture(path: str, data: [u8], replace: bool) -> Result<str, str> 
 }
 
 /// Does what is ordered until the orders are closed.
-fn develop_pictures(t: Tray) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+fn develop_pictures(t: Tray) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let how = How { turn: 0, tone: bee_scene.Tone {}, clean: true }
     let last: Option<bee_render.Exposed> = .None
     let next: Option<Order> = .None
@@ -108,7 +113,12 @@ fn develop_pictures(t: Tray) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs
             .Make { id, scene, eye } => {
                 last = .None
                 how = How { turn: how.turn, tone: scene.setup.tone.clone(), clean: scene.setup.denoise }
-                last = make(t, id, move scene, eye, mut how, mut next)
+                last = make(t, id, move scene, eye, .None, mut how, mut next)
+            }
+            .Film { id, scene, eye, wish } => {
+                last = .None
+                how = How { turn: how.turn, tone: scene.setup.tone.clone(), clean: scene.setup.denoise }
+                make_film(t, id, move scene, eye, wish, mut how, mut next, mut last)
             }
             .Develop { turn, tone, clean } => {
                 how = How { turn, tone, clean }
@@ -125,16 +135,16 @@ fn develop_pictures(t: Tray) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs
         }
     }
 }
-/// `next` gets an order that ends it.
-priv fn make(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, mut how: How, mut next: Option<Order>) -> Option<bee_render.Exposed> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+/// `next` gets an order that ends it. `reel`: how far the film is that it is for; then it is only over with that.
+fn make(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, reel: Option<Reel>, mut how: How, mut next: Option<Order>) -> Option<bee_render.Exposed> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let began = std.sys.Clock.now()
     let stop = bee_render.Halt.of(t.ended, id)
-    let now = Progress { id, stage: .Begins, of: scene.setup.samples }
+    let now = Progress { id, stage: .Begins, of: scene.setup.samples, reel }
     pin(t, now)
     let setup = scene.setup.clone()
     let got = bee_render.Stage.of(scene, eye, stop)
     let .Some(stage) = move got else {
-        now.stage = .Stopped
+        now.stage = if reel.is_none() { .Stopped } else { .Begins }
         t.board.with { mut b => b.turn = how.turn }
         pin(t, now)
         return .None
@@ -144,7 +154,7 @@ priv fn make(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camer
     let m = bee_render.Making.new(setup)
     let seen = began
     // Seldom later on, when little changes.
-    let wait: f64 = 0.1
+    let wait: f64 = if reel.is_some() { 0.4 } else { 0.1 }
     loop {
         let more = m.go_on(stage, stop)
         let at = std.sys.Clock.now()
@@ -177,7 +187,9 @@ priv fn make(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camer
         now.seconds = ((std.sys.Clock.now() - began).to_f64() / 1.0e9).to_f32()
     }
     show(t, film, how)
-    now.stage = if whole { .Done } else { .Stopped }
-    pin(t, now)
+    if reel.is_none() {
+        now.stage = if whole { .Done } else { .Stopped }
+        pin(t, now)
+    }
     .Some(film)
 }

@@ -1,12 +1,13 @@
 /// The picture that is made of the scene: starting it, looking at it while it grows, how it is to be, and saving it.
 namespace beemodel
 
-const RENDER_COMMANDS: [bee_commands.Command; 6] = [
+const RENDER_COMMANDS: [bee_commands.Command; 7] = [
     bee_commands.Command { id: "render.start", label: "Render picture", args: "", about: "makes a picture of the scene as it is now, through its camera, or else as the view shows it" },
     bee_commands.Command { id: "render.stop", label: "Stop rendering", args: "", about: "what there is of the picture stays" },
     bee_commands.Command { id: "render.show", label: "Show picture", args: "", about: "the last picture, or the scene again" },
     bee_commands.Command { id: "render.fit", label: "Whole picture", args: "", about: "all of it in sight" },
     bee_commands.Command { id: "render.save", label: "Save picture", args: "path:text! replace:flag", about: "writes it to a PNG file" },
+    bee_commands.Command { id: "render.film", label: "Make a film…", args: "path:text! start:number end:number replace:flag background:flag", about: "a picture of each frame, and a film of those: .mp4, .mkv, .webm or .gif by how its name ends; .png: a folder of numbered pictures. replace: pictures that are there are made again, and a film is written over; background: a script doesn't wait for it" },
     bee_commands.Command { id: "render.told", label: "About the picture", args: "", about: "for scripts" },
 ]
 const RENDER_KEYS: [(str, str); 2] = [("F12", "render.start"), ("F11", "render.show")]
@@ -47,16 +48,28 @@ struct Render {
     there: str = ""
     /// What came of that.
     said: str = ""
+    /// A film is being made; and one that a script doesn't wait for. How often it was asked to close the app meanwhile.
+    films: bool = false
+    behind: bool = false
+    leaves: u32 = 0
+    /// Where ffmpeg can be, and whether it was there at the start; and what is remembered of the last film.
+    programs: str = ""
+    has_ffmpeg: bool = false
+    folder: Option<str> = .None
+    form: u64 = 0
 }
 /// It is asked for, and isn't whole yet.
 fn Render.works(r: Render) -> bool { r.id > r.ended && !(r.now.id == r.id && r.now.is_over()) }
 /// Something that a script waits for.
-fn Render.waits(r: Render) -> bool { r.saves || r.turn != r.turned || (r.id > 0 && !(r.now.id == r.id && r.now.is_over())) }
+fn Render.waits(r: Render) -> bool {
+    if r.films && r.behind { return false }
+    r.saves || r.turn != r.turned || (r.id > 0 && !(r.now.id == r.id && r.now.is_over()))
+}
 /// Between here and the thread that makes pictures.
 fn Render.carry(mut r: Render, t: Tray, nth: u64, setup: bee_scene.Setup) -> Option<Result<str, str>> {
     if r.ended > 0 { end_pictures(t.ended, r.ended) }
     // The same light by another film, if that was changed. Another file's settings aren't for this picture.
-    if r.id > 0 && r.scene == nth && (setup.tone != r.tone || setup.denoise != r.clean) {
+    if r.id > 0 && !r.films && r.scene == nth && (setup.tone != r.tone || setup.denoise != r.clean) {
         r.tone = setup.tone.clone()
         r.clean = setup.denoise
         r.turn += 1
@@ -72,11 +85,13 @@ fn Render.carry(mut r: Render, t: Tray, nth: u64, setup: bee_scene.Setup) -> Opt
         r.fresh = picture
     }
     if saved.is_some() { r.saves = false }
+    if r.films && now.id == r.id && now.is_over() { r.films = false }
     saved
 }
 fn Render.told(r: Render) -> str {
     if r.id == 0 { return "F12 makes a picture of the scene" }
     let p = r.now
+    if p.id == r.id && p.reel is .Some(l) { return "${l.told()}    ${p.rays} of ${p.of} samples" }
     if p.id != r.id || p.stage == .Begins { return "Getting ready" }
     let time = if p.seconds < 60.0 { "${std.text.fmt_f32_fixed_ties_even(p.seconds, 1)} s" } else { "${p.seconds.to_u32() / 60} min ${p.seconds.to_u32() % 60} s" }
     let how = match p.stage { .Cleans => ", taking out the grain", .Stopped => ", stopped", _ => "" }
@@ -123,10 +138,11 @@ fn render_order(mut m: Model, order: str) -> Option<Result<str, str>> {
     let .Some(k) = RENDER_COMMANDS.find_index({ c => c.id == id }) else { return .None }
     let g = match RENDER_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
     let r: Result<str, str> = match id {
-        "render.start" => start_picture(mut m)
+        "render.start" => if m.render.films && m.render.works() { .Err("a film is being made: stop it first") } else { start_picture(mut m) }
+        "render.film" => start_film(mut m, g.text("path") ?? "", whole_frame(g.number("start")), whole_frame(g.number("end")), g.flag("replace") == .Some(true), g.flag("background") == .Some(true))
         "render.stop" => if m.render.works() {
             m.render.ended = m.render.id
-            .Ok("Stopped: what there is of it can be saved")
+            .Ok(if m.render.films { "The film stops: what there is of it stays" } else { "Stopped: what there is of it can be saved" })
         } else { .Err("nothing is being rendered") }
         "render.show" => {
             m.render.open = !m.render.open
@@ -145,11 +161,73 @@ priv fn start_picture(mut m: Model) -> Result<str, str> {
     m.end_all()
     // What falls is on its way to this frame after a change: the picture is of where it gets to.
     let _ = m.doc.ed.scene.catch_up(std.u64.MAX)
+    begin_picture_page(mut m)
+    m.render.orders.push(Order.Make { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera })
+    let s = m.doc.ed.scene.setup.clone()
+    .Ok("Rendering ${s.width} × ${s.height} with up to ${s.samples} samples, as ${s.tone.film.name()}")
+}
+priv fn whole_frame(n: Option<f32>) -> Option<i32> { if n is .Some(v) { .Some(v.max(-1.0e6).min(2.0e6).to_i32()) } else { .None } }
+/// Where a file is that was asked for in words.
+priv fn from_home(m: Model, path: str) -> str {
+    let p = path.trim()
+    if p == "~" || p.starts_with("~/") { "${m.home}${p[1..]}" } else { p.clone() }
+}
+/// `path`: how its name ends says what is made. The thread that makes it looks for what is in the way.
+fn start_film(mut m: Model, path: str, first: Option<i32>, last: Option<i32>, again: bool, behind: bool) -> Result<str, str> {
+    if m.render.films && m.render.works() { return .Err("a film is being made already: stop it first") }
+    let p = from_home(m, path)
+    if p.is_empty() { return .Err("say to which file") }
+    let .Some(kind) = Kind.of(p) else { return .Err("its name has to end with .mp4, .mkv, .webm, .gif, or with .png for a folder of pictures") }
+    let film = m.doc.ed.scene.film
+    let from = first ?? film.first
+    let to = last ?? film.last
+    if to < from { return .Err("the last frame comes before the first") }
+    if from < film.first { return .Err("the scene begins at frame ${film.first}") }
+    if to > 1_000_000 { return .Err("that are too many frames") }
+    m.end_all()
+    begin_picture_page(mut m)
+    m.render.films = true
+    m.render.behind = behind
+    m.render.leaves = 0
+    m.render.orders.push(Order.Film { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera, wish: Wish { path: p, kind, first: from, last: to, again, programs: m.render.programs.clone() } })
+    .Ok("Making a film of ${to - from + 1} frames")
+}
+/// The page for choosing where a film goes.
+fn ask_film(mut m: Model, mut u: bee_ui.Ui) {
+    if m.render.films && m.render.works() {
+        m.doc.ed.say("a film is being made already: stop it first", true)
+        return
+    }
+    let only: Vec<u64> = [3]
+    let asks = bee_shell.Asks {
+        verb: "Make film", what: "film", name: "film", ends: [".mp4", ".webm", ".gif", ".png"], saving: true, backups: false, forms: ["MP4", "WebM", "GIF", "Pictures"], form: if m.render.has_ffmpeg { m.render.form } else { 3 },
+        choices: [bee_shell.Choice { label: "Pictures that are there", values: ["Keep", "Make again"], at: 0, about: "Keep: goes on where it was stopped. The pictures come in a folder with this name", forms: only }],
+    }
+    m.trade.asks = .Film
+    m.files.ask(mut u, mut m.doc, asks, m.render.folder.clone())
+    if !m.render.has_ffmpeg { m.doc.ed.say("ffmpeg isn't on this computer: only a folder of pictures can be made", false) }
+}
+/// That file was chosen there.
+fn chosen_film(mut m: Model, path: str) {
+    let at = m.files.browser.chosen()
+    m.render.form = m.files.browser.form()
+    m.render.folder = .Some((try std.path.parent(path)).ok() ?? "/")
+    // Pictures aren't asked about there: those that are there stay, unless they are to be made again.
+    if start_film(mut m, path, .None, .None, Kind.of(path) != .Some(.Pictures) || (at.len() == 1 && at[0] == 1), false) is .Err(why) { m.doc.ed.say(why, true) }
+}
+/// Someone wants to close the app while a film is made: asked twice, it does. What there is of the film is made whole then.
+fn film_holds(mut m: Model) -> bool {
+    if !(m.render.films && m.render.works()) || m.render.leaves > 0 { return false }
+    m.render.leaves = 1
+    m.doc.ed.say("A film is being made. Close again to stop it: what there is of it stays", true)
+    true
+}
+priv fn begin_picture_page(mut m: Model) {
     let s = m.doc.ed.scene.setup.clone()
     // The one before stops.
     m.render.ended = m.render.id
     m.render.id += 1
-    m.render.orders.push(Order.Make { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera })
+    m.render.films = false
     m.render.whole = [s.width, s.height]
     m.render.tone = s.tone.clone()
     m.render.clean = s.denoise
@@ -160,14 +238,12 @@ priv fn start_picture(mut m: Model) -> Result<str, str> {
     m.render.scene = m.doc.nth
     m.render.open = true
     fit_picture(mut m.render)
-    .Ok("Rendering ${s.width} × ${s.height} with up to ${s.samples} samples, as ${s.tone.film.name()}")
 }
 priv fn save_picture(mut m: Model, path: str, replace: bool) -> Result<str, str> {
     if m.render.id == 0 || m.render.now.id != m.render.id || m.render.now.rays == 0 { return .Err("there is no picture yet: F12 makes one") }
-    let p = path.trim().clone()
+    let p = from_home(m, path)
     if p.is_empty() { return .Err("say to which file") }
     if !std.text.lower(p).ends_with(".png") { p = "$p.png" }
-    if p == "~" || p.starts_with("~/") { p = "${m.home}${p[1..]}" }
     m.render.orders.push(Order.Save { path: p, replace })
     m.render.saves = true
     .Ok("")
@@ -197,7 +273,8 @@ fn render_page(mut m: Model, mut u: bee_ui.Ui, all: bee_ui.Rect) {
     u.draw.rect(r, 0.0, bee_ui.Color.hex(0x202020))
     if place_of(m.render) is .Some(p) { u.draw.image(0, p) } else { u.text_middle(r, m.render.told(), u.theme.dim) }
     if m.render.works() && m.render.now.id == m.render.id {
-        let k = m.render.now.rays.to_f32() / std.num.max(m.render.now.of, 1).to_f32()
+        let one = m.render.now.rays.to_f32() / std.num.max(m.render.now.of, 1).to_f32()
+        let k = if m.render.now.reel is .Some(l) { l.part(one) } else { one }
         u.draw.rect(bee_ui.Rect.new(r.x, r.y + r.h - 3.0, r.w * k, 3.0), 0.0, u.theme.accent)
     }
     u.draw.pop_clip()
@@ -206,10 +283,13 @@ fn render_page(mut m: Model, mut u: bee_ui.Ui, all: bee_ui.Rect) {
     if bar_button(mut u, "Back", "To the scene: the picture goes on meanwhile. Esc") { order = "render.show" }
     if m.render.works() {
         if bar_button(mut u, "Stop", "Ends it: what there is stays") { order = "render.stop" }
-    } else if bar_button(mut u, "Render", "Makes a picture of the scene as it is now: F12") { order = "render.start" }
+    } else {
+        if bar_button(mut u, "Render", "Makes a picture of the scene as it is now: F12") { order = "render.start" }
+        if bar_button(mut u, "Film…", "Makes a picture of each frame, and a film of those") { order = "film" }
+    }
     if m.render.size.is_some() && bar_button(mut u, "Fit", "All of it in sight: Home. The wheel zooms, and a drag moves it") { order = "render.fit" }
-    let x: f32 = 220.0
-    let line = if m.doc.ed.bad { m.doc.ed.said.clone() } else { "${m.render.told()}    ${m.render.said}" }
+    let x: f32 = 270.0
+    let line = if m.doc.ed.bad { m.doc.ed.said.clone() } else if m.render.said.starts_with("The film") { "${m.render.said}    ${m.render.told()}" } else { "${m.render.told()}    ${m.render.said}" }
     u.text_fit(bee_ui.Rect.new(x, 0.0, (all.w - x - 8.0).max(0.0), BAR), line, if m.doc.ed.bad { u.theme.accent } else { u.theme.dim })
     u.end_panel()
     u.panel("picture side", bee_ui.Rect.new(r.w, BAR, wide, r.h))
@@ -228,7 +308,7 @@ fn render_page(mut m: Model, mut u: bee_ui.Ui, all: bee_ui.Rect) {
     }
     u.end_panel()
     end_step(mut m, mut u)
-    if !order.is_empty() { let _ = m.run(u, order) }
+    if order == "film" { ask_film(mut m, mut u) } else if !order.is_empty() { let _ = m.run(u, order) }
 }
 priv fn bar_button(mut u: bee_ui.Ui, label: str, tip: str) -> bool {
     let wide = u.text_width(label) + 20.0

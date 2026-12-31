@@ -1,0 +1,169 @@
+/// A film: a picture of each frame, one after another, and what becomes of them: numbered files, or a video that ffmpeg makes.
+/// All of it is done on the thread that makes pictures: see `darkroom.blood`.
+namespace beemodel
+
+/// `Pictures`: numbered ones in a folder.
+@derive(Copy, Eq)
+enum Kind { Pictures, Mp4, Mkv, Webm, Gif }
+fn Kind.of(path: str) -> Option<Kind> {
+    let n = std.text.lower(name_of(path))
+    for k in FILM_ENDS { if n.len() > k.0.len() && n.ends_with(k.0) { return .Some(k.1) } }
+    .None
+}
+const FILM_ENDS: [(str, Kind); 6] = [(".mp4", .Mp4), (".mov", .Mp4), (".mkv", .Mkv), (".webm", .Webm), (".gif", .Gif), (".png", .Pictures)]
+/// Colours as those of a screen; most players want an even size.
+const EVEN: str = "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+/// What ffmpeg is told to do with the pictures.
+fn Kind.words(k: Kind) -> Vec<str> {
+    let screen = "-colorspace bt709 -color_primaries bt709 -color_trc bt709"
+    let all = match k {
+        .Pictures => return []
+        .Mp4 => "-vf $EVEN -c:v libx264 -crf 17 $screen -movflags +faststart -f mp4"
+        .Mkv => "-vf $EVEN -c:v libx264 -crf 17 $screen -f matroska"
+        .Webm => "-vf $EVEN -c:v libvpx-vp9 -crf 24 -b:v 0 -row-mt 1 $screen -f webm"
+        .Gif => "-vf split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse -loop 0 -f gif"
+    }
+    [w.clone() for w in all.split(" ")]
+}
+/// What is asked for. `again`: what is there already is made anew, or written over. `programs`: where ffmpeg can be: its path,
+/// or folders with colons between them.
+struct Wish { path: str, kind: Kind, first: i32, last: i32, again: bool, programs: str }
+/// How far it is. `now`: the frame that is made; `done` and `kept`: how many are, and how many were there already.
+@derive(Copy)
+struct Reel { first: i32 = 0, last: i32 = 0, now: i32 = 0, done: u64 = 0, kept: u64 = 0, left: f32 = 0.0, ends: bool = false }
+fn Reel.many(r: Reel) -> u64 { (r.last - r.first + 1).to_u64() }
+/// `picture`: how much there is of the one that is being made, from 0 to 1.
+fn Reel.part(r: Reel, picture: f32) -> f32 { ((r.done + r.kept).to_f32() + picture) / r.many().to_f32() }
+fn Reel.told(r: Reel) -> str {
+    if r.ends { return "Finishing the film" }
+    let left = if r.done == 0 { "" } else if r.left < 90.0 { ", about ${r.left.ceil().to_u32()} s left" } else { ", about ${(r.left / 60.0).ceil().to_u32()} min left" }
+    "Frame ${r.now}: ${r.done + r.kept + 1} of ${r.many()}$left"
+}
+
+/// The folder for the pictures of `shot.png`, and one of those.
+fn folder_of(path: str) -> str { path[..path.len() - 4].clone() }
+fn frame_file(path: str, frame: i32) -> str {
+    let d = folder_of(path)
+    let n = "$frame"
+    while n.len() < 4 { n = "0$n" }
+    "$d/${name_of(d)}_$n.png"
+}
+fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(s) { .Some(s.kind) } else { .None } }
+fn find_ffmpeg(programs: str) -> Option<str> needs { std.sys.Fs } {
+    if !programs.contains(":") && !programs.is_empty() && kind_of(programs) == .Some(.File) { return .Some(programs.clone()) }
+    for d in programs.split(":") { if d.starts_with("/") && kind_of("$d/ffmpeg") == .Some(.File) { return .Some("$d/ffmpeg") } }
+    .None
+}
+/// What is in the way of it; and its folder is made.
+priv fn hinders(w: Wish) -> Option<str> needs { std.sys.Fs } {
+    let folder = (try std.path.parent(w.path)).ok() ?? "/"
+    if kind_of(folder) != .Some(.Dir) { return .Some("there is no folder $folder") }
+    if w.kind != .Pictures {
+        if kind_of(w.path) == .Some(.Dir) { return .Some("${w.path} is a folder") }
+        if !w.again && kind_of(w.path).is_some() { return .Some("${w.path} is there already: replace=true writes over it") }
+        return .None
+    }
+    let d = folder_of(w.path)
+    match kind_of(d) {
+        .Some(.Dir) => .None
+        .Some(_) => .Some("$d is no folder")
+        .None => if (try std.sys.Fs.create_dir(d)) is .Err(e) { .Some("$d can't be made: ${match e.kind { .Denied | .NotPermitted => "you may not do that there", _ => "the disk refuses it" }}") } else { .None }
+    }
+}
+
+/// Makes it, and says what came of it. The last picture stays. `next` gets an order that isn't about pictures.
+fn make_film(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, w: Wish, mut how: How, mut next: Option<Order>, mut last: Option<bee_render.Exposed>) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let said: Result<str, str> = if hinders(w) is .Some(why) { .Err(why.clone()) } else if w.kind == .Pictures {
+        let r = roll(t, id, move scene, eye, w, mut how, mut next, mut last, { (p: bee_render.Picture, frame: i32) -> Option<str> => if write_picture(frame_file(w.path, frame), p.to_png(), true) is .Err(why) { .Some(why.clone()) } else { .None } })
+        r.outcome(w)
+    } else { make_video(t, id, move scene, eye, w, mut how, mut next, mut last) }
+    let now = t.board.with { mut b =>
+        b.saved = .Some(match said { .Ok(s) => .Ok(s.clone()), .Err(why) => .Err("The film wasn't finished: $why") })
+        b.now
+    }
+    now.id = id
+    now.stage = if number_ended(t.ended) >= id || said.is_err() { .Stopped } else { .Done }
+    now.reel = .None
+    pin(t, now)
+}
+/// What there is at the end of a roll.
+struct Rolled { reel: Reel, stopped: bool = false, wrong: Option<str> = .None }
+fn Rolled.outcome(r: Rolled, w: Wish) -> Result<str, str> {
+    if r.wrong is .Some(why) { return .Err(why.clone()) }
+    let n = r.reel.done
+    if r.stopped && n == 0 { return .Ok("Stopped before the first picture was done: nothing was written") }
+    let s = if n == 1 { "" } else { "s" }
+    let what = if w.kind == .Pictures { "$n picture$s in ${folder_of(w.path)}" } else { "${w.path} with $n frame$s" }
+    let kept = if r.reel.kept == 0 { "" } else { "; ${r.reel.kept} were there already" }
+    .Ok(if r.stopped { "Stopped at frame ${r.reel.now}: $what$kept" } else { "The film is ready: $what$kept" })
+}
+/// The pictures one after another. `write` gives why one can't be written.
+priv fn roll(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, w: Wish, mut how: How, mut next: Option<Order>, mut last: Option<bee_render.Exposed>, write: (bee_render.Picture, i32) -> Option<str>) -> Rolled needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let stop = bee_render.Halt.of(t.ended, id)
+    let r = Rolled { reel: Reel { first: w.first, last: w.last, now: w.first } }
+    let tone = scene.setup.tone.clone()
+    let clean = scene.setup.denoise
+    // It can go on longer than the scene says.
+    scene.film.last = std.num.max(scene.film.last, w.last)
+    let began = std.sys.Clock.now()
+    for f in w.first..w.last + 1 {
+        r.reel.now = f
+        if stop.is_over() { break }
+        // Those that are there are done.
+        if w.kind == .Pictures && !w.again && kind_of(frame_file(w.path, f)).is_some() {
+            r.reel.kept += 1
+            continue
+        }
+        // In the one that stays: what falls goes on from the picture before.
+        let there = scene.show_frame_by(f, 50_000_000, { mut w, seconds, led => bee_scene.step_together(mut w, seconds, led) })
+        while !there && !stop.is_over() { there = scene.catch_up_by(50_000_000, { mut w, seconds, led => bee_scene.step_together(mut w, seconds, led) }) }
+        if stop.is_over() { break }
+        last = make(t, id, scene.clone(), eye, .Some(r.reel), mut how, mut next)
+        // Half a picture is none.
+        if stop.is_over() { break }
+        let .Some(e) = last else { break }
+        if write(e.develop(tone, clean), f) is .Some(why) {
+            r.wrong = .Some(why.clone())
+            return r
+        }
+        r.reel.done += 1
+        let took = ((std.sys.Clock.now() - began).to_f64() / 1.0e9).to_f32()
+        r.reel.left = took / r.reel.done.to_f32() * (r.reel.many() - r.reel.done - r.reel.kept).to_f32()
+    }
+    r.stopped = r.reel.done + r.reel.kept < r.reel.many()
+    r
+}
+/// The video is made beside where it will be, and is gone if it doesn't come so far.
+priv fn make_video(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, w: Wish, mut how: How, mut next: Option<Order>, mut last: Option<bee_render.Exposed>) -> Result<str, str> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let .Some(program) = find_ffmpeg(w.programs) else { return .Err("a video needs ffmpeg, which isn't on this computer. Install it, or choose .png for a folder of pictures") }
+    let folder = (try std.path.parent(w.path)).ok() ?? "/"
+    let part = std.path.join(folder, ".${name_of(w.path)}.${std.sys.Process.pid()}.part")
+    let c = std.sys.command(program)
+    let size = "${scene.setup.width}x${scene.setup.height}"
+    let rate = "${scene.film.rate}"
+    for a in ["-hide_banner", "-loglevel", "error", "-nostats", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", size, "-framerate", rate, "-i", "pipe:0", "-an"] { std.sys.arg(mut c, a) }
+    for a in w.kind.words() { std.sys.arg(mut c, a) }
+    std.sys.arg(mut c, "file:$part")
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }) { .Ok(k) => k, .Err(_) => return .Err("ffmpeg can't start") }
+    let r = roll(t, id, move scene, eye, w, mut how, mut next, mut last, { (p: bee_render.Picture, _: i32) -> Option<str> => if (try child.write_all(p.rgb)) is .Err(_) { .Some("ffmpeg ended") } else { .None } })
+    if r.wrong.is_none() && r.reel.done == 0 {
+        child.abort()
+        let _ = try std.sys.Fs.remove(part)
+        return r.outcome(w)
+    }
+    t.board.with { mut b => if b.now.reel is .Some(at) { b.now.reel = .Some(Reel { first: at.first, last: at.last, now: at.now, done: at.done, kept: at.kept, left: at.left, ends: true }) } }
+    bee_window.wake()
+    let out = try child.close()
+    let good = if out is .Ok(o) { o.status == .Code { code: 0 } } else { false }
+    let why: Option<str> = if !good || r.wrong.is_some() {
+        let words = if out is .Ok(o) { o.stderr.clone() } else { "" }
+        let line = "it ended without a word"
+        for l in words.lines() { if !l.trim().is_empty() { line = l.trim().clone() } }
+        .Some("ffmpeg couldn't make it: $line")
+    } else if !w.again && kind_of(w.path).is_some() { .Some("another file with that name has come meanwhile") } else if (try std.sys.Fs.rename(part, w.path)) is .Err(_) { .Some("${w.path} can't be written") } else { .None }
+    if why is .Some(y) {
+        let _ = try std.sys.Fs.remove(part)
+        return .Err(y.clone())
+    }
+    r.outcome(w)
+}
