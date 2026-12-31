@@ -48,6 +48,7 @@
 #   ./run.sh blending           compare what comes of Blender and glTF files, and what is exported, with what beemodelrt makes (tools/test_blender.sh)
 #   ./run.sh unwrapping         compare how meshes are laid flat with what beemodelrt does (tools/test_unwrapping.sh)
 #   ./run.sh painting [quick]   test painting in BeeModel, and compare strokes with beemodelrt's (tools/test_painting.sh)
+#   ./run.sh sculpting [quick]  test sculpting and painting bone weights in BeeModel, and compare strokes with beemodelrt's (tools/test_sculpting.sh)
 #   ./run.sh rendering [quick]  test making pictures in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
 #   ./run.sh physics            compare how things fall with beemodelrt, frame by frame (tools/test_physics.sh)
 set -euo pipefail
@@ -117,6 +118,7 @@ case "$what" in
     blending) exec tools/test_blender.sh "$@" ;;
     rendering) build_model; tools/test_rendering.sh "$@" ;;
     painting) build_model; tools/test_painting.sh "$@" ;;
+    sculpting) build_model; tools/test_sculpting.sh "$@" ;;
     unwrapping) exec tools/test_unwrapping.sh "$@" ;;
     physics) exec tools/test_physics.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;
