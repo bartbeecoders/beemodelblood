@@ -47,6 +47,9 @@ struct Model {
     sketch: Sketching = Sketching {}
     /// Nodes of materials, in the node editor.
     nodes: Weaving
+    /// What other programs may do here, and the one that this window starts.
+    ai: Ai = Ai {}
+    assistant: Assistant = Assistant {}
     /// When a pass left what falls to go on before the next drawing; and whether a script runs, which doesn't wait for that.
     falls: Option<f64> = .None
     scripted: bool = false
@@ -72,6 +75,10 @@ fn Model.run(mut m: Model, u: bee_ui.Ui, order: str) -> Result<str, str> {
         return r
     }
     if m.curve.pull != .None { curve_drop(mut m) }
+    if talk_order(mut m, u.now, order) is .Some(r) {
+        if r is .Err(why) { m.doc.ed.say(why, true) }
+        return r
+    }
     if time_order(mut m, order) is .Some(r) {
         if r is .Err(why) { m.doc.ed.say(why, true) }
         return r
@@ -145,9 +152,18 @@ fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim, bee_window.Shim }
     let stale = m.doc.ed.scene.take_stale()
     for k in nudged { if !stale.contains(k) { m.view.nudge(m.doc.ed.scene, k) } }
     for k in stale { m.view.renew(k) }
+    let shows = show_proposed(mut m, stale)
+    if !m.ai.shots.is_empty() {
+        take_shots(mut m, m.ai.back)
+        m.brush.made = .None
+    }
     let _ = m.doc.ed.edited()
-    if m.doc.ed.chisels() && m.doc.ed.mask_on() is .Some(i) { m.view.mask(m.doc.ed.scene, i, m.doc.ed.mask(), m.doc.ed.masked, scale.max(1.0)) } else { m.view.edit(m.doc.ed.scene, m.doc.ed.net, m.doc.ed.sees_through(), scale.max(1.0)) }
-    let tinted = show_weights(mut m)
+    if shows {
+        m.view.edit_not()
+        m.view.weigh_not()
+        m.brush.made = .None
+    } else if m.doc.ed.chisels() && m.doc.ed.mask_on() is .Some(i) { m.view.mask(m.doc.ed.scene, i, m.doc.ed.mask(), m.doc.ed.masked, scale.max(1.0)) } else { m.view.edit(m.doc.ed.scene, m.doc.ed.net, m.doc.ed.sees_through(), scale.max(1.0)) }
+    let tinted = !shows && show_weights(mut m)
     // What was moved since a camera was looked through may be that one.
     if !m.render.open {
         for a in m.desk.shown { if a.kind == VIEW && m.doc.ed.eye_of(a.id) is .Some(e) && e.inside.is_some() {
@@ -162,7 +178,7 @@ fn Model.show(mut m: Model, scale: f32) needs { bee_view.Shim, bee_window.Shim }
         let r = inner(a)
         views.push(bee_view.Shown { camera: e.camera, x: (r.x * scale).round(), y: (r.y * scale).round(), w: (r.w * scale).round(), h: (r.h * scale).round(), shading: if tinted { .Material } else { e.shading }, inside: e.inside })
     } } }
-    m.view.show(m.doc.ed.scene, views, m.doc.ed.grid, scale)
+    if shows && m.doc.ed.proposal() is .Some(p) { m.view.show(p.scene, views, m.doc.ed.grid, scale) } else { m.view.show(m.doc.ed.scene, views, m.doc.ed.grid, scale) }
 }
 
 const COMMANDS: [(str, str); 8] = [("New", "Ctrl+N"), ("Open…", "Ctrl+O"), ("Save", "Ctrl+S"), ("Save as…", "Ctrl+Shift+S"), ("Import…", ""), ("Export…", ""), ("Recover…", ""), ("Quit", "Ctrl+Q")]
@@ -249,6 +265,7 @@ priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
         }
         u.end_menu()
     }
+    ai_menu(mut m, mut u)
 }
 /// A line of a menu for a command of `bee_ops`, with its key.
 priv fn entry(mut m: Model, mut u: bee_ui.Ui, order: str, on: bool) {
@@ -359,7 +376,7 @@ priv fn of_object(mut m: Model, mut u: bee_ui.Ui) {
 const HOW: str = "Middle button, or Alt and the left one: turn    With Shift: pan    Wheel: zoom"
 /// In the bar, after the menus: which file it is, and what was done.
 priv fn named(m: Model, mut u: bee_ui.Ui, wide: f32) {
-    let x: f32 = 465.0
+    let x: f32 = 475.0 + u.text_width(ai_label(m))
     let half = ((wide - x) * 0.5).max(0.0)
     u.text_fit(bee_ui.Rect.new(x, 0.0, (half - 8.0).max(0.0), BAR), m.files.label(m.doc), u.theme.text)
     let ink = if m.doc.ed.bad { u.theme.accent } else { u.theme.dim }
@@ -475,7 +492,10 @@ impl bee_shell.App for Model {
             m.files.questions(mut u, mut m.doc)
             return
         }
-        arrange(mut m, mut u, bee_ui.Rect.new(0.0, BAR, c.w, (c.h - BAR).max(1.0)))
+        m.ai.back = [u.theme.back.r, u.theme.back.g, u.theme.back.b]
+        proposal_frame(mut m)
+        let low = if m.doc.ed.proposal().is_some() { strip_high(c.w) } else { 0.0f32 }
+        arrange(mut m, mut u, bee_ui.Rect.new(0.0, BAR, c.w, (c.h - BAR - low).max(1.0)))
         if m.doc.fit {
             fit_all(mut m)
             m.doc.fit = false
@@ -493,6 +513,7 @@ impl bee_shell.App for Model {
         named(m, mut u, c.w)
         u.end_panel()
         show_areas(mut m, mut u, s)
+        if low > 0.0 { proposal_strip(mut m, mut u, bee_ui.Rect.new(0.0, c.h - low, c.w, low)) }
         folder_menus(mut m, mut u)
         if u.popup(OBJECT) {
             if m.doc.ed.is_editing() { of_mesh(mut m, mut u) } else { of_object(mut m, mut u) }
@@ -583,13 +604,19 @@ impl bee_shell.App for Model {
             _ => {}
         }
     }
-    fn busy(m: Self) -> bool { m.doc.ed.scene.plays || (m.doc.ed.scene.is_behind() && !m.render.open && !m.files.browser.is_open()) || m.view.traced.more || m.render.hurries() }
+    fn busy(m: Self) -> bool { m.doc.ed.scene.plays || (m.doc.ed.scene.is_behind() && !m.render.open && !m.files.browser.is_open()) || m.view.traced.more || m.render.hurries() || !m.ai.shots.is_empty() }
     fn done(m: Self) -> bool { m.files.quit }
     fn title(m: Self) -> str { m.files.title(m.doc) }
     fn grabs(m: Self) -> bool { m.doc.ed.transform.is_some() || m.time.floats() || m.curve.floats() || m.nodes.floats() || m.brush.gauge.is_some() }
     fn command(mut m: Self, text: str, mut u: bee_ui.Ui) -> Result<str, str> {
         let (id, rest) = bee_commands.parted(text)
-        if id == IMPORT.id { order_import(mut m, mut u, rest) } else if id == EXPORT.id { order_export(mut m, mut u, rest) } else if id == PICTURE.id { order_picture(mut m, mut u, rest) } else if id == SKY.id { order_sky(mut m, mut u, rest) } else { m.run(u, text) }
+        if id == IMPORT.id { order_import(mut m, mut u, rest) } else if id == EXPORT.id { order_export(mut m, mut u, rest) } else if id == PICTURE.id { order_picture(mut m, mut u, rest) } else if id == SKY.id { order_sky(mut m, mut u, rest) } else if ai_order(mut m, mut u, text) is .Some(r) {
+            match r {
+                .Ok(t) => if !t.is_empty() { m.doc.ed.say(t, false) }
+                .Err(t) => m.doc.ed.say(t, true)
+            }
+            r
+        } else if id == GLANCE.id { order_glance(mut m, mut u, rest) } else { m.run(u, text) }
     }
     fn close(mut m: Self, mut u: bee_ui.Ui) -> bool {
         if film_holds(mut m) { return false }
@@ -597,13 +624,13 @@ impl bee_shell.App for Model {
         m.files.leave(mut u, mut m.doc)
         m.files.quit
     }
-    fn preferences(m: Self) -> str { "render ${if m.render.device is .Some(g) { if g { "GPU" } else { "CPU" } } else { "Automatic" }}\n${m.files.write()}${m.trade.write()}" }
+    fn preferences(m: Self) -> str { "render ${if m.render.device is .Some(g) { if g { "GPU" } else { "CPU" } } else { "Automatic" }}\n${m.assistant.write()}${m.files.write()}${m.trade.write()}" }
     fn prefer(mut m: Self, line: str) -> bool {
         if line.starts_with("render ") {
             m.render.device = device_of(.Some(line[7..].clone()))
             return true
         }
-        m.trade.read(line) || m.files.read(line)
+        m.assistant.read(line) || m.trade.read(line) || m.files.read(line)
     }
     fn wants(mut m: Self) -> Vec<bee_shell.Ask> { m.files.take_wants() }
     fn hear(mut m: Self, move t: bee_shell.Told, mut u: bee_ui.Ui) { if t is .Other { .. } { hear_import(mut m, mut u) } else { m.files.hear(mut u, mut m.doc, move t) } }
@@ -613,8 +640,13 @@ impl bee_shell.App for Model {
         m.end_all()
         m.files.end(mut m.doc)
     }
-    fn works(m: Self) -> bool { m.render.waits() }
-    fn hurries(m: Self) -> bool { m.render.hurries() }
+    fn works(m: Self) -> bool { m.render.waits() || m.ai.until.is_some() || m.assistant.is_waited_for() }
+    fn hurries(m: Self) -> bool { m.render.hurries() || !m.ai.shots.is_empty() }
+    fn tick(mut m: Self, mut u: bee_ui.Ui) -> bee_shell.Tick {
+        let t = serve_ai(mut m, mut u)
+        talk_tick(mut m, u.now, mut t)
+        t
+    }
     fn layout(m: Self) -> str { m.desk.kept() }
     fn restore(mut m: Self, text: str) { m.desk.read(text) }
 }
@@ -644,7 +676,9 @@ fn Model.fall(mut m: Model, work: (mut bee_physics.World, f32, [bee_physics.Led]
     if std.mem.take(mut m.falls) is .Some(now) && m.doc.ed.play_by(now, work) { m.view.changed() }
 }
 /// Between the app and the threads that work for it.
-fn Model.carry(mut m: Model, p: Pier, t: Tray) {
+fn Model.carry(mut m: Model, p: Pier, t: Tray, w: Way, g: Ground) needs { std.sys.Clock, std.sys.Fs } {
+    carry_ai(mut m, w, g)
+    carry_talk(mut m, w, g)
     m.trade.carry(p)
     if m.render.carry(t, m.doc.nth, m.doc.ed.scene.setup) is .Some(r) { hear_saved(mut m, r) }
     let note = std.mem.replace(mut m.render.note, "")
@@ -798,8 +832,10 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
 }
 
 /// What `main` does with the command line: a file may come first, ours or another program's.
-fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Unix } {
     let args = std.os.args()
+    // An AI started it, and there is no window: it works in the one that is open.
+    if args.len() > 0 && args[0] == "--mcp" { return mcp(if args.len() > 1 { .Some(args[1].clone()) } else { .None }) }
     // A word for a scene to try something with: see `run.sh`.
     let word = if args.is_empty() { "" } else { args[0].clone() }
     let bends = bee_ops.SAMPLES.find_index({ n => n == word }).is_some()
@@ -815,6 +851,10 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     let darkroom = Darkroom.new()
     defer darkroom.close()
     let t = darkroom.tray()
+    let lodge = Lodge.new()
+    defer lodge.close()
+    let way = lodge.way()
+    let ground = Ground.here()
     // What is imported comes alone.
     let file = if brings { bee_files.File {} } else if still { bee_scene.still_file() } else if bends { bee_ops.sampled_file(word) } else {
         match word {
@@ -834,6 +874,7 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     let m = Model.new(Doc.new(file), new_files(bee_shell.home_folder()))
     m.scripted = args.find_index({ a => a == "--do" }).is_some()
     m.home = bee_shell.home_folder()
+    m.ai.joining = join_line(ground.me)
     m.render.programs = std.sys.Env.var_non_empty("BEE_FFMPEG") ?? std.sys.Env.var("PATH") ?? ""
     m.render.has_ffmpeg = find_ffmpeg(m.render.programs).is_some()
     m.doc.sample = args.is_empty() || (path.is_none() && word.starts_with("--") && !still)
@@ -870,15 +911,23 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
         let hands = fork { bee_shell.serve(d) }
         let readers = fork { read_jobs(p, d) }
         let printer = fork { develop_pictures(t) }
+        let outside = fork { bee_link.keep_door(way.outside) }
+        let inside = fork { bee_link.keep_door(way.inside) }
+        let helper = fork { bee_link.keep_helper(way.helper) }
         let code = bee_shell.run_over("BeeModel", "beemodel-blood", rest, d, mut m, { (mut a: Model, scale: f32) -> () =>
             a.fall({ mut w, seconds, led => bee_scene.step_together(mut w, seconds, led) })
             a.show(scale)
-        }, { (mut a: Model) -> () => a.carry(p, t) })
+        }, { (mut a: Model) -> () => a.carry(p, t, way, ground) })
+        way.finish()
         std.sync.Channel.close(p.jobs)
         t.shut()
         std.tasks.Task.join_ok(move hands)
         std.tasks.Task.join_ok(move readers)
         std.tasks.Task.join_ok(move printer)
+        std.tasks.Task.join_ok(move outside)
+        std.tasks.Task.join_ok(move inside)
+        std.tasks.Task.join_ok(move helper)
+        tidy_doors(ground)
         code
     }
 }

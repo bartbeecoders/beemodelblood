@@ -1,0 +1,638 @@
+/// The assistant: Claude Code of the user, started by this window, to talk with in a panel. It has BeeModel's tools and nothing else: no
+/// files, no shell, no web. What it may do here the panel says.
+namespace beemodel
+
+const TALK_MAY: [str; 3] = ["Look", "Edit", "Files"]
+const TALK_SHOWN: [str; 3] = ["Look", "Look and edit", "Look, edit and files"]
+const TALK_TIPS: [str; 3] = ["It sees the objects, and can take pictures of them", "It can also add things. What it would change or delete that isn't its own you see first, and accept or reject.", "It can also open, save, import and export. It can't write over files that it didn't write itself, but for the file of this scene."]
+const MODELS: [str; 4] = ["Usual", "Opus", "Sonnet", "Haiku"]
+/// As the menu has them.
+const MODELS_SHOWN: [str; 4] = ["As Claude Code is set", "Opus", "Sonnet", "Haiku"]
+/// In seconds: after so long it is ended, if it doesn't stop by itself.
+const TALK_PATIENCE: f64 = 4.0
+/// A picture for it is made this small: it sees no more.
+const SIDE: u32 = 1568
+/// So much of the talk is kept to be read; so much of what it says at once is shown; and so long the text of the user may be.
+const ITEMS: u64 = 400
+const MUCH: u64 = 200_000
+const LONG: u64 = 20_000
+/// How long the text of a tool may be for Claude Code. Ours fit in what is usual; this is for when they grow.
+const ROOM: str = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH"
+const ENOUGH: u64 = 32_768
+const TALK_HOW: str = "You are the assistant inside BeeModel, a 3D modeller. The user talks with you in a narrow panel beside the 3D view, and sees at once what you do there.\n- Do the work with the tools of the server beemodel-blood. You have no others: no files of your own, no shell, no web.\n- Write little, in the user's language: a sentence or two. Plain text only: no headings, tables or code, and no Markdown but short lists with \"- \".\n- If something isn't said, choose what makes sense and say what you chose, instead of asking. Ask only if a wrong guess would cost much work.\n- \"This\", \"it\" and \"these\" mean what the user has selected. What is selected comes with the message, in square brackets at its end.\n- If the user gives a picture to model after, look at it well first: which parts there are, how they meet, and their proportions. Build it from simple parts in metres, in one group, and compare a picture of the scene with it at the end.\n- If something becomes a proposal, wait for the answer with the tool, once.\n- Look at your result with `picture` before you say that it is done, if its shape matters."
+
+const GLANCE: bee_commands.Command = bee_commands.Command { id: "assistant.picture", label: "Add a picture", args: "path:text", about: "a picture for the next message to the assistant; without a path you choose it" }
+const TALK_COMMANDS: [bee_commands.Command; 5] = [
+    bee_commands.Command { id: "app.assistant", label: "Assistant", args: "", about: "shows the assistant, and types in it" },
+    bee_commands.Command { id: "assistant.say", label: "Say to the assistant", args: "text:text! background:flag", about: "asks it for something; background: a script doesn't wait for it" },
+    bee_commands.Command { id: "assistant.stop", label: "Stop the assistant", args: "", about: "it leaves what it is at. What it did stays" },
+    bee_commands.Command { id: "assistant.new", label: "New talk", args: "", about: "begins another talk with the assistant" },
+    bee_commands.Command { id: "assistant.set", label: "Set the assistant", args: "may:Look|Edit|Files model:Usual|Opus|Sonnet|Haiku selection:flag", about: "what it may do, its model, and whether it hears what is selected" },
+]
+
+@derive(Copy, Eq)
+enum By { You, It, Did, Wrong }
+/// `use_of`: which use of a tool it is about. The rest is how it was wrapped last: how wide, how long the text was then, and its lines.
+struct Item { by: By, text: str, use_of: str = "", wide: f32 = 0.0, long: u64 = 0, lines: Vec<str> = [] }
+/// A picture for it: its name, what kind of file that is, and the file.
+struct Glimpse { name: str, kind: str, data: Vec<u8> }
+/// Where it is with the program: not there; its door is asked for, and it isn't started yet; or it was started.
+@derive(Copy, Eq)
+enum Reach { Off, Door, On }
+
+struct Assistant {
+    /// The number of the talk, by which it can be taken up again.
+    talk: str = ""
+    items: Vec<Item> = []
+    draft: str = ""
+    /// A place in `TALK_MAY`, and one in `MODELS`; and whether it hears what is selected.
+    may: u64 = 1
+    model: u64 = 0
+    about: bool = true
+    /// Since when it works; and since when it should stop.
+    since: Option<f64> = .None
+    stops: Option<f64> = .None
+    stopped: u32 = 0
+    /// For the next message.
+    picture: Option<Glimpse> = .None
+    /// The next message is typed.
+    typing: bool = false
+    /// What was sent before; and whether the list of it is open, or the field was typed in.
+    past: bee_ops.Past = bee_ops.Past.new()
+    listed: bool = false
+    typed: bool = false
+    /// A script waits until it is done.
+    holds: bool = false
+    /// The message that it hasn't answered to at all: it comes back if the program can't be started.
+    sent: Option<(str, Option<Glimpse>)> = .None
+    /// For the thread that has the program: it is to be there, or to be ended first; what it is told, and what it said.
+    stage: Reach = .Off
+    on: bool = false
+    ends: bool = false
+    says: Vec<str> = []
+    heard: Vec<str> = []
+    /// It has gone, and what it complained of; whether it had begun at all.
+    gone: Option<(bool, str)> = .None
+    /// The file with what was asked is to be read, and these are to be put there.
+    recalls: bool = true
+    keeps: Vec<str> = []
+}
+fn Assistant.works(a: Assistant) -> bool { a.since.is_some() }
+fn Assistant.is_waited_for(a: Assistant) -> bool { a.holds && a.works() }
+/// It is to do nothing more.
+fn Assistant.is_stopping(a: Assistant) -> bool { a.stops.is_some() || a.since.is_none() }
+/// What is kept of it for the next time. That it may use files isn't.
+fn Assistant.write(a: Assistant) -> str { "assistant ${std.num.min(a.may, 1)} ${a.model} ${a.about}\n" }
+fn Assistant.read(mut a: Assistant, line: str) -> bool {
+    if !line.starts_with("assistant ") { return false }
+    let w: Vec<str> = [w.clone() for w in line.split(" ")]
+    if w.len() != 4 { return true }
+    let one = MODELS.len()
+    for k in 0..MODELS.len() { if w[2] == "$k" { one = k } }
+    if one < MODELS.len() && (w[1] == "0" || w[1] == "1") {
+        a.may = if w[1] == "0" { 0 } else { 1 }
+        a.model = one
+        a.about = w[3] == "true"
+    }
+    true
+}
+priv fn put(mut a: Assistant, by: By, text: str, use_of: str) {
+    a.items.push(Item { by, text: text.clone(), use_of: use_of.clone() })
+    if a.items.len() > ITEMS { let _ = a.items.try_remove(0) }
+}
+/// If Claude Code doesn't know the talk any more, the next message begins another.
+priv fn lost(mut a: Assistant, why: str) -> str {
+    if a.talk.is_empty() || !why.contains("No conversation found") { return why.clone() }
+    a.talk = ""
+    "Claude Code doesn't have this talk any more. Send it again: that begins a new one, which doesn't know what was said here."
+}
+/// It is ended, with its door.
+priv fn end_talk(mut a: Assistant) {
+    a.on = false
+    a.ends = true
+    a.says.clear()
+    a.heard.clear()
+    a.gone = .None
+    a.sent = .None
+    a.since = .None
+    a.stops = .None
+}
+priv fn told_of(given: bee_mcp.Json, name: str) -> str { bee_ops.shorter(bee_ops.on_a_line(given.word(name), 400), 80) }
+/// What a tool does, for the user.
+priv fn tells(tool: str, given: bee_mcp.Json) -> str {
+    let name = tool.clone()
+    for p in tool.split("__") { name = p.clone() }
+    match name {
+        "look" => "Looks at the scene"
+        "picture" => {
+            let f = told_of(given, "from")
+            if f.is_empty() || f == "here" { "Takes a picture" } else { "Takes a picture from: $f" }
+        }
+        "commands" => "Reads about commands"
+        "change" => "Changes: ${told_of(given, "step")}"
+        // The panel says so itself, while it does.
+        "proposal" => ""
+        "undo" => "Takes back its last step"
+        "file" => "File: ${told_of(given, "do")} ${told_of(given, "path")}".trim().clone()
+        "" => "Uses a tool without a name"
+        _ => "Uses $name"
+    }
+}
+/// Without the marks that a text for a page would have.
+priv fn unmarked(text: str) -> str { text.replace("**", "").replace("`", "") }
+
+/// One of `TALK_COMMANDS`; `None` if it is none.
+fn talk_order(mut m: Model, now: f64, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = TALK_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match TALK_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    .Some(match id {
+        "app.assistant" => show_talk(mut m)
+        "assistant.say" => {
+            let r = say_to_it(mut m, now, g.text("text") ?? "")
+            m.assistant.holds = r.is_ok() && g.flag("background") != .Some(true)
+            r
+        }
+        "assistant.stop" => stop_it(mut m, now)
+        "assistant.new" => {
+            end_talk(mut m.assistant)
+            // The next one owns nothing, and what this one proposed is gone.
+            m.doc.ed.as_agent(true)
+            m.doc.ed.agent_leaves()
+            m.assistant.items.clear()
+            m.assistant.talk = ""
+            m.assistant.picture = .None
+            m.assistant.typing = true
+            m.view.changed()
+            .Ok("")
+        }
+        _ => set_it(mut m, g)
+    })
+}
+priv fn set_it(mut m: Model, g: bee_commands.Given) -> Result<str, str> {
+    let may = g.text("may") ?? ""
+    if TALK_MAY.find_index({ w => w == may }) is .Some(k) {
+        m.assistant.may = k
+        if k == 0 {
+            m.doc.ed.as_agent(true)
+            m.doc.ed.agent_looks()
+            m.view.changed()
+        }
+    }
+    let model = g.text("model") ?? ""
+    if MODELS.find_index({ w => w == model }) is .Some(k) && k != m.assistant.model {
+        if m.assistant.works() { return .Err("it is still working: wait, or stop it") }
+        m.assistant.model = k
+        // With the next message it is started again, and goes on with this talk.
+        end_talk(mut m.assistant)
+    }
+    if g.flag("selection") is .Some(y) { m.assistant.about = y }
+    .Ok("")
+}
+/// Shows the panel, if it isn't there, and types in it.
+priv fn show_talk(mut m: Model) -> Result<str, str> {
+    m.render.open = false
+    if m.desk.shown.find_index({ a => a.kind == ASSISTANT }).is_none() {
+        if m.desk.shown.is_empty() { return .Err("there is no room for it") }
+        let best = m.desk.shown[0].clone()
+        for a in m.desk.shown { if a.kind == VIEW && (best.kind != VIEW || a.rect.w * a.rect.h > best.rect.w * best.rect.h) { best = a.clone() } }
+        let at = (1.0 - 330.0 / best.rect.w.max(1.0)).max(0.5).min(0.85)
+        let id = m.desk.areas.split(best.id, false, at) ?? best.id
+        m.desk.areas.set_kind(id, ASSISTANT)
+    }
+    m.assistant.typing = true
+    .Ok("")
+}
+priv fn say_to_it(mut m: Model, now: f64, said: str) -> Result<str, str> {
+    let text = said.trim().clone()
+    if text.is_empty() && m.assistant.picture.is_none() { return .Err("say what it should do") }
+    if text.len() > LONG { return .Err("that is too long for one message") }
+    if m.assistant.works() { return .Err("it is still at the last one: wait, or stop it") }
+    if text.is_empty() { text = "Model this." }
+    let p = std.mem.take(mut m.assistant.picture)
+    put(mut m.assistant, .You, if p is .Some(g) { "$text\n(${g.name})" } else { text }, "")
+    let all = text.clone()
+    if m.assistant.about {
+        let ids = m.doc.ed.scene.selected()
+        let names: Vec<str> = []
+        for i in ids { if names.len() < 30 { names.push("\"${m.doc.ed.scene.objects[i].name}\"") } }
+        all = "$text\n\n${if ids.is_empty() { "[Nothing is selected.]" } else { "[Selected now: ${std.text.join(names, ", ")}${if ids.len() > names.len() { " and ${ids.len() - names.len()} more" } else { "" }}${if m.doc.ed.is_editing() { ", in edit mode" } else { "" }}.]" }}"
+    }
+    m.assistant.says.push(bee_mcp.asks(all, if p is .Some(g) { .Some((g.kind.clone(), g.data.clone())) } else { .None }))
+    m.assistant.sent = .Some((text, p))
+    m.assistant.on = true
+    m.assistant.since = .Some(now)
+    m.assistant.stops = .None
+    .Ok("")
+}
+priv fn stop_it(mut m: Model, now: f64) -> Result<str, str> {
+    if !m.assistant.works() { return .Err("it isn't doing anything") }
+    if m.assistant.stops.is_none() {
+        m.assistant.stopped += 1
+        m.assistant.says.push(bee_mcp.interrupts(m.assistant.stopped))
+        m.assistant.stops = .Some(now)
+        // What it asked for and isn't done yet isn't wanted any more.
+        for w in m.ai.asked { if w.own { m.ai.replies.push(Reply { own: true, number: w.number, answer: bee_link.Answer.of(.Err("The user stopped you. Nothing was done.")) }) } }
+        m.ai.asked.retain({ w => !w.own })
+        m.doc.ed.as_agent(true)
+        m.doc.ed.agent_stops()
+        m.view.changed()
+    }
+    .Ok("")
+}
+
+// ---- a picture for it
+/// `assistant.picture`.
+fn order_glance(mut m: Model, mut u: bee_ui.Ui, rest: str) -> Result<str, str> {
+    let g = match GLANCE.read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
+    if g.text("path") is .Some(p) { return begin_glance(mut m, mut u, p) }
+    m.end_all()
+    m.trade.asks = .Glance
+    m.files.ask(mut u, mut m.doc, bee_shell.Asks { verb: "Show it", what: "picture", ends: PICTURE_ENDS.to_vec(), backups: false }, if m.trade.shelf.is_some() { m.trade.shelf.clone() } else { m.trade.folder.clone() })
+    .Ok("")
+}
+fn begin_glance(mut m: Model, mut u: bee_ui.Ui, path: str) -> Result<str, str> {
+    let .Some(id) = m.files.begin_other(mut u, mut m.doc, "Reading ${name_of(path)}", false) else { return .Err("something else is still being done") }
+    m.trade.shelf = .Some((try std.path.parent(path)).ok() ?? "/")
+    m.trade.jobs.push(Job { id, path: path.clone(), what: .Glance })
+    .Ok("")
+}
+/// On a thread: it is read, and made as small as it may be.
+fn glimpse(name: str, move data: Vec<u8>) -> Result<Glimpse, str> {
+    let jpeg = data.len() > 2 && data[0] == 0xff && data[1] == 0xd8
+    let p = match move bee_scene.Picture.of(name, data.clone()) { .Ok(p) => p, .Err(why) => return .Err(why) }
+    let n = (std.num.max(p.image.w, p.image.h) + SIDE - 1) / SIDE
+    let fits = n == 1 && !p.is_light() && data.len() < 3_000_000
+    .Ok(if fits { Glimpse { name: name.clone(), kind: if jpeg { "image/jpeg" } else { "image/png" }, data } } else { Glimpse { name: name.clone(), kind: "image/png", data: p.shrunk(n).to_png() } })
+}
+fn hear_glance(mut m: Model, move g: Glimpse) -> str {
+    let said = "${g.name} goes with your next message to the assistant"
+    m.assistant.picture = .Some(g)
+    m.assistant.typing = true
+    said
+}
+
+// ---- what it says
+priv fn first_line(text: str) -> str {
+    for l in text.trim().split("\n") { return l.clone() }
+    ""
+}
+/// Takes that in. `now`: in seconds.
+fn talk_tick(mut m: Model, now: f64, mut t: bee_shell.Tick) {
+    for l in std.mem.take(mut m.assistant.heard) {
+        for h in bee_mcp.heard(l) { hear_it(mut m.assistant, h) }
+        t.again = true
+    }
+    if std.mem.take(mut m.assistant.gone) is .Some(g) {
+        it_ended(mut m.assistant, g.0, g.1)
+        t.again = true
+    }
+    if m.assistant.stops is .Some(s) {
+        let left = TALK_PATIENCE - (now - s)
+        if left <= 0.0 {
+            end_talk(mut m.assistant)
+            put(mut m.assistant, .Did, "Stopped", "")
+            t.again = true
+        } else { t.next = .Some((t.next ?? 60.0).min(left.to_f32() + 0.01)) }
+    }
+}
+priv fn hear_it(mut a: Assistant, h: bee_mcp.Heard) {
+    if !(h is .Over(_)) { a.sent = .None }
+    match h {
+        .Ready(talk, _) => a.talk = talk.clone()
+        .Thinks => {}
+        .Begins => put(mut a, .It, "", "")
+        .Text(x) => {
+            let k = a.items.len()
+            if k > 0 && a.items[k - 1].by == .It { if a.items[k - 1].text.len() < MUCH { a.items[k - 1].text.push(x) } } else { put(mut a, .It, x, "") }
+        }
+        .Uses(id, tool, given) => put(mut a, .Did, tells(tool, given), id)
+        .Used(id, why) => if why is .Some(e) {
+            for k in 0..a.items.len() { if a.items[k].by == .Did && a.items[k].use_of == id && !id.is_empty() {
+                let first = bee_ops.shorter(bee_ops.on_a_line(first_line(e), 1000), 160)
+                a.items[k].text.push(": ${if first.is_empty() { "failed" } else { first }}")
+            } }
+        }
+        .Over(why) => {
+            if a.stops.is_some() { put(mut a, .Did, "Stopped", "") } else if why is .Some(e) {
+                let said = lost(mut a, e)
+                put(mut a, .Wrong, if said.is_empty() { "It ended with an error" } else { said }, "")
+            }
+            a.sent = .None
+            a.since = .None
+            a.stops = .None
+        }
+    }
+}
+/// The program has gone. `begun`: it was there.
+priv fn it_ended(mut a: Assistant, begun: bool, wrong: str) {
+    if !begun {
+        // What was typed isn't lost.
+        if std.mem.take(mut a.sent) is .Some(s) {
+            if a.draft.is_empty() { a.draft = s.0.clone() }
+            if a.picture.is_none() { a.picture = if s.1 is .Some(g) { .Some(Glimpse { name: g.name.clone(), kind: g.kind.clone(), data: g.data.clone() }) } else { .None } }
+        }
+        put(mut a, .Wrong, "Claude Code can't be started: $wrong. The assistant works with it: install it from claude.com/claude-code, run `claude` once in a terminal to sign in, and try again.", "")
+    } else if a.stops.is_some() { put(mut a, .Did, "Stopped", "") } else if a.works() {
+        let last = ""
+        for l in wrong.split("\n") { if !l.trim().is_empty() { last = l.trim().clone() } }
+        let why = lost(mut a, bee_ops.shorter(bee_ops.on_a_line(last, 2000), 300))
+        put(mut a, .Wrong, if why.is_empty() { "Claude Code ended before it was done" } else if why.starts_with("Claude Code") { why } else { "Claude Code ended: $why" }, "")
+    }
+    end_talk(mut a)
+}
+
+// ---- the panel
+fn talk_head(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    u.space(6.0)
+    if u.chooser("May", TALK_SHOWN[m.assistant.may]) {
+        u.group("What may the assistant do here?")
+        for k in 0..3 {
+            if u.item_if(TALK_SHOWN[k], "", true, k == m.assistant.may) { let _ = m.run(u, "assistant.set may=${TALK_MAY[k]}") }
+            u.tip(TALK_TIPS[k])
+        }
+        u.group("Model")
+        for k in 0..MODELS.len() { if u.item_if(MODELS_SHOWN[k], "", !m.assistant.works() || k == m.assistant.model, k == m.assistant.model) { let _ = m.run(u, "assistant.set model=${MODELS[k]}") } }
+        u.group("")
+        if u.item_if("New talk##menu", "", !m.assistant.items.is_empty(), false) { let _ = m.run(u, "assistant.new") }
+        u.end_menu()
+    }
+    if !m.assistant.items.is_empty() && a.rect.w > 280.0 {
+        if u.button("New talk") { let _ = m.run(u, "assistant.new") }
+        u.tip("Begins again: it forgets this talk. The scene stays.")
+    }
+}
+fn talk_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    let r = inner(a)
+    let t = u.theme
+    // In a narrow one each thing has a row of its own.
+    let narrow = r.w < 250.0
+    let low = ((t.row + 3.0) * (if narrow { 4.0f32 } else { 2.0 }) + t.pad * 2.0).min(r.h)
+    let top = bee_ui.Rect.new(r.x, r.y, r.w, (r.h - low).max(0.0))
+    u.panel("talk${a.id}", top)
+    u.stay_at_end()
+    let wide = (r.w - t.pad * 2.0 - 8.0).max(20.0)
+    if m.assistant.items.is_empty() {
+        let begins: [str; 3] = ["Ask for something to build or change, or about what you see.", "\"Build a small wooden stool.\"\n\"Make these three the same height.\"\n\"How large is this room?\"", "It is Claude Code on this computer, with your own account. What you write, and what it sees of the scene, goes to Anthropic. Nothing starts before you send something."]
+        for k in 0..3 {
+            let l = u.wrap(begins[k], wide)
+            u.lines(l, 0.0, if k == 0 { t.text } else { t.dim }, .None)
+            u.space(8.0)
+        }
+    }
+    for k in 0..m.assistant.items.len() { say_item(mut m.assistant.items[k], mut u, wide) }
+    if m.assistant.since is .Some(s) {
+        let asks = m.doc.ed.proposal().is_some() && m.doc.ed.proposes(true)
+        u.lines([if m.assistant.stops.is_some() { "Stopping…" } else if asks { "Waits for your answer: Accept or Reject, below" } else { "Working… ${(u.now - s).max(0.0).to_u64()} s" }], 0.0, t.dim, .None)
+        u.wake_in(0.5)
+    }
+    u.end_panel()
+    talk_field(mut m, mut u, a, bee_ui.Rect.new(r.x, top.y + top.h, r.w, r.h - top.h), narrow)
+}
+priv fn say_item(mut i: Item, mut u: bee_ui.Ui, wide: f32) {
+    if i.text.trim().is_empty() { return }
+    let t = u.theme
+    let inset: f32 = match i.by { .You => 26.0, .Did => 10.0, _ => 0.0 }
+    if i.wide != wide || i.long != i.text.len() || i.lines.is_empty() {
+        i.wide = wide
+        i.long = i.text.len()
+        i.lines = u.wrap(unmarked(i.text).trim(), wide - inset)
+    }
+    match i.by {
+        .You => {
+            u.space(4.0)
+            u.lines(i.lines, inset, t.text, .Some(t.widget))
+            u.space(4.0)
+        }
+        .It => u.lines(i.lines, 0.0, t.text, .None)
+        .Did => u.lines(i.lines, inset, t.dim, .None)
+        .Wrong => u.lines(i.lines, 0.0, bee_ui.Color.hex(0xff9a6b), .None)
+    }
+}
+const ENTER: u32 = 0xff0d
+const KEYPAD_ENTER: u32 = 0xff8d
+/// Where the next message is typed, and what goes with it.
+priv fn talk_field(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, r: bee_ui.Rect, narrow: bool) {
+    let t = u.theme
+    u.panel("say${a.id}", r)
+    u.draw.rect(bee_ui.Rect.new(r.x, r.y, r.w, 1.0), 0.0, t.outline)
+    let line = u.row(t.row)
+    let button = if narrow { line.w } else { 58.0 }
+    let whole = if narrow { line } else { bee_ui.Rect.new(line.x, line.y, (line.w - button - 4.0).max(10.0), line.h) }
+    let field = bee_ui.Rect.new(whole.x, whole.y, (whole.w - 26.0).max(10.0), whole.h)
+    if std.mem.take(mut m.assistant.typing) { u.type_after("Say") }
+    let types = u.types_in("Say")
+    // Other windows write there too.
+    if types && !m.assistant.typed && !m.assistant.past.is_walked() { m.assistant.recalls = true }
+    m.assistant.typed = types
+    let enters = types && (u.input.key == ENTER || u.input.key == KEYPAD_ENTER)
+    let draft = m.assistant.draft.clone()
+    // Up and Down go through what was sent before.
+    if types && !u.has_menu() && !u.input.shift && !u.input.ctrl {
+        let other: Option<str> = if u.input.key == bee_ui.UP { m.assistant.past.older(draft) } else if u.input.key == bee_ui.DOWN { m.assistant.past.newer(draft) } else { .None }
+        if other is .Some(o) {
+            draft = o
+            u.type_after("Say")
+        }
+    }
+    let _ = u.field_in(field, "Say", mut draft, if m.assistant.picture.is_some() { "What about the picture? Or just: Send" } else { "Say what to do" }, true)
+    let open = u.chooser_in(bee_ui.Rect.new(field.x + field.w + 3.0, field.y, 23.0, field.h), "Earlier", "")
+    if open {
+        if !m.assistant.listed && !m.assistant.past.is_walked() {
+            m.assistant.recalls = true
+            u.again = true
+        }
+        u.group(if m.assistant.past.all.is_empty() { "What you send is kept here, to send it again" } else { "Sent before" })
+        let chosen: Option<u64> = .None
+        for k in 0..m.assistant.past.all.len() {
+            let p = m.assistant.past.all[k].clone()
+            if u.item("${bee_ops.shorter(bee_ops.on_a_line(p, 1000), 100)}##past$k", "") { chosen = .Some(k) }
+            u.tip(p)
+        }
+        u.end_menu()
+        if chosen is .Some(k) && m.assistant.past.choose(k, draft) is .Some(o) {
+            draft = o
+            m.assistant.typing = true
+        }
+    } else { u.tip("What you sent before: the last 50. The keys Up and Down go through them too.") }
+    m.assistant.listed = open
+    m.assistant.draft = draft
+    let at = if narrow { u.row(t.row) } else { bee_ui.Rect.new(line.x + line.w - button, line.y, button, line.h) }
+    if m.assistant.works() {
+        if u.button_in(at, "Stop") { let _ = m.run(u, "assistant.stop") }
+        // Enter sends nothing now, but what is typed next still goes there.
+        if enters {
+            m.assistant.typing = true
+            u.again = true
+        }
+        u.tip("It leaves what it is at. What it did already stays, and can be undone.")
+    } else {
+        let can = !m.assistant.draft.trim().is_empty() || m.assistant.picture.is_some()
+        if u.main_button_in(at, "Send", can) || (enters && can) { send(mut m, mut u) }
+        u.tip("Your text and picture, the names of what is selected, and what it looks at of the scene go to Anthropic, with your own account")
+    }
+    let n = m.doc.ed.scene.selected().len()
+    if !narrow { u.split(2) }
+    let about = m.assistant.about
+    if u.checkbox(if n == 0 { "Tell what is selected" } else { "Tell what is selected ($n)##about" }, mut about) { let _ = m.run(u, "assistant.set selection=$about") }
+    u.tip("The names of the objects that you have selected go with your message, so that \"this\" is clear")
+    let label = if m.assistant.picture is .Some(p) { "× ${p.name}##picture" } else { "Picture…##picture" }
+    if u.button(label) { if m.assistant.picture.is_some() { m.assistant.picture = .None } else if order_glance(mut m, mut u, "") is .Err(why) { m.doc.ed.say(why, true) } }
+    u.tip("A photograph or drawing that it should model, or look at")
+    u.end_panel()
+}
+priv fn send(mut m: Model, mut u: bee_ui.Ui) {
+    let text = m.assistant.draft.clone()
+    m.assistant.holds = false
+    match say_to_it(mut m, u.now, text) {
+        .Ok(_) => {
+            m.assistant.draft = ""
+            m.assistant.keeps.push(text)
+        }
+        .Err(why) => m.doc.ed.say(why, true)
+    }
+    m.assistant.typing = true
+    u.again = true
+}
+
+// ---- between here and the threads
+/// The file with what the user asked for lately.
+const PROMPTS: str = "prompts"
+fn Ground.here() -> Ground needs { std.sys.Env, std.sys.Fs } {
+    let env = bee_link.around([])
+    let home = bee_shell.home_folder()
+    let room = std.num.max(parsed(bee_link.word_in(env, ROOM)), ENOUGH)
+    let state = bee_link.word_in(env, "XDG_STATE_HOME")
+    let folders = bee_link.word_in(env, "PATH")
+    // A program that the desktop started doesn't always know all of the user's folders.
+    if !home.is_empty() { for d in [".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin"] { folders = "$folders:$home/$d" } }
+    let own = bee_link.word_in(env, "BEEMODEL_CLAUDE")
+    let runs = bee_link.word_in(env, "XDG_RUNTIME_DIR")
+    let me = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? ""
+    // It was built again since.
+    if me.ends_with(" (deleted)") { me = me[..me.len() - 10].clone() }
+    Ground {
+        runs: if runs.is_empty() { .None } else { .Some(runs) }
+        me
+        pid: (try std.sys.Fs.read_link("/proc/self")).ok() ?? "0"
+        state: if state.starts_with("/") { .Some("$state/$OURS") } else if home.is_empty() { .None } else { .Some("$home/.local/state/$OURS") }
+        claude: bee_link.find_program(if own.is_empty() { "claude" } else { own }, "$folders:/usr/local/bin") ?? ""
+        env: bee_link.around([(ROOM, "$room")])
+    }
+}
+priv fn parsed(text: str) -> u64 { if bee_mcp.Json.read(text) is .Ok(j) && j is .Number(v) && v >= 0.0 && v < 1.0e9 { v.to_u64() } else { 0 } }
+/// Each window has its own.
+priv fn door_of(g: Ground) -> str { "assistant-${g.pid}.sock" }
+/// Takes away the doors of windows that are gone, and what is left of ours.
+fn tidy_doors(g: Ground) needs { std.sys.Fs } {
+    let .Some(d) = bee_link.place(g.runs, OURS, "") else { return }
+    let .Some(l) = (try std.sys.Fs.list(d)).ok() else { return }
+    for e in l {
+        if !e.name.starts_with("assistant-") { continue }
+        let name = e.name.clone()
+        let pid = name[10..].clone().replace(".sock.lock", "").replace(".sock", "")
+        if pid.is_empty() || std.bytes.of_str(pid).find_index({ b => b < 48 || b > 57 }).is_some() { continue }
+        if pid == g.pid || !((try std.sys.Fs.exists("/proc/$pid")).ok() ?? true) { let _ = try std.sys.Fs.remove("$d${e.name}") }
+    }
+}
+/// The program and its words: no tools but ours, none of the user's settings, servers and hooks, and nobody to ask for more.
+fn words_for(a: Assistant, g: Ground) -> Vec<str> {
+    let servers = bee_mcp.Json.map([("mcpServers", bee_mcp.Json.map([("beemodel-blood", bee_mcp.Json.map([("command", bee_mcp.Json.text(g.me)), ("args", .List([bee_mcp.Json.text("--mcp"), bee_mcp.Json.text(door_of(g))]))]))]))]).write()
+    let l: Vec<str> = [g.claude.clone(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--restricted", "--strict-mcp-config", "--mcp-config", servers, "--allowedTools", "mcp__beemodel-blood__*", "--permission-prompts", "none", "--disable-slash-commands", "--no-chrome", "--system-prompt", TALK_HOW]
+    if a.model > 0 {
+        l.push("--model")
+        l.push(std.text.lower(MODELS[a.model]))
+    }
+    if !a.talk.is_empty() {
+        l.push("--resume")
+        l.push(a.talk.clone())
+    }
+    l
+}
+fn carry_talk(mut m: Model, w: Way, g: Ground) needs { std.sys.Clock, std.sys.Fs } {
+    if std.mem.take(mut m.assistant.ends) {
+        w.helper.stop()
+        w.inside.shut()
+        m.assistant.stage = .Off
+        m.ai.waits.retain({ k => !k.own })
+        m.ai.asked.retain({ k => !k.own })
+        m.ai.shots.retain({ k => !k.own })
+    }
+    if m.assistant.stage == .Off && m.assistant.on {
+        tidy_doors(g)
+        w.inside.open_for_one(bee_link.place(g.runs, OURS, door_of(g)))
+        m.assistant.stage = .Door
+    }
+    if m.assistant.stage == .Door {
+        match w.inside.state() {
+            .Open => {
+                let folder = if g.state is .Some(s) { "$s/assistant" } else { "" }
+                // One of ours with nothing in it: it reads no instructions that lie about.
+                if folder.is_empty() { it_fails(mut m, "HOME isn't set") } else if (try std.sys.Fs.make_dir_all(folder)).is_err() { it_fails(mut m, "$folder can't be made") } else {
+                    w.helper.start(bee_link.Start { words: words_for(m.assistant, g), folder, env: g.env.clone() })
+                    m.assistant.stage = .On
+                }
+            }
+            .Refused(why) => it_fails(mut m, why)
+            _ => {}
+        }
+    }
+    if m.assistant.stage == .On {
+        let pid = w.helper.number()
+        if pid != 0 {
+            w.inside.only(pid)
+            for l in std.mem.take(mut m.assistant.says) { w.helper.say(l) }
+        }
+        for l in w.helper.hear() { m.assistant.heard.push(l.clone()) }
+        if m.assistant.gone.is_none() && w.helper.ended() {
+            m.assistant.gone = .Some((pid != 0, w.helper.wrong()))
+            m.assistant.stage = .Off
+            m.assistant.on = false
+        }
+    }
+    if g.state is .Some(s) {
+        if std.mem.take(mut m.assistant.recalls) && !m.assistant.past.is_walked() { recall(mut m.assistant.past, s) }
+        for t in std.mem.take(mut m.assistant.keeps) { if remember(mut m.assistant.past, s, t) is .Err(why) { m.doc.ed.say(why, true) } }
+    } else { for t in std.mem.take(mut m.assistant.keeps) { m.assistant.past.add(t) } }
+}
+priv fn it_fails(mut m: Model, why: str) {
+    m.assistant.gone = .Some((false, why.clone()))
+    m.assistant.stage = .Off
+    m.assistant.on = false
+}
+/// As it is in the file now: other windows write there too.
+priv fn recall(mut past: bee_ops.Past, state: str) needs { std.sys.Fs } {
+    let f = "$state/$PROMPTS"
+    // Ours is never so long.
+    if (try std.sys.Fs.stat(f)).ok() is .Some(s) && s.kind == .File && s.len < 16_000_000 && (try std.sys.Fs.read(f)).ok() is .Some(d) { past.read(std.text.from_utf8_lossy(d)) }
+}
+/// This was sent: it goes in the file, which only the user can read.
+priv fn remember(mut past: bee_ops.Past, state: str, text: str) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs } {
+    let r = put_away(mut past, state, text)
+    past.is_kept(r.is_ok(), text)
+    // Also if it stopped before that.
+    if r.is_err() { past.add(text) }
+    r
+}
+priv fn put_away(mut past: bee_ops.Past, state: str, text: str) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs } {
+    let wrong = "Your prompt can't be kept for later: the disk refuses it"
+    if (try std.sys.Fs.make_dir_all(state)).is_err() { return .Err(wrong) }
+    // One window at a time, but nobody waits long for another that hangs.
+    let .Ok(lock) = move try std.sys.Fs.open("$state/$PROMPTS.lock", .ReadWriteCreateNoFollow) else { return .Err(wrong) }
+    defer std.sys.Fs.close_quiet(move lock)
+    for _ in 0..50 {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    recall(mut past, state)
+    past.add(text)
+    if (try keep_private("$state/$PROMPTS", past.write())).is_err() { .Err(wrong) } else { .Ok(()) }
+}
+priv fn keep_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    {
+        errdefer f.abort()
+        f.write_all(std.bytes.of_str(text))?
+    }
+    f.commit()?
+}
