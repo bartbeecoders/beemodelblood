@@ -1,0 +1,220 @@
+/// Normals that were set by hand: where the corners of faces look, if that isn't what their shape says. Each is kept as how it leans
+/// from the one that the shape gives, so it turns along when bones bend the mesh or its points are moved.
+namespace bee_scene
+
+/// One that doesn't lean.
+priv const PLAIN: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+/// One long; 0 stays 0, and so does what has no end.
+priv fn made_long(v: Vec3) -> Vec3 {
+    let l = v.length()
+    if l > 1.0e-20 && l.is_finite() { v.times(1.0 / l) } else { Vec3.zero() }
+}
+
+/// With these, one for each corner: along its edge to the next corner, across that, and along the normal of the shape. Or without any.
+priv fn set_leans(mut m: Mesh, move leans: Vec<Vec3>) {
+    let any = false
+    let sound = leans.len() == m.corners.len()
+    for v in leans {
+        let l = v.length()
+        if !(l > 0.99 && l < 1.01) { sound = false }
+        if v != PLAIN { any = true }
+    }
+    m.leans = if sound && any { move leans } else { [] }
+}
+/// Its corners look there, one for each; those that are 0 as the shape says.
+priv fn set_looks(mut m: Mesh, looks: [Vec3]) {
+    m.leans = []
+    if looks.len() != m.corners.len() || !looks.any({ n => n != Vec3.zero() }) { return }
+    let base = broken_looks(m, normals_of(m))
+    let out: Vec<Vec3> = Vec.with_capacity(looks.len())
+    for f in 0..m.count() { for i in 0..face(m, f).len() {
+        let k = m.starts[f].to_u64() + i
+        let n = made_long(looks[k])
+        let z = base[k]
+        // As near as this is the same.
+        if n == Vec3.zero() || z == Vec3.zero() || n.minus(z).length() < 1.0e-5 {
+            out.push(PLAIN)
+            continue
+        }
+        let (x, y) = beside_edge(m, f, i, z)
+        out.push(Vec3.new(n.dot(x), n.dot(y), n.dot(z)).unit())
+    } }
+    set_leans(mut m, move out)
+}
+/// Two ways at right angles to `z`, the first one along the edge from corner `i` of a face.
+priv fn beside_edge(m: Mesh, f: u64, i: u64, z: Vec3) -> (Vec3, Vec3) {
+    let c = face(m, f)
+    let n = c.len()
+    let p = m.points[c[i].to_u64()]
+    for k in [i + 1, i + n - 1] {
+        let d = made_long(m.points[c[k % n].to_u64()].minus(p))
+        let x = d.minus(z.times(d.dot(z)))
+        if x.length() > 1.0e-3 {
+            x = x.unit()
+            return (x, z.cross(x))
+        }
+    }
+    let x = z.cross(Vec3.axis(if z.x.abs() < 0.7 { 0 } else { 1 })).unit()
+    (x, z.cross(x))
+}
+/// What the shape says, with how each leans from it.
+priv fn leant(m: Mesh, move base: Vec<Vec3>) -> Vec<Vec3> {
+    if m.leans.is_empty() { return base }
+    for f in 0..m.count() { for i in 0..face(m, f).len() {
+        let k = m.starts[f].to_u64() + i
+        let v = m.leans[k]
+        let z = base[k]
+        if v == PLAIN || z == Vec3.zero() { continue }
+        let (x, y) = beside_edge(m, f, i, z)
+        base[k] = x.times(v.x).plus(y.times(v.y)).plus(z.times(v.z)).unit()
+    } }
+    base
+}
+/// Where its corners look that were set by hand, and 0 for the others. Empty if there are none.
+priv fn looks_told(m: Mesh) -> Vec<Vec3> {
+    if m.leans.is_empty() { return [] }
+    let out = corner_looks(m, normals_of(m))
+    for k in 0..out.len() { if m.leans[k] == PLAIN { out[k] = Vec3.zero() } }
+    out
+}
+/// Normals stay at right angles to what they were on, however that is stretched. Something flat has none.
+priv fn looks_moved(looks: [Vec3], to: Mat4) -> Vec<Vec3> {
+    let .Some(back) = to.inverse() else { return Vec.filled(looks.len(), Vec3.zero()) }
+    let a: [Vec3; 3] = [back.direction(Vec3.axis(0)), back.direction(Vec3.axis(1)), back.direction(Vec3.axis(2))]
+    [made_long(Vec3.new(a[0].dot(n), a[1].dot(n), a[2].dot(n))) for n in looks]
+}
+
+/// Some of its normals were set by hand.
+pub fn Mesh.is_leaning(m: Mesh) -> bool { !m.leans.is_empty() }
+/// Its corners look there, one for each; those that are 0 as the shape says.
+pub fn Mesh.with_looks(m: Mesh, looks: [Vec3]) -> Mesh {
+    let out = m.clone()
+    set_looks(mut out, looks)
+    out
+}
+/// The same, for looks from before all of it was moved by `to`.
+pub fn Mesh.with_looks_by(m: Mesh, looks: [Vec3], to: Mat4) -> Mesh {
+    let k: f32 = if to.volume() < 0.0 { -1.0 } else { 1.0 }
+    m.with_looks([n.times(k) for n in looks_moved(looks, to)])
+}
+/// Where its corners look when all of it is moved by `to`.
+pub fn Mesh.looks_by(m: Mesh, to: Mat4) -> Vec<Vec3> { looks_moved(m.looks(true), to) }
+/// All of it moved by `to`, so that its points are there. What was set by hand goes along; the faces keep the order of their corners.
+pub fn Mesh.moved_along(m: Mesh, points: Vec<Vec3>, to: Mat4) -> Mesh {
+    let out = m.moved_to(points)
+    if m.leans.is_empty() { return out }
+    out.with_looks_by(looks_told(m), to)
+}
+/// The corners at the points of these faces look as those faces do together, the larger ones more. The others stay as they are.
+pub fn Mesh.looking_as(m: Mesh, on: [bool]) -> Mesh {
+    let sum: Vec<Vec3> = Vec.filled(m.points.len(), Vec3.zero())
+    for f in 0..m.count() { if on[f] {
+        let n = m.normal(f).times(twice_area(m, f).length() * 0.5)
+        for c in face(m, f) { sum[c.to_u64()] = sum[c.to_u64()].plus(n) }
+    } }
+    let l = looks_told(m)
+    if l.is_empty() { l = Vec.filled(m.corners.len(), Vec3.zero()) }
+    for k in 0..l.len() {
+        let n = made_long(sum[m.corners[k].to_u64()])
+        if n != Vec3.zero() { l[k] = n }
+    }
+    m.with_looks(l)
+}
+/// The corners of these faces look as the shape says.
+pub fn Mesh.looking_plain(m: Mesh, on: [bool]) -> Mesh {
+    let out = m.clone()
+    if m.leans.is_empty() { return out }
+    let l = m.leans.clone()
+    for f in 0..m.count() { if on[f] { for k in m.starts[f]..m.starts[f + 1] { l[k.to_u64()] = PLAIN } } }
+    set_leans(mut out, move l)
+    out
+}
+
+/// What a face looks like at a place in it, by its corners. Nothing outside of it.
+priv fn look_within(m: Mesh, looks: [Vec3], f: u64, p: Vec3) -> Option<Vec3> {
+    let c = face(m, f)
+    let up = m.normal(f)
+    let from = m.starts[f].to_u64()
+    let n = c.len()
+    let s: Vec<Vec3> = [m.points[i.to_u64()].minus(p) for i in c]
+    let far: f32 = 0.0
+    for v in s { far = far.max(v.length()) }
+    if !(far > 0.0) || s[0].dot(up).abs() > far * 0.01 { return .None }
+    let round: f32 = 0.0
+    let half: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let j = (i + 1) % n
+        let a = s[i].length()
+        let b = s[j].length()
+        if a <= far * 1.0e-5 { return .Some(looks[from + i]) }
+        let across = s[i].cross(s[j]).dot(up)
+        let along = s[i].dot(s[j])
+        if along < 0.0 && across.abs() <= a * b * 1.0e-3 { return .Some(looks[from + i].times(b).plus(looks[from + j].times(a)).unit()) }
+        round += across.atan2(along)
+        half.push(if across == 0.0 { 0.0f32 } else { (a * b - along) / across })
+    }
+    if round < 3.0 { return .None }
+    let sum = Vec3.zero()
+    for i in 0..n { sum = sum.plus(looks[from + i].times((half[i] + half[(i + n - 1) % n]) / s[i].length())) }
+    let v = made_long(sum)
+    if v.length() > 0.5 { .Some(v) } else { .None }
+}
+/// Gives `new`, which was made of `old`, what was set by hand on that, if it has none of it yet: as before where its corners were, and in
+/// between in what was cut. Last of all, since they lean from what the flat faces and sharp edges make.
+priv fn lean_as(mut new: Mesh, old: Mesh) {
+    if old.leans.is_empty() || !new.leans.is_empty() || old.count() == 0 { return }
+    let o = origins(old, new)
+    let told = looks_told(old)
+    let all = corner_looks(old, normals_of(old))
+    let out: Vec<Vec3> = Vec.with_capacity(new.corners.len())
+    for f in 0..new.count() {
+        let g = o.from[f].to_u64()
+        let same: f32 = if g < old.count() { old.normal(g).dot(new.normal(f)) } else { 0.0 }
+        let any = false
+        if same.abs() > 0.9 { for k in old.starts[g]..old.starts[g + 1] { if told[k.to_u64()] != Vec3.zero() { any = true } } }
+        for c in face(new, f) { out.push(if any { look_from(old, told, all, o, g, same, new.points[c.to_u64()]) } else { Vec3.zero() }) }
+    }
+    set_looks(mut new, out)
+}
+priv fn look_from(old: Mesh, told: [Vec3], all: [Vec3], o: Origins, g: u64, same: f32, p: Vec3) -> Vec3 {
+    if o.at.get_view(spot_key(p)) is .Some(l) { for k in l { if k.0.to_u64() == g { return if same > 0.0 { told[k.1.to_u64()] } else { told[k.1.to_u64()].times(-1.0) } } } }
+    if same > 0.99 { look_within(old, all, g, p) ?? Vec3.zero() } else { Vec3.zero() }
+}
+/// For copies of all faces of `old` but those in `left`, one after another. `back`: every second one is as in a mirror across that axis.
+priv fn lean_again(mut new: Mesh, old: Mesh, left: [bool], back: Option<u64>) {
+    if old.leans.is_empty() { return }
+    let faces: Vec<u64> = [f for f in 0..old.count() if left.is_empty() || !left[f]]
+    if faces.is_empty() || new.count() % faces.len() != 0 { return }
+    let told = looks_told(old)
+    let out: Vec<Vec3> = Vec.with_capacity(new.corners.len())
+    for f in 0..new.count() {
+        let g = faces[f % faces.len()]
+        let from = old.starts[g].to_u64()
+        let to = old.starts[g + 1].to_u64()
+        if face(new, f).len() != to - from { return }
+        let turned = back.is_some() && f / faces.len() % 2 == 1
+        for k in from..to { out.push(if turned { across_axis(told[to - 1 - (k - from)], back ?? 0) } else { told[k] }) }
+    }
+    set_looks(mut new, out)
+}
+priv fn across_axis(n: Vec3, a: u64) -> Vec3 { n.with(a, -n.get(a)) }
+/// These faces were turned over in `new`: what looked out of one looks out of its other side.
+priv fn lean_over(mut new: Mesh, old: Mesh, on: [bool]) {
+    if old.leans.is_empty() { return }
+    let told = looks_told(old)
+    let l = told.clone()
+    for f in 0..old.count() { if on[f] {
+        let from = old.starts[f].to_u64()
+        let to = old.starts[f + 1].to_u64()
+        for k in from..to { l[k] = told[to - 1 - (k - from)].times(-1.0) }
+    } }
+    set_looks(mut new, l)
+}
+/// Its points themselves moved. Its faces still look outward, also after a mirror.
+priv fn moved_by(m: Mesh, to: Mat4) -> Mesh {
+    let out = if to.volume() < 0.0 { flipped(m, Vec.filled(m.count(), true)) } else { m.clone() }
+    let told = looks_told(out)
+    for k in 0..out.points.len() { out.points[k] = to.point(out.points[k]) }
+    if told.is_empty() { return out }
+    out.with_looks_by(told, to)
+}

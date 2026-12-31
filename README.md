@@ -78,9 +78,20 @@ Tab starts edit mode on the active object, and ends it. 1, 2 and 3 choose whethe
 box, Shift adds, Alt with a click takes the whole loop, L all that hangs together, and Alt+Z shows and selects what is behind too.
 G, R and S work on what is selected. E extrudes, I insets, Ctrl+B bevels and Ctrl+R cuts a loop, where the wheel gives more segments or
 cuts and a second click ends the slide. F fills, J connects, Shift+D duplicates, P separates, X and M have menus to delete, dissolve and merge. The Mesh menu, which is
-under the right button too, has the rest: sharp edges, creases, flat and smooth faces, and which way faces look.
+under the right button too, has the rest: sharp edges, creases, flat and smooth faces, which way faces look, and normals.
 
-Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand.
+K is the knife: click by click a line is drawn over the mesh, and what it crosses is cut at once. It snaps to vertices and edges, and with Ctrl
+to the middle of an edge. A line that comes back to its start inside a face cuts out that shape. The right button begins another line, Ctrl+Z takes
+one click back, Enter keeps it all as one step, and the middle button turns the view meanwhile. A line that ends inside a face cuts nothing there.
+
+O is proportional editing: what is near goes along with G, R and S, less the farther it is. The wheel changes how far, which a circle shows, and
+O turns it on and off during a move too.
+
+"Normals from faces" shades the corners around the selected faces as flat as those are, which keeps the sides of a block with round
+edges flat; "Automatic normals" goes back to the shape. What was set by hand goes along with every tool and modifier that keeps the faces. `./run.sh shaping` opens a
+scene to try all three with, and `./run.sh cutting` compares them with beemodelrt on random meshes.
+
+Objects that share a mesh change together, and modifiers follow at once.
 The weights of bones, seams and places in a picture go on over new faces, and through the modifiers; only Decimate and Remesh make a mesh without
 seams and places, as in beemodelrt.
 
@@ -255,7 +266,7 @@ the sky and the settings of pictures, collections as folders, copies, modifiers,
 file has from other files comes too, if those lie where it says. An older file has to be saved again with a newer Blender. In a scene that
 has something already the sky, the film and the settings stay as they are. `./run.sh FILE.blend` opens one, and `./run.sh blender` a
 sample: F12 makes a picture of it, as Blender does. Bones come with their weights and
-movement, and bend here as they do there. Not yet: normals set by hand, a photograph all around, and
+movement, and bend here as they do there, and normals that were set by hand stay. Not yet: a photograph all around, and
 modifiers that aren't here.
 
 GLB and glTF files (.glb, .gltf) bring a whole scene too: meshes, materials, pictures, lights, cameras, and what moves, with a key for each

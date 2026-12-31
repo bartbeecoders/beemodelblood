@@ -18,13 +18,15 @@ pub struct Lens {
     priv h: f32
     /// What still counts as in front: times the first, and the second more.
     priv slack: (f32, f32)
+    /// Below 0 if the object is mirrored.
+    priv sign: f32
 }
 /// How deep the mesh is, for a part of the view.
 priv struct Depths { x: i64, y: i64, w: i64, h: i64, deep: Vec<f32> }
 
 /// `to`: the object's place.
 pub fn Camera.lens(c: Camera, to: Mat4, w: f32, h: f32) -> Lens {
-    Lens { m: c.view_projection(w / h.max(1.0)).times(to), w, h, slack: if c.flat { (1.0, 0.003 * c.distance / (2.0 * c.depth_scale())) } else { (1.003, 0.0) } }
+    Lens { m: c.view_projection(w / h.max(1.0)).times(to), w, h, slack: if c.flat { (1.0, 0.003 * c.distance / (2.0 * c.depth_scale())) } else { (1.003, 0.0) }, sign: if to.volume() < 0.0 { -1.0 } else { 1.0 } }
 }
 priv fn before_eye(l: Lens, p: Vec3) -> Before {
     let m = l.m.m
@@ -169,15 +171,86 @@ pub fn Lens.lines(l: Lens, m: Mesh, lines: [(Vec3, Vec3)], through: bool) -> Vec
     }
     out
 }
-/// The face that shows at a place of the view.
-pub fn Lens.face_at(l: Lens, m: Mesh, x: f32, y: f32) -> Option<u32> {
+/// What is seen at a place of the view: from the nearest depth, and how far to one far away.
+priv fn sight_line(l: Lens, x: f32, y: f32) -> Option<(Vec3, Vec3)> {
     let .Some(back) = l.m.inverse() else { return .None }
-    // From the nearest depth to one far away.
     let u = x / l.w * 2.0 - 1.0
     let v = 1.0 - y / l.h * 2.0
     let a = back.point(Vec3.new(u, v, 1.0))
-    let b = back.point(Vec3.new(u, v, 0.001))
-    if first_hit(m, a, b.minus(a)) is .Some(h) { .Some(h.1.to_u32()) } else { .None }
+    .Some((a, back.point(Vec3.new(u, v, 0.001)).minus(a)))
+}
+/// The face that shows at a place of the view.
+pub fn Lens.face_at(l: Lens, m: Mesh, x: f32, y: f32) -> Option<u32> {
+    let .Some(r) = sight_line(l, x, y) else { return .None }
+    if first_hit(m, r.0, r.1) is .Some(h) { .Some(h.1.to_u32()) } else { .None }
+}
+/// The same, and where on it.
+pub fn Lens.on_face(l: Lens, m: Mesh, x: f32, y: f32) -> Option<(u32, Vec3)> {
+    let .Some(r) = sight_line(l, x, y) else { return .None }
+    let .Some(f) = l.face_at(m, x, y) else { return .None }
+    let n = m.normal(f.to_u64())
+    let k = r.1.dot(n)
+    if k == 0.0 { return .None }
+    .Some((f, r.0.plus(r.1.times(m.points[face(m, f.to_u64())[0].to_u64()].minus(r.0).dot(n) / k))))
+}
+/// A place in the mesh's space that is seen there, where nothing is.
+pub fn Lens.beside(l: Lens, x: f32, y: f32) -> Option<Vec3> {
+    let .Some(r) = sight_line(l, x, y) else { return .None }
+    .Some(r.0.minus(r.1.times(r.0.dot(r.1) / r.1.dot(r.1))))
+}
+/// From how far along an edge in the picture to how far along it in the mesh.
+priv fn along_in(a: Before, b: Before, k: f32) -> f32 {
+    let d = b.w + k * (a.w - b.w)
+    if d > 0.0 { (k * a.w / d).max(0.0).min(1.0) } else { k }
+}
+/// How far along an edge the closest place to that one of the view is, in the mesh and not in the picture.
+pub fn Lens.along(l: Lens, one: Vec3, two: Vec3, x: f32, y: f32) -> Option<f32> {
+    let p = before_eye(l, one)
+    let q = before_eye(l, two)
+    let .Some(s) = seen_at(l, p) else { return .None }
+    let .Some(e) = seen_at(l, q) else { return .None }
+    let dx = e.x - s.x
+    let dy = e.y - s.y
+    let long = dx * dx + dy * dy
+    if !(long > 0.0) { return .None }
+    .Some(along_in(p, q, (((x - s.x) * dx + (y - s.y) * dy) / long).max(0.0).min(1.0)))
+}
+/// Whether the front of a face shows, whose corners are here: in the order of the face.
+pub fn Lens.faces_us(l: Lens, ring: [[f32; 2]]) -> bool { area_2(ring) * l.sign < -1.0e-3 }
+/// What shows of the edges and vertices that a line crosses, and how far along it, without what is right at its ends.
+pub fn Lens.crossed(l: Lens, m: Mesh, t: Topo, a: [f32; 2], b: [f32; 2]) -> Vec<(f32, Under)> {
+    let deep: Option<Depths> = .Some(depths(l, m, (a[0].min(b[0]), a[1].min(b[1])), (a[0].max(b[0]), a[1].max(b[1]))))
+    let dx = b[0] - a[0]
+    let dy = b[1] - a[1]
+    let long = (dx * dx + dy * dy).sqrt()
+    let out: Vec<(f32, Under)> = []
+    let all: Vec<Before> = [before_eye(l, p) for p in m.points]
+    for i in 0..t.edges.len() {
+        let e = t.edges[i]
+        let p = all[e[0].to_u64()]
+        let q = all[e[1].to_u64()]
+        let .Some(s) = seen_at(l, p) else { continue }
+        let .Some(r) = seen_at(l, q) else { continue }
+        // On which side of the line its ends are.
+        let u = ((s.x - a[0]) * dy - (s.y - a[1]) * dx) / long
+        let v = ((r.x - a[0]) * dy - (r.y - a[1]) * dx) / long
+        let near = u.abs() < 0.5 || v.abs() < 0.5
+        if u.abs() < 0.5 { add_crossed(l, deep, a, (dx, dy, long), .Point(e[0]), s, mut out) }
+        if v.abs() < 0.5 { add_crossed(l, deep, a, (dx, dy, long), .Point(e[1]), r, mut out) }
+        if near || (u < 0.0) == (v < 0.0) { continue }
+        let k = u / (u - v)
+        add_crossed(l, deep, a, (dx, dy, long), .Edge(i.to_u32(), along_in(p, q, k)), mixed_seen(s, r, k), mut out)
+    }
+    out.sort_by({ (a: (f32, Under), b: (f32, Under)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    // A vertex comes with each of its edges.
+    let had: Set<u32> = Set.new()
+    let left: Vec<(f32, Under)> = []
+    for o in out { if !(o.1 is .Point(p)) || had.insert(p) { left.push(o) } }
+    left
+}
+priv fn add_crossed(l: Lens, deep: Option<Depths>, a: [f32; 2], d: (f32, f32, f32), under: Under, at: Seen, mut out: Vec<(f32, Under)>) {
+    let k = ((at.x - a[0]) * d.0 + (at.y - a[1]) * d.1) / d.2
+    if k > 1.0 && k < d.2 - 1.0 && shows(l, deep, at) { out.push((k / d.2, under)) }
 }
 /// Something that is near the pointer: how near, which, and where it is seen.
 @derive(Copy)

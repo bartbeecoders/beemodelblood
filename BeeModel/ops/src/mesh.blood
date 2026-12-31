@@ -5,7 +5,6 @@ priv const NO_ROW: str = "there is no row of four-sided faces across this edge"
 priv const FLAT: str = "the object is scaled to 0, so its mesh can't be edited"
 priv const NOTHING: str = "nothing is selected"
 priv const NO_FACES: str = "select one or more faces first"
-priv const LOST: str = "The file had more about these faces, such as normals set by hand, which this version can't carry over: undo brings it back"
 /// Clicks this close to a vertex or an edge mean it.
 priv const NEAR: f32 = 40.0
 
@@ -42,10 +41,10 @@ fn Editor.weave(mut e: Editor, i: u64) {
 pub fn Editor.lens(e: Editor, i: u64) -> bee_scene.Lens { e.camera.lens(e.scene.objects[i].place, e.w, e.h) }
 
 /// The edited mesh takes on another shape, in which the same level is chosen as before.
-priv fn Editor.reshape(mut e: Editor, i: u64, move r: bee_scene.Raised) -> Vec<bee_scene.Slid> {
+fn Editor.reshape(mut e: Editor, i: u64, move r: bee_scene.Raised) -> Vec<bee_scene.Slid> {
     let level = e.level()
     let slid = r.slid.clone()
-    if !e.scene.reshape(i, r.mesh.clone(), r.chosen.clone()) { e.lost = true }
+    e.scene.reshape(i, r.mesh.clone(), r.chosen.clone())
     e.weave(i)
     if r.chosen.level != level { e.scene.choose_in(i, r.chosen.to(level, e.scene.meshes[e.scene.objects[i].mesh], e.net)) }
     slid
@@ -115,17 +114,20 @@ priv fn on_mesh(mut e: Editor, id: str, label: str, g: bee_commands.Given) -> Re
             e.through = !e.through
             return .Ok("")
         }
-        "mesh.extrude_move" | "mesh.inset_move" | "mesh.bevel_move" | "mesh.loop_cut_move" | "mesh.duplicate_move" => return begin(mut e, id, .Move)
+        "mesh.proportional" => {
+            e.wide = !e.wide
+            return .Ok("")
+        }
+        "mesh.extrude_move" | "mesh.inset_move" | "mesh.bevel_move" | "mesh.loop_cut_move" | "mesh.duplicate_move" | "mesh.knife" => return begin(mut e, id, .Move)
         _ => {}
     }
-    e.lost = false
     let r: Result<str, str> = if id == "mesh.edit" { toggle(mut e) } else if e.edited() is .Some(i) { if id.starts_with("mesh.select") || id == "mesh.level" { choose_of(mut e, i, id, g) } else { reform(mut e, i, id, g) } } else { .Err("Tab starts edit mode first") }
     if r.is_err() {
         e.scene.roll_back()
         return r
     }
     if e.keep(label) is .Err(why) { return .Err(why.clone()) }
-    if e.lost { .Ok(LOST) } else { r }
+    r
 }
 priv fn toggle(mut e: Editor) -> Result<str, str> {
     if e.is_editing() {
@@ -180,15 +182,20 @@ priv fn reform(mut e: Editor, i: u64, id: str, g: bee_commands.Given) -> Result<
     let c = e.chosen()
     match id {
         "mesh.move" | "mesh.rotate" | "mesh.scale" => {
-            let was = e.was(i)
-            if was.is_empty() { return .Err(NOTHING) }
-            let middle = middle_of(to, [w.1 for w in was])
-            if id == "mesh.move" { e.shift(i, vector(g, "by") ?? bee_scene.Vec3.zero()) }
-            else if id == "mesh.scale" { e.scene.move_points(i, scaled_points(was, to, back, [bee_scene.Vec3.axis(0), bee_scene.Vec3.axis(1), bee_scene.Vec3.axis(2)], vector(g, "by") ?? rest(.Scale), middle)) }
+            let reach: Option<f32> = if g.number("reach") is .Some(r) && r > 0.0 { .Some(r) } else { .None }
+            let points = e.points(i)
+            if points.is_empty() { return .Err(NOTHING) }
+            let was: Vec<(u32, bee_scene.Vec3, f32)> = if reach is .Some(r) { [w for w in all_from(e.scene, i, points) if w.2 < r] } else { [(p, e.scene.meshes[k].point_at(p), 0.0) for p in points] }
+            let middle = middle_of(to, [w.1 for w in was if w.2 == 0.0])
+            if id == "mesh.move" {
+                let d = back.direction(vector(g, "by") ?? bee_scene.Vec3.zero())
+                if d != bee_scene.Vec3.zero() { e.scene.move_points(i, moved_points(was, reach, d)) }
+            }
+            else if id == "mesh.scale" { e.scene.move_points(i, scaled_points(was, reach, to, back, [bee_scene.Vec3.axis(0), bee_scene.Vec3.axis(1), bee_scene.Vec3.axis(2)], vector(g, "by") ?? rest(.Scale), middle)) }
             else {
                 let axis = vector(g, "axis") ?? bee_scene.Vec3.zero()
                 if !(axis.length() > 1.0e-6) { return .Err("the axis has no direction") }
-                e.scene.move_points(i, turned_points(was, to, back, bee_scene.Mat4.turned(axis.unit(), g.number("degrees") ?? 0.0), middle))
+                e.scene.move_points(i, turned_points(was, reach, to, back, axis.unit(), g.number("degrees") ?? 0.0, middle))
             }
         }
         "mesh.extrude" => {
@@ -226,7 +233,7 @@ priv fn reform(mut e: Editor, i: u64, id: str, g: bee_commands.Given) -> Result<
             let had = e.scene.meshes[k].count()
             if new.count() == had && new.point_count() == e.scene.meshes[k].point_count() { return .Err("no ${what.lower()} are selected as a whole") }
             let gone = had - new.count()
-            if !e.scene.reshape(i, move new, bee_scene.Chosen.none(c.level)) { e.lost = true }
+            e.scene.reshape(i, move new, bee_scene.Chosen.none(c.level))
             return .Ok("Deleted ${counted(gone, "face")}")
         }
         "mesh.dissolve" => {
@@ -263,15 +270,26 @@ priv fn reform(mut e: Editor, i: u64, id: str, g: bee_commands.Given) -> Result<
             if crease is .Some(v) && !(v >= 0.0 && v <= 1.0) { return .Err("a crease is from 0 to 1") }
             let sharp: Option<bool> = if id == "mesh.sharp" { .Some(g.flag("on") != .Some(false)) } else { .None }
             let new = e.scene.meshes[k].marked(e.net, on, sharp, crease)
-            let _ = e.scene.reshape(i, move new, c.clone())
+            e.scene.reshape(i, move new, c.clone())
             if sharp == .Some(true) && !e.scene.objects[i].smooth { return .Ok("It shows when the object is shaded smooth") }
             if crease is .Some(v) && v > 0.0 && !has_rounding(e.scene, i) { return .Ok("It shows with a Subdivision modifier") }
+        }
+        "mesh.normals" => {
+            let on = e.faces(i)
+            let none = !any_of(on)
+            let faces = g.text("way") == .Some("Faces")
+            if faces && none { return .Err(NO_FACES) }
+            if !faces && !e.scene.meshes[k].is_leaning() { return .Err("no normals of this one were set by hand") }
+            if none { on = Vec.filled(on.len(), true) }
+            let new = if faces { e.scene.meshes[k].looking_as(on) } else { e.scene.meshes[k].looking_plain(on) }
+            e.scene.put_looks(i, move new)
+            if !e.scene.objects[i].smooth { return .Ok("It shows when the object is shaded smooth") }
         }
         "mesh.outward" => {
             let on = e.faces(i)
             if !any_of(on) { on = Vec.filled(on.len(), true) }
             let .Some(new) = bee_scene.turned_out(e.scene.meshes[k], e.net, on) else { return .Err("they all look outward already") }
-            if !e.scene.reshape(i, new.clone(), c.clone()) { e.lost = true }
+            e.scene.reshape(i, new.clone(), c.clone())
             return .Ok("All look outward now")
         }
         _ => {
@@ -280,11 +298,11 @@ priv fn reform(mut e: Editor, i: u64, id: str, g: bee_commands.Given) -> Result<
             match id {
                 "mesh.flip" => {
                     let new = bee_scene.flipped(e.scene.meshes[k], on)
-                    if !e.scene.reshape(i, move new, c.clone()) { e.lost = true }
+                    e.scene.reshape(i, move new, c.clone())
                 }
                 "mesh.shade" => {
                     let (new, smooth) = e.scene.meshes[k].shaded(on, g.flag("smooth") == .Some(true), e.scene.objects[i].smooth)
-                    let _ = e.scene.reshape(i, new.clone(), c.clone())
+                    e.scene.reshape(i, new.clone(), c.clone())
                     for j in e.scene.sharing(i) { if e.scene.objects[j].smooth != smooth {
                         e.scene.touch_shape(j)
                         e.scene.objects[j].smooth = smooth
@@ -296,7 +314,7 @@ priv fn reform(mut e: Editor, i: u64, id: str, g: bee_commands.Given) -> Result<
                     if n == on.len() { return .Err("that is all of it: leave something") }
                     let name = e.scene.split_off(i, on)
                     let left = bee_scene.deleted(e.scene.meshes[k], e.net, c, .Face)
-                    if !e.scene.reshape(i, move left, bee_scene.Chosen.none(c.level)) { e.lost = true }
+                    e.scene.reshape(i, move left, bee_scene.Chosen.none(c.level))
                     return .Ok("${counted(n, "face")} now in $name")
                 }
                 _ => return .Err("no command \"$id\"")
@@ -347,7 +365,6 @@ priv fn Editor.choose_in_mesh(mut e: Editor, i: u64, c: bee_scene.Chosen) {
 /// Changes the mesh, and then follows the pointer with what came of it: one step, or none.
 priv fn begin(mut e: Editor, id: str, way: Way) -> Result<str, str> {
     e.end_open("Edit")
-    e.lost = false
     let .Some(i) = e.edited() else { return .Err("Tab starts edit mode first") }
     if e.scene.objects[i].place.inverse().is_none() { return .Err(FLAT) }
     match tool(mut e, i, id, way) {
@@ -377,6 +394,10 @@ priv fn tool(mut e: Editor, i: u64, id: str, way: Way) -> Result<Transform, str>
             e.ring = []
             return .Ok(plain_transform(.Ring, e.scene.objects[i].place.point(bee_scene.Vec3.zero()), e.x, e.y))
         }
+        "mesh.knife" => {
+            e.cutting = .Some(Cutting { cut: bee_scene.Knife.new(e.scene.meshes[e.scene.objects[i].mesh]) })
+            return .Ok(plain_transform(.Knife, e.scene.objects[i].place.point(bee_scene.Vec3.zero()), e.x, e.y))
+        }
         "mesh.extrude_move" => {
             let (n, _) = e.lift(i, false)?
             up = n
@@ -386,7 +407,8 @@ priv fn tool(mut e: Editor, i: u64, id: str, way: Way) -> Result<Transform, str>
     }
     let points = e.points(i)
     if points.is_empty() { return .Err(NOTHING) }
-    let .Some(t) = point_transform(way, e.scene, i, points, e.x, e.y) else { return .Err(FLAT) }
+    let reach: Option<f32> = if e.wide && id.is_empty() { .Some(e.reach) } else { .None }
+    let .Some(t) = point_transform(way, e.scene, i, points, reach, e.x, e.y) else { return .Err(FLAT) }
     let out = t.clone()
     if id == "mesh.extrude_move" { out.name = "Extrude" }
     if id == "mesh.duplicate_move" { out.name = "Duplicate" }
@@ -413,7 +435,8 @@ pub fn Editor.ring_lines(e: Editor) -> Vec<([f32; 4], bool)> {
     let .Some(i) = e.scene.editing else { return [] }
     e.lens(i).lines(e.scene.meshes[e.scene.objects[i].mesh], e.ring, e.sees_through())
 }
-/// The wheel while something follows the pointer: more or fewer of what a tool makes. `false`: it has no such number.
+/// The wheel while something follows the pointer: more or fewer of what a tool makes, or a wider or smaller reach. `false`: it
+/// has no such number.
 pub fn Editor.wheel(mut e: Editor, up: bool) -> bool {
     e.settle()
     let .Some(t) = std.mem.take(mut e.transform) else { return false }
@@ -440,8 +463,12 @@ pub fn Editor.wheel(mut e: Editor, up: bool) -> bool {
             }
         }
         _ => {
-            e.transform = .Some(t)
-            return false
+            let .Some(r) = t.reach else {
+                e.transform = .Some(t)
+                return false
+            }
+            e.reach = (if up { r * 1.1 } else { r / 1.1 }).max(1.0e-4).min(1.0e5)
+            t.reach = .Some(e.reach)
         }
     }
     e.transform = .Some(t)
@@ -451,8 +478,12 @@ pub fn Editor.wheel(mut e: Editor, up: bool) -> bool {
 /// The first button while something follows the pointer: the next step of a tool, or the end.
 pub fn Editor.press(mut e: Editor) {
     e.settle()
-    let ring = if e.transform is .Some(t) { t.way == .Ring } else { return }
-    if !ring {
+    let way: Way = if e.transform is .Some(t) { t.way } else { return }
+    if way == .Knife {
+        slice(mut e)
+        return
+    }
+    if way != .Ring {
         e.finish(true)
         return
     }
@@ -483,8 +514,9 @@ pub fn Editor.press(mut e: Editor) {
         }
     }
 }
-/// The second button: a cut that slides stays in the middle, and all else is dropped.
+/// The second button: a cut that slides stays in the middle, the knife starts another line, and all else is dropped.
 pub fn Editor.drop_it(mut e: Editor) {
+    if e.transform is .Some(t) && t.way == .Knife && another_line(mut e) { return }
     let slides = false
     if std.mem.take(mut e.transform) is .Some(t) {
         if t.way == .Slide {
@@ -517,10 +549,7 @@ priv fn end_ring(mut e: Editor, t: Transform, keep: bool) {
         e.say(why, true)
         return
     }
-    match e.keep(t.name) {
-        .Ok(_) => if e.lost { e.say(LOST, false) }
-        .Err(why) => e.say(why, true)
-    }
+    if e.keep(t.name) is .Err(why) { e.say(why, true) }
 }
 /// How many vertices, edges or faces the mesh in edit mode has, by what clicks select.
 pub fn Editor.how_many_there(e: Editor) -> u64 {

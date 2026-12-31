@@ -2,10 +2,10 @@
 namespace bee_ops
 
 /// `Inset`: along ways of their own, how far and how high. `Bevel`: how wide, along such ways. `Slide`: from one side to the
-/// other, -1 to 1. `Ring`: the pointer chooses an edge to cut across.
+/// other, -1 to 1. `Ring`: the pointer chooses an edge to cut across. `Knife`: it draws a line that cuts.
 @derive(Copy, Eq, Show)
-pub enum Way { Move, Rotate, Scale, Inset, Bevel, Slide, Ring }
-pub fn Way.name(w: Way) -> str { match w { .Move => "Move", .Rotate => "Rotate", .Scale => "Scale", .Inset => "Inset", .Bevel => "Bevel", .Slide | .Ring => "Loop cut" } }
+pub enum Way { Move, Rotate, Scale, Inset, Bevel, Slide, Ring, Knife }
+pub fn Way.name(w: Way) -> str { match w { .Move => "Move", .Rotate => "Rotate", .Scale => "Scale", .Inset => "Inset", .Bevel => "Bevel", .Slide | .Ring => "Loop cut", .Knife => "Knife" } }
 /// Those three that can take each other's place, and have axes.
 priv fn Way.is_free(w: Way) -> bool { w == .Move || w == .Rotate || w == .Scale }
 /// Along one axis, or along the other two.
@@ -16,8 +16,8 @@ pub enum Lock { None, Axis(u64), Plane(u64) }
 @derive(Copy)
 priv struct Item { id: u64, was: bee_scene.Stand, own: bee_scene.Stand }
 
-/// Points of the mesh in edit mode: from where they go, or which way each. `to`: the object's place, and `back` from there.
-priv struct Part { object: u64, to: bee_scene.Mat4, back: bee_scene.Mat4, was: Vec<(u32, bee_scene.Vec3)> = [], slid: Vec<bee_scene.Slid> = [] }
+/// Points of the mesh in edit mode: from where they go and how far each is from the nearest one that is chosen, or which way each. `to`: the object's place, and `back` from there.
+priv struct Part { object: u64, to: bee_scene.Mat4, back: bee_scene.Mat4, was: Vec<(u32, bee_scene.Vec3, f32)> = [], slid: Vec<bee_scene.Slid> = [] }
 
 /// Corners of a map, from where they go in a picture that is so wide for its height; and how that is seen: lying at Z = 0, and 1 high.
 priv struct Sheet { object: u64, wide: f32, was: Vec<(u32, [f32; 2])>, eye: bee_scene.Sight }
@@ -31,6 +31,8 @@ pub struct Transform {
     /// The edge that is cut across.
     pub edge: Option<u32> = .None
     pub lock: Lock = .None
+    /// Points within so many metres of the chosen ones go along, less the farther they are.
+    pub reach: Option<f32> = .None
     /// Along each object's own axes, not the scene's.
     pub own: bool = false
     pub middle: bee_scene.Vec3
@@ -74,12 +76,20 @@ pub fn Transform.new(way: Way, s: bee_scene.Scene, ids: [u64], x: f32, y: f32) -
     Transform { items, lead, ..plain_transform(way, s.middle(ids), x, y) }
 }
 priv fn plain_transform(way: Way, middle: bee_scene.Vec3, x: f32, y: f32) -> Transform { Transform { way, name: way.name(), middle, start: (x, y), real: (x, y), slow: (x, y), value: rest(way) } }
-/// Some points of the mesh in edit mode, about their middle. `None` if its object squashes it flat.
-priv fn point_transform(way: Way, s: bee_scene.Scene, i: u64, points: [u32], x: f32, y: f32) -> Option<Transform> {
+/// All points of a mesh, with how far each is from the nearest of these in the scene. The nearest are first.
+priv fn all_from(s: bee_scene.Scene, i: u64, points: [u32]) -> Vec<(u32, bee_scene.Vec3, f32)> {
+    let k = s.objects[i].mesh
+    let to = s.objects[i].place
+    [(d.0, s.meshes[k].point_at(d.0), d.1) for d in bee_scene.distances([to.point(s.meshes[k].point_at(p.to_u32())) for p in 0..s.meshes[k].point_count()], points)]
+}
+/// Some points of the mesh in edit mode, about their middle. `reach`: others go along. `None` if its object squashes it flat.
+priv fn point_transform(way: Way, s: bee_scene.Scene, i: u64, points: [u32], reach: Option<f32>, x: f32, y: f32) -> Option<Transform> {
     let to = s.objects[i].place
     let .Some(back) = to.inverse() else { return .None }
-    let was: Vec<(u32, bee_scene.Vec3)> = [(p, s.meshes[s.objects[i].mesh].point_at(p)) for p in points]
-    let t = plain_transform(way, middle_of(to, [w.1 for w in was]), x, y)
+    // With a reach all of them: it can grow.
+    let was: Vec<(u32, bee_scene.Vec3, f32)> = if reach.is_some() { all_from(s, i, points) } else { [(p, s.meshes[s.objects[i].mesh].point_at(p), 0.0) for p in points] }
+    let t = plain_transform(way, middle_of(to, [w.1 for w in was if w.2 == 0.0]), x, y)
+    t.reach = reach
     t.part = .Some(Part { object: i, to, back, was })
     .Some(t)
 }
@@ -117,6 +127,18 @@ pub fn Transform.anew(mut t: Transform, move slid: Vec<bee_scene.Slid>) {
     }
     p.slid = slid
     t.part = .Some(p)
+}
+/// Others start to go along, or stop. `None` if that isn't for what it does.
+fn Transform.widen(mut t: Transform, mut s: bee_scene.Scene, reach: f32) -> Option<bool> {
+    if !t.way.is_free() || t.name != t.way.name() { return .None }
+    let .Some(p) = std.mem.take(mut t.part) else { return .None }
+    s.move_points(p.object, [(w.0, w.1) for w in p.was])
+    p.was = [w for w in p.was if w.2 == 0.0]
+    let on = t.reach.is_none()
+    if on { p.was = all_from(s, p.object, [w.0 for w in p.was]) }
+    t.reach = if on { .Some(reach) } else { .None }
+    t.part = .Some(p)
+    .Some(on)
 }
 /// It starts along this direction, until another axis is chosen.
 pub fn Transform.along(mut t: Transform, z: bee_scene.Vec3) {
@@ -165,7 +187,7 @@ priv fn fields(t: Transform) -> Vec<u64> {
 priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
 /// `key`: as in a table of keys, without Ctrl and the like.
 pub fn Transform.key(mut t: Transform, key: str, shift: bool) {
-    if t.way == .Ring { return }
+    if t.way == .Ring || t.way == .Knife { return }
     for a in 0..3 { if key == AXES[a] {
         if !t.way.is_free() { return }
         if t.frame.is_some() {
@@ -336,7 +358,7 @@ priv fn pointed(t: Transform, eye: bee_scene.Sight) -> Option<bee_scene.Vec3> {
             let long = (dx * dx + dy * dy).max(400.0)
             .Some(bee_scene.Vec3.new((((t.slow.0 - t.start.0) * dx + (t.slow.1 - t.start.1) * dy) * 2.0 / long).max(-1.0).min(1.0), 0.0, 0.0))
         }
-        .Ring => .Some(bee_scene.Vec3.zero())
+        .Ring | .Knife => .Some(bee_scene.Vec3.zero())
     }
 }
 priv fn apart(a: (f32, f32), b: (f32, f32)) -> f32 { ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt() }
@@ -361,7 +383,7 @@ priv fn wanted(t: Transform, eye: bee_scene.Sight) -> bee_scene.Vec3 {
     let .Some(v) = pointed(t, eye) else { return t.value }
     if !(v.length() < 1.0e6) { return t.value }
     if !t.ctrl { return v }
-    let step: f32 = match t.way { .Move => (if t.sheet.is_some() { 0.125f32 } else { 1.0f32 }) * (if t.shift { 0.1f32 } else { 1.0f32 }), .Rotate => if t.shift { 1.0 } else { 5.0 }, .Scale | .Inset | .Bevel | .Slide | .Ring => if t.shift { 0.01 } else { 0.1 } }
+    let step: f32 = match t.way { .Move => (if t.sheet.is_some() { 0.125f32 } else { 1.0f32 }) * (if t.shift { 0.1f32 } else { 1.0f32 }), .Rotate => if t.shift { 1.0 } else { 5.0 }, .Scale | .Inset | .Bevel | .Slide | .Ring | .Knife => if t.shift { 0.01 } else { 0.1 } }
     bee_scene.Vec3.new(snapped(v.x, step), snapped(v.y, step), snapped(v.z, step))
 }
 priv fn snapped(v: f32, step: f32) -> f32 { (v / step).round() * step }
@@ -425,25 +447,51 @@ priv fn scaled_places(was: [(u32, [f32; 2])], m: [f32; 2], x: f32, y: f32) -> Ve
 /// Where the points of a mesh go. What doesn't move stays exactly where it was.
 priv fn places_of(t: Transform, p: Part, eye: bee_scene.Sight) -> Vec<(u32, bee_scene.Vec3)> {
     let v = t.value
-    if v == rest(t.way) { return p.was.clone() }
+    if v == rest(t.way) { return [(w.0, w.1) for w in p.was] }
     let axes: [bee_scene.Vec3; 3] = [axis(t, 0, 0), axis(t, 0, 1), axis(t, 0, 2)]
     match t.way {
         .Move => {
             let by = if t.lock == .None { v } else { axes[0].times(v.x).plus(axes[1].times(v.y)).plus(axes[2].times(v.z)) }
             let d = p.back.direction(by)
-            [(w.0, w.1.plus(d)) for w in p.was]
+            moved_points(p.was, t.reach, d)
         }
-        .Rotate => turned_points(p.was, p.to, p.back, bee_scene.Mat4.turned(if t.lock is .Axis(a) { axes[a] } else { eye.axes.back.times(-1.0) }, v.x), t.middle)
-        _ => scaled_points(p.was, p.to, p.back, axes, v, t.middle)
+        .Rotate => turned_points(p.was, t.reach, p.to, p.back, if t.lock is .Axis(a) { axes[a] } else { eye.axes.back.times(-1.0) }, v.x, t.middle)
+        _ => scaled_points(p.was, t.reach, p.to, p.back, axes, v, t.middle)
     }
 }
-priv fn turned_points(was: [(u32, bee_scene.Vec3)], to: bee_scene.Mat4, back: bee_scene.Mat4, r: bee_scene.Mat4, middle: bee_scene.Vec3) -> Vec<(u32, bee_scene.Vec3)> { [(w.0, back.point(middle.plus(r.direction(to.point(w.1).minus(middle))))) for w in was] }
-priv fn scaled_points(was: [(u32, bee_scene.Vec3)], to: bee_scene.Mat4, back: bee_scene.Mat4, axes: [bee_scene.Vec3; 3], by: bee_scene.Vec3, middle: bee_scene.Vec3) -> Vec<(u32, bee_scene.Vec3)> {
+/// How much of it a point does that is so far from the chosen ones.
+priv fn share_of(far: f32, reach: Option<f32>) -> f32 { if reach is .Some(r) { bee_scene.falloff(far, r) } else { 1.0 } }
+priv fn moved_points(was: [(u32, bee_scene.Vec3, f32)], reach: Option<f32>, by: bee_scene.Vec3) -> Vec<(u32, bee_scene.Vec3)> {
     let out: Vec<(u32, bee_scene.Vec3)> = Vec.with_capacity(was.len())
     for w in was {
+        let k = share_of(w.2, reach)
+        out.push((w.0, if k == 0.0 { w.1 } else { w.1.plus(by.times(k)) }))
+    }
+    out
+}
+priv fn turned_points(was: [(u32, bee_scene.Vec3, f32)], reach: Option<f32>, to: bee_scene.Mat4, back: bee_scene.Mat4, axis: bee_scene.Vec3, degrees: f32, middle: bee_scene.Vec3) -> Vec<(u32, bee_scene.Vec3)> {
+    let whole = bee_scene.Mat4.turned(axis, degrees)
+    let out: Vec<(u32, bee_scene.Vec3)> = Vec.with_capacity(was.len())
+    for w in was {
+        let k = share_of(w.2, reach)
+        let r = if k == 1.0 || k == 0.0 { whole } else { bee_scene.Mat4.turned(axis, degrees * k) }
+        out.push((w.0, if k == 0.0 { w.1 } else { back.point(middle.plus(r.direction(to.point(w.1).minus(middle)))) }))
+    }
+    out
+}
+priv fn scaled_points(was: [(u32, bee_scene.Vec3, f32)], reach: Option<f32>, to: bee_scene.Mat4, back: bee_scene.Mat4, axes: [bee_scene.Vec3; 3], by: bee_scene.Vec3, middle: bee_scene.Vec3) -> Vec<(u32, bee_scene.Vec3)> {
+    let one = rest(.Scale)
+    let out: Vec<(u32, bee_scene.Vec3)> = Vec.with_capacity(was.len())
+    for w in was {
+        let k = share_of(w.2, reach)
+        if k == 0.0 {
+            out.push((w.0, w.1))
+            continue
+        }
+        let v = one.plus(by.minus(one).times(k))
         let away = to.point(w.1).minus(middle)
         let at = middle
-        for i in 0..3 { at = at.plus(axes[i].times(away.dot(axes[i]) * by.get(i))) }
+        for i in 0..3 { at = at.plus(axes[i].times(away.dot(axes[i]) * v.get(i))) }
         out.push((w.0, back.point(at)))
     }
     out
@@ -458,6 +506,7 @@ priv fn plain(v: f32, least: f32, digits: u64) -> str { std.text.fmt_f32_fixed_t
 pub fn Transform.says(t: Transform) -> str {
     let out = t.name.clone()
     match t.way {
+        .Knife => return out
         .Ring => return "$out, ${counted(t.count, "cut")}"
         .Bevel => out.push(", ${counted(t.count, "segment")}")
         .Slide => out.push(", ${counted(t.count, "cut")}")
@@ -475,6 +524,7 @@ pub fn Transform.says(t: Transform) -> str {
         out.push("   narrower where there is no room")
         break
     } } }
+    if t.reach is .Some(r) { out.push("   reach ${std.text.fmt_f32_fixed_ties_even(r, 2)}") }
     if t.frame.is_some() {
         out.push("   out of the surface; X, Y or Z: another way")
         return out

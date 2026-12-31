@@ -1,6 +1,6 @@
 //! `bring scenes IN OUT`: every Blender and glTF file in the folder IN as a scene that beemodelrt would have of it, NAME.bee in the folder OUT;
 //! and what it says that isn't there, or why there is none. `bring told IN OUT`: what is in all the .bee files of the folder IN, as text in
-//! the one file OUT. What the Blood version doesn't have yet is left out: normals set by hand, and a sky of photographs.
+//! the one file OUT. What the Blood version doesn't have yet is left out: a sky of photographs.
 use std::fmt::Write;
 use std::path::Path;
 
@@ -68,6 +68,7 @@ fn shape(o: &mut String, s: &bee_files::Shape) {
     nums(o, "slots", &slots.iter().map(|v| *v as f32).collect::<Vec<f32>>());
     nums(o, "seams", &wide(&s.seams.concat()));
     nums(o, "flat", &wide(&s.flat));
+    nums(o, "leans", &s.leans.concat());
     nums(o, "pulls", &s.pulls.iter().flatten().flat_map(|p| [p.0 as f32, p.1]).collect::<Vec<f32>>());
     nums(o, "marks", &s.marks.iter().flat_map(|m| [m.0[0] as f32, m.0[1] as f32, m.1 as f32, m.2]).collect::<Vec<f32>>());
 }
