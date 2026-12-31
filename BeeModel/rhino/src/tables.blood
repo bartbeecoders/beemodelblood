@@ -1,0 +1,424 @@
+/// What a .3dm file has lists of: layers, materials, blocks, and its objects with what is said of each.
+namespace bee_rhino
+
+/// `color_by`, `stuff_by`: 0 its layer, 1 itself, 2 its material, 3 the block that it is in. `stuff`: the number of a material.
+/// `mode`: 1 hidden, 2 locked, 3 only a part of a block. `page`: it is on a sheet of paper, not in the model.
+struct Said {
+    id: (u64, u64) = NOBODY
+    layer: i32 = 0
+    stuff: i32 = -1
+    name: str = ""
+    color: [u8; 4] = [0, 0, 0, 0]
+    shown: bool = true
+    mode: u32 = 0
+    color_by: u32 = 0
+    stuff_by: u32 = 0
+    page: bool = false
+    /// The last of the groups that it is in, which has the others in it, or -1.
+    group: i32 = -1
+}
+struct Layer { number: i32 = 0, id: (u64, u64) = NOBODY, parent: (u64, u64) = NOBODY, name: str = "", color: [u8; 4] = [0, 0, 0, 0], stuff: i32 = -1, hidden: bool = false, locked: bool = false }
+/// `shine`: from 0 to 255. `picture`: the file that is its colour, and how that lies: in rows of four.
+struct Stuff { number: i32 = -1, name: str = "", color: [u8; 4] = [255, 255, 255, 0], glow: [u8; 4] = [0, 0, 0, 0], through: [u8; 4] = [255, 255, 255, 0], ior: f64 = 1.0, mirror: f64 = 0.0, shine: f64 = 0.0, clear: f64 = 0.0, picture: str = "", lie: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+/// Objects that go together, and can be there more than once. `elsewhere`: it is only in another file.
+struct Block { id: (u64, u64) = NOBODY, name: str = "", has: Vec<(u64, u64)> = [], elsewhere: bool = false }
+struct Thing { item: Item, said: Said }
+struct Tables { layers: Vec<Layer> = [], stuffs: Vec<Stuff> = [], blocks: Vec<Block> = [], things: Vec<Thing> = [], bad: u64 = 0, cut: bool = false, unit: Option<f64> = .None }
+
+const HEAD: str = "3D Geometry File Format "
+
+/// The beginning, and where the rest starts.
+fn File.open(move d: Vec<u8>) -> Result<(File, Cur), str> {
+    // Other programs may have put something in front of it.
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    let head = std.bytes.of_str(HEAD)
+    while i + 32 <= d.len() && i < 33554432 {
+        if d[i] == '3' && std.bytes.eq(d[i..i + 24], head) {
+            at = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(from) = at else { return .Err("it isn't a Rhino file") }
+    let version: u32 = 0
+    for k in from + 24..from + 32 { if d[k] >= '0' && d[k] <= '9' { version = version * 10 + (d[k] - '0').to_u32() } else if d[k] != ' ' { version = 0 } }
+    // The second one was a trial.
+    if d[from + 31] == 'X' { version = 2 }
+    if version == 0 || version > 999 { return .Err("it isn't a Rhino file, or a damaged one") }
+    let to = d.len()
+    .Ok((File { d, version }, Cur { at: from + 32, to }))
+}
+
+priv const TABLE: u32 = 0x1000_0000
+/// All of it that is wanted.
+fn File.tables(mut f: File, move c: Cur, stop: () -> bool) -> Result<Tables, str> {
+    let t = Tables {}
+    // Which units it has is said in one table, and by whom it was written in the one before.
+    let look = c
+    let any = false
+    loop {
+        let .Some(k) = f.chunk(mut look) else {
+            t.cut = true
+            break
+        }
+        if k.code == 0x7FFF { break }
+        if k.code & 0xffff_0000 != TABLE { continue }
+        any = true
+        if k.code == 0x1000_0014 { while f.chunk(mut k.body) is .Some(r) { if r.code == 0xA000_0026 { f.by = (r.value & 0xffff_ffff).to_u32() } } }
+        if k.code == 0x1000_0015 { while f.chunk(mut k.body) is .Some(r) { if r.code == 0x2000_8031 { t.unit = f.units(r.body) } } }
+    }
+    if !any { return .Err(if f.version == 1 { "it is of Rhino 1, which can't be read: open it in a newer Rhino and save it again" } else { "it is damaged: there is nothing in it" }) }
+    if f.version == 1 { return .Err("it is of Rhino 1, which can't be read: open it in a newer Rhino and save it again") }
+    if t.unit is .Some(k) { f.k = k }
+    loop {
+        let table = match f.chunk(mut c) {
+            .Some(k) => k
+            // The last one can be cut off: what is there of it is read.
+            .None => f.torn(mut c) ?? Chunk { code: 0x7FFF, value: 0, body: c }
+        }
+        if table.code == 0x7FFF { break }
+        while f.chunk(mut table.body) is .Some(r) {
+            if r.code == 0xFFFF_FFFF { break }
+            if stop() { return .Err("it was stopped") }
+            f.record(table.code, r.body, mut t)
+        }
+    }
+    .Ok(move t)
+}
+priv fn File.torn(f: File, mut c: Cur) -> Option<Chunk> {
+    let code = f.u32(mut c)?
+    if code & 0xffff_0000 != TABLE { return .None }
+    c.skip(if f.version >= 50 { 8 } else { 4 })?
+    let body = c
+    c.at = c.to
+    .Some(Chunk { code, value: 0, body })
+}
+priv fn File.record(f: File, table: u32, move b: Cur, mut t: Tables) {
+    match table {
+        0x1000_0010 => if f.item(mut b) is .Some(i) && i.kind == MATERIAL {
+            let m = Stuff {}
+            let _ = f.stuff(i.body, mut m)
+            t.stuffs.push(m)
+        }
+        0x1000_0011 => if f.item(mut b) is .Some(i) && i.kind == LAYER {
+            let l = Layer { number: t.layers.len().to_i32() }
+            let _ = f.layer(i.body, mut l)
+            t.layers.push(l)
+        }
+        0x1000_0012 => if f.lit(b) is .Some(x) { t.things.push(move x) } else { t.bad = t.bad + 1 }
+        0x1000_0021 => if f.item(mut b) is .Some(i) && i.kind == BLOCK_KIND {
+            let k = Block {}
+            let _ = f.block(i.body, mut k)
+            t.blocks.push(k)
+        }
+        0x1000_0013 => if f.thing(b) is .Some(x) { t.things.push(move x) } else { t.bad = t.bad + 1 }
+        _ => {}
+    }
+}
+priv fn File.thing(f: File, move b: Cur) -> Option<Thing> {
+    let first = f.chunk(mut b)?
+    if first.code != 0x8200_0071 { return .None }
+    let item = f.item(mut b)?
+    let said = Said {}
+    while f.chunk(mut b) is .Some(k) {
+        if k.code == 0x8200_007F { break }
+        if k.code == 0x0200_8072 { let _ = f.said(k.body, mut said) }
+    }
+    .Some(Thing { item, said })
+}
+
+/// The same of a light, which has a list of its own.
+priv fn File.lit(f: File, move b: Cur) -> Option<Thing> {
+    let item = f.item(mut b)?
+    let said = Said {}
+    while f.chunk(mut b) is .Some(k) {
+        if k.code == 0x8200_006F { break }
+        if k.code == 0x0200_8061 { let _ = f.said(k.body, mut said) }
+    }
+    .Some(Thing { item, said })
+}
+
+/// Metres in a unit. `None`: it has none.
+priv fn File.units(f: File, move c: Cur) -> Option<f64> {
+    let form = f.i32(mut c)?
+    if form < 100 || form >= 200 { return .None }
+    let unit = f.i32(mut c)?
+    c.skip(24)?
+    let own = 1.0
+    if form >= 102 {
+        c.skip(8)?
+        own = f.f64(mut c)?
+    }
+    let k: f64 = match unit {
+        1 => 1.0e-6
+        2 => 0.001
+        3 => 0.01
+        4 => 1.0
+        5 => 1000.0
+        6 => 2.54e-8
+        7 => 2.54e-5
+        8 => 0.0254
+        9 => 0.3048
+        10 => 1609.344
+        11 => own
+        12 => 1.0e-10
+        13 => 1.0e-9
+        14 => 0.1
+        15 => 10.0
+        16 => 100.0
+        17 => 1.0e6
+        18 => 1.0e9
+        19 => 0.9144
+        20 => 0.0254 / 72.0
+        21 => 0.0254 / 6.0
+        22 => 1852.0
+        23 => 1.4959787e11
+        24 => 9.4607304725808e15
+        25 => 3.08567758e16
+        _ => return .None
+    }
+    if k > 0.0 && k.is_finite() { .Some(k) } else { .None }
+}
+
+/// What is said of an object. What was read before something is wrong stays.
+priv fn File.said(f: File, move c: Cur, mut s: Said) -> Option<()> {
+    if f.version < 5 || f.by < 200712190 { return f.said_before(c, mut s) }
+    let (major, _) = f.form(mut c)?
+    if major != 2 { return .None }
+    s.id = f.id(mut c)?
+    s.layer = f.i32(mut c)?
+    // Only what isn't as usual, each with its number in front; they go up.
+    let last: u32 = 0
+    loop {
+        let what = f.u8(mut c)?.to_u32()
+        if what == 0 { return .Some(()) }
+        if what <= last { return .None }
+        last = what
+        match what {
+            1 => s.name = f.text(mut c)?
+            2 => { let _ = f.text(mut c)? }
+            3 | 10 => c.skip(4)?
+            4 => s.stuff = f.i32(mut c)?
+            5 => { let _ = f.part(mut c, PLAIN)? }
+            6 => s.color = f.color(mut c)?
+            7 => c.skip(4)?
+            8 => c.skip(8)?
+            9 | 14 | 15 | 17 => c.skip(1)?
+            11 => s.shown = f.yes(mut c)?
+            12 => s.mode = f.u8(mut c)?.to_u32() & 15
+            13 => s.color_by = f.u8(mut c)?.to_u32()
+            16 => s.stuff_by = f.u8(mut c)?.to_u32()
+            18 => {
+                for _ in 0..f.count(mut c, 4)? { s.group = f.i32(mut c)? }
+            }
+            19 => s.page = f.u8(mut c)? == 1
+            // Nothing is wanted after these.
+            _ => return .Some(())
+        }
+    }
+}
+/// The same in files of before Rhino 5.
+priv fn File.said_before(f: File, move c: Cur, mut s: Said) -> Option<()> {
+    let (major, minor) = f.form(mut c)?
+    if major != 1 { return .None }
+    s.id = f.id(mut c)?
+    s.layer = f.i32(mut c)?
+    s.stuff = f.i32(mut c)?
+    s.color = f.color(mut c)?
+    c.skip(2 + 2 + 8 + 8 + 4)?
+    s.mode = f.u8(mut c)?.to_u32() & 15
+    s.color_by = f.u8(mut c)?.to_u32()
+    c.skip(1)?
+    s.stuff_by = f.u8(mut c)?.to_u32()
+    s.name = f.text(mut c)?
+    let _ = f.text(mut c)?
+    if minor < 1 { return .Some(()) }
+    for _ in 0..f.count(mut c, 4)? { s.group = f.i32(mut c)? }
+    if minor < 2 { return .Some(()) }
+    s.shown = f.yes(mut c)?
+    if minor < 6 { return .Some(()) }
+    let m = f.count(mut c, 32)?
+    c.skip(m * 32 + 4 + 1 + 4 + 1 + 8 + 4)?
+    s.page = f.u8(mut c)? == 1
+    .Some(())
+}
+priv fn File.layer(f: File, move c: Cur, mut l: Layer) -> Option<()> {
+    let (major, minor) = f.form(mut c)?
+    if major != 1 { return .None }
+    let mode = f.i32(mut c)?
+    l.hidden = mode == 1
+    l.locked = mode == 2
+    l.number = f.i32(mut c)?
+    c.skip(4)?
+    l.stuff = f.i32(mut c)?
+    c.skip(4)?
+    l.color = f.color(mut c)?
+    c.skip(2 + 2 + 8 + 8)?
+    l.name = f.text(mut c)?
+    if minor < 1 { return .Some(()) }
+    if !f.yes(mut c)? { l.hidden = true }
+    if minor < 4 { return .Some(()) }
+    c.skip(4 + 4 + 8)?
+    if f.yes(mut c)? { l.locked = true }
+    if minor < 5 { return .Some(()) }
+    l.id = f.id(mut c)?
+    if minor >= 6 && f.by > 200505110 { l.parent = f.id(mut c)? }
+    .Some(())
+}
+/// What it is called, its own name and its number, in files of Rhino 6 and later. There are two ways to write that.
+priv fn File.called(f: File, mut c: Cur) -> Option<((u64, u64), i32, str)> {
+    let k = f.chunk(mut c)?
+    let id = NOBODY
+    let number: i32 = -1
+    let name = ""
+    let b = k.body
+    c.skip(0)?
+    let _ = f.i32(mut b)?
+    let _ = f.i32(mut b)?
+    if k.code == PLAIN {
+        let has = f.u32(mut b)?
+        if has & 1 != 0 { id = f.id(mut b)? }
+        if has & 2 != 0 { b.skip(16)? }
+        if has & 4 != 0 { number = f.i32(mut b)? }
+        if has & 8 != 0 { name = f.text(mut b)? }
+        return .Some((id, number, name))
+    }
+    if k.code != 0x4000_8002 { return .None }
+    // Each with a byte that says whether it is there.
+    if f.u8(mut b)? == 1 { b.skip(12)? }
+    if f.u8(mut b)? == 1 { id = f.id(mut b)? }
+    if f.u8(mut b)? == 1 { b.skip(4)? }
+    if f.u8(mut b)? == 1 { number = f.i32(mut b)? }
+    if f.u8(mut b)? == 1 { name = f.text(mut b)? }
+    .Some((id, number, name))
+}
+priv fn File.stuff(f: File, move c: Cur, mut m: Stuff) -> Option<()> {
+    if f.version >= 60 && f.by >= 2348833910 {
+        let (b, _, _) = f.plain(mut c)?
+        let (_, number, name) = f.called(mut b)?
+        m.number = number
+        m.name = name
+        b.skip(16)?
+        return f.shine(b, mut m)
+    }
+    let (major, minor) = f.form(mut c)?
+    if major == 2 {
+        let (b, _, _) = f.plain(mut c)?
+        b.skip(16)?
+        m.number = f.i32(mut b)?
+        m.name = f.text(mut b)?
+        b.skip(16)?
+        return f.shine(b, mut m)
+    }
+    if major != 1 { return .None }
+    c.skip(4)?
+    m.color = f.color(mut c)?
+    m.glow = f.color(mut c)?
+    c.skip(4)?
+    m.shine = f.f64(mut c)?
+    m.clear = f.f64(mut c)?
+    c.skip(4 + 4 + 2 + 2 + 8 + 8)?
+    m.picture = f.text(mut c)?
+    c.skip(8)?
+    let _ = f.text(mut c)?
+    c.skip(4 + 4 + 8)?
+    let _ = f.text(mut c)?
+    c.skip(8)?
+    m.number = f.i32(mut c)?
+    c.skip(16)?
+    let _ = f.text(mut c)?
+    m.name = f.text(mut c)?
+    if minor < 1 { return .Some(()) }
+    c.skip(16 + 4)?
+    m.through = f.color(mut c)?
+    m.ior = f.f64(mut c)?
+    .Some(())
+}
+priv fn File.shine(f: File, move b: Cur, mut m: Stuff) -> Option<()> {
+    b.skip(4)?
+    m.color = f.color(mut b)?
+    m.glow = f.color(mut b)?
+    b.skip(4 + 4)?
+    m.through = f.color(mut b)?
+    m.ior = f.f64(mut b)?
+    m.mirror = f.f64(mut b)?
+    m.shine = f.f64(mut b)?
+    m.clear = f.f64(mut b)?
+    let (t, _, _) = f.plain(mut b)?
+    let n = f.count(mut t, 1)?
+    for _ in 0..n {
+        let i = f.item(mut t)?
+        if i.kind == TEXTURE && m.picture.is_empty() { let _ = f.texture(i.body, mut m) }
+    }
+    .Some(())
+}
+/// Only the one that is its colour.
+priv fn File.texture(f: File, move c: Cur, mut m: Stuff) -> Option<()> {
+    let (b, _, _) = f.plain(mut c)?
+    b.skip(16 + 4)?
+    let path = f.text(mut b)?
+    let on = f.yes(mut b)?
+    let kind = f.i32(mut b)?
+    if !on || kind != 1 { return .None }
+    m.picture = path
+    b.skip(6 * 4)?
+    let lie: [f64; 16] = [0.0; 16]
+    for i in 0..16 { lie[i] = f.f64(mut b)? }
+    for v in lie { if !v.is_finite() { return .None } }
+    m.lie = lie
+    .Some(())
+}
+priv fn File.block(f: File, move c: Cur, mut k: Block) -> Option<()> {
+    let peek = c
+    let new = f.version > 50 && (f.version > 60 || f.by > 2348834153) && (try_code(f, mut peek) ?? 0) == PLAIN
+    if new {
+        let (b, _, _) = f.plain(mut c)?
+        let (id, _, name) = f.called(mut b)?
+        k.id = id
+        k.name = name
+        k.elsewhere = f.u32(mut b)? == 3
+        let _ = f.part(mut b, PLAIN)?
+        for _ in 0..3 { let _ = f.text(mut b)? }
+        b.skip(48)?
+        if f.yes(mut b)? { k.has = f.ids(mut b)? }
+        return .Some(())
+    }
+    let (major, _) = f.form(mut c)?
+    if major != 1 { return .None }
+    k.id = f.id(mut c)?
+    k.has = f.ids(mut c)?
+    k.name = f.text(mut c)?
+    for _ in 0..3 { let _ = f.text(mut c)? }
+    c.skip(48)?
+    k.elsewhere = f.u32(mut c)? == 3
+    .Some(())
+}
+priv fn try_code(f: File, mut c: Cur) -> Option<u32> { f.u32(mut c) }
+priv fn File.ids(f: File, mut c: Cur) -> Option<Vec<(u64, u64)>> {
+    let n = f.count(mut c, 16)?
+    let out: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(f.id(mut c)?) }
+    .Some(out)
+}
+/// Which block, and where it lies: by columns, in metres.
+fn File.placed(f: File, move c: Cur) -> Option<((u64, u64), [f64; 16])> {
+    let (major, _) = f.form(mut c)?
+    if major != 1 { return .None }
+    let id = f.id(mut c)?
+    let m: [f64; 16] = [0.0; 16]
+    for row in 0..4 { for col in 0..4 {
+        let v = f.f64(mut c)?
+        if !v.is_finite() { return .None }
+        m[col * 4 + row] = v
+    } }
+    // Without perspective.
+    let w = m[15]
+    if w == 0.0 { return .None }
+    for col in 0..4 { for row in 0..3 { m[col * 4 + row] = m[col * 4 + row] / w * (if col == 3 { f.k } else { 1.0 }) } }
+    m[3] = 0.0
+    m[7] = 0.0
+    m[11] = 0.0
+    m[15] = 1.0
+    .Some((id, m))
+}

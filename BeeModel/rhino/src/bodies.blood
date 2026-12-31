@@ -1,0 +1,587 @@
+/// Solids and surfaces: their exact faces, and the meshes by which Rhino shows them if those are kept in the file.
+namespace bee_rhino
+
+/// `show`: the mesh that was kept, `all`: of every face of it. `closed`: Rhino says that it is a solid.
+struct Body { given: bee_step.Given = bee_step.Given {}, show: Soup = Soup {}, all: bool = false, closed: bool = false }
+const NO_GROUND: u64 = 0xffff_ffff
+
+fn is_surface(kind: u64) -> bool { match kind { NURBS_SURFACE | PLANE_SURFACE | REV_SURFACE | SUM_SURFACE => true, _ => false } }
+fn File.ground(f: File, i: Item) -> Option<bee_step.Ground> {
+    let c = i.body
+    match i.kind {
+        PLANE_SURFACE => {
+            let _ = f.first(mut c)?
+            let o = f.point(mut c)?
+            .Some(.Flat { o, x: f.three(mut c)?, y: f.three(mut c)? })
+        }
+        NURBS_SURFACE => .Some(f.net(mut c)?.ground())
+        REV_SURFACE => {
+            let (major, _) = f.form(mut c)?
+            if major != 1 && major != 2 { return .None }
+            let o = f.point(mut c)?
+            let z = unit(minus(f.point(mut c)?, o))?
+            c.skip(if major == 2 { 32 } else { 16 } + 48)?
+            let other = f.i32(mut c)? != 0
+            if f.u8(mut c)? == 0 { return .None }
+            let path = joined(f.curve(f.item(mut c)?, DEEP)?)?
+            // With its two ways changed it looks the other way: as it does if the curve goes back.
+            .Some(.Turned { path: (if other { path.turned() } else { path }).way(), o, z })
+        }
+        SUM_SURFACE => {
+            let _ = f.first(mut c)?
+            let o = f.point(mut c)?
+            c.skip(48)?
+            let a = joined(f.curve(f.item(mut c)?, DEEP)?)?
+            let b = joined(f.curve(f.item(mut c)?, DEEP)?)?
+            .Some(sum_of(o, a.bent(), b.bent()).ground())
+        }
+        _ => .None
+    }
+}
+/// The curve that something lies along. That of an arc needn't begin where it does, but go its way.
+priv fn Line.way(l: Line) -> bee_step.Path { l.path() }
+struct Net { degrees: [u64; 2], counts: [u64; 2], points: Vec<[f64; 4]>, us: Vec<f64>, vs: Vec<f64> }
+fn Net.ground(n: Net) -> bee_step.Ground { .Net { degrees: n.degrees, counts: n.counts, points: n.points.clone(), us: n.us.clone(), vs: n.vs.clone() } }
+priv fn sum_of(o: [f64; 3], a: bee_step.Bent, b: bee_step.Bent) -> Net {
+    let points: Vec<[f64; 4]> = Vec.with_capacity(a.points.len() * b.points.len())
+    for p in a.points { for q in b.points {
+        let v = plus(plus(o, flat(p), 1.0), flat(q), 1.0)
+        let w = p[3] * q[3]
+        points.push([v[0] * w, v[1] * w, v[2] * w, w])
+    } }
+    Net { degrees: [a.degree, b.degree], counts: [a.points.len(), b.points.len()], points, us: a.knots.clone(), vs: b.knots.clone() }
+}
+fn File.net(f: File, mut c: Cur) -> Option<Net> {
+    let _ = f.first(mut c)?
+    let dim = f.i32(mut c)?
+    let heavy = f.i32(mut c)? != 0
+    let (p, q) = (f.i32(mut c)?, f.i32(mut c)?)
+    let (m, n) = (f.count(mut c, 8)?, f.count(mut c, 8)?)
+    if dim != 3 || p < 2 || p > 26 || q < 2 || q > 26 || m < p.to_u64() || n < q.to_u64() || m * n > MANY { return .None }
+    c.skip(8 + 48)?
+    let degrees: [u64; 2] = [p.to_u64() - 1, q.to_u64() - 1]
+    let k = f.count(mut c, 8)?
+    if k + 1 != m + degrees[0] { return .None }
+    let us = f.knots(mut c, k)?
+    k = f.count(mut c, 8)?
+    if k + 1 != n + degrees[1] { return .None }
+    let vs = f.knots(mut c, k)?
+    if f.count(mut c, 24)? != m * n { return .None }
+    let points: Vec<[f64; 4]> = Vec.with_capacity(m * n)
+    for _ in 0..m * n { points.push(f.weighed(mut c, 3, heavy)?) }
+    .Some(Net { degrees, counts: [m, n], points, us, vs })
+}
+
+// ---- solids and surfaces with trimmed faces
+/// An edge as the file has it.
+priv struct Rail { line: Option<Line>, on: bool, ends: (u32, u32) }
+/// Along which edge, or -1, and whether against how that goes.
+@derive(Copy)
+priv struct Trim { edge: i32, back: bool }
+/// `turned`: it looks the other way than what it lies on.
+priv struct Flap { ground: i32, turned: bool, loops: Vec<u64> }
+priv fn at_of(i: i32) -> u64 { if i < 0 { NO_GROUND } else { i.to_u64() } }
+
+fn File.brep(f: File, i: Item) -> Option<Body> {
+    let c = i.body
+    let (major, minor) = f.form(mut c)?
+    if major == 2 { return f.brep_before(c) }
+    if major != 3 { return .None }
+    let _ = f.part(mut c, PLAIN)?
+    let curves = f.curves(mut c)?
+    let g = bee_step.Given {}
+    let (s, n, _) = f.listed(mut c, 4)?
+    let grounds: Vec<Option<bee_step.Ground>> = []
+    for _ in 0..n { grounds.push(if f.i32(mut s)? == 1 { f.ground(f.item(mut s)?) } else { .None }) }
+    let (v, n, _) = f.listed(mut c, 40)?
+    for _ in 0..n {
+        v.skip(4)?
+        g.corners.push(f.point(mut v)?)
+        let k = f.count(mut v, 4)?
+        v.skip(k * 4 + 8)?
+    }
+    let rails = f.rails(mut c, curves)?
+    let trims = f.trims(mut c)?
+    let (l, n, _) = f.listed(mut c, 16)?
+    let loops: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        l.skip(4)?
+        loops.push(f.numbers(mut l)?)
+        l.skip(8)?
+    }
+    let (b, n, _) = f.listed(mut c, 20)?
+    let flaps: Vec<Flap> = []
+    for _ in 0..n {
+        b.skip(4)?
+        let has = f.numbers(mut b)?
+        flaps.push(Flap { ground: f.i32(mut b)?, turned: f.i32(mut b)? != 0, loops: has })
+        b.skip(4)?
+    }
+    c.skip(48)?
+    let out = Body { given: g }
+    out.put_together(rails, trims, loops, flaps, grounds)
+    if minor >= 1 {
+        let shown = f.part(mut c, PLAIN)?
+        out.all = f.shown(mut shown, flaps.len(), mut out.show) ?? false
+        let _ = f.part(mut c, PLAIN)?
+    }
+    if minor >= 2 { out.closed = f.i32(mut c)? != 0 }
+    .Some(move out)
+}
+/// The meshes that it is shown with, and whether every face has one.
+priv fn File.shown(f: File, mut c: Cur, faces: u64, mut to: Soup) -> Option<bool> {
+    let all = faces > 0
+    for _ in 0..faces {
+        if f.u8(mut c)? == 0 {
+            all = false
+            continue
+        }
+        let i = f.item(mut c)?
+        if i.kind == MESH && f.mesh(i) is .Some(s) { to.add(s) } else { all = false }
+    }
+    .Some(all)
+}
+priv fn File.numbers(f: File, mut c: Cur) -> Option<Vec<u64>> {
+    let n = f.count(mut c, 4)?
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(at_of(f.i32(mut c)?)) }
+    .Some(out)
+}
+/// Those in space, each in its parts. One that can't be read is empty.
+priv fn File.curves(f: File, mut c: Cur) -> Option<Vec<Vec<Piece>>> {
+    let (b, n, _) = f.listed(mut c, 4)?
+    let out: Vec<Vec<Piece>> = []
+    for _ in 0..n { out.push(if f.i32(mut b)? == 1 { f.curve(f.item(mut b)?, DEEP) ?? [] } else { [] }) }
+    .Some(out)
+}
+priv fn File.rails(f: File, mut c: Cur, curves: [Vec<Piece>]) -> Option<Vec<Rail>> {
+    let (b, n, _) = f.listed(mut c, 50)?
+    let out: Vec<Rail> = []
+    for _ in 0..n {
+        b.skip(4)?
+        let i = at_of(f.i32(mut b)?)
+        let on = f.i32(mut b)? == 0
+        let t = f.span(mut b)?
+        let ends = (f.i32(mut b)?, f.i32(mut b)?)
+        let k = f.count(mut b, 4)?
+        b.skip(k * 4 + 8)?
+        if f.version >= 3 && f.by >= 200206180 { b.skip(16)? }
+        let line: Option<Line> = if i < curves.len() { joined(within(curves[i], t)) } else { .None }
+        out.push(Rail { line, on, ends: (at_of(ends.0).to_u32(), at_of(ends.1).to_u32()) })
+    }
+    .Some(out)
+}
+priv fn File.trims(f: File, mut c: Cur) -> Option<Vec<Trim>> {
+    let (b, n, _) = f.listed(mut c, 60)?
+    let out: Vec<Trim> = []
+    for _ in 0..n {
+        b.skip(8 + 16)?
+        let edge = f.i32(mut b)?
+        b.skip(8)?
+        let back = f.i32(mut b)? != 0
+        let kind = f.i32(mut b)?
+        b.skip(8 + 16)?
+        // Which part of its curve, or two places that nobody needs.
+        b.skip(if f.version >= 3 && f.by >= 200206180 { 16 + 8 + 24 } else { 48 } + 16)?
+        // At a place where all of the surface is one there is no edge.
+        out.push(Trim { edge: if kind == 4 { -1 } else { edge }, back })
+    }
+    .Some(out)
+}
+priv fn Body.put_together(mut b: Body, rails: [Rail], trims: [Trim], loops: [Vec<u64>], flaps: [Flap], grounds: [Option<bee_step.Ground>]) {
+    let corners = b.given.corners.len()
+    for r in rails {
+        let ends = if r.ends.0.to_u64() < corners && r.ends.1.to_u64() < corners { r.ends } else {
+            // It has none: then those of its curve.
+            let (p, q) = if r.line is .Some(l) { if r.on { (l.at(0.0), l.at(1.0)) } else { (l.at(1.0), l.at(0.0)) } } else { ([0.0f64, 0.0, 0.0], [0.0f64, 0.0, 0.0]) }
+            b.given.corners.push(p)
+            b.given.corners.push(q)
+            let k = b.given.corners.len().to_u32()
+            (k - 2, k - 1)
+        }
+        let path: bee_step.Path = if r.line is .Some(l) { l.path() } else { .Straight([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]) }
+        b.given.edges.push(bee_step.Edging { ends, path, on: r.on })
+    }
+    // Those that can't be read have no place in the list, and their faces say so.
+    let places: Vec<u64> = []
+    for g in grounds {
+        if g is .Some(x) {
+            places.push(b.given.grounds.len())
+            b.given.grounds.push(x.clone())
+        } else { places.push(NO_GROUND) }
+    }
+    for f in flaps {
+        let k = at_of(f.ground)
+        let around: Vec<Vec<(u64, bool)>> = []
+        for l in f.loops {
+            if l >= loops.len() { continue }
+            let one: Vec<(u64, bool)> = []
+            for t in loops[l] { if t < trims.len() && trims[t].edge >= 0 && trims[t].edge.to_u64() < rails.len() { one.push((trims[t].edge.to_u64(), !trims[t].back)) } }
+            if f.turned { one = around_back(one) }
+            if !one.is_empty() { around.push(one) }
+        }
+        b.given.faces.push(bee_step.Facing { ground: if k < places.len() { places[k] } else { NO_GROUND }, same: !f.turned, loops: around })
+    }
+}
+/// The same edges, gone along the other way.
+priv fn around_back(l: [(u64, bool)]) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = [(e.0, !e.1) for e in l]
+    out.reverse()
+    out
+}
+/// As Rhino 2 wrote them. It has no corners: they are where the edges of a loop meet.
+priv fn File.brep_before(f: File, move c: Cur) -> Option<Body> {
+    let faces = f.count(mut c, 1)?
+    let edges = f.count(mut c, 1)?
+    let _ = f.count(mut c, 1)?
+    let all = f.count(mut c, 1)?
+    let closed = f.i32(mut c)? == 1
+    c.skip(48)?
+    // Those in the plane of a surface: only to get past them.
+    for _ in 0..all { let _ = f.many(mut c, DEEP)? }
+    let rails: Vec<Rail> = []
+    let out = Body { closed }
+    for k in 0..edges {
+        let line = joined(f.many(mut c, DEEP)?)
+        if line is .Some(l) {
+            out.given.corners.push(l.at(0.0))
+            out.given.corners.push(l.at(1.0))
+        } else { return .None }
+        rails.push(Rail { line, on: true, ends: (k.to_u32() * 2, k.to_u32() * 2 + 1) })
+    }
+    let grounds: Vec<Option<bee_step.Ground>> = []
+    for _ in 0..faces { grounds.push(.Some(f.net(mut c)?.ground())) }
+    let trims: Vec<Trim> = []
+    let loops: Vec<Vec<u64>> = []
+    let flaps: Vec<Flap> = []
+    for k in 0..faces {
+        c.skip(8)?
+        let turned = f.i32(mut c)? != 0
+        c.skip(4 + 48)?
+        let has: Vec<u64> = []
+        for _ in 0..f.count(mut c, 1)? {
+            c.skip(8 + 32)?
+            let l: Vec<u64> = []
+            for _ in 0..f.count(mut c, 1)? {
+                c.skip(4 + 4 + 1)?
+                l.push(trims.len())
+                trims.push(Trim { edge: f.i32(mut c)?, back: f.i32(mut c)? != 0 })
+                c.skip(4 + 4 + 16)?
+            }
+            has.push(loops.len())
+            loops.push(l)
+        }
+        flaps.push(Flap { ground: k.to_i32(), turned, loops: has })
+    }
+    meet(mut rails, trims, loops, mut out.given.corners)
+    out.put_together(rails, trims, loops, flaps, grounds)
+    out.all = f.shown(mut c, faces, mut out.show) ?? false
+    .Some(move out)
+}
+/// Where one edge ends and the next one of a loop begins is one corner.
+priv fn meet(mut rails: Vec<Rail>, trims: [Trim], loops: [Vec<u64>], mut corners: Vec<[f64; 3]>) {
+    let same: Vec<u32> = [i.to_u32() for i in 0..corners.len()]
+    for l in loops {
+        let on: Vec<Trim> = [trims[t] for t in l if trims[t].edge >= 0 && trims[t].edge.to_u64() < rails.len()]
+        for i in 0..on.len() {
+            let a = on[i]
+            let b = on[(i + 1) % on.len()]
+            let end = a.edge.to_u32() * 2 + (if a.back { 0 } else { 1 })
+            let start = b.edge.to_u32() * 2 + (if b.back { 1 } else { 0 })
+            let (x, y) = (root(same, end), root(same, start))
+            same[std.num.max(x, y).to_u64()] = std.num.min(x, y)
+        }
+    }
+    for i in 0..rails.len() { rails[i].ends = (root(same, rails[i].ends.0), root(same, rails[i].ends.1)) }
+}
+priv fn root(same: [u32], i: u32) -> u32 {
+    let k = i
+    while same[k.to_u64()] != k { k = same[k.to_u64()] }
+    k
+}
+/// A surface by itself, with all of its sides.
+fn whole_of(g: bee_step.Ground, n: Net) -> Body {
+    let u = (n.us[n.degrees[0]], n.us[n.counts[0]])
+    let v = (n.vs[n.degrees[1]], n.vs[n.counts[1]])
+    // Below, right, above, left; each the way that U and V go.
+    let sides: Vec<bee_step.Bent> = [n.side(false, v.0), n.side(true, u.1), n.side(false, v.1), n.side(true, u.0)]
+    let b = Body {}
+    let size: f64 = 0.0
+    let o = flat(n.points[0])
+    for p in n.points { size = size.max(long(minus(flat(p), o))) }
+    let near = size * 1.0e-9
+    let at: Vec<[f64; 3]> = []
+    for s in sides {
+        let l: Line = .Free(s.clone())
+        at.push(l.at(0.0))
+        at.push(l.at(1.0))
+    }
+    let ends: Vec<(u32, u32)> = []
+    for i in 0..4 {
+        let (p, q) = (corner_at(mut b.given.corners, at[i * 2], near), corner_at(mut b.given.corners, at[i * 2 + 1], near))
+        ends.push((p, q))
+        b.given.edges.push(bee_step.Edging { ends: (p, q), path: .Bent(sides[i].clone()), on: true })
+    }
+    let around: Vec<(u64, bool)> = []
+    for e in [(0u64, true), (1, true), (2, false), (3, false)] {
+        // One that is a single place is no edge, and where it closes two are one.
+        if long_of(sides[e.0]) <= near { continue }
+        let i = e.0
+        if e.0 >= 2 && alike_lines(sides[e.0], sides[if e.0 == 2 { 0 } else { 1 }], near) { i = if e.0 == 2 { 0 } else { 1 } }
+        around.push((i, e.1))
+    }
+    b.given.grounds.push(g.clone())
+    b.given.faces.push(bee_step.Facing { ground: 0, same: true, loops: if around.is_empty() { [] } else { [around] } })
+    move b
+}
+priv fn corner_at(mut l: Vec<[f64; 3]>, p: [f64; 3], near: f64) -> u32 {
+    for i in 0..l.len() { if long(minus(l[i], p)) <= near { return i.to_u32() } }
+    l.push(p)
+    l.len().to_u32() - 1
+}
+priv fn long_of(b: bee_step.Bent) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..b.points.len() { sum += long(minus(flat(b.points[i]), flat(b.points[i - 1]))) }
+    sum
+}
+priv fn alike_lines(a: bee_step.Bent, b: bee_step.Bent, near: f64) -> bool {
+    if a.points.len() != b.points.len() { return false }
+    for i in 0..a.points.len() { if long(minus(flat(a.points[i]), flat(b.points[i]))) > near { return false } }
+    true
+}
+/// The line on it at one number: along V at this U, or along U at this V.
+priv fn Net.side(n: Net, along_v: bool, t: f64) -> bee_step.Bent {
+    let (p, q) = (n.counts[0], n.counts[1])
+    let points: Vec<[f64; 4]> = []
+    let (many, each) = if along_v { (q, p) } else { (p, q) }
+    let across = if along_v { 0 } else { 1 }
+    for i in 0..many {
+        let row: Vec<[f64; 4]> = [if along_v { n.points[k * q + i] } else { n.points[i * q + k] } for k in 0..each]
+        points.push(at_heavy(bee_step.Bent { degree: n.degrees[across], points: row, knots: if along_v { n.us.clone() } else { n.vs.clone() } }, t))
+    }
+    let b = bee_step.Bent { degree: n.degrees[1 - across], points, knots: if along_v { n.vs.clone() } else { n.us.clone() } }
+    let (low, high) = range_of(b)
+    cut(b, low, high)
+}
+priv fn at_heavy(b: bee_step.Bent, t: f64) -> [f64; 4] {
+    let (points, _, i) = opened(b, t)
+    points[i]
+}
+/// One of an object that is only a surface.
+fn File.sheet(f: File, i: Item) -> Option<Body> {
+    let g = f.ground(i)?
+    if g is .Net { degrees, counts, points, us, vs } { return .Some(whole_of(g, Net { degrees, counts, points: points.clone(), us: us.clone(), vs: vs.clone() })) }
+    if g is .Flat { o, x, y } {
+        let c = i.body
+        c.skip(1 + 24 * 4 + 32)?
+        let u = f.span(mut c)?
+        let v = f.span(mut c)?
+        // Newer ones say apart from that how far it goes.
+        let from = i.body
+        let (_, minor) = f.form(mut from)?
+        if minor >= 1 {
+            u = f.span(mut c)?
+            v = f.span(mut c)?
+        }
+        let points: Vec<[f64; 4]> = []
+        for a in [u.0, u.1] { for b in [v.0, v.1] {
+            let p = plus(plus(o, x, a * f.k), y, b * f.k)
+            points.push([p[0], p[1], p[2], 1.0])
+        } }
+        return .Some(whole_of(g, Net { degrees: [1, 1], counts: [2, 2], points, us: [0.0, 0.0, 1.0, 1.0], vs: [0.0, 0.0, 1.0, 1.0] }))
+    }
+    // What turns: as splines both ways, of the part that it has.
+    let .Turned { path, o, z } = g else { return .None }
+    let c = i.body
+    let _ = f.form(mut c)?
+    c.skip(48)?
+    let (from, to) = f.span(mut c)?
+    if !(to > from && to - from < 6.2832) { return .None }
+    let line: Line = match path { .Straight(a, b) => .Straight(a, b), .Bent(b) => .Free(b.clone()), .Arc { .. } => joined(f.turning_curve(i)?)? }
+    .Some(whole_of(g, turned_net(line.bent(), o, z, from, to)))
+}
+priv fn File.turning_curve(f: File, i: Item) -> Option<Vec<Piece>> {
+    let c = i.body
+    let (major, _) = f.form(mut c)?
+    c.skip(48 + (if major == 2 { 32 } else { 16 }) + 48)?
+    let other = f.i32(mut c)? != 0
+    c.skip(1)?
+    let l = f.curve(f.item(mut c)?, DEEP)?
+    if !other { return .Some(l) }
+    .Some([Piece { line: joined(l)?.turned(), t: (0.0, 1.0) }])
+}
+/// U goes around.
+priv fn turned_net(b: bee_step.Bent, o: [f64; 3], z: [f64; 3], from: f64, to: f64) -> Net {
+    let points: Vec<[f64; 4]> = []
+    let us: Vec<f64> = []
+    let m: u64 = 0
+    // Around an axis every point makes the same arc, of another size.
+    let one = Line.bent(.Arc { o: [0.0, 0.0, 0.0], x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], r: 1.0, from, to })
+    for a in one.points {
+        for p in b.points {
+            let q = minus(flat(p), o)
+            let up = dot(q, z)
+            let x = plus(q, z, 0.0 - up)
+            let y = cross(z, x)
+            let e = flat(a)
+            let v = plus(plus(plus(o, z, up), x, e[0]), y, e[1])
+            let w = a[3] * p[3]
+            points.push([v[0] * w, v[1] * w, v[2] * w, w])
+        }
+        m += 1
+    }
+    us = one.knots.clone()
+    Net { degrees: [2, b.degree], counts: [m, b.points.len()], points, us, vs: b.knots.clone() }
+}
+
+// ---- what a flat shape is when it is pulled along a line
+fn File.extrusion(f: File, i: Item) -> Option<Body> {
+    let c = i.body
+    let (b, _, minor) = f.plain(mut c)?
+    let profile = f.item(mut b)?
+    let from = f.point(mut b)?
+    let to = f.point(mut b)?
+    let t = f.span(mut b)?
+    let up = f.three(mut b)?
+    let has = (f.yes(mut b)?, f.yes(mut b)?)
+    let slants = (f.three(mut b)?, f.three(mut b)?)
+    b.skip(16 + 1)?
+    let many: u64 = 1
+    if minor >= 1 { many = f.count(mut b, 0)? }
+    let caps: Option<(bool, bool)> = .None
+    if minor >= 2 { caps = .Some((f.yes(mut b)?, f.yes(mut b)?)) }
+    let out = Body {}
+    if minor >= 3 { let _ = f.cached(b, mut out) }
+
+    // Each of its outlines; the first is the outside.
+    let rings: Vec<Vec<Piece>> = []
+    if many > 1 && profile.kind == POLY_CURVE {
+        let p = profile.body
+        let _ = f.first(mut p)?
+        let n = f.count(mut p, 8)?
+        p.skip(8 + 48)?
+        let m = f.count(mut p, 8)?
+        p.skip(m * 8)?
+        for _ in 0..n { rings.push(f.curve(f.item(mut p)?, DEEP)?) }
+    } else { rings.push(f.curve(profile, DEEP)?) }
+    let d = minus(to, from)
+    let z = unit(d)?
+    let y = unit(up)?
+    let x = unit(cross(y, z))?
+    let a = frame(plus(from, d, t.0), x, y, z, if has.0 { .Some(slants.0) } else { .None })
+    let e = frame(plus(from, d, t.1), x, y, z, if has.1 { .Some(slants.1) } else { .None })
+    let straight = frame(plus(from, d, t.0), x, y, z, .None)
+    let ways: Vec<Vec<Line>> = []
+    let closed = true
+    for r in rings {
+        let l = simple_parts(r)
+        if l.is_empty() { return .None }
+        let size: f64 = 0.0
+        for p in l { size = size.max(long(p.at(1.0))).max(long(p.at(0.5))) }
+        if long(minus(l[0].at(0.0), l[l.len() - 1].at(1.0))) > size * 1.0e-6 { closed = false }
+        ways.push(l)
+    }
+    if closed { for k in 0..ways.len() { if (area_of(ways[k]) > 0.0) != (k == 0) {
+        ways[k] = [l.turned() for l in ways[k]]
+        ways[k].reverse()
+    } } }
+    let cap = if closed { caps ?? (true, true) } else { (false, false) }
+    out.closed = cap.0 && cap.1
+    pull(mut out.given, ways, a, e, straight, plus([0.0, 0.0, 0.0], d, t.1 - t.0), closed, cap)
+    .Some(move out)
+}
+/// The meshes that it was shown with. Any will do.
+priv fn File.cached(f: File, move c: Cur, mut out: Body) -> Option<()> {
+    let (b, _, _) = f.plain(mut c)?
+    while f.u8(mut b)? == 1 {
+        let (k, _, _) = f.plain(mut b)?
+        k.skip(16)?
+        let i = f.item(mut k)?
+        if i.kind == MESH && !out.all && f.mesh(i) is .Some(s) {
+            out.show.add(s)
+            out.all = true
+        }
+    }
+    .Some(())
+}
+/// What the plane of the outline is there. `slant`: where its end looks, as seen in that plane.
+priv fn frame(o: [f64; 3], x: [f64; 3], y: [f64; 3], z: [f64; 3], slant: Option<[f64; 3]>) -> [f64; 16] {
+    let m: [f64; 16] = [x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, o[0], o[1], o[2], 1.0]
+    let .Some(s) = slant else { return m }
+    let .Some(n) = unit(s) else { return m }
+    if n[2] <= 1.0 / 64.0 || n[0] * n[0] + n[1] * n[1] < 1.0e-24 { return m }
+    // Every point goes along the line until it is on the slanted plane.
+    m[0] = x[0] - z[0] * n[0] / n[2]
+    m[1] = x[1] - z[1] * n[0] / n[2]
+    m[2] = x[2] - z[2] * n[0] / n[2]
+    m[4] = y[0] - z[0] * n[1] / n[2]
+    m[5] = y[1] - z[1] * n[1] / n[2]
+    m[6] = y[2] - z[2] * n[1] / n[2]
+    m
+}
+/// Straight parts each by themselves, as each becomes a flat side.
+priv fn simple_parts(l: [Piece]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for p in l {
+        if p.line is .Free(b) && b.degree == 1 {
+            let c = range_of(b)
+            let s = cut(b, c.0, c.1)
+            for i in 1..s.points.len() {
+                let (a, e) = (flat(s.points[i - 1]), flat(s.points[i]))
+                if long(minus(a, e)) > 0.0 { out.push(.Straight(a, e)) }
+            }
+        } else { out.push(p.line.clone()) }
+    }
+    out
+}
+priv fn area_of(l: [Line]) -> f64 {
+    let sum: f64 = 0.0
+    let last = l[0].at(0.0)
+    for p in l { for k in 1..=16u64 {
+        let q = p.at(k.to_f64() / 16.0)
+        sum += last[0] * q[1] - last[1] * q[0]
+        last = q
+    } }
+    sum
+}
+priv fn pull(mut g: bee_step.Given, ways: [Vec<Line>], a: [f64; 16], e: [f64; 16], straight: [f64; 16], d: [f64; 3], closed: bool, cap: (bool, bool)) {
+    let low: Vec<Vec<(u64, bool)>> = []
+    let high: Vec<Vec<(u64, bool)>> = []
+    for w in ways {
+        let n = w.len()
+        let first = g.corners.len().to_u32()
+        let joints = if closed { n } else { n + 1 }
+        // Below and above each joint, and the edge between.
+        let rise = g.edges.len()
+        for i in 0..joints {
+            let p = if i < n { w[i].at(0.0) } else { w[n - 1].at(1.0) }
+            let (q, r) = (put(a, p), put(e, p))
+            g.corners.push(q)
+            g.corners.push(r)
+            let k = first + i.to_u32() * 2
+            g.edges.push(bee_step.Edging { ends: (k, k + 1), path: .Straight(q, r), on: true })
+        }
+        let bottom: Vec<(u64, bool)> = []
+        let top: Vec<(u64, bool)> = []
+        for i in 0..n {
+            let k = first + i.to_u32() * 2
+            let j = if closed { (i + 1) % n } else { i + 1 }
+            let next = first + j.to_u32() * 2
+            let at = g.edges.len()
+            g.edges.push(bee_step.Edging { ends: (k, next), path: w[i].by(a).path(), on: true })
+            g.edges.push(bee_step.Edging { ends: (k + 1, next + 1), path: w[i].by(e).path(), on: true })
+            bottom.push((at, true))
+            top.push((at + 1, true))
+            g.faces.push(bee_step.Facing { ground: g.grounds.len(), same: true, loops: [[(at, true), (rise + j, true), (at + 1, false), (rise + i, false)]] })
+            g.grounds.push(.Swept { path: w[i].by(straight).path(), d })
+        }
+        low.push(around_back(bottom))
+        high.push(top)
+    }
+    for (m, is_low, on) in [(a, true, cap.0), (e, false, cap.1)] {
+        if !on { continue }
+        let (x, y): ([f64; 3], [f64; 3]) = ([m[0], m[1], m[2]], [m[4], m[5], m[6]])
+        g.faces.push(bee_step.Facing { ground: g.grounds.len(), same: !is_low, loops: if is_low { low.clone() } else { high.clone() } })
+        g.grounds.push(.Flat { o: [m[12], m[13], m[14]], x, y })
+    }
+}

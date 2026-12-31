@@ -1,0 +1,103 @@
+/// Solids that another reader has found: the same exact surfaces, from files that aren't STEP.
+namespace bee_step
+
+/// B-splines. The points are multiplied by their weights, which come last; the knots are all of them, those at the ends too.
+@derive(Eq)
+pub struct Bent { pub degree: u64, pub points: Vec<[f64; 4]>, pub knots: Vec<f64> }
+/// A line in space. `x`, `y`: at right angles and one long; an arc sets out from `x` to `y`.
+@derive(Eq)
+pub enum Path { Straight([f64; 3], [f64; 3]), Arc { o: [f64; 3], x: [f64; 3], y: [f64; 3], r: f64 }, Bent(Bent) }
+/// What a face lies on. It looks the way of `x` and `y`, of U and V, or of its path and how that goes on: `d`, or around `z`, in
+/// which case the turn comes first.
+@derive(Eq)
+pub enum Ground {
+    Flat { o: [f64; 3], x: [f64; 3], y: [f64; 3] }
+    /// Its points go on along V first.
+    Net { degrees: [u64; 2], counts: [u64; 2], points: Vec<[f64; 4]>, us: Vec<f64>, vs: Vec<f64> }
+    Swept { path: Path, d: [f64; 3] }
+    Turned { path: Path, o: [f64; 3], z: [f64; 3] }
+}
+/// Between two corners. `on`: the way of its path.
+pub struct Edging { pub ends: (u32, u32), pub path: Path, pub on: bool }
+/// `same`: it looks the way that its ground does. `loops`: its edges, counterclockwise as it is looked at, and whether each is
+/// gone along as it is.
+pub struct Facing { pub ground: u64, pub same: bool, pub loops: Vec<Vec<(u64, bool)>>, pub slot: u32 = 0 }
+pub struct Given { pub corners: Vec<[f64; 3]> = [], pub edges: Vec<Edging> = [], pub grounds: Vec<Ground> = [], pub faces: Vec<Facing> = [] }
+
+priv fn curve_of(p: Path) -> Option<Curve> {
+    match p {
+        .Straight(a, b) => .Some(.Line { o: a, d: minus(b, a) })
+        .Arc { o, x, y, r } => if r > 0.0 && r.is_finite() { .Some(.Round { f: Axes.new(o, cross(x, y), x), a: r, b: r }) } else { .None }
+        .Bent(b) => {
+            if !fits(b.knots, b.degree, b.points.len()) { return .None }
+            for p in b.points { if !(sound([p[0], p[1], p[2]]) && p[3] > 0.0 && p[3].is_finite()) { return .None } }
+            .Some(.Free(Spline { degree: b.degree, points: b.points.clone(), knots: b.knots.clone() }))
+        }
+    }
+}
+priv fn skin_of(g: Ground) -> Option<Skin> {
+    match g {
+        .Flat { o, x, y } => .Some(.Plane { f: Axes.new(o, unit(cross(x, y))?, x) })
+        .Net { degrees, counts, points, us, vs } => {
+            let n = Net { degrees, counts, points: points.clone(), us: us.clone(), vs: vs.clone() }
+            if n.is_whole() { .Some(.Free(n)) } else { .None }
+        }
+        .Swept { path, d } => {
+            let _ = unit(d)?
+            .Some(.Along { c: curve_of(path)?, d })
+        }
+        .Turned { path, o, z } => .Some(.Spun { c: curve_of(path)?, f: Axes.new(o, unit(z)?, NOWHERE) })
+    }
+}
+/// The mesh about its middle, where that is, and whether all of its faces are there. `round`: into how many parts a whole circle
+/// goes. `None`: nothing of it can be made, or it was stopped.
+pub fn solid_of(g: Given, round: f64, stop: () -> bool) -> Option<(Shape, [f64; 3], bool)> {
+    let m = Maker { u: Units { long: 1.0, angle: 1.0 } }
+    let at: Vec<u32> = [m.corner(p) for p in g.corners]
+    for e in g.edges {
+        if e.ends.0.to_u64() >= at.len() || e.ends.1.to_u64() >= at.len() { return .None }
+        let curve: Option<Curve> = if e.path is .Straight(_, _) { .None } else { curve_of(e.path) }
+        m.edges.push(Edge { ends: (at[e.ends.0.to_u64()], at[e.ends.1.to_u64()]), curve, on: e.on })
+    }
+    let slots: Map<u64, u32> = Map.new()
+    for i in 0..g.faces.len() {
+        let f: view Facing = g.faces[i]
+        for l in f.loops { for e in l { if e.0 >= g.edges.len() { return .None } } }
+        m.faces.push(Face { id: i, on: .Some(f.ground), same: f.same, flip: false, loops: f.loops.clone(), shell: 0 })
+        slots.insert(i, f.slot)
+    }
+    m.lay(g.grounds, stop)
+    let (s, middle) = m.mesh(round, slots, stop)?
+    if stop() { return .None }
+    .Some((s.clone(), middle, !m.lost))
+}
+/// As `dress` does it.
+fn Maker.lay(mut m: Maker, grounds: [Ground], stop: () -> bool) {
+    let size: f64 = 0.0
+    for p in m.corners { size = size.max(long(p)) }
+    for p in m.between() { size = size.max(long(p)) }
+    let known: Map<u64, u64> = Map.new()
+    for i in 0..m.faces.len() {
+        if stop() { break }
+        let on = m.faces[i].on ?? grounds.len()
+        let k = m.sheets.len()
+        if known.lookup(on) is .Some(h) { k = h } else {
+            let skin: Option<Skin> = if on < grounds.len() { skin_of(grounds[on]) } else { .None }
+            let .Some(raw) = move skin else {
+                m.lost = true
+                continue
+            }
+            let (s, turned) = simpler(move raw, size)
+            let shared = true
+            if s is .Ring { f: a, big, small, inner } && big < small {
+                shared = false
+                s = .Ring { f: a, big, small, inner: m.is_inner(a, big, small, m.faces[i].loops) ?? inner }
+            }
+            let own = own_size(s, m.corners.len() < 3)
+            m.sheets.push((Sheet.new(s, size.max(own)), turned))
+            if shared { known.insert(on, k) }
+        }
+        m.faces[i].skin = .Some(k)
+        if m.sheets[k].1 { m.faces[i].same = !m.faces[i].same }
+    }
+}

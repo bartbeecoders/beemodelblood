@@ -1,0 +1,106 @@
+/// `run IN ROUND`: reads every file in the folder IN and prints what was found, a line for each thing, in metres.
+/// `run --harm IN COUNT`: changes and cuts off each file so many times, which must never end in more than a message.
+namespace bee_rhino_interop
+
+priv fn put(m: [f64; 16], p: [f32; 3]) -> [f64; 3] {
+    let (x, y, z) = (p[0].to_f64(), p[1].to_f64(), p[2].to_f64())
+    [m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14]]
+}
+/// How many points, faces and open sides; from where to where; how much surface, and how much in it.
+priv fn told(s: bee_blend.Shape, m: [f64; 16]) -> str {
+    let low: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let high: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let p: Vec<[f64; 3]> = [put(m, q) for q in s.points]
+    let (area, volume) = (0.0f64, 0.0f64)
+    let sides: Map<(u32, u32), i64> = Map.new()
+    let o = if p.is_empty() { [0.0f64, 0.0, 0.0] } else { p[0] }
+    for i in 1..s.starts.len() {
+        let c = s.corners[s.starts[i - 1].to_u64()..s.starts[i].to_u64()].to_vec()
+        let sum: [f64; 3] = [0.0, 0.0, 0.0]
+        for k in 0..c.len() {
+            let a = p[c[k].to_u64()]
+            let b = p[c[(k + 1) % c.len()].to_u64()]
+            for j in 0..3 {
+                low[j] = low[j].min(a[j])
+                high[j] = high[j].max(a[j])
+                let (g, h) = ((j + 1) % 3, (j + 2) % 3)
+                sum[j] += ((a[g] - o[g]) * (b[h] - o[h]) - (a[h] - o[h]) * (b[g] - o[g])) * 0.5
+            }
+            let (x, y) = (c[k], c[(k + 1) % c.len()])
+            let key = (std.num.min(x, y), std.num.max(x, y))
+            sides.insert(key, (sides.lookup(key) ?? 0) + (if x < y { 1 } else { -1 }))
+        }
+        area += (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt()
+        let q = p[c[0].to_u64()]
+        volume += ((q[0] - o[0]) * sum[0] + (q[1] - o[1]) * sum[1] + (q[2] - o[2]) * sum[2]) / 3.0
+    }
+    let open: u64 = 0
+    for k in sides.keys() { if sides.lookup(k) != .Some(0) { open += 1 } }
+    "${s.points.len()}|${s.starts.len() - 1}|$open|${low[0]} ${low[1]} ${low[2]}|${high[0]} ${high[1]} ${high[2]}|$area|$volume"
+}
+priv fn path_of(w: bee_blend.World, f: Option<u64>) -> str {
+    let out = ""
+    let at = f
+    while at is .Some(i) {
+        out = if out.is_empty() { w.folders[i].name.clone() } else { "${w.folders[i].name}::$out" }
+        at = w.folders[i].inside
+    }
+    out
+}
+priv fn say(name: str, data: [u8], round: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("== $name\n")
+    match move bee_rhino.read_rhino(data.to_vec(), "it", round, { () -> bool => false }) {
+        .Err(why) => out.push_str("no: $why\n")
+        .Ok(w) => {
+            for l in w.lost.list { out.push_str("lost: ${l.text()}\n") }
+            for t in w.things {
+                let stuff = if !t.stuffs.is_empty() && t.stuffs[0] is .Some(k) { let c = w.stuffs[k].color
+                    "${w.stuffs[k].name}/${bee_blend.bent(c[0]) * 255.0} ${bee_blend.bent(c[1]) * 255.0} ${bee_blend.bent(c[2]) * 255.0}" } else { "-" }
+                if t.kind is .Light(l) { out.push_str("light: ${t.name}|${t.shown}|${l.kind} ${l.power} ${l.size} ${l.height} ${l.cone} ${l.soft}|${t.matrix[12]} ${t.matrix[13]} ${t.matrix[14]}|${-t.matrix[8]} ${-t.matrix[9]} ${-t.matrix[10]}\n") }
+                if t.kind is .Shape(i) { out.push_str("thing: ${t.name}|${path_of(w, t.folder)}|${t.shown}|${t.changes.len()}|$stuff|${told(w.shapes[i], t.matrix)}\n") }
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+@overflow(wrap)
+priv fn next(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s
+}
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let harm = args.len() == 3 && args[0] == "--harm"
+        if !harm && args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: run IN ROUND, or run --harm IN COUNT")
+            return 2
+        }
+        let folder = args[if harm { 1 } else { 0 }].clone()
+        let number = std.num.parse_f64(args[if harm { 2 } else { 1 }]) ?? 32.0
+        let names = [e.name.clone() for e in std.sys.Fs.list(folder)?]
+        names.sort()
+        let s: u64 = 88172645463325252
+        let (read, refused): (u64, u64) = (0, 0)
+        for n in names {
+            let data = std.sys.Fs.read(std.path.join(folder, n))?
+            if !harm {
+                say(n, data, number)?
+                continue
+            }
+            for k in 0..number.to_u64() {
+                let d = data.clone()
+                if k % 4 == 0 { d.truncate(next(mut s) % d.len()) } else { for _ in 0..1 + next(mut s) % 6 {
+                    let at = next(mut s) % d.len()
+                    d[at] = match next(mut s) % 4 { 0 => 0, 1 => 255, _ => (next(mut s) % 256).to_u8() }
+                } }
+                if bee_rhino.read_rhino(move d, "it", 8.0, { () -> bool => false }).is_ok() { read += 1 } else { refused += 1 }
+            }
+        }
+        if harm { std.sys.Stdio.write_out("$read were read, $refused refused\n")? }
+        return 0
+    }
+}

@@ -1,0 +1,372 @@
+/// Rhino's .3dm files: every object with its place, name, layer and colour. Z is up in them, as here.
+///
+/// Solids are made from their exact faces, as fine as is asked for; where that doesn't go, the mesh that Rhino kept is taken.
+namespace bee_rhino
+
+const MOST: u64 = 100_000
+/// Blocks in blocks, at most.
+const NESTED: u64 = 40
+
+/// A shape that was read: its number, where its middle is, and whether it is a SubD.
+@derive(Copy)
+struct Cast { shape: u64, middle: [f64; 3], rounded: bool }
+/// What an object has from the block that it is in: its colour, what it is made of, and whether that is seen.
+@derive(Copy)
+struct Above { matrix: [f64; 16], layer: i32, color: [u8; 4], stuff: i32, shown: bool, locked: bool, deep: u64 }
+struct Maker {
+    w: bee_blend.World = bee_blend.World {}
+    round: f64
+    /// Of each object of the file, once it was needed.
+    casts: Vec<Option<Option<Cast>>>
+    /// By their names in the file.
+    objects: Map<(u64, u64), u64> = Map.new()
+    blocks: Map<(u64, u64), u64> = Map.new()
+    /// The layers by their numbers, and the folder that each is; whether it is seen, and locked, with those that it is in.
+    layers: Map<i32, u64> = Map.new()
+    folders: Vec<Option<u64>> = []
+    seen: Vec<(bool, bool)> = []
+    stuffs: Map<i32, u64> = Map.new()
+    /// Those that are made already: by the material, or by the colour.
+    worn: Map<(u32, u32), u64> = Map.new()
+    names: Map<str, u64> = Map.new()
+    /// Which things are lights, and how far away is what they light.
+    lit: Vec<(u64, f64)> = []
+}
+
+/// `called`: for what has no name. `round`: into how many parts a whole circle goes. `stop`: whether it isn't wanted any more.
+pub fn read_rhino(move data: Vec<u8>, called: str, round: f64, stop: () -> bool) -> Result<bee_blend.World, str> {
+    let (f, c) = match move File.open(move data) { .Ok(x) => x, .Err(why) => return .Err(why) }
+    let t = match move f.tables(c, stop) { .Ok(t) => t, .Err(why) => return .Err(why) }
+    let m = Maker { round, casts: [.None for _ in 0..t.things.len()] }
+    if t.unit.is_none() { m.w.lost.miss("in what it is measured (taken for millimetres)") }
+    if t.cut { m.w.lost.miss("what came after the place where the file is cut off or damaged") }
+    if t.bad > 0 { m.w.lost.miss("objects that are damaged") }
+    m.lists(t)
+    let top = Above { matrix: bee_blend.ONE, layer: 0, color: [0, 0, 0, 0], stuff: -1, shown: true, locked: false, deep: 0 }
+    for i in 0..t.things.len() {
+        if stop() { return .Err("it was stopped") }
+        if m.w.things.len() > MOST { return .Err("there are more than $MOST objects in it, with those in its blocks") }
+        let s: view Said = t.things[i].said
+        // On a sheet of paper, or only a part of a block.
+        if s.mode == 3 { continue }
+        if s.page { m.w.lost.miss("what is on its pages for printing") } else { m.thing(f, t, i, top, "", called, stop) }
+    }
+    if stop() { return .Err("it was stopped") }
+    m.w.lost.about("")
+    if m.w.things.is_empty() {
+        let some: Vec<str> = [l.text() for l in m.w.lost.list]
+        return .Err(if some.is_empty() { "there is nothing in it" } else { "there is nothing in it that can be used, only: ${std.text.join(some, "; ")}" })
+    }
+    m.shine()
+    m.tidy()
+    let Maker { w, .. } = move m
+    .Ok(move w)
+}
+
+/// Those lights that don't say how far away what they light is, light the middle of everything.
+priv fn Maker.shine(mut m: Maker) {
+    if m.lit.is_empty() { return }
+    let all = Box {}
+    for t in m.w.things { if t.kind is .Shape(_) { all.grow([t.matrix[12], t.matrix[13], t.matrix[14]]) } }
+    let middle: [f64; 3] = if all.low[0] <= all.high[0] { all.middle() } else { [0.0, 0.0, 0.0] }
+    for l in m.lit {
+        let a = m.w.things[l.0].matrix
+        let far = if l.1 > 0.0 { l.1 } else { long(minus([a[12], a[13], a[14]], middle)) }
+        if m.w.things[l.0].kind is .Light(o) {
+            let new = o
+            new.power = power_of(o, far)
+            m.w.things[l.0].kind = .Light(new)
+        }
+    }
+}
+
+// ---- layers and materials
+priv fn Maker.lists(mut m: Maker, t: Tables) {
+    for i in 0..t.things.len() { if t.things[i].said.id != NOBODY { m.objects.insert(t.things[i].said.id, i) } }
+    for i in 0..t.blocks.len() { m.blocks.insert(t.blocks[i].id, i) }
+    for i in 0..t.stuffs.len() { m.stuffs.insert(if t.stuffs[i].number >= 0 { t.stuffs[i].number } else { i.to_i32() }, i) }
+    let by: Map<(u64, u64), u64> = Map.new()
+    for i in 0..t.layers.len() {
+        m.layers.insert(t.layers[i].number, i)
+        if t.layers[i].id != NOBODY { by.insert(t.layers[i].id, i) }
+        m.folders.push(.None)
+        m.seen.push((true, false))
+    }
+    // Those that others are in come first, also if the file has them later.
+    for i in 0..t.layers.len() {
+        let chain: Vec<u64> = [i]
+        loop {
+            let l: view Layer = t.layers[chain[chain.len() - 1]]
+            // Those at the top say that nobody has them, and nobody is no layer.
+            let .Some(p) = by.lookup(l.parent) else { break }
+            if chain.contains(p) || chain.len() > t.layers.len() { break }
+            chain.push(p)
+        }
+        chain.reverse()
+        let inside: Option<u64> = .None
+        let (shown, locked) = (true, false)
+        for k in chain {
+            let l: view Layer = t.layers[k]
+            if l.hidden { shown = false }
+            if l.locked { locked = true }
+            if m.folders[k].is_none() {
+                m.folders[k] = .Some(m.w.folders.len())
+                m.w.folders.push(bee_blend.Folder { name: l.name.clone(), color: 0, inside })
+            }
+            inside = m.folders[k]
+        }
+        m.seen[i] = (shown, locked)
+    }
+}
+/// Folders with nothing in them go.
+priv fn Maker.tidy(mut m: Maker) {
+    let used: Vec<bool> = Vec.filled(m.w.folders.len(), false)
+    for t in m.w.things { if t.folder is .Some(f) { used[f] = true } }
+    for i in 0..used.len() {
+        let k = used.len() - 1 - i
+        if used[k] && m.w.folders[k].inside is .Some(p) { used[p] = true }
+    }
+    let to: Vec<Option<u64>> = []
+    let left: Vec<bee_blend.Folder> = []
+    for i in 0..used.len() {
+        if !used[i] {
+            to.push(.None)
+            continue
+        }
+        to.push(.Some(left.len()))
+        let f = m.w.folders[i].clone()
+        f.inside = if f.inside is .Some(p) { to[p] } else { .None }
+        left.push(f)
+    }
+    m.w.folders = left
+    for i in 0..m.w.things.len() { if m.w.things[i].folder is .Some(f) { m.w.things[i].folder = to[f] } }
+}
+/// What an object is made of: a material if it has one, or else the colour that it is drawn in. Black is what a layer has that
+/// nobody gave a colour.
+priv fn Maker.worn_by(mut m: Maker, t: Tables, s: Said, a: Above) -> (Option<u64>, i32, [u8; 4]) {
+    let l: Option<u64> = m.layers.lookup(s.layer)
+    let stuff: i32 = if s.stuff_by == 1 { s.stuff } else if s.stuff_by == 3 && a.deep > 0 { a.stuff } else if l is .Some(k) { t.layers[k].stuff } else { -1 }
+    let color = if s.color_by == 1 { s.color } else if s.color_by == 3 && a.deep > 0 { a.color } else if l is .Some(k) { t.layers[k].color } else { a.color }
+    if m.stuffs.lookup(stuff) is .Some(k) {
+        let key = (0u32, k.to_u32())
+        if m.worn.lookup(key) is .Some(h) { return (.Some(h), stuff, color) }
+        let new = m.stuff_of(t.stuffs[k])
+        m.w.stuffs.push(new)
+        m.worn.insert(key, m.w.stuffs.len() - 1)
+        return (.Some(m.w.stuffs.len() - 1), stuff, color)
+    }
+    if color[0] == 0 && color[1] == 0 && color[2] == 0 { return (.None, stuff, color) }
+    let key = (1u32, color[0].to_u32() << 16 | color[1].to_u32() << 8 | color[2].to_u32())
+    if m.worn.lookup(key) is .Some(h) { return (.Some(h), stuff, color) }
+    let name = if s.color_by != 1 && l is .Some(k) { t.layers[k].name.clone() } else { "Colour ${color[0]} ${color[1]} ${color[2]}" }
+    m.w.stuffs.push(bee_blend.Stuff { name, color: light_of(color) })
+    m.worn.insert(key, m.w.stuffs.len() - 1)
+    (.Some(m.w.stuffs.len() - 1), stuff, color)
+}
+priv fn light_of(c: [u8; 4]) -> [f32; 3] { [bee_blend.unbent(c[0].to_f32() / 255.0), bee_blend.unbent(c[1].to_f32() / 255.0), bee_blend.unbent(c[2].to_f32() / 255.0)] }
+priv fn share(v: f64) -> f32 { if v >= 0.0 { v.min(1.0).to_f32() } else { 0.0 } }
+priv fn Maker.stuff_of(mut m: Maker, s: Stuff) -> bee_blend.Stuff {
+    let o = bee_blend.Stuff { name: if s.name.trim().is_empty() { "Material" } else { s.name.clone() }, color: light_of(s.color), roughness: 1.0 - share(s.shine / 255.0) * 0.9 }
+    let mirror = share(s.mirror)
+    if mirror > 0.5 {
+        o.metallic = mirror
+        o.roughness = o.roughness.min(0.2)
+    }
+    let clear = share(s.clear)
+    if clear > 0.0 {
+        if s.ior > 1.0 && s.ior <= 4.0 {
+            o.glass = clear
+            o.ior = s.ior.to_f32()
+            o.roughness = o.roughness.min(0.1)
+            // Then it has the colour of what goes through it.
+            if clear > 0.5 { o.color = light_of(s.through) }
+        } else { o.alpha = 1.0 - clear }
+    }
+    if s.glow[0] != 0 || s.glow[1] != 0 || s.glow[2] != 0 {
+        o.glow = light_of(s.glow)
+        o.strength = 1.0
+    }
+    let path = s.picture.replace("\\", "/")
+    let from: u64 = if (try path.rfind("/")).ok() is .Some(k) { k + 1 } else { 0 }
+    let name = path[from..].clone()
+    if !name.is_empty() {
+        let at: u64 = 0
+        while at < m.w.photos.len() && m.w.photos[at].path != name { at += 1 }
+        if at == m.w.photos.len() { m.w.photos.push(bee_blend.Photo { name: name.clone(), path: name.clone() }) }
+        o.picture = .Some(at)
+        for i in 0..12 { o.lie.by[i] = s.lie[i].to_f32() }
+    }
+    o
+}
+
+// ---- the things
+priv fn plain_name(kind: u64) -> str {
+    match kind {
+        MESH => "Mesh"
+        BREP | EXTRUSION => "Solid"
+        SUBD => "SubD"
+        LIGHT => "Light"
+        _ => "Surface"
+    }
+}
+/// What of it can't be here, as the person knows it.
+priv fn stranger(kind: u64) -> str {
+    match kind {
+        LIGHT => "lights that have no place"
+        POINT | POINT_CLOUD => "points and clouds of points"
+        HATCH => "hatches"
+        DOT => "text dots"
+        CLIPPING_PLANE => "clipping planes"
+        DETAIL => "what is on its pages for printing"
+        0 => "objects that are damaged"
+        _ => if is_curve(kind) { "curves by themselves" } else { "dimensions, text and other notes" }
+    }
+}
+/// `group`: of the block that it is in.
+priv fn Maker.thing(mut m: Maker, f: File, t: Tables, i: u64, a: Above, group: str, called: str, stop: () -> bool) {
+    let x: view Thing = t.things[i]
+    let s: view Said = x.said
+    let kind = x.item.kind
+    let layer = m.layers.lookup(s.layer)
+    let (seen, locked) = if layer is .Some(k) { m.seen[k] } else { (true, false) }
+    let shown = a.shown && seen && s.shown && s.mode != 1
+    let own = if !group.is_empty() { group.clone() } else if s.group >= 0 { "Group ${s.group + 1}" } else { "" }
+    let name = if s.name.trim().is_empty() { plain_name(kind) } else { s.name.clone() }
+    m.w.lost.about(name)
+    if kind == BLOCK {
+        m.block(f, t, i, a, own, shown, locked || s.mode == 2, called, stop)
+        return
+    }
+    // Those of a block are where the block is.
+    let folder: Option<u64> = if m.layers.lookup(if a.deep > 0 { a.layer } else { s.layer }) is .Some(k) { m.folders[k] } else { .None }
+    if kind == LIGHT && f.lamp(x.item.body) is .Some(l) {
+        m.lit.push((m.w.things.len(), l.aim))
+        m.w.things.push(bee_blend.Thing { name: if s.name.trim().is_empty() && !l.name.trim().is_empty() { l.name.clone() } else { name }, group: own, folder, locked: a.locked || locked || s.mode == 2, kind: .Light(l.light), matrix: bee_blend.times(a.matrix, l.matrix), shown: shown && l.on })
+        return
+    }
+    if !(kind == MESH || kind == BREP || kind == EXTRUSION || kind == SUBD || is_surface(kind)) {
+        if s.name.trim().is_empty() { m.w.lost.about("") }
+        m.w.lost.miss(stranger(kind))
+        return
+    }
+    let (stuff, _, _) = m.worn_by(t, s, a)
+    let pictured = if stuff is .Some(k) { m.w.stuffs[k].picture.is_some() } else { false }
+    if m.casts[i].is_none() { m.casts[i] = .Some(m.cast(f, x.item, pictured, stop)) }
+    let .Some(.Some(c)) = m.casts[i] else { return }
+    if m.w.things.len() > MOST { return }
+    let changes: Vec<bee_blend.Change> = if c.rounded { [bee_blend.Change { name: "Subdivision", on: true, drawn: true, values: [("levels", [2.0f32, 0.0, 0.0]), ("creases", [1.0f32, 0.0, 0.0])] }] } else { [] }
+    m.w.things.push(bee_blend.Thing { name, group: own, folder, locked: a.locked || locked || s.mode == 2, kind: .Shape(c.shape), matrix: bee_blend.times(a.matrix, bee_blend.moved(c.middle)), stuffs: [stuff], shown, changes })
+}
+priv fn Maker.block(mut m: Maker, f: File, t: Tables, i: u64, a: Above, group: str, shown: bool, locked: bool, called: str, stop: () -> bool) {
+    let x: view Thing = t.things[i]
+    let .Some(p) = f.placed(x.item.body) else {
+        m.w.lost.miss("objects that are damaged")
+        return
+    }
+    let (id, matrix) = p
+    let .Some(k) = m.blocks.lookup(id) else {
+        m.w.lost.miss("blocks whose objects aren't in the file")
+        return
+    }
+    let b: view Block = t.blocks[k]
+    if b.has.is_empty() {
+        m.w.lost.miss(if b.elsewhere { "blocks that are in other files" } else { "blocks whose objects aren't in the file" })
+        return
+    }
+    if a.deep >= NESTED { return }
+    let (_, stuff, color) = m.worn_by(t, x.said, a)
+    // All that is in one is selected together.
+    let own = group.clone()
+    if own.is_empty() {
+        let name = if !x.said.name.trim().is_empty() { x.said.name.clone() } else if !b.name.trim().is_empty() { b.name.clone() } else { "Block" }
+        let n = m.names.lookup(name) ?? 0
+        m.names.insert(name.clone(), n + 1)
+        own = if n == 0 { name } else { "$name (${n + 1})" }
+    }
+    let next = Above { matrix: bee_blend.times(a.matrix, matrix), layer: if a.deep > 0 { a.layer } else { x.said.layer }, color, stuff, shown, locked: a.locked || locked, deep: a.deep + 1 }
+    for o in b.has {
+        if stop() || m.w.things.len() > MOST { return }
+        if m.objects.lookup(o) is .Some(j) && j != i { m.thing(f, t, j, next, own, called, stop) }
+    }
+}
+/// The mesh of one, and `None` if there is nothing to be made of it. `pictured`: a picture lies on it, by the mesh that was kept.
+priv fn Maker.cast(mut m: Maker, f: File, i: Item, pictured: bool, stop: () -> bool) -> Option<Cast> {
+    if i.kind == SUBD {
+        let .Some(s) = f.subd(i.body) else {
+            m.w.lost.miss(UNREAD)
+            return .None
+        }
+        return m.rounded(s)
+    }
+    if i.kind == MESH {
+        // For older versions a SubD is hung on a mesh that looks like it.
+        for k in i.more { if k.0 == SUBD_OF_MESH && f.hung_subd(k.1) is .Some(s) { return m.rounded(s) } }
+        let .Some(s) = f.mesh(i) else {
+            m.w.lost.miss(UNREAD)
+            return .None
+        }
+        return m.kept(s)
+    }
+    let body = match i.kind { BREP => f.brep(i), EXTRUSION => f.extrusion(i), _ => f.sheet(i) }
+    let .Some(b) = move body else {
+        m.w.lost.miss(UNREAD)
+        return .None
+    }
+    if pictured && b.all && !b.show.uv.is_empty() { return m.kept(b.show) }
+    let made = bee_step.solid_of(b.given, m.round, stop)
+    if stop() { return .None }
+    let good = if made is .Some(x) { x.2 && (!b.all || agrees(x.0, x.1, b.show)) } else { false }
+    if !good && b.all { return m.kept(b.show) }
+    let .Some(x) = move made else {
+        if !b.show.corners.is_empty() {
+            m.w.lost.miss(SOME)
+            return m.kept(b.show)
+        }
+        m.w.lost.miss(UNREAD)
+        return .None
+    }
+    if !good { m.w.lost.miss(SOME) }
+    let (s, middle, _) = move x
+    m.w.shapes.push(bee_blend.Shape { points: s.points.clone(), starts: s.starts.clone(), corners: s.corners.clone(), smooth: s.smooth, marks: [bee_blend.Mark { ends, sharp: true, crease: 0.0 } for ends in s.marks] })
+    .Some(Cast { shape: m.w.shapes.len() - 1, middle, rounded: false })
+}
+priv const UNREAD: str = "objects that can't be read"
+priv const SOME: str = "faces that can't be read"
+priv fn File.hung_subd(f: File, move c: Cur) -> Option<Coarse> {
+    let (b, _, minor) = f.plain(mut c)?
+    if minor < 1 || !f.yes(mut b)? { return .None }
+    f.subd(b)
+}
+priv fn Maker.rounded(mut m: Maker, s: Coarse) -> Option<Cast> {
+    let (shape, middle) = s.shape()
+    m.w.shapes.push(shape)
+    .Some(Cast { shape: m.w.shapes.len() - 1, middle, rounded: true })
+}
+priv fn Maker.kept(mut m: Maker, s: Soup) -> Option<Cast> {
+    if s.colored { m.w.lost.miss("colours of single points") }
+    let .Some(x) = s.shape() else {
+        m.w.lost.miss("meshes with nothing in them")
+        return .None
+    }
+    let (shape, middle) = move x
+    m.w.shapes.push(shape)
+    .Some(Cast { shape: m.w.shapes.len() - 1, middle, rounded: false })
+}
+/// How far something reaches, and how much surface it has.
+priv struct Extent { box: Box = Box {}, area: f64 = 0.0 }
+priv fn Extent.face(mut e: Extent, points: [[f64; 3]]) {
+    let n: [f64; 3] = [0.0, 0.0, 0.0]
+    for p in points { e.box.grow(p) }
+    for i in 2..points.len() { n = plus(n, cross(minus(points[i - 1], points[0]), minus(points[i], points[0])), 0.5) }
+    e.area += long(n)
+}
+/// Whether what was made of the faces is what Rhino shows, but for how fine the two are.
+priv fn agrees(s: bee_step.Shape, middle: [f64; 3], show: Soup) -> bool {
+    let a = Extent {}
+    for i in 1..s.starts.len() { a.face([plus([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()], middle, 1.0) for p in [s.points[v.to_u64()] for v in s.corners[s.starts[i - 1].to_u64()..s.starts[i].to_u64()]]]) }
+    let b = Extent {}
+    for i in 1..show.starts.len() { b.face([show.points[v.to_u64()] for v in show.corners[show.starts[i - 1].to_u64()..show.starts[i].to_u64()]]) }
+    let near = b.box.size() * 0.03
+    for k in 0..3 { if !((a.box.low[k] - b.box.low[k]).abs() <= near && (a.box.high[k] - b.box.high[k]).abs() <= near) { return false } }
+    (a.area - b.area).abs() <= b.area * 0.05
+}
