@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Whether BeeModel finds the same in Blender files as beemodelrt does, and makes the same scene of it: both read the samples and
-# some thousand damaged ones, and what they found and made is compared. Numbers may differ by rounding (a hundred thousandth), and
+# Whether BeeModel finds the same in Blender and glTF files as beemodelrt does, and makes the same scene of it: both read the
+# samples, random glTF files and some thousand damaged ones, and what they found and made is compared. Then both write some of
+# those scenes as GLB, OBJ, STL and STEP files, which have to be the same. Numbers may differ by rounding (a hundred thousandth), and
 # 1 in 50 of the damaged ones otherwise: where beemodelrt keeps nonsense, or what this version doesn't have.
 #
-#   tools/test_blender.sh [BEEMODELRT [FOLDER]]    beemodelrt's checkout (../beemodelrt), and a folder of more .blend files to try
+#   tools/test_blender.sh [BEEMODELRT [FOLDER]]    beemodelrt's checkout (../beemodelrt), and a folder of more .blend, .glb and .gltf files to try
 #
 # beemodelrt's code is built by rustc, as its own `./run.sh rust` does, so this needs no Rattle, and proves nothing about it.
 # BeeModel/blend_interop/make.py makes more files, with the `bpy` that Blender has on PyPI.
@@ -40,3 +41,13 @@ if [[ -n "$more" ]]; then echo "more:"; both "$more" 0; fi
 "$tmp/blood" unpack "$tmp/files" "$tmp/open"
 python3 -I $cases harm "$tmp/open" "$tmp/harm" 80
 echo "damaged:"; both "$tmp/harm" 2
+made="BeeModel/blend_interop/gltf.py"
+mkdir "$tmp/gltf" "$tmp/gltf_harm"; python3 -I $made make "$tmp/gltf" 400; cp BeeModel/gltf/samples/toys.glb "$tmp/gltf/"
+# One in some hundred stands between two turns that are as near.
+echo "glTF:"; both "$tmp/gltf" 1
+mkdir "$tmp/scenes" "$tmp/out_rattle" "$tmp/out_blood"; cp "$tmp"/made_rattle/g_0[01]*.bee "$tmp"/made_rattle/toys* "$tmp/scenes/"
+echo "exported:"
+"$tmp/bring" exports "$tmp/scenes" "$tmp/out_rattle" & one=$!; "$tmp/blood" exports "$tmp/scenes" "$tmp/out_blood"; wait $one
+python3 -I $cases exports "$tmp/out_rattle" "$tmp/out_blood"
+python3 -I $made harm "$tmp/gltf" "$tmp/gltf_harm" 10
+echo "damaged glTF:"; both "$tmp/gltf_harm" 2

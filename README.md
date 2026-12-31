@@ -226,7 +226,7 @@ it ends. Scripts leave none, unless `BEE_COPIES` names a folder. `./run.sh savin
 
 ## Importing
 
-File, Import… adds the objects of a Blender, OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
+File, Import… adds the objects of a Blender, GLB, glTF, OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
 faces, and the colours and pictures (PNG and JPEG) that the OBJ's .mtl file names, if they are beside it. The pictures become part of the scene, and of the file when it is saved. At the bottom
 of the page one chooses which axis is up and a scale, as one unit is a metre here. What isn't taken over is listed.
 
@@ -242,9 +242,28 @@ has something already the sky, the film and the settings stay as they are. `./ru
 sample: F12 makes a picture of it, as Blender does. Not yet: bones that bend a mesh, normals set by hand, a photograph all around, and
 modifiers that aren't here.
 
-`BeeModel/exchange` reads OBJ and STL, `BeeModel/step` STEP and `BeeModel/blend` Blender files, on another thread, so the window goes on. `./run.sh importing`
+GLB and glTF files (.glb, .gltf) bring a whole scene too: meshes, materials, pictures, lights, cameras, and what moves, with a key for each
+frame. Data beside a .gltf comes along if it is in the same folder. `./run.sh toys` opens a sample from Blender. Not yet: bones that bend
+a mesh, shape keys, normals set by hand, and packed meshes (Draco, meshopt).
+
+`BeeModel/exchange` reads OBJ and STL, `BeeModel/gltf` GLB and glTF, `BeeModel/step` STEP and `BeeModel/blend` Blender files, on another thread, so the window goes on. `./run.sh importing`
 tests it, and `./run.sh exchange` reads thousands of files, whole and damaged, here and in beemodelrt, and compares what was
-found. `./run.sh blending` does so for Blender files, and compares the scenes that come of them too. Both need `rustc` and a checkout of beemodelrt beside this one.
+found. `./run.sh blending` does so for Blender and glTF files, and compares the scenes that come of them too, and what is exported. Both need `rustc` and a checkout of beemodelrt beside this one.
+
+## Exporting
+
+File, Export… writes all that is shown, or only what is selected, for other programs. Kind says which:
+
+| Kind | For | What goes with it |
+| --- | --- | --- |
+| GLB | The web, games, Blender | Materials, pictures, groups, and what moves, frame by frame |
+| OBJ | Nearly every program | Colours in a .mtl file beside it, and pictures beside that |
+| STL | 3D printing | Only the shape; × 1000 makes millimetres of metres |
+| STEP | CAD | Solids with flat faces, names and colours, in millimetres |
+
+The page shows how large it is going to be. Afterwards BeeModel says what such a file couldn't hold, and what isn't closed or is inside out.
+A file is written as a whole or not at all, and those of other programs beside it stay as they are. In a script:
+`run file.export path=x.stl objects=Selected scale=1000 up=Y replace=true`. `./run.sh exporting` tests it.
 
 ## .bee files
 

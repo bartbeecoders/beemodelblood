@@ -1,14 +1,16 @@
-/// Import: other programs' files, and pictures, read on threads of their own.
+/// Import and export: other programs' files, and pictures, read and written on threads of their own.
 namespace beemodel
 
 /// What such a thread is given, and what it gives back. `id`: the number that `Files.begin_other` gave.
 struct Job { id: u64, path: str, what: Wanted }
 /// What the page for choosing is there for.
 @derive(Copy, Eq)
-enum For { Import, Picture }
-enum Wanted { Model(bee_ops.Form, bee_ops.How), Picture }
+enum For { Import, Export, Picture }
+enum Wanted { Model(bee_ops.Form, bee_ops.How), Picture, Export(Parcel) }
 struct Done { id: u64, path: str, got: Result<Got, str> }
-enum Got { Model(bee_ops.Incoming), Picture(bee_scene.Picture) }
+enum Got { Model(bee_ops.Incoming), Picture(bee_scene.Picture), Exported(str, Vec<str>) }
+/// The scene as it was when that was asked for, and the pictures of its file. `replace`: a file that is there may go.
+struct Parcel { scene: bee_scene.Scene, had: Vec<bee_files.Picture>, form: bee_ops.Form, how: bee_ops.How, selected: bool, replace: bool }
 /// One that waits for a disk that never answers must not hold up the next import.
 const READERS: u64 = 3
 
@@ -24,30 +26,108 @@ struct Pier { jobs: view std.sync.Channel<Job>, done: view std.sync.Channel<Done
 fn Dock.pier(d: Dock) -> Pier { Pier { jobs: d.jobs, done: d.done } }
 
 /// Reads what is asked for until `Pier.jobs` is closed.
-fn read_jobs(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Fs, std.tasks.Tasks } {
+fn read_jobs(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     scope {
         let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..READERS { hands.push_linear(fork { read_some(p, d) }) }
         Vec.drain_with(move hands, { move t => std.tasks.Task.join_ok(move t) })
     }
 }
-priv fn read_some(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Fs } {
+priv fn read_some(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs } {
     while (try p.jobs.recv()).ok() is .Some(j) {
-        let got = read_one(j, d)
+        let Job { id, path, what } = move j
+        let got: Result<Got, str> = match move what {
+            .Export(l) => match move write_one(id, path, move l, d) { .Ok(w) => .Ok(.Exported(w.0.clone(), w.1.clone())), .Err(why) => .Err(why) }
+            .Picture => match move bee_shell.read_file(path) {
+                .Ok(l) => match move bee_scene.Picture.of(name_of(path), l.data.clone()) { .Ok(p) => .Ok(.Picture(p)), .Err(why) => .Err(why) }
+                .Err(why) => .Err(why)
+            }
+            .Model(form, how) => read_one(id, path, form, how, d)
+        }
         // Whoever stopped waiting wants no answer either, but the shell counts it.
-        let _ = p.done.send(Done { id: j.id, path: j.path.clone(), got })
-        d.tell(j.id)
+        let _ = p.done.send(Done { id, path, got })
+        d.tell(id)
     }
 }
-priv fn read_one(j: Job, d: bee_shell.Desk) -> Result<Got, str> needs { std.sys.Fs } {
-    let l = match bee_shell.read_file(j.path) { .Ok(l) => l.data.clone(), .Err(why) => return .Err(why.clone()) }
-    let .Model(form, how) = j.what else { return match bee_scene.Picture.of(name_of(j.path), move l) { .Ok(p) => .Ok(.Picture(p)), .Err(why) => .Err(why.clone()) } }
-    let folder = (try std.path.parent(j.path)).ok() ?? "."
-    let r = bee_ops.read_incoming(form, move l, how, stem_of(j.path), { (name: str) -> Option<Vec<u8>> =>
-        if (is_beside(name) || (form == .Blend && is_project(name))) && bee_shell.read_file(std.path.join(folder, name.replace("\\", "/"))) is .Ok(l) { .Some(l.data.clone()) } else { .None }
-    }, { () -> bool => d.is_dropped(j.id) })
+priv fn read_one(id: u64, path: str, form: bee_ops.Form, how: bee_ops.How, d: bee_shell.Desk) -> Result<Got, str> needs { std.sys.Fs } {
+    let l = match bee_shell.read_file(path) { .Ok(l) => l.data.clone(), .Err(why) => return .Err(why.clone()) }
+    let folder = (try std.path.parent(path)).ok() ?? "."
+    let r = bee_ops.read_incoming(form, move l, how, stem_of(path), { (name: str) -> Option<Vec<u8>> =>
+        if (is_beside(name) || (form == .Blend && is_project(name)) || (form.is_scene() && is_picture(name))) && bee_shell.read_file(std.path.join(folder, name.replace("\\", "/"))) is .Ok(l) { .Some(l.data.clone()) } else { .None }
+    }, { () -> bool => d.is_dropped(id) })
     match move r { .Ok(w) => .Ok(.Model(w)), .Err(why) => .Err(why) }
 }
+priv fn write_one(id: u64, path: str, move l: Parcel, d: bee_shell.Desk) -> Result<(str, Vec<str>), str> needs { std.sys.Clock, std.sys.Fs } {
+    let when = std.time.format_datetime_utc(std.time.utc(std.sys.Clock.wall()))[..19].clone()
+    let Parcel { scene, had, form, how, selected, replace } = move l
+    if !replace && is_there(path) { return .Err("it is there already, and replace=true writes over it") }
+    let e = match move bee_ops.export(mut scene, had, form, how, selected, stem_of(path), when, { () -> bool => d.is_dropped(id) }) { .Ok(e) => e, .Err(why) => return .Err(why) }
+    let said = (e.says(form, name_of(path)), e.notes(form))
+    match write_all(id, path, move e, d) { .Ok(_) => .Ok(said), .Err(why) => .Err(why.clone()) }
+}
+/// Whole or not at all. The colours of an OBJ go first, and its pictures: without them it would be wrong.
+priv fn write_all(id: u64, path: str, move e: bee_ops.Exported, d: bee_shell.Desk) -> Result<(), str> needs { std.sys.Fs } {
+    let all: Vec<(str, Vec<u8>)> = []
+    if e.colors is .Some(c) {
+        let folder = (try std.path.parent(path)).ok() ?? "."
+        let to = std.path.join(folder, "${stem_of(path)}.mtl")
+        // Whoever agreed to replace the OBJ knows that its colours go too, but only if they are ours.
+        let had = is_there(to)
+        if had {
+            if !is_there(path) { return .Err("its colours go in ${name_of(to)}, which is there already: choose another name") }
+            if !begins_with(to, "# BeeModel") { return .Err("${name_of(to)} beside it is another program's: choose another name") }
+        }
+        for p in e.pictures {
+            let q = std.path.join(folder, p.0)
+            if is_there(q) {
+                if (try std.sys.Fs.read(q)).ok() is .Some(was) && was == p.1 { continue }
+                // Those of the one that is replaced are ours, as they have its name.
+                if !had { return .Err("its picture goes in ${p.0}, which is there already: choose another name") }
+            }
+            all.push((q, p.1.clone()))
+        }
+        all.push((to, c.clone()))
+    }
+    all.push((path.clone(), std.mem.replace(mut e.data, [])))
+    place_all(all, { () -> bool => d.is_dropped(id) })
+}
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok().is_some() }
+priv fn begins_with(path: str, with: str) -> bool needs { std.sys.Fs } {
+    let .Some(d) = (try std.sys.Fs.read(path)).ok() else { return false }
+    d.len() >= with.len() && d[..with.len()] == std.bytes.of_str(with)
+}
+/// Each is written beside its place first; only when all of them are do they go there.
+priv fn place_all(all: [(str, Vec<u8>)], stop: () -> bool) -> Result<(), str> needs { std.sys.Fs } {
+    let ready = Vec.new_linear<std.sys.AtomicFile>()
+    let why = ""
+    for a in all { if why.is_empty() {
+        match try write_beside(a.0, a.1) {
+            .Ok(f) => ready.push_linear(move f)
+            .Err(e) => why = refusal(a.0, e.kind)
+        }
+    } }
+    if why.is_empty() && stop() { why = "it was stopped" }
+    if !why.is_empty() {
+        Vec.drain_with(move ready, { move f => std.sys.AtomicFile.abort(move f) })
+        return .Err(why)
+    }
+    let n: u64 = 0
+    for f in move ready {
+        if (try std.sys.AtomicFile.commit_durable(move f, .Stable)) is .Err(e) && why.is_empty() { why = refusal(all[n].0, e.kind) }
+        n += 1
+    }
+    if why.is_empty() { .Ok(()) } else { .Err(why) }
+}
+priv fn write_beside(path: str, data: [u8]) -> std.sys.AtomicFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o644)?
+    {
+        errdefer f.abort()
+        f.write_all(data)?
+    }
+    f
+}
+/// Why a file can't be written.
+fn refusal(path: str, k: std.sys.IoKind) -> str { "${name_of(path)} can't be written: ${match k { .NotFound => "there is no such folder", .Denied | .NotPermitted => "you may not do that there", _ => "the disk refuses it" }}" }
 /// A project of Blender has its pictures and other files next to it, or somewhere else altogether.
 fn is_project(name: str) -> bool {
     let n = std.text.lower(name)
@@ -55,6 +135,8 @@ fn is_project(name: str) -> bool {
     for e in [".blend", ".png", ".jpg", ".jpeg"] { if n.ends_with(e) { return true } }
     false
 }
+/// Those of a glTF file may lie elsewhere too, and only those.
+fn is_picture(name: str) -> bool { is_project(name) && !std.text.lower(name).ends_with(".blend") }
 /// Only what is in the same folder, or in one in it: a file has no business elsewhere.
 fn is_beside(name: str) -> bool {
     let n = name.replace("\\", "/")
@@ -68,14 +150,15 @@ priv fn stem_of(path: str) -> str {
     n[..(try n.rfind(".")).ok() ?? n.len()].clone()
 }
 
-const UPS_SHOWN: [str; 3] = ["Usual (OBJ: Y, others: Z)", "Y", "Z"]
+const UPS_SHOWN: [str; 3] = ["Usual (OBJ and GLB: Y, others: Z)", "Y", "Z"]
 const SCALES: [f32; 3] = [1.0, 1000.0, 0.001]
 const SCALES_SHOWN: [str; 3] = ["× 1", "× 1000 (metres to mm)", "× 0.001 (mm to metres)"]
 /// How fine what is round becomes: into how many parts a circle goes.
 const ROUNDS: [f32; 3] = [16.0, 32.0, 64.0]
 const ROUNDS_SHOWN: [str; 3] = ["Coarse", "Normal", "Fine"]
 /// For scripts and agents; without a path the person chooses.
-const IMPORT: bee_commands.Command = bee_commands.Command { id: "file.import", label: "Import…", args: "path:text up:Usual|Y|Z scale:number round:number", about: "adds the objects of a Blender, OBJ, STL or STEP file" }
+const IMPORT: bee_commands.Command = bee_commands.Command { id: "file.import", label: "Import…", args: "path:text up:Usual|Y|Z scale:number round:number", about: "adds the objects of a Blender, GLB, glTF, OBJ, STL or STEP file" }
+const EXPORT: bee_commands.Command = bee_commands.Command { id: "file.export", label: "Export…", args: "path:text objects:All|Selected up:Usual|Y|Z scale:number replace:flag", about: "writes what is shown to a GLB, OBJ, STL or STEP file, by how its name ends" }
 
 /// How files are imported, and what came of the last one.
 struct Trade {
@@ -87,11 +170,16 @@ struct Trade {
     up: u64 = 0
     scale: u64 = 0
     round: u64 = 1
-    /// What the last import couldn't take over, and from which file.
+    /// What the last import or export couldn't take over, after a line that says so.
     from: str = ""
     lost: Vec<str> = []
     /// What the page for choosing a file is there for; where the last picture was; and what the next one is for.
     asks: For = .Import
+    /// How the last export was: a place in `bee_ops.EXPORTS`, whether only what is selected, and places in `UPS` and `SCALES`.
+    form: u64 = 0
+    out: [u64; 3] = [0, 0, 0]
+    /// How large that would be: all that is shown, and what is selected.
+    reach: [Option<bee_scene.Vec3>; 2] = [.None, .None]
     shelf: Option<str> = .None
     skin: Option<Skin> = .None
     /// A file that the program was started with.
@@ -106,12 +194,21 @@ fn Trade.carry(mut t: Trade, p: Pier) {
 fn Trade.write(t: Trade) -> str {
     let out = ""
     if t.folder is .Some(f) && !f.contains("\n") { out.push("import ${t.up} ${t.scale} ${t.round} $f\n") }
+    if t.form != 0 || t.out != [0, 0, 0] { out.push("export ${t.form} ${t.out[0]} ${t.out[1]} ${t.out[2]}\n") }
     if t.shelf is .Some(f) && !f.contains("\n") { out.push("pictures $f\n") }
     out
 }
 fn Trade.read(mut t: Trade, line: str) -> bool {
     if line.starts_with("pictures ") {
         if line[9..].starts_with("/") { t.shelf = .Some(line[9..].clone()) }
+        return true
+    }
+    if line.starts_with("export ") {
+        let w = line.split(" ")
+        if w.len() == 5 {
+            t.form = place(w[1], bee_ops.EXPORTS.len())
+            t.out = [place(w[2], 2), place(w[3], bee_ops.UPS.len()), place(w[4], SCALES.len())]
+        }
         return true
     }
     if !line.starts_with("import ") { return false }
@@ -140,8 +237,77 @@ fn ask_import(mut m: Model, mut u: bee_ui.Ui) {
     m.trade.asks = .Import
     m.files.ask(mut u, mut m.doc, asks, m.trade.folder.clone())
 }
+/// The page for choosing a file to export to.
+fn ask_export(mut m: Model, mut u: bee_ui.Ui) {
+    // Which of them are the choice of whoever knows their program; the others are always the same way up, and in metres.
+    let by_hand: Vec<u64> = [1, 2]
+    let asks = bee_shell.Asks {
+        verb: "Export", what: "model", ends: [e.1.clone() for e in bee_ops.EXPORTS], saving: true, backups: false, forms: [e.0.clone() for e in bee_ops.EXPORTS], form: m.trade.form,
+        choices: [
+            bee_shell.Choice { label: "Objects", values: ["All shown", "Selected"], at: m.trade.out[0], about: "What goes into the file" },
+            bee_shell.Choice { label: "Up", values: UPS_SHOWN.to_vec(), at: m.trade.out[1], about: "Which axis is up in the file", forms: by_hand.clone() },
+            bee_shell.Choice { label: "Scale", values: SCALES_SHOWN.to_vec(), at: m.trade.out[2], about: "One unit here is a metre", forms: by_hand },
+        ],
+    }
+    m.trade.asks = .Export
+    m.trade.reach = [bee_ops.reach_out(m.doc.ed.scene, false), bee_ops.reach_out(m.doc.ed.scene, true)]
+    m.files.ask(mut u, mut m.doc, asks, m.trade.folder.clone())
+}
+/// Beside the choices: how large it is going to be, in the numbers of the file.
+fn tell_size(mut m: Model) {
+    if m.trade.asks != .Export { return }
+    let at = m.files.browser.chosen()
+    let form = m.files.browser.form()
+    if at.len() != 3 { return }
+    let k = if form == 3 { 1000.0f32 } else if form == 0 { 1.0 } else { SCALES[at[2]] }
+    // A printer's program takes the numbers in an STL for millimetres.
+    let unit = if form == 2 { "mm in a slicer" } else if k == 1000.0 { "mm" } else { "m" }
+    let note = if m.trade.reach[at[0]] is .Some(v) { "Size: ${short_number(v.x * k)} × ${short_number(v.y * k)} × ${short_number(v.z * k)} $unit" } else { "Nothing to export" }
+    m.files.browser.say(note)
+}
+priv fn short_number(v: f32) -> str {
+    let t = std.text.fmt_f32_fixed_ties_even(v, if v >= 100.0 { 0 } else if v >= 1.0 { 2 } else { 4 })
+    if !t.contains(".") { return t }
+    let n = t.len()
+    let d = std.bytes.of_str(t)
+    while n > 1 && d[n - 1] == '0' { n -= 1 }
+    if d[n - 1] == '.' { n -= 1 }
+    t[..n].clone()
+}
+/// Starts to write it, as the scene is now. `replace`: what is there already may go.
+fn begin_export(mut m: Model, mut u: bee_ui.Ui, path: str, selected: bool, up: str, scale: f32, replace: bool) -> Result<str, str> {
+    let form = bee_ops.Form.of(path) ?? .Gltf
+    if bee_ops.EXPORTS.find_index({ e => std.text.lower(path).ends_with(e.1) }).is_none() { return .Err("its name has to end with .glb, .obj, .stl or .step") }
+    let how = match bee_ops.How.of(form, up, scale, 32.0) { .Ok(h) => h, .Err(why) => return .Err(why.clone()) }
+    let .Some(id) = m.files.begin_other(mut u, mut m.doc, "Exporting ${name_of(path)}", true) else { return .Err("something else is still being done") }
+    m.end_all()
+    // What falls is on its way to this frame after a change.
+    let _ = m.doc.ed.scene.catch_up(std.u64.MAX)
+    m.trade.jobs.push(Job { id, path: path.clone(), what: .Export(Parcel { scene: m.doc.ed.scene.clone(), had: m.doc.file.pictures.clone(), form, how, selected, replace }) })
+    .Ok("")
+}
+/// `file.export` as a command.
+fn order_export(mut m: Model, mut u: bee_ui.Ui, rest: str) -> Result<str, str> {
+    let g = match EXPORT.read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
+    let .Some(p) = g.text("path") else {
+        ask_export(mut m, mut u)
+        return .Ok("")
+    }
+    begin_export(mut m, mut u, p, g.text("objects") == .Some("Selected"), g.text("up") ?? "Usual", g.number("scale") ?? 1.0, g.flag("replace") == .Some(true))
+}
 /// That file was chosen there.
-fn chosen_import(mut m: Model, mut u: bee_ui.Ui, path: str) {
+fn chosen_file(mut m: Model, mut u: bee_ui.Ui, path: str) {
+    if m.trade.asks == .Export {
+        let at = m.files.browser.chosen()
+        if at.len() != 3 { return }
+        m.trade.form = m.files.browser.form()
+        m.trade.out = [at[0], at[1], at[2]]
+        m.trade.folder = .Some((try std.path.parent(path)).ok() ?? "/")
+        // Those that aren't asked about it are as usual, and so is a name that ends as another kind does.
+        let own = m.trade.form == 1 || m.trade.form == 2
+        if begin_export(mut m, mut u, path, at[0] == 1, if own { bee_ops.UPS[at[1]] } else { "Usual" }, if own { SCALES[at[2]] } else { 1.0 }, true) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
+        return
+    }
     if m.trade.asks == .Picture {
         if begin_picture(mut m, mut u, path) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
         return
@@ -157,9 +323,9 @@ fn chosen_import(mut m: Model, mut u: bee_ui.Ui, path: str) {
 }
 /// Starts to read it. It is added once it is read, and the window works meanwhile.
 fn begin_import(mut m: Model, mut u: bee_ui.Ui, path: str, up: str, scale: f32, round: f32) -> Result<str, str> {
-    let .Some(form) = bee_ops.Form.of(path) else { return .Err("only Blender, OBJ, STL and STEP files can be imported") }
+    let .Some(form) = bee_ops.Form.of(path) else { return .Err("only Blender, GLB, glTF, OBJ, STL and STEP files can be imported") }
     let how = match bee_ops.How.of(form, up, scale, round) { .Ok(h) => h, .Err(why) => return .Err(why.clone()) }
-    let .Some(id) = m.files.begin_other(mut u, mut m.doc, "Importing ${name_of(path)}") else { return .Err("something else is still being done") }
+    let .Some(id) = m.files.begin_other(mut u, mut m.doc, "Importing ${name_of(path)}", false) else { return .Err("something else is still being done") }
     m.trade.skin = .None
     m.trade.jobs.push(Job { id, path: path.clone(), what: .Model(form, how) })
     .Ok("")
@@ -180,6 +346,13 @@ fn hear_import(mut m: Model, mut u: bee_ui.Ui) {
         if !m.files.awaits(mine) { continue }
         let name = name_of(path)
         let r: Result<str, str> = match move got {
+            .Err(why) if m.files.is_saving() => .Err("$name wasn't exported: $why")
+            .Ok(.Exported(said, notes)) => {
+                if !notes.is_empty() { u.open_dialog("missing", 520.0) }
+                m.trade.from = "$name is exported, but look at this:"
+                m.trade.lost = notes
+                .Ok(said)
+            }
             .Err(why) => .Err("$name can't be ${if m.trade.skin.is_some() { "shown" } else { "imported" }}: $why")
             .Ok(.Picture(p)) => hear_picture(mut m, move p)
             .Ok(.Model(all)) => {
@@ -188,7 +361,7 @@ fn hear_import(mut m: Model, mut u: bee_ui.Ui) {
                     .Err(why) => .Err("$name can't be imported: $why")
                     .Ok(t) => {
                         if !t.1.is_empty() { u.open_dialog("missing", 520.0) }
-                        m.trade.from = name.clone()
+                        m.trade.from = "$name is imported, but not all of it:"
                         m.trade.lost = t.1.clone()
                         .Ok(t.0.clone())
                     }
@@ -200,10 +373,10 @@ fn hear_import(mut m: Model, mut u: bee_ui.Ui) {
     }
     u.again = true
 }
-/// What the last import couldn't take over. Call it at the end of each pass.
+/// What the last import or export couldn't take over. Call it at the end of each pass.
 fn missing_list(m: Model, mut u: bee_ui.Ui) {
     if !u.popup("missing") { return }
-    u.group("${m.trade.from} is imported, but not all of it:")
+    u.group(m.trade.from)
     let wide = (u.window_width() - 60.0).min(480.0).max(120.0)
     for l in m.trade.lost { for w in u.wrap("•  $l", wide) { u.group(w) } }
     let _ = u.item("Close", "Esc")

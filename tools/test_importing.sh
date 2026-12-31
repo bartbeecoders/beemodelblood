@@ -48,7 +48,7 @@ echo "ok: from the page, with how it was done the last time"
 
 said="$(do_it --do "run file.import path=flat.stl scale=0.001 up=Z; run scene.list; key ctrl+z; run scene.list; try file.import path=likes; try file.import path=flat.stl scale=0")"
 [[ "$(grep -c '"flat" at=1.000,0.000,2.000' <<<"$said")" == 1 ]] || fail "by a command, and undone: $said"
-has "only Blender, OBJ, STL and STEP files can be imported"; has "the scale has to be more than 0"
+has "only Blender, GLB, glTF, OBJ, STL and STEP files can be imported"; has "the scale has to be more than 0"
 echo "ok: by a command, as one step to undo"
 
 # On the command line it comes alone, with its colours, and is saved as a scene.
@@ -107,6 +107,19 @@ cp "$blends/scene_53.blend" apart/b.blend
 said="$(do_it apart/links_53.blend --do "dump; key Escape; run scene.list")"; grep -q " at=" <<<"$said" || fail "nothing came from the other file: $said"
 echo "ok: what a Blender file has from others"
 
+# glTF: its data may lie beside it, and its pictures anywhere, but nothing else.
+python3 -I - <<'P'
+import json, struct
+open("shape.bin", "wb").write(struct.pack("<9f3H", 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 2))
+for name, at in (("near.gltf", "shape.bin"), ("From elsewhere/far.gltf", "../shape.bin")):
+    json.dump({"asset": {"version": "2.0"}, "buffers": [{"uri": at, "byteLength": 42}], "scenes": [{"nodes": [0]}], "scene": 0,
+               "bufferViews": [{"buffer": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 6}],
+               "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}, {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}],
+               "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}], "nodes": [{"name": "Sail", "mesh": 0, "translation": [0, 2, 0]}]}, open(name, "w"))
+P
+said="$(do_it near.gltf --do "run scene.list; title")"; has '"Sail" at=0.000,0.000,2.000'
+said="$(do_it --do "run file.import path=\"From elsewhere/far.gltf\"; run scene.list; title")"; hasnt '"Sail"'; hasnt "* Untitled"
+echo "ok: glTF, with its data beside it"
 printf 'hello' > bad.blend; printf '\x1f\x8b old' > old.blend
 printf 'hello' > bad.obj; printf 'hello' > bad.stp; head -c 90 /dev/zero > bad.stl
 printf 'v 0 0 0\nv 9e6 0 0\nv 0 1 0\nf 1 2 3\n' > far.obj

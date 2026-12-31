@@ -1,5 +1,6 @@
-/// `run IN OUT`: reads every Blender file in the folder IN, and writes all that was found into the one file OUT. `run unpack IN OUT`
-/// writes each of them unpacked into the folder OUT; `run scenes IN OUT` writes there what BeeModel makes of each, as `bring.rs` does. `tools/test_blender.sh` does the same with the Rattle version and compares.
+/// `run IN OUT`: reads every Blender and glTF file in the folder IN, and writes all that was found into the one file OUT. `run unpack IN OUT`
+/// writes each of them unpacked into the folder OUT; `run scenes IN OUT` writes there what BeeModel makes of each, as `bring.rs` does. `tools/test_blender.sh` does the same with the Rattle version and compares. `run exports IN OUT` writes
+/// each .bee file there in the forms of other programs.
 namespace bee_blend_interop
 
 /// Numbers with a fraction are written as `~` and their bits; a long list as how many there are, and what they add up to.
@@ -213,8 +214,9 @@ priv fn Out.world(mut o: Out, w: bee_blend.World) {
     for t in w.things { o.thing(t) }
 }
 
+priv fn form_of(name: str) -> Option<bee_ops.Form> { match bee_ops.Form.of(name) { .Some(.Blend) => .Some(.Blend), .Some(.Glb) => .Some(.Glb), .Some(.Gltf) => .Some(.Gltf), _ => .None } }
 priv fn scenes(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let names = [e.name.clone() for e in std.sys.Fs.list(from)? if e.name.ends_with(".blend")]
+    let names = [e.name.clone() for e in std.sys.Fs.list(from)? if form_of(e.name) is .Some(_)]
     names.sort()
     let o = Out { b: std.bytes.Bytes.new() }
     for n in names {
@@ -222,8 +224,9 @@ priv fn scenes(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError 
         let data = std.sys.Fs.read(std.path.join(from, n))?
         let file = bee_files.File {}
         let e = bee_ops.Editor.new(bee_scene.Scene.of(file))
-        let how = match bee_ops.How.of(.Blend, "Usual", 1.0, 32.0) { .Ok(h) => h, .Err(_) => return }
-        match move bee_ops.read_incoming(.Blend, move data, how, "x", { (p: str) -> Option<Vec<u8>> => (try std.sys.Fs.read(std.path.join(from, "beside/$p"))).ok() }, { () -> bool => false }) {
+        let form = form_of(n) ?? .Blend
+        let how = match bee_ops.How.of(form, "Usual", 1.0, 32.0) { .Ok(h) => h, .Err(_) => return }
+        match move bee_ops.read_incoming(form, move data, how, "x", { (p: str) -> Option<Vec<u8>> => (try std.sys.Fs.read(std.path.join(from, "beside/$p"))).ok() }, { () -> bool => false }) {
             .Err(why) => o.line("no: $why")
             .Ok(got) => match move e.bring(move got, n, true) {
                 .Err(why) => o.line("no: $why")
@@ -231,7 +234,33 @@ priv fn scenes(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError 
                     let words = std.text.split(t.0, ". Not taken over")
                     o.line(words[0])
                     for l in t.1 { o.line("  $l") }
-                    std.sys.Fs.write(std.path.join(to, n.replace(".blend", ".bee")), bee_files.write(e.scene.to_file(file, e.camera)))?
+                    std.sys.Fs.write(std.path.join(to, "$n.bee"), bee_files.write(e.scene.to_file(file, e.camera)))?
+                }
+            }
+        }
+    }
+    std.sys.Fs.write(std.path.join(to, "told"), o.b.view_of().to_vec())?
+}
+/// Every .bee file of the folder IN in the forms of other programs, in the folder OUT; and what those can't hold.
+priv fn exports(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(from)? if e.name.ends_with(".bee")]
+    names.sort()
+    let o = Out { b: std.bytes.Bytes.new() }
+    for n in names {
+        let .Ok(file) = (try bee_files.read(std.sys.Fs.read(std.path.join(from, n))?)) else { continue }
+        for (form, end) in [(bee_ops.Form.Glb, "glb"), (.Obj, "obj"), (.Stl, "stl"), (.Step, "step")] {
+            o.line("== $n $end")
+            let s = bee_scene.Scene.of(file)
+            // Every other one with the other axis up, and smaller.
+            let odd = n.len() % 2 == 1
+            let how = match bee_ops.How.of(form, if odd == (form == .Obj) { "Z" } else { "Y" }, if odd { 0.01 } else { 1.0 }, 32.0) { .Ok(h) => h, .Err(_) => return }
+            match move bee_ops.export(mut s, file.pictures, form, how, false, n, "2026-12-25T08:00:00", { () -> bool => false }) {
+                .Err(why) => o.line("no: $why")
+                .Ok(e) => {
+                    o.line("${e.objects} open ${e.open} in ${e.inside_out} crossed ${e.crossed} bare ${e.bare} nets ${e.netted} moving ${e.moving} not ${e.unmoved} cutters ${e.cutters} rough ${e.rough}")
+                    std.sys.Fs.write(std.path.join(to, "$n.$end"), e.data)?
+                    if e.colors is .Some(c) { std.sys.Fs.write(std.path.join(to, "$n.mtl"), c)? }
+                    for p in e.pictures { o.line("picture ${p.0} ${p.1.len()}") }
                 }
             }
         }
@@ -249,9 +278,13 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             scenes(args[1], args[2])?
             return 0
         }
+        if args[0] == "exports" {
+            exports(args[1], args[2])?
+            return 0
+        }
         let unpack = args[0] == "unpack"
         let from = args[args.len() - 2].clone()
-        let names = [e.name.clone() for e in std.sys.Fs.list(from)? if e.name.ends_with(".blend")]
+        let names = [e.name.clone() for e in std.sys.Fs.list(from)? if form_of(e.name) is .Some(_)]
         names.sort()
         let o = Out { b: std.bytes.Bytes.new() }
         for n in names {
@@ -261,11 +294,12 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 continue
             }
             o.line("== $n")
+            let whole = form_of(n) != .Some(.Blend)
             // Those that it needs are looked for in the folder `beside`.
             let files: Vec<bee_blend.Beside> = []
-            for p in bee_blend.blend_needs(data, "") { if (try std.sys.Fs.read(std.path.join(from, "beside/$p"))) is .Ok(d) { files.push(bee_blend.Beside { path: p.clone(), data: d }) } }
+            for p in if whole { bee_gltf.gltf_needs(data) } else { bee_blend.blend_needs(data, "") } { if (try std.sys.Fs.read(std.path.join(from, "beside/$p"))) is .Ok(d) { files.push(bee_blend.Beside { path: p.clone(), data: d }) } }
             o.word("${bee_blend.is_old_blend(data)}")
-            match bee_blend.read_blend(data, files) {
+            match if whole { bee_gltf.read_gltf(data, "x", files) } else { bee_blend.read_blend(data, files) } {
                 .Ok(w) => o.world(w)
                 .Err(e) => o.line("no: $e")
             }
