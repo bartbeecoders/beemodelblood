@@ -1,0 +1,251 @@
+/// The scene in the files of other programs: GLB, OBJ, STL and STEP. BeeModel's Z is up and a unit is a metre; in GLB, and mostly
+/// in OBJ, Y is up.
+namespace bee_ops
+
+/// How the names of files end that can be written.
+pub const EXPORTS: [(str, str); 4] = [("GLB", ".glb"), ("OBJ", ".obj"), ("STL", ".stl"), ("STEP", ".step")]
+/// What is written, and what it can't hold.
+pub struct Exported {
+    pub data: Vec<u8>
+    /// The colours of an OBJ, in a file beside it; and its pictures: what they are called there.
+    pub colors: Option<Vec<u8>> = .None
+    pub pictures: Vec<(str, Vec<u8>)> = []
+    pub objects: u64 = 0
+    /// Meshes with holes, which a 3D printer can't make sense of, or a CAD program takes for a surface. Only for STL and STEP.
+    pub open: u64 = 0
+    /// Those that are closed, but whose faces look inward.
+    pub inside_out: u64 = 0
+    /// Faces that cross themselves, which can't be cut in triangles rightly.
+    pub crossed: u64 = 0
+    /// Things with a picture that this version can't show; and those of nodes: they have one colour there.
+    pub bare: u64 = 0
+    pub netted: u64 = 0
+    /// Those that move in it; and those that move or change in another way than it can hold.
+    pub moving: u64 = 0
+    pub unmoved: u64 = 0
+    /// What others are cut with isn't a thing of its own. Unless it was asked for.
+    pub cutters: u64 = 0
+    /// Those that a cut left something in with no width, which couldn't be cleaned up. Only for STEP.
+    pub rough: u64 = 0
+}
+/// Which objects go into a file, and how many are left out because others are cut with them.
+priv fn to_write(s: bee_scene.Scene, selected: bool) -> (Vec<u64>, u64) {
+    let cut: Vec<bool> = if selected { [] } else { s.cutters() }
+    let ids: Vec<u64> = []
+    let cutters: u64 = 0
+    for i in 0..s.objects.len() {
+        let o: view bee_scene.Object = s.objects[i]
+        if !o.is_there() || !o.visible || o.what != .Mesh || (selected && !o.selected) || s.meshes[o.shown].count() == 0 { continue }
+        if i < cut.len() && cut[i] { cutters += 1 } else { ids.push(i) }
+    }
+    (ids, cutters)
+}
+/// How far that reaches along each axis, in metres; `None` if there is nothing.
+pub fn reach_out(s: bee_scene.Scene, selected: bool) -> Option<bee_scene.Vec3> {
+    let ids = to_write(s, selected).0
+    if ids.is_empty() { return .None }
+    let big = std.f32.INFINITY
+    let low = bee_scene.Vec3.new(big, big, big)
+    let high = low.times(-1.0)
+    for i in ids {
+        let m: view bee_scene.Mesh = s.meshes[s.objects[i].shown]
+        for p in 0..m.point_count() {
+            let q = s.objects[i].place.point(m.point_at(p.to_u32()))
+            low = bee_scene.Vec3.new(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z))
+            high = bee_scene.Vec3.new(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z))
+        }
+    }
+    .Some(high.minus(low))
+}
+/// `had`: the pictures of the file that the scene is of. `selected`: only those. `name`: of the file, without its ending. `when`: as in 2026-12-25T08:00:00. `stop`: whether it isn't
+/// wanted any more. The scene is as it was after it.
+pub fn export(mut s: bee_scene.Scene, had: [bee_files.Picture], form: Form, how: How, selected: bool, name: str, when: str, stop: () -> bool) -> Result<Exported, str> {
+    // What is edited stands still otherwise.
+    s.editing = .None
+    let _ = s.show_frame(s.frame(), std.u64.MAX)
+    let out = Exported { data: [] }
+    let (ids, cutters) = to_write(s, selected)
+    out.cutters = cutters
+    if ids.is_empty() { return .Err(if selected { "nothing with a shape is selected" } else { "there is nothing to export" }) }
+    out.objects = ids.len()
+    if form != .Obj { count_crossed(s, ids, mut out) }
+    let slanted: Set<u64> = Set.new()
+    let done: Result<(), str> = match form {
+        .Glb => write_glb(mut s, had, ids, mut out, mut slanted, stop)
+        .Obj => {
+            write_obj(s, had, ids, how, name, mut out)
+            .Ok(())
+        }
+        .Stl => write_stl(s, ids, how, mut out)
+        .Step => write_flat_step(s, ids, how, name, when, mut out, stop)
+        _ => .Err("this kind of file can only be read")
+    }
+    if done is .Err(why) { return .Err(why.clone()) }
+    if stop() { return .Err("it was stopped") }
+    for i in ids {
+        let o: view bee_scene.Object = s.objects[i]
+        let other = o.motion.tracks.find_index({ t => form != .Glb || t.prop > 8 }).is_some()
+        if slanted.contains(i) || other || s.bends(i) || s.sprays(i) { out.unmoved += 1 }
+        if form == .Stl || form == .Step { continue }
+        let (netted, bare) = (false, false)
+        for p in s.drawn_parts(i) {
+            let l = o.looks[p.1]
+            if l.net.is_some() || l.odd_net.is_some() { netted = true }
+            if l.odd.is_some() { bare = true }
+        }
+        if netted { out.netted += 1 }
+        if bare { out.bare += 1 }
+    }
+    .Ok(out)
+}
+/// What became of it. `name`: of the file.
+pub fn Exported.says(e: Exported, form: Form, name: str) -> str {
+    let out = "Exported ${many(e.objects)} to $name"
+    if form == .Step { out.push(". With flat faces: exact round ones come with sketches") }
+    if e.moving > 0 { out.push(". Movement of ${e.moving} of them is in it, frame by frame") }
+    out
+}
+/// What isn't in it as it is here, or may be in the way there.
+pub fn Exported.notes(e: Exported, form: Form) -> Vec<str> {
+    let out: Vec<str> = []
+    let (it, they) = ("it", "they")
+    if e.rough > 0 { out.push("${e.rough} of them ${if e.rough == 1 { "has" } else { "have" }} faces with no width that a cut left, so a CAD program may refuse ${if e.rough == 1 { "it" } else { "them" }}: moving the cut a little may help") }
+    if e.cutters > 0 { out.push("Without ${many(e.cutters)} that others are cut with") }
+    if e.open > 0 && form == .Step { out.push("${e.open} of them ${if e.open == 1 { "is" } else { "are" }}n't closed: there it is a surface, and no solid") }
+    if e.open > 0 && form == .Stl { out.push("${e.open} of them ${if e.open == 1 { "has" } else { "have" }} holes, so ${if e.open == 1 { it } else { they }} can't be 3D printed as ${if e.open == 1 { "it is" } else { "they are" }}") }
+    if e.inside_out > 0 { out.push("${e.inside_out} of them ${if e.inside_out == 1 { "is" } else { "are" }} inside out: in edit mode, Mesh, Flip faces puts that right") }
+    if e.crossed > 0 { out.push("${if e.crossed == 1 { "1 face crosses itself" } else { "${e.crossed} faces cross themselves" }}, and may look wrong") }
+    if e.bare > 0 { out.push("The picture${if e.bare == 1 { "" } else { "s" }} on ${e.bare} of them ${if e.bare == 1 { "isn't" } else { "aren't" }} in it: this kind of file has no place for that") }
+    if e.netted > 0 { out.push("The nodes on ${e.netted} of them aren't in it: ${if e.netted == 1 { "it has" } else { "they have" }} one colour there") }
+    if e.unmoved > 0 { out.push("${e.unmoved} of them ${if e.unmoved == 1 { "changes" } else { "change" }} in ways that such a file can't hold here: that isn't in it") }
+    out
+}
+
+fn to_y(v: bee_scene.Vec3) -> bee_scene.Vec3 { bee_scene.Vec3.new(v.x, v.z, -v.y) }
+/// Colours are kept as the screen shows them; other programs calculate with light.
+fn light_of(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) } }
+
+/// Faces that can't be cut in triangles because they really cross themselves: not by a hair, as what a cut leaves can.
+priv fn count_crossed(s: bee_scene.Scene, ids: [u64], mut out: Exported) {
+    let seen: Map<u64, u64> = Map.new()
+    let cut: Vec<[u32; 3]> = []
+    for i in ids {
+        let k = s.objects[i].shown
+        if seen.lookup(k) is .Some(n) {
+            out.crossed += n
+            continue
+        }
+        let m: view bee_scene.Mesh = s.meshes[k]
+        let wide: f32 = 0.0
+        for p in 0..m.point_count() {
+            let v = m.point_at(p.to_u32())
+            wide = wide.max(v.x.abs().max(v.y.abs()).max(v.z.abs()))
+        }
+        let n: u64 = 0
+        for f in 0..m.count() { if m.around(f).len() > 4 && !m.cut(f, mut cut) && crosses(m, f, wide * 1.0e-5) { n += 1 } }
+        seen.insert(k, n)
+        out.crossed += n
+    }
+}
+priv fn crosses(m: bee_scene.Mesh, f: u64, hair: f32) -> bool {
+    let l: Vec<bee_scene.Vec3> = []
+    for i in m.around(f) {
+        let p = m.point_at(i)
+        if l.is_empty() || l[l.len() - 1].minus(p).length() > hair { l.push(p) }
+    }
+    while l.len() > 1 && l[0].minus(l[l.len() - 1]).length() <= hair { let _ = l.try_pop() }
+    if l.len() < 4 { return false }
+    let n = bee_scene.Vec3.zero()
+    let around: f32 = 0.0
+    for i in 0..l.len() {
+        let a = l[i].minus(l[0])
+        let b = l[(i + 1) % l.len()].minus(l[0])
+        n = n.plus(a.cross(b))
+        around += b.minus(a).length()
+    }
+    if n.length() <= around * hair { return false }
+    let shape = bee_files.Shape { points: [[p.x, p.y, p.z] for p in l], starts: [0, l.len().to_u32()], corners: [i.to_u32() for i in 0..l.len()] }
+    let cut: Vec<[u32; 3]> = []
+    if bee_scene.Mesh.from_shape(shape) is .Some(one) { !one.cut(0, mut cut) } else { true }
+}
+/// Where the points of an object are in the file, and whether its faces run the other way there.
+priv fn placed(s: bee_scene.Scene, i: u64, how: How) -> (Vec<bee_scene.Vec3>, bool) {
+    let o: view bee_scene.Object = s.objects[i]
+    let m: view bee_scene.Mesh = s.meshes[o.shown]
+    let out: Vec<bee_scene.Vec3> = Vec.with_capacity(m.point_count())
+    for p in 0..m.point_count() {
+        let v = o.place.point(m.point_at(p.to_u32())).times(how.scale)
+        out.push(if how.y_up { to_y(v) } else { v })
+    }
+    (out, o.place.volume() < 0.0)
+}
+fn put_vec(mut out: Vec<u8>, v: bee_scene.Vec3) { for k in 0..3 { out.push_u32_le(v.get(k).to_bits()) } }
+
+/// All of it as one thing: such a file knows only triangles.
+priv fn write_stl(s: bee_scene.Scene, ids: [u64], how: How, mut e: Exported) -> Result<(), str> {
+    let out: Vec<u8> = Vec.filled(84, 0)
+    let title = std.bytes.of_str("BeeModel")
+    for k in 0..title.len() { out[k] = title[k] }
+    let n: u64 = 0
+    let cut: Vec<[u32; 3]> = []
+    let known: Map<u64, (bool, bool)> = Map.new()
+    for i in ids {
+        let (points, turned) = placed(s, i, how)
+        let k = s.objects[i].shown
+        let m: view bee_scene.Mesh = s.meshes[k]
+        if !known.contains(k) {
+            let closed = m.is_tight()
+            known.insert(k, (closed, closed && m.content() < 0.0))
+        }
+        let (closed, inward) = known.lookup(k) ?? (true, false)
+        if !closed { e.open += 1 }
+        if inward { e.inside_out += 1 }
+        for f in 0..m.count() {
+            let c = m.around(f)
+            let _ = m.cut(f, mut cut)
+            for t in cut {
+                let a = points[c[t[0].to_u64()].to_u64()]
+                let b = points[c[t[if turned { 2 } else { 1 }].to_u64()].to_u64()]
+                let d = points[c[t[if turned { 1 } else { 2 }].to_u64()].to_u64()]
+                for v in [flat_up(a, b, d), a, b, d] { put_vec(mut out, v) }
+                out.push(0)
+                out.push(0)
+                n += 1
+            }
+        }
+    }
+    if n > std.u32.MAX.to_u64() { return .Err("an STL file can't hold that many faces") }
+    for k in 0..4 { out[80 + k] = (n >> k * 8 & 0xff).to_u8() }
+    e.data = out
+    .Ok(())
+}
+priv fn flat_up(a: bee_scene.Vec3, b: bee_scene.Vec3, c: bee_scene.Vec3) -> bee_scene.Vec3 { b.minus(a).cross(c.minus(a)).unit() }
+
+/// Where each corner is in the picture on it. `by`: how long a step along each of its axes is in the scene.
+fn lying(m: bee_scene.Mesh, by: bee_scene.Vec3, cover: bee_scene.Cover, picture: bee_scene.Picture) -> Vec<[f32; 2]> {
+    let c = cover.on(m)
+    if c.wrap == .Map { return m.map_places() }
+    let k = c.steps(picture)
+    let out: Vec<[f32; 2]> = Vec.with_capacity(m.corner_count())
+    for f in 0..m.count() {
+        let n = m.normal(f)
+        let side = bee_scene.Vec3.new(n.x / by.x.max(1.0e-9), n.y / by.y.max(1.0e-9), n.z / by.z.max(1.0e-9))
+        let first = out.len()
+        for i in m.around(f) {
+            let p = m.point_at(i)
+            let (u, v) = c.place(bee_scene.Vec3.new(p.x * by.x, p.y * by.y, p.z * by.z), side, k)
+            // A face over the seam of a map of the world goes on beyond it.
+            if c.wrap == .Ball && first < out.len() { u -= ((u - out[first][0]) / k[2]).round() * k[2] }
+            out.push([u, v])
+        }
+    }
+    out
+}
+/// How the name of the file of a picture ends.
+fn image_kind(d: [u8]) -> str { if d.len() > 1 && d[0] == 0xff && d[1] == 0xd8 { "jpeg" } else { "png" } }
+/// All that tells two materials apart, but for their pictures.
+fn painted(l: bee_scene.Look) -> str {
+    let out = ""
+    for v in [l.color[0], l.color[1], l.color[2], l.metallic, l.roughness, l.glow[0], l.glow[1], l.glow[2], l.strength, l.glass, l.ior, l.coat, l.coat_roughness, l.alpha] { out.push("${v.to_bits()} ") }
+    out
+}

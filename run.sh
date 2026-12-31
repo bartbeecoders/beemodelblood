@@ -2,7 +2,7 @@
 # Build and run. It says what is missing, and how to install that.
 #
 #   ./run.sh                    BeeModel, in a window, with a few shapes
-#   ./run.sh FILE.bee           the same with a file; a .blend, .obj, .stl or .step file is imported
+#   ./run.sh FILE.bee           the same with a file; a .blend, .glb, .gltf, .obj, .stl or .step file is imported
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh cloth              a cloth over a table, a curtain and a net: Space plays it, here and in the next ones
@@ -15,6 +15,7 @@
 #   ./run.sh nodes              a scene of materials that are made of nodes: bricks, wood, marble, rust
 #   ./run.sh paint              a ball, a mug and a block to paint on, with the brush in your hand and the UV editor beside them
 #   ./run.sh blender            a file that Blender made, with its materials, lights and camera: F12 makes a picture of it
+#   ./run.sh toys               a GLB file, which Blender made too, in which a ring turns: Space plays it
 #   ./run.sh crates             a sample with pictures on materials: try Shading, Rendered
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
 #   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
@@ -32,11 +33,12 @@
 #   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
 #   ./run.sh importing          test importing Blender, OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
+#   ./run.sh exporting          test exporting GLB, OBJ, STL and STEP files from BeeModel, without a window (tools/test_exporting.sh)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
 #   ./run.sh exchange           compare what is read in OBJ, STL and STEP files with what beemodelrt reads (tools/test_exchange.sh)
-#   ./run.sh blending           compare what comes of Blender files with what beemodelrt makes of them (tools/test_blender.sh)
+#   ./run.sh blending           compare what comes of Blender and glTF files, and what is exported, with what beemodelrt makes (tools/test_blender.sh)
 #   ./run.sh unwrapping         compare how meshes are laid flat with what beemodelrt does (tools/test_unwrapping.sh)
 #   ./run.sh painting [quick]   test painting in BeeModel, and compare strokes with beemodelrt's (tools/test_painting.sh)
 #   ./run.sh rendering [quick]  test making pictures in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
@@ -67,7 +69,7 @@ if ! command -v blood >/dev/null; then
 fi
 what="${1:-model}"
 shopt -s nocasematch
-if [[ "$what" == *.bee || "$what" == *.blend || "$what" == *.obj || "$what" == *.stl || "$what" == *.step || "$what" == *.stp ]]; then what=model; else shift || true; fi
+if [[ "$what" == *.bee || "$what" == *.blend || "$what" == *.glb || "$what" == *.gltf || "$what" == *.obj || "$what" == *.stl || "$what" == *.step || "$what" == *.stp ]]; then what=model; else shift || true; fi
 shopt -u nocasematch
 # What the C includes, made anew if a source of it changed.
 gen=BeeUi/window/gen/window
@@ -83,6 +85,7 @@ case "$what" in
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
     falling | breaking | cloth | soft | wind | rain | water | float | moving | nodes | paint) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
+    toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
@@ -96,6 +99,7 @@ case "$what" in
     materials) build_model; tools/test_materials.sh ;;
     weaving) build_model; tools/test_nodes.sh "$@" ;;
     importing) build_model; tools/test_importing.sh ;;
+    exporting) build_model; tools/test_exporting.sh ;;
     together) build_model; tools/test_together.sh ;;
     files) exec tools/test_files.sh "$@" ;;
     modifiers) exec tools/test_modifiers.sh "$@" ;;

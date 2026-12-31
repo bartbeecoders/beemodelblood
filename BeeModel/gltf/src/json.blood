@@ -1,0 +1,207 @@
+/// JSON, as a table of values that name each other by their places in it. A file may hold anything: what can't be is refused.
+namespace bee_gltf
+
+@derive(Copy, Eq)
+enum Sort { Nothing, Flag, Number, Text, List, Map }
+/// `number`: also of a flag, 0 or 1. `kids`: the places of what is in a list or a map; `names`: what a map calls them.
+priv struct Value { sort: Sort, number: f64 = 0.0, text: str = "", kids: Vec<u32> = [], names: Vec<str> = [] }
+/// The first value is one that isn't there: what is asked of it isn't there either.
+struct Json { all: Vec<Value> }
+const NONE: u32 = 0
+/// Deeper than this is refused.
+priv const DEEP: u64 = 64
+
+priv struct Reading { at: u64 = 0, all: Vec<Value> }
+/// The value that holds all of it is the last one.
+fn read_json(d: [u8]) -> Option<Json> {
+    let r = Reading { all: [Value { sort: .Nothing }] }
+    let top = r.value(d, 0)
+    r.skip(d)
+    if top == NONE || r.at != d.len() { return .None }
+    let Reading { all, .. } = move r
+    .Some(Json { all })
+}
+fn Json.top(j: Json) -> u32 { j.all.len().to_u32() - 1 }
+priv fn Reading.skip(mut r: Reading, d: [u8]) { while r.at < d.len() && (d[r.at] == ' ' || d[r.at] == '\n' || d[r.at] == '\r' || d[r.at] == '\t') { r.at += 1 } }
+/// Goes past that letter if it is next.
+priv fn Reading.takes(mut r: Reading, d: [u8], b: u8) -> bool {
+    if r.at >= d.len() || d[r.at] != b { return false }
+    r.at += 1
+    true
+}
+priv fn Reading.put(mut r: Reading, move v: Value) -> u32 {
+    if r.all.len() >= 0xffff_ffff { return NONE }
+    r.all.push(move v)
+    r.all.len().to_u32() - 1
+}
+priv fn Reading.word(mut r: Reading, d: [u8], w: str, move v: Value) -> u32 {
+    if r.at + w.len() > d.len() || !std.bytes.eq(d[r.at..r.at + w.len()], w) { return NONE }
+    r.at += w.len()
+    r.put(move v)
+}
+/// `NONE`: there is none, or it is damaged.
+priv fn Reading.value(mut r: Reading, d: [u8], deep: u64) -> u32 {
+    r.skip(d)
+    if deep > DEEP || r.at >= d.len() { return NONE }
+    let b = d[r.at]
+    if b == 'n' { return r.word(d, "null", Value { sort: .Nothing }) }
+    if b == 't' { return r.word(d, "true", Value { sort: .Flag, number: 1.0 }) }
+    if b == 'f' { return r.word(d, "false", Value { sort: .Flag }) }
+    if b == '"' {
+        r.at += 1
+        if r.text(d) is .Some(t) { return r.put(Value { sort: .Text, text: t }) }
+        return NONE
+    }
+    if b != '[' && b != '{' { return r.number(d) }
+    r.at += 1
+    let map = b == '{'
+    let end: u8 = if map { '}' } else { ']' }
+    let v = Value { sort: if map { .Map } else { .List } }
+    r.skip(d)
+    if r.takes(d, end) { return r.put(move v) }
+    loop {
+        if map {
+            r.skip(d)
+            if !r.takes(d, '"') { return NONE }
+            let .Some(name) = r.text(d) else { return NONE }
+            v.names.push(name)
+            r.skip(d)
+            if !r.takes(d, ':') { return NONE }
+        }
+        let k = r.value(d, deep + 1)
+        if k == NONE { return NONE }
+        v.kids.push(k)
+        r.skip(d)
+        if r.takes(d, end) { return r.put(move v) }
+        if !r.takes(d, ',') { return NONE }
+    }
+}
+priv fn Reading.digits(mut r: Reading, d: [u8]) -> u64 {
+    let from = r.at
+    while r.at < d.len() && d[r.at] >= '0' && d[r.at] <= '9' { r.at += 1 }
+    r.at - from
+}
+/// As JSON has it: no +5, .5, 5. or 05.
+priv fn Reading.number(mut r: Reading, d: [u8]) -> u32 {
+    let from = r.at
+    let _ = r.takes(d, '-')
+    let zero = r.at < d.len() && d[r.at] == '0'
+    let n = r.digits(d)
+    if n == 0 || (zero && n > 1) { return NONE }
+    if r.takes(d, '.') && r.digits(d) == 0 { return NONE }
+    if r.takes(d, 'e') || r.takes(d, 'E') {
+        if !r.takes(d, '-') { let _ = r.takes(d, '+') }
+        if r.digits(d) == 0 { return NONE }
+    }
+    let v = (try std.num.parse_f64(std.text.from_utf8_lossy(d[from..r.at]))).ok() ?? std.f64.INFINITY
+    if v.is_finite() { r.put(Value { sort: .Number, number: v }) } else { NONE }
+}
+/// From after its first quote.
+priv fn Reading.text(mut r: Reading, d: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    while r.at < d.len() {
+        let b = d[r.at]
+        r.at += 1
+        if b == '"' { return (try out.to_str()).ok() }
+        if b < 32 { return .None }
+        if b != '\\' {
+            out.push_byte(b)
+            continue
+        }
+        if r.at >= d.len() { return .None }
+        let c = d[r.at]
+        r.at += 1
+        if c == 'u' {
+            let .Some(a) = r.four(d) else { return .None }
+            if a >= 0xd800 && a < 0xdc00 {
+                // Half of a character: the other half has to follow.
+                if !r.takes(d, '\\') || !r.takes(d, 'u') { return .None }
+                let .Some(e) = r.four(d) else { return .None }
+                if e < 0xdc00 || e >= 0xe000 { return .None }
+                a = ((a & 0x3ff) << 10 | (e & 0x3ff)) + 0x10000
+            }
+            let .Some(c) = std.text.Char.check(a) else { return .None }
+            let one = ""
+            one.push_char(c)
+            out.push_str(one)
+            continue
+        }
+        let plain: u8 = match c {
+            'n' => 10
+            't' => 9
+            'r' => 13
+            'b' => 8
+            'f' => 12
+            _ => if c == '"' || c == '\\' || c == '/' { c } else { 0 }
+        }
+        if plain == 0 { return .None }
+        out.push_byte(plain)
+    }
+    .None
+}
+priv fn Reading.four(mut r: Reading, d: [u8]) -> Option<u32> {
+    if r.at + 4 > d.len() { return .None }
+    let v: u32 = 0
+    for b in d[r.at..r.at + 4] {
+        let .Some(k) = hex_of(b) else { return .None }
+        v = v << 4 | k
+    }
+    r.at += 4
+    .Some(v)
+}
+fn hex_of(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+/// What a map has under that name.
+fn Json.get(j: Json, n: u32, name: str) -> u32 {
+    let v: view Value = j.all[n.to_u64()]
+    if v.names.find_index({ k => k == name }) is .Some(i) { v.kids[i] } else { NONE }
+}
+fn Json.go(j: Json, n: u32, path: [str]) -> u32 {
+    let at = n
+    for p in path { at = j.get(at, p) }
+    at
+}
+fn Json.has(j: Json, n: u32, name: str) -> bool { j.get(n, name) != NONE }
+fn Json.sort(j: Json, n: u32) -> Sort { j.all[n.to_u64()].sort }
+/// What is in a list; nothing if it isn't one.
+fn Json.items(j: Json, n: u32) -> [u32] { if j.all[n.to_u64()].sort == .List { j.all[n.to_u64()].kids } else { j.all[0].kids } }
+fn Json.list(j: Json, n: u32, name: str) -> [u32] { j.items(j.get(n, name)) }
+/// One of a list, by its number.
+fn Json.one(j: Json, n: u32, name: str, i: u64) -> u32 {
+    let l = j.list(n, name)
+    if i < l.len() { l[i] } else { NONE }
+}
+fn Json.names(j: Json, n: u32) -> Vec<str> { j.all[n.to_u64()].names.clone() }
+fn Json.value(j: Json, n: u32) -> Option<f64> { if j.all[n.to_u64()].sort == .Number { .Some(j.all[n.to_u64()].number) } else { .None } }
+fn Json.is_true(j: Json, n: u32) -> bool { j.all[n.to_u64()].sort == .Flag && j.all[n.to_u64()].number == 1.0 }
+/// As it is in the file.
+fn Json.word(j: Json, n: u32) -> str { j.all[n.to_u64()].text.clone() }
+/// The number of something.
+fn Json.whole(j: Json, n: u32, path: [str]) -> Option<u64> { j.as_whole(j.go(n, path)) }
+fn Json.as_whole(j: Json, n: u32) -> Option<u64> {
+    let .Some(v) = j.value(n) else { return .None }
+    if v >= 0.0 && v < 4.0e9 { .Some(v.to_u64()) } else { .None }
+}
+fn Json.number(j: Json, n: u32, path: [str], usual: f32) -> f32 { if j.value(j.go(n, path)) is .Some(v) { v.to_f32() } else { usual } }
+/// A name that can be shown: no control characters, and at most 200.
+fn Json.text(j: Json, n: u32, name: str) -> str {
+    let out = ""
+    let k: u64 = 0
+    for c in j.all[j.get(n, name).to_u64()].text.chars() {
+        if c < ' ' || c == 0x7f { continue }
+        if k == 200 { break }
+        k += 1
+        out.push_char(c)
+    }
+    out
+}
+fn Json.numbers(j: Json, n: u32) -> Vec<f64> { [j.value(k) ?? 0.0 for k in j.items(n)] }
+fn Json.three(j: Json, n: u32, usual: f64) -> [f64; 3] {
+    let l = j.numbers(n)
+    if l.len() >= 3 { [l[0], l[1], l[2]] } else { [usual, usual, usual] }
+}

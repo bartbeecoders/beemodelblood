@@ -1,0 +1,308 @@
+/// glTF 2.0, as GLB in one file or with its data beside it. Y is up in it; here Z is.
+namespace bee_gltf
+
+const MOST: u64 = 100_000
+/// Z up from Y up, and back.
+priv const UP: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+priv const BACK: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+/// A place with Z up. `back`: of something whose own points are turned as well.
+fn turned_up(m: [f64; 16], back: bool) -> [f64; 16] {
+    let up = bee_blend.times(UP, m)
+    if back { bee_blend.times(up, BACK) } else { up }
+}
+/// No node.
+priv const NOWHERE: u64 = 0xffff_ffff_ffff
+
+priv fn letter_of(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u32()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u32() + 26) }
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32() + 52) }
+    if c == '+' || c == '-' { return .Some(62) }
+    if c == '/' || c == '_' { return .Some(63) }
+    .None
+}
+/// Base64, whatever else is between it.
+priv fn unpacked(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len() / 4 * 3 + 3)
+    let v: u32 = 0
+    let n: u32 = 0
+    for c in d {
+        let .Some(b) = letter_of(c) else { continue }
+        v = (v & 0xffff) << 6 | b
+        n += 6
+        if n >= 8 {
+            n -= 8
+            out.push((v >> n & 0xff).to_u8())
+        }
+    }
+    out
+}
+/// The name of a file without the %20 and the like.
+priv fn plain(uri: str) -> str {
+    let d: [u8] = uri
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 2 < d.len() && hex_of(d[i + 1]) is .Some(a) && hex_of(d[i + 2]) is .Some(b) {
+            out.push((a * 16 + b).to_u8())
+            i += 3
+        } else {
+            out.push(d[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// What is in the text itself; `None` if that is the name of a file.
+priv fn within(uri: str) -> Option<Vec<u8>> {
+    if !uri.starts_with("data:") { return .None }
+    let d: [u8] = uri
+    let i: u64 = 0
+    while i < d.len() && d[i] != ',' { i += 1 }
+    .Some(unpacked(d[i..]))
+}
+
+const CUT: str = "it was cut off, or changed"
+/// The description, and what is in the same file: nothing if there is none.
+priv struct Opened { j: Json, bin: Vec<u8> }
+priv fn opened(d: [u8]) -> Result<Opened, str> {
+    if d.len() < 4 || !std.bytes.eq(d[..4], "glTF") {
+        let text = if d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { d[3..] } else { d }
+        let .Some(j) = read_json(text) else { return .Err("it isn't a glTF file, or was cut off") }
+        if !j.has(j.top(), "asset") { return .Err("it isn't a glTF file") }
+        return .Ok(Opened { j, bin: [] })
+    }
+    if d.len() < 8 { return .Err(CUT) }
+    if std.bytes.load_u32_le(d, 4) != 2 { return .Err("it is of an older kind of glTF: only 2.0 can be read") }
+    if d.len() < 12 { return .Err(CUT) }
+    let json: Option<Json> = .None
+    let bin: Option<Vec<u8>> = .None
+    let at: u64 = 12
+    while at + 4 <= d.len() {
+        let long = std.bytes.load_u32_le(d, at).to_u64()
+        if at + 8 + long > d.len() { return .Err(CUT) }
+        let kind = std.bytes.load_u32_le(d, at + 4)
+        let body = d[at + 8..at + 8 + long]
+        if kind == 0x4e4f_534a && json.is_none() {
+            json = read_json(body)
+            if json.is_none() { return .Err("its description is damaged") }
+        }
+        if kind == 0x004e_4942 && bin.is_none() { bin = .Some(body.to_vec()) }
+        at += 8 + (long + 3) / 4 * 4
+    }
+    let .Some(j) = move json else { return .Err(CUT) }
+    .Ok(Opened { j, bin: bin ?? [] })
+}
+/// The files beside it that hold its data. Pictures aren't among them.
+pub fn gltf_needs(d: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(o) = opened(d) else { return out }
+    for b in o.j.list(o.j.top(), "buffers") {
+        let u = o.j.word(o.j.get(b, "uri"))
+        if o.j.has(b, "uri") && o.j.sort(o.j.get(b, "uri")) == .Text && !u.starts_with("data:") && out.len() < 1000 { out.push(plain(u)) }
+    }
+    out
+}
+
+priv const KNOWN: [str; 14] = ["KHR_lights_punctual", "KHR_texture_transform", "KHR_mesh_quantization", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_clearcoat", "KHR_materials_emissive_strength", "KHR_materials_unlit", "KHR_materials_sheen", "KHR_materials_volume", "KHR_materials_specular", "KHR_materials_pbrSpecularGlossiness", "EXT_mesh_gpu_instancing", "EXT_texture_webp"]
+
+/// A node, as often as it is there: `under`: the step of the one that it is under.
+struct Step { node: u64, under: u64, own: [f64; 16] }
+/// Which thing is of which step, and how it lies there. `back`: its own points are turned, Z up.
+struct Theirs { thing: u64, step: u64, own: [f64; 16], back: bool }
+/// A node that is still to be looked at.
+priv struct Ahead { node: u64, by: [f64; 16], group: str, deep: u64, under: u64 }
+/// A mesh that was asked for: its shape, if it has one, and what that is made of.
+priv struct Known { shape: Option<u64>, stuffs: Vec<Option<u64>> }
+/// `files`: what `gltf_needs` asked for, as far as it is there. `called`: for things without a name.
+pub fn read_gltf(d: [u8], called: str, files: [bee_blend.Beside]) -> Result<bee_blend.World, str> {
+    let Opened { j, bin } = match move opened(d) { .Ok(o) => o, .Err(why) => return .Err(why) }
+    let top = j.top()
+    let unknown = false
+    for e in j.list(top, "extensionsRequired") {
+        let name = j.word(e)
+        if name == "KHR_draco_mesh_compression" || name.ends_with("meshopt_compression") { return .Err("its meshes are compressed: export it without compression") }
+        if KNOWN.find_index({ k => k == name }).is_none() { unknown = true }
+    }
+    let buffers: Vec<Vec<u8>> = []
+    for b in j.list(top, "buffers") {
+        let u = j.get(b, "uri")
+        if j.sort(u) != .Text { buffers.push([]) } else if within(j.word(u)) is .Some(d) { buffers.push(d) } else {
+            let name = plain(j.word(u))
+            let .Some(i) = files.find_index({ f => f.path == name }) else { return .Err("the file with its data isn't beside it") }
+            buffers.push(files[i].data.clone())
+        }
+    }
+    if !buffers.is_empty() && buffers[0].is_empty() { buffers[0] = move bin }
+    let r = Reader { d: Data { j, buffers }, called: called.clone(), w: bee_blend.World {} }
+    if unknown { r.w.lost.miss("something that it says it can't be shown rightly without") }
+    r.ways = ways_of(r.d, mut r.w.lost)
+    if !r.d.j.list(top, "skins").is_empty() { r.w.lost.miss("bones") }
+    if r.d.j.list(top, "scenes").len() > 1 { r.w.lost.miss("other scenes") }
+    r.made_of()
+    if r.walk() is .Err(why) { return .Err(why.clone()) }
+    r.w.lost.about("")
+    r.move_all()
+    if r.w.things.is_empty() { return .Err("there is nothing in it that BeeModel can show") }
+    let Reader { w, .. } = move r
+    .Ok(w)
+}
+
+struct Reader { d: Data, called: str, w: bee_blend.World, ways: Vec<Way> = [], steps: Vec<Step> = [], theirs: Vec<Theirs> = [], known: Map<u64, Known> = Map.new() }
+/// Its materials and pictures.
+priv fn Reader.made_of(mut r: Reader) {
+    let top = r.d.j.top()
+    let all = r.d.j.list(top, "materials").to_vec()
+    for i in 0..all.len() {
+        let n = r.d.j.text(all[i], "name")
+        r.w.lost.about(n)
+        r.w.stuffs.push(stuff_of(r.d.j, all[i], if n.is_empty() { "Material ${i + 1}" } else { n }, mut r.w.lost))
+    }
+    r.w.lost.about("")
+    for i in r.d.j.list(top, "images").to_vec() {
+        let p = bee_blend.Photo { name: r.d.j.text(i, "name") }
+        let u = r.d.j.get(i, "uri")
+        if r.d.j.sort(u) == .Text {
+            if within(r.d.j.word(u)) is .Some(d) { p.data = d } else {
+                p.path = plain(r.d.j.word(u))
+                if p.name.is_empty() {
+                    let words = p.path.split("/")
+                    p.name = words[words.len() - 1].clone()
+                }
+            }
+        } else if r.d.j.whole(i, ["bufferView"]) is .Some(v) && r.d.bytes(v) is .Some(d) { p.data = d }
+        if p.name.is_empty() { p.name = "Picture" }
+        r.w.photos.push(p)
+    }
+    for i in 0..r.w.stuffs.len() { if r.w.stuffs[i].picture is .Some(p) && p >= r.w.photos.len() { r.w.stuffs[i].picture = .None } }
+}
+/// The nodes that are under no other.
+priv fn Reader.roots(r: Reader) -> Vec<u64> {
+    let j: view Json = r.d.j
+    let s = j.one(j.top(), "scenes", j.whole(j.top(), ["scene"]) ?? 0)
+    if s != NONE { return [j.as_whole(n) ?? NOWHERE for n in j.list(s, "nodes")] }
+    // Without a scene, those that are in no other.
+    let nodes = j.list(j.top(), "nodes")
+    let inner: Vec<bool> = Vec.filled(nodes.len(), false)
+    for n in nodes { for c in j.list(n, "children") { if j.as_whole(c) is .Some(i) && i < inner.len() { inner[i] = true } } }
+    [i for i in 0..inner.len() if !inner[i]]
+}
+priv fn own_place(j: Json, n: u32) -> [f64; 16] {
+    let m = j.numbers(j.get(n, "matrix"))
+    if m.len() == 16 { return [m[0], m[1], m[2], 0.0, m[4], m[5], m[6], 0.0, m[8], m[9], m[10], 0.0, m[12], m[13], m[14], 1.0] }
+    standing(j, n, [], 0.0)
+}
+/// Goes through all nodes, each as often as it is there.
+priv fn Reader.walk(mut r: Reader) -> Result<(), str> {
+    let nodes = r.d.j.list(r.d.j.top(), "nodes").to_vec()
+    let todo: Vec<Ahead> = []
+    let roots = r.roots()
+    for k in 0..roots.len() { todo.push(Ahead { node: roots[roots.len() - 1 - k], by: bee_blend.ONE, group: "", deep: 0, under: NOWHERE }) }
+    let visited: u64 = 0
+    while todo.try_pop() is .Some(a) {
+        visited += 1
+        if a.deep > nodes.len() { return .Err("some of its objects are inside themselves") }
+        if visited > MOST || r.w.things.len() > MOST { return .Err("it has more than $MOST objects") }
+        if a.node >= nodes.len() { continue }
+        let n = nodes[a.node]
+        let own = own_place(r.d.j, n)
+        // What bones carry is where they are, not where its own node is.
+        let boned = r.d.j.has(n, "skin")
+        let m = if boned { bee_blend.ONE } else { bee_blend.times(a.by, own) }
+        let step = r.steps.len()
+        r.steps.push(Step { node: a.node, under: a.under, own })
+        let name = r.d.j.text(n, "name")
+        r.w.lost.about(name)
+        let mesh = r.d.j.whole(n, ["mesh"])
+        let children = r.d.j.list(n, "children").to_vec()
+        let inside = if mesh.is_none() && !name.is_empty() { name.clone() } else { a.group.clone() }
+        for k in 0..children.len() { if r.d.j.as_whole(children[children.len() - 1 - k]) is .Some(c) && todo.len() < MOST { todo.push(Ahead { node: c, by: m, group: inside.clone(), deep: a.deep + 1, under: step }) } }
+        if boned { r.w.lost.miss("bones") }
+        if mesh is .Some(k) {
+            if r.d.j.one(r.d.j.top(), "meshes", k) == NONE { continue }
+            r.solids(n, k, name, a.group, m, step, boned)
+        }
+        if r.other_of(n) is .Some((kind, usual)) {
+            r.theirs.push(Theirs { thing: r.w.things.len(), step, own: bee_blend.ONE, back: false })
+            r.w.things.push(bee_blend.Thing { name: if name.is_empty() { usual } else { name }, group: a.group.clone(), kind, matrix: turned_up(m, false) })
+        }
+    }
+    .Ok(())
+}
+/// The things of a node that has a mesh: one, or many by numbers of their own.
+priv fn Reader.solids(mut r: Reader, n: u32, k: u64, name: str, group: str, m: [f64; 16], step: u64, boned: bool) {
+    if !r.known.contains(k) {
+        let shape: Option<u64> = .None
+        let stuffs: Vec<Option<u64>> = []
+        match move shape_of(r.d, r.d.j.one(r.d.j.top(), "meshes", k), mut r.w.lost) {
+            .Some(got) => if !got.0.corners.is_empty() {
+                shape = .Some(r.w.shapes.len())
+                stuffs = got.1.clone()
+                r.w.shapes.push(got.0)
+            }
+            .None => r.w.lost.miss("meshes whose data is missing or of an unknown kind")
+        }
+        r.known.insert(k, Known { shape, stuffs })
+    }
+    let .Some(have) = r.known.lookup(k) else { return }
+    let .Some(shape) = have.shape else { return }
+    let other = r.d.j.text(r.d.j.one(r.d.j.top(), "meshes", k), "name")
+    let there = r.w.stuffs.len()
+    let stuffs: Vec<Option<u64>> = [if s is .Some(i) && i < there { .Some(i) } else { .None } for s in have.stuffs]
+    let many: Vec<[f64; 16]> = [bee_blend.ONE]
+    let a = r.d.j.go(n, ["extensions", "EXT_mesh_gpu_instancing", "attributes"])
+    if a != NONE { if copies(r.d, a) is .Some(c) { many = c } else { r.w.lost.miss("copies whose places can't be read") } }
+    for own in many {
+        if r.w.things.len() > MOST { break }
+        if !boned { r.theirs.push(Theirs { thing: r.w.things.len(), step, own, back: true }) }
+        let matrix = turned_up(bee_blend.times(m, own), true)
+        r.w.things.push(bee_blend.Thing { name: if !name.is_empty() { name.clone() } else if !other.is_empty() { other.clone() } else { r.called.clone() }, group: group.clone(), kind: .Shape(shape), matrix, stuffs: stuffs.clone() })
+    }
+}
+/// Where the copies of one thing are.
+priv fn copies(d: Data, a: u32) -> Option<Vec<[f64; 16]>> {
+    let .Some(at) = rows_of(d, a, "TRANSLATION", 3) else { return .None }
+    let .Some(turn) = rows_of(d, a, "ROTATION", 4) else { return .None }
+    let .Some(size) = rows_of(d, a, "SCALE", 3) else { return .None }
+    let count = std.num.max(std.num.max(at.len() / 3, turn.len() / 4), size.len() / 3)
+    if count == 0 || count > MOST { return .None }
+    let out: Vec<[f64; 16]> = []
+    for i in 0..count {
+        let q: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+        let k = i * 4
+        if k + 4 <= turn.len() { q = [turn[k + 3].to_f64(), turn[k].to_f64(), turn[k + 1].to_f64(), turn[k + 2].to_f64()] }
+        out.push(bee_blend.times(bee_blend.moved(three_in(at, i, 0.0)), bee_blend.times(bee_blend.spun(q), bee_blend.scaled(three_in(size, i, 1.0)))))
+    }
+    .Some(out)
+}
+priv fn rows_of(d: Data, a: u32, name: str, wide: u64) -> Option<Vec<f32>> {
+    let .Some(i) = d.j.whole(a, [name.clone()]) else { return .Some([]) }
+    if d.numbers(i) is .Some(r) && r.wide == wide { .Some(r.all) } else { .None }
+}
+priv fn three_in(all: [f32], i: u64, other: f64) -> [f64; 3] { if i * 3 + 3 <= all.len() { [all[i * 3].to_f64(), all[i * 3 + 1].to_f64(), all[i * 3 + 2].to_f64()] } else { [other, other, other] } }
+
+/// A camera or a light that a node has, and what it is called if it has no name.
+priv fn Reader.other_of(mut r: Reader, n: u32) -> Option<(bee_blend.Kind, str)> {
+    let j: view Json = r.d.j
+    let out: Option<(bee_blend.Kind, str)> = .None
+    if j.whole(n, ["camera"]) is .Some(c) && j.one(j.top(), "cameras", c) != NONE {
+        let k = j.one(j.top(), "cameras", c)
+        // Half of what it shows, both ways.
+        let broad: f32 = if !j.has(k, "perspective") { (j.number(k, ["orthographic", "xmag"], 1.0).abs().max(j.number(k, ["orthographic", "ymag"], 1.0).abs()) * 2.0).max(0.001) } else { 0.0 }
+        let fov = j.number(k, ["perspective", "yfov"], 0.7)
+        let wide = j.number(k, ["perspective", "aspectRatio"], 1.0)
+        if r.w.camera.is_none() { r.w.camera = .Some(r.w.things.len()) }
+        out = .Some((.Camera(bee_blend.Lens { length: 18.0 / (fov * 0.5).tan().max(1.0e-4) / wide.max(1.0), stop: 0.0, focus: 10.0, wide: broad, shift: [0.0, 0.0], near: 0.0 }), "Camera"))
+    }
+    let .Some(i) = j.whole(n, ["extensions", "KHR_lights_punctual", "light"]) else { return out }
+    let l = j.one(j.go(j.top(), ["extensions", "KHR_lights_punctual"]), "lights", i)
+    if l == NONE { return out }
+    let kind: u32 = match j.text(l, "type") { "directional" => 1, "spot" => 2, _ => 0 }
+    let k = j.number(l, ["intensity"], 1.0)
+    let c = j.three(j.get(l, "color"), 1.0)
+    let inner = j.number(l, ["spot", "innerConeAngle"], 0.0)
+    let outer = j.number(l, ["spot", "outerConeAngle"], 0.7853982)
+    let sun = kind == 1
+    // Candela and lux, by 683 lumens to a watt; a sun's are taken as they are, as Blender does.
+    .Some((.Light(bee_blend.Light { kind, color: [c[0].to_f32(), c[1].to_f32(), c[2].to_f32()], power: if sun { k / 683.0 } else { k * 12.566371 / 683.0 }, size: if sun { 0.5 } else { 0.1 }, height: 0.1, cone: outer * 2.0 * 57.29578, soft: if outer > 0.0 { (1.0 - inner / outer).max(0.0) } else { 0.0 } }), "Light"))
+}

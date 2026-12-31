@@ -1,0 +1,419 @@
+/// What goes into a STEP file: solids with the flat faces that they have. A CAD program refuses all of one for a single face with
+/// no width, so what a cut left of those is cleaned up.
+namespace bee_ops
+
+/// More of them would make a file that no CAD program opens.
+priv const MOST_FLAT: u64 = 200_000
+/// In millimetres: how exact the file says that it is, and which sides are so short or faces so narrow that they are lost when it
+/// is read.
+priv const EXACT: f64 = 1.0e-4
+priv const TOO_SHORT: f64 = 3.0e-5
+
+fn write_flat_step(s: bee_scene.Scene, ids: [u64], how: How, name: str, when: str, mut e: Exported, stop: () -> bool) -> Result<(), str> {
+    let bodies: Vec<bee_step.Written> = []
+    let faces: u64 = 0
+    // The file is in millimetres.
+    let k = 1000.0 * how.scale.to_f64()
+    for i in ids {
+        if stop() { return .Err("it was stopped") }
+        let o: view bee_scene.Object = s.objects[i]
+        let m: view bee_scene.Mesh = s.meshes[o.shown]
+        let points: Vec<[f64; 3]> = Vec.with_capacity(m.point_count())
+        for p in 0..m.point_count() {
+            let v = o.place.point(m.point_at(p.to_u32()))
+            points.push(if how.y_up { [v.x.to_f64() * k, v.z.to_f64() * k, -v.y.to_f64() * k] } else { [v.x.to_f64() * k, v.y.to_f64() * k, v.z.to_f64() * k] })
+        }
+        let (solids, clean) = pieces(m, points, o.place.volume() < 0.0)
+        if !clean { e.rough += 1 }
+        let open = false
+        for l in solids { for b in l {
+            faces += b.faces.len()
+            if !b.closed { open = true }
+        } }
+        if open { e.open += 1 }
+        if faces > MOST_FLAT { return .Err("more than $MOST_FLAT flat faces are too much for a STEP file: export less of it, or as GLB or STL") }
+        bodies.push(bee_step.Written { name: o.name.clone(), color: o.looks[0].color, solids })
+    }
+    e.data = bee_step.write_step(name, when, bodies)
+    .Ok(())
+}
+
+priv fn off(points: [[f64; 3]], a: u32, b: u32) -> [f64; 3] { less3(points[a.to_u64()], points[b.to_u64()], 1.0) }
+/// A solid for each part that hangs together, with the hollows that are in it. What isn't flat is cut in triangles.
+/// And whether nothing without a width is left in it.
+priv fn pieces(m: bee_scene.Mesh, points: [[f64; 3]], turned: bool) -> (Vec<Vec<bee_step.Block>>, bool) {
+    let own: Vec<Vec<u32>> = [m.around(f).to_vec() for f in 0..m.count()]
+    let all: Vec<Vec<u32>> = []
+    let clean = true
+    // Before anything is cut in triangles, which needs faces that have a width.
+    if tidy_up(m, points, own) is .Some(t) {
+        all = t.0
+        clean = t.1
+    } else { all = in_flat(m, points) }
+    let of: Vec<u32> = [i.to_u32() for i in 0..points.len()]
+    for c in all {
+        let a = root_of(mut of, c[0])
+        for i in c { of[root_of(mut of, i).to_u64()] = a }
+    }
+    let at: Map<u32, u64> = Map.new()
+    let parts: Vec<Vec<Vec<u32>>> = []
+    for c in move all {
+        let r = root_of(mut of, c[0])
+        let k = at.lookup(r) ?? parts.len()
+        if k == parts.len() {
+            at.insert(r, k)
+            parts.push([])
+        }
+        if turned { c.reverse() }
+        parts[k].push(c)
+    }
+    // A leftover of a cut with nothing in it is no solid.
+    let full: Vec<bool> = [!is_empty_part(points, l) for l in parts]
+    let some = full.contains(true)
+    let blocks: Vec<(bee_step.Block, f64)> = []
+    for k in 0..parts.len() { if full[k] || !some { blocks.push(block_of(points, parts[k])) } }
+    let out: Vec<Vec<bee_step.Block>> = []
+    // Hollows go with the smallest that they are in.
+    let to: Vec<u64> = []
+    for b in blocks {
+        to.push(out.len())
+        if !(b.1 < 0.0) { out.push([b.0.clone()]) }
+    }
+    for n in 0..blocks.len() {
+        let v = blocks[n].1
+        if !(v < 0.0) { continue }
+        let p = blocks[n].0.points[0]
+        let best: Option<(f64, u64)> = .None
+        for i in 0..blocks.len() {
+            let w = blocks[i].1
+            if w > -v && (best.is_none() || w < (best ?? (0.0, 0)).0) && is_within(p, blocks[i].0) { best = .Some((w, to[i])) }
+        }
+        if best is .Some(b) { out[b.1].push(blocks[n].0.clone()) } else {
+            // In nothing: it is only inside out.
+            let b = blocks[n].0.clone()
+            for f in 0..b.faces.len() { b.faces[f].reverse() }
+            out.push([b])
+        }
+    }
+    (out, clean)
+}
+priv fn root_of(mut of: Vec<u32>, i: u32) -> u32 {
+    let k = i
+    while of[k.to_u64()] != k {
+        of[k.to_u64()] = of[of[k.to_u64()].to_u64()]
+        k = of[k.to_u64()]
+    }
+    k
+}
+priv fn is_empty_part(points: [[f64; 3]], l: [Vec<u32>]) -> bool {
+    let (v, area) = (0.0f64, 0.0f64)
+    let first = l[0][0]
+    let own: Vec<[f64; 3]> = []
+    for f in l {
+        for i in f { own.push(points[i.to_u64()]) }
+        let a = off(points, f[0], first)
+        for i in 1..f.len() - 1 {
+            let n = cross3(less3(off(points, f[i], first), a, 1.0), less3(off(points, f[i + 1], first), a, 1.0))
+            v += dot3(a, n) / 6.0
+            area += long3(n) * 0.5
+        }
+    }
+    // By its own size: something small beside something large is no leftover.
+    is_closed(l) && v.abs() <= area * extent(own) * 1.0e-6
+}
+/// With its volume, which is less than nothing if its faces look inward.
+priv fn block_of(points: [[f64; 3]], l: [Vec<u32>]) -> (bee_step.Block, f64) {
+    let to: Map<u32, u32> = Map.new()
+    let own: Vec<[f64; 3]> = []
+    let faces: Vec<Vec<u32>> = []
+    for f in l {
+        let c: Vec<u32> = []
+        for i in f {
+            if to.lookup(i) is .Some(k) { c.push(k) } else {
+                to.insert(i, own.len().to_u32())
+                c.push(own.len().to_u32())
+                own.push(points[i.to_u64()])
+            }
+        }
+        faces.push(c)
+    }
+    let closed = each_side_twice(faces, false)
+    let v: f64 = 0.0
+    if closed { for f in faces {
+        let one: f64 = 0.0
+        for i in 1..f.len() - 1 { one += dot3(off(own, f[0], 0), cross3(off(own, f[i], 0), off(own, f[i + 1], 0))) }
+        v += one
+    } }
+    (bee_step.Block { points: own, faces, closed }, v)
+}
+/// Each side of a face once each way. `strict`: and none from a corner to itself.
+priv fn each_side_twice(faces: [Vec<u32>], strict: bool) -> bool {
+    let sides: Vec<u64> = []
+    for f in faces { for k in 0..f.len() {
+        let (a, b) = (f[k], f[(k + 1) % f.len()])
+        if strict && a == b { return false }
+        sides.push(a.to_u64() << 32 | b.to_u64())
+    } }
+    sides.sort_u64()
+    let back: Vec<u64> = [(s & 0xffff_ffff) << 32 | s >> 32 for s in sides]
+    back.sort_u64()
+    for k in 0..sides.len() { if (k > 0 && sides[k] == sides[k - 1]) || sides[k] != back[k] { return false } }
+    true
+}
+priv fn is_closed(faces: [Vec<u32>]) -> bool { each_side_twice(faces, true) }
+/// Its faces, those that aren't flat in triangles. But whole where such a triangle would have a side that is there already: then
+/// it wouldn't be closed any more.
+priv fn in_flat(m: bee_scene.Mesh, points: [[f64; 3]]) -> Vec<Vec<u32>> {
+    let parts: Vec<Vec<Vec<u32>>> = []
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        let c = m.around(f)
+        let n: [f64; 3] = [0.0; 3]
+        let wide: f64 = 0.0
+        for i in 1..c.len() - 1 {
+            let w = cross3(off(points, c[i], c[0]), off(points, c[i + 1], c[0]))
+            n = [n[0] + w[0], n[1] + w[1], n[2] + w[2]]
+        }
+        for i in c {
+            let d = off(points, i, c[0])
+            wide = wide.max(dot3(d, d))
+        }
+        n = one_way(n)
+        let even = true
+        if c.len() > 3 { for i in c { if !(dot3(off(points, i, c[0]), n).abs() <= wide.sqrt() * 1.0e-6) { even = false } } }
+        if even {
+            parts.push([c.to_vec()])
+            continue
+        }
+        let _ = m.cut(f, mut cut)
+        parts.push([[c[t[0].to_u64()], c[t[1].to_u64()], c[t[2].to_u64()]] for t in cut])
+    }
+    let often: Map<u64, u32> = Map.new()
+    for p in parts { for l in p { count_sides(mut often, l, true) } }
+    for f in 0..parts.len() {
+        if parts[f].len() < 2 { continue }
+        let twice = false
+        for l in parts[f] { for k in 0..l.len() { if (often.lookup(side_key(l, k)) ?? 0) > 1 { twice = true } } }
+        if !twice { continue }
+        for l in parts[f] { count_sides(mut often, l, false) }
+        let whole = m.around(f).to_vec()
+        count_sides(mut often, whole, true)
+        parts[f] = [whole]
+    }
+    let out: Vec<Vec<u32>> = []
+    for p in parts { for l in p { out.push(l.clone()) } }
+    out
+}
+priv fn side_key(l: [u32], k: u64) -> u64 { l[k].to_u64() << 32 | l[(k + 1) % l.len()].to_u64() }
+priv fn count_sides(mut often: Map<u64, u32>, l: [u32], more: bool) { for k in 0..l.len() {
+    let s = side_key(l, k)
+    let n = often.lookup(s) ?? 0
+    often.insert(s, if more { n + 1 } else { n.saturating_sub(1) })
+} }
+/// One long, and without the noise of a turn by a quarter.
+priv fn one_way(a: [f64; 3]) -> [f64; 3] {
+    let l = long3(a)
+    if !(l > 0.0) { return [0.0, 0.0, 1.0] }
+    let v = a
+    for k in 0..3 {
+        v[k] = v[k] / l
+        if (v[k] - v[k].round()).abs() < 1.0e-6 { v[k] = v[k].round() + 0.0 }
+    }
+    let n = long3(v)
+    [v[0] / n, v[1] / n, v[2] / n]
+}
+
+/// Without what a cut can leave: corners that lie on each other, and faces with no width. `None` if there are none, or it isn't
+/// closed. And whether all of them are gone.
+priv fn tidy_up(m: bee_scene.Mesh, points: [[f64; 3]], faces: [Vec<u32>]) -> Option<(Vec<Vec<u32>>, bool)> {
+    if !is_closed(faces) || !is_bad(points, faces, EXACT) { return .None }
+    // As little as it takes: a coarse measure can spoil what is good.
+    let size = extent(points)
+    let best: Option<Vec<Vec<u32>>> = .None
+    for near in [EXACT * 1.5, size * 1.0e-7, size * 1.0e-6] {
+        let .Some(t) = tidied(points, faces, near.max(EXACT)) else { continue }
+        let .Some(l) = cut_flat(m, points, t) else { continue }
+        if !is_bad(points, l, EXACT) { return .Some((l, true)) }
+        if best.is_none() || !is_bad(points, l, TOO_SHORT) { best = .Some(l) }
+    }
+    if best.is_none() { best = cut_flat(m, points, faces) }
+    let .Some(l) = best else { return .None }
+    let clean = !is_bad(points, l, TOO_SHORT)
+    .Some((l, clean))
+}
+/// All of it flat, if it is still closed then: a cut can go along a side that is there already.
+priv fn cut_flat(m: bee_scene.Mesh, points: [[f64; 3]], l: [Vec<u32>]) -> Option<Vec<Vec<u32>>> {
+    let shape = bee_files.Shape { points: [], starts: [0], corners: [] }
+    for p in 0..m.point_count() {
+        let v = m.point_at(p.to_u32())
+        shape.points.push([v.x, v.y, v.z])
+    }
+    for f in l {
+        for i in f { shape.corners.push(i) }
+        shape.starts.push(shape.corners.len().to_u32())
+    }
+    let .Some(one) = bee_scene.Mesh.from_shape(shape) else { return .None }
+    let out = in_flat(one, points)
+    if is_closed(out) { .Some(out) } else { .None }
+}
+priv fn extent(points: [[f64; 3]]) -> f64 {
+    let most: f64 = 0.0
+    for p in points {
+        let d = less3(p, points[0], 1.0)
+        most = most.max(dot3(d, d))
+    }
+    most.sqrt()
+}
+priv fn length_of(points: [[f64; 3]], a: u32, b: u32) -> f64 { long3(off(points, a, b)) }
+/// Neither twice the same corner, nor there and back.
+priv fn neat(mut f: Vec<u32>) {
+    loop {
+        let n = f.len()
+        if n < 3 {
+            f.clear()
+            return
+        }
+        let same: Option<u64> = .None
+        for i in 0..n { if same.is_none() && f[i] == f[(i + 1) % n] { same = .Some(i) } }
+        if same is .Some(i) {
+            f = without(f, i, i)
+            continue
+        }
+        for i in 0..n { if same.is_none() && f[i] == f[(i + 2) % n] { same = .Some(i) } }
+        let .Some(i) = same else { return }
+        f = without(f, (i + 1) % n, (i + 2) % n)
+    }
+}
+priv fn without(f: [u32], a: u64, b: u64) -> Vec<u32> { [f[k] for k in 0..f.len() if k != a && k != b] }
+/// Whether a face has no width.
+priv fn is_thin(points: [[f64; 3]], f: [u32], near: f64) -> bool {
+    let n: [f64; 3] = [0.0; 3]
+    let around: f64 = 0.0
+    for i in 0..f.len() {
+        let (a, b) = (f[i], f[(i + 1) % f.len()])
+        around += length_of(points, a, b)
+        let c = cross3(off(points, a, f[0]), off(points, b, f[0]))
+        n = [n[0] + c[0], n[1] + c[1], n[2] + c[2]]
+    }
+    long3(n) <= around * near
+}
+priv fn is_bad(points: [[f64; 3]], l: [Vec<u32>], near: f64) -> bool {
+    for f in l {
+        if is_thin(points, f, near) { return true }
+        for i in 0..f.len() { if length_of(points, f[i], f[(i + 1) % f.len()]) <= near { return true } }
+    }
+    false
+}
+/// `near`: less than this is nothing.
+priv fn tidied(points: [[f64; 3]], faces: [Vec<u32>], near: f64) -> Option<Vec<Vec<u32>>> {
+    let all: Vec<Vec<u32>> = faces.to_vec()
+    for _ in 0..60 {
+        let was = all.len()
+        join_corners(points, mut all, near)
+        all.retain({ f => f.len() > 2 })
+        fold_thin(points, mut all, near)
+        all.retain({ f => f.len() > 2 })
+        if all.len() == was || !is_bad(points, all, near) { break }
+    }
+    if is_closed(all) && all.len() > 3 { .Some(all) } else { .None }
+}
+/// The corners on either side of this one, in all faces that have it.
+priv fn next_corners(all: [Vec<u32>], at: [u64], v: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in at {
+        let f: view Vec<u32> = all[n]
+        for i in 0..f.len() { if f[i] == v {
+            out.push(f[(i + 1) % f.len()])
+            out.push(f[(i + f.len() - 1) % f.len()])
+        } }
+    }
+    out
+}
+priv fn side_by_side(f: [u32], a: u32, b: u32) -> bool {
+    for i in 0..f.len() {
+        let (p, q) = (f[i], f[(i + 1) % f.len()])
+        if (p == a && q == b) || (p == b && q == a) { return true }
+    }
+    false
+}
+/// Corners that lie on each other become one, unless that would close a ring of sides around something else.
+priv fn join_corners(points: [[f64; 3]], mut all: Vec<Vec<u32>>, near: f64) {
+    let at: Vec<Vec<u64>> = [[] for _ in points]
+    for n in 0..all.len() { for c in all[n] { if !at[c.to_u64()].contains(n) { at[c.to_u64()].push(n) } } }
+    for n in 0..all.len() {
+        let i: u64 = 0
+        while i < all[n].len() {
+            let (a, b) = (all[n][i], all[n][(i + 1) % all[n].len()])
+            i += 1
+            if a == b || length_of(points, a, b) > near { continue }
+            // Of the faces with both only those may be that have them side by side; and only the third corner of such a triangle
+            // is beside both.
+            let both: Vec<u64> = [f for f in at[a.to_u64()] if at[b.to_u64()].contains(f)]
+            let third: Vec<u32> = []
+            let fits = both.len() <= 2
+            for f in both {
+                if !side_by_side(all[f], a, b) { fits = false }
+                if all[f].len() == 3 { for c in all[f] { if c != a && c != b { third.push(c) } } }
+            }
+            let m = next_corners(all, at[b.to_u64()], b)
+            for c in next_corners(all, at[a.to_u64()], a) { if c != b && m.contains(c) && !third.contains(c) { fits = false } }
+            if !fits { continue }
+            for f in std.mem.take(mut at[b.to_u64()]) {
+                for k in 0..all[f].len() { if all[f][k] == b { all[f][k] = a } }
+                neat(mut all[f])
+                if !at[a.to_u64()].contains(f) { at[a.to_u64()].push(f) }
+            }
+            // Those that are gone, or lost a corner, are no longer at it.
+            third.push(a)
+            for v in third {
+                let l = std.mem.take(mut at[v.to_u64()])
+                at[v.to_u64()] = [f for f in l if all[f].contains(v)]
+            }
+            i = 0
+        }
+    }
+}
+/// A face without width becomes a part of what is along its longest side.
+priv fn fold_thin(points: [[f64; 3]], mut all: Vec<Vec<u32>>, near: f64) {
+    let side: Map<u64, u64> = Map.new()
+    for n in 0..all.len() { for i in 0..all[n].len() { side.insert(side_key(all[n], i), n) } }
+    let touched: Vec<bool> = Vec.filled(all.len(), false)
+    for n in 0..all.len() {
+        if touched[n] || !is_thin(points, all[n], near) { continue }
+        let f = all[n].clone()
+        let l = f.len()
+        let i: u64 = 0
+        for k in 1..l { if length_of(points, f[k], f[(k + 1) % l]) > length_of(points, f[i], f[(i + 1) % l]) { i = k } }
+        let (a, b) = (f[i], f[(i + 1) % l])
+        let .Some(g) = side.lookup(b.to_u64() << 32 | a.to_u64()) else { continue }
+        if touched[g] || g == n { continue }
+        let between: Vec<u32> = [f[(i + k) % l] for k in 2..l]
+        let .Some(at) = all[g].find_index({ c => c == b }) else { continue }
+        // It may share a side before or after that as well, but no corner elsewhere.
+        let many = all[g].len()
+        let (before, after) = (all[g][(at + many - 1) % many], all[g][(at + 2) % many])
+        let bars = false
+        for k in 0..between.len() { if all[g].contains(between[k]) && !(k == 0 && between[k] == before) && !(k + 1 == between.len() && between[k] == after) { bars = true } }
+        if bars { continue }
+        let new: Vec<u32> = [c for c in all[g][..at + 1]]
+        for c in between { new.push(c) }
+        for c in all[g][at + 1..] { new.push(c) }
+        neat(mut new)
+        all[g] = new
+        all[n] = []
+        touched[n] = true
+        touched[g] = true
+    }
+}
+/// Whether a place is in a solid with flat faces: how far around it those go, as seen from there.
+priv fn is_within(p: [f64; 3], s: bee_step.Block) -> bool {
+    let all: f64 = 0.0
+    for f in s.faces { for i in 1..f.len() - 1 {
+        let a = less3(s.points[f[0].to_u64()], p, 1.0)
+        let b = less3(s.points[f[i].to_u64()], p, 1.0)
+        let c = less3(s.points[f[i + 1].to_u64()], p, 1.0)
+        let (x, y, z) = (long3(a), long3(b), long3(c))
+        all += 2.0 * dot3(a, cross3(b, c)).atan2(x * y * z + dot3(a, b) * z + dot3(b, c) * x + dot3(c, a) * y)
+    } }
+    all.abs() > std.f64.TAU
+}

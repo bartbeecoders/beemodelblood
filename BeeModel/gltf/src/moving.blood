@@ -1,0 +1,167 @@
+/// Movement in a glTF file: it has times in seconds, and here are frames.
+namespace bee_gltf
+
+/// How a node moves. `what`: 0 its place, 1 its turn, 2 its scale; `how`: 0 it jumps, 1 evenly, 2 with slopes: then `values` has
+/// that before, the value and that after for each time.
+struct Way { node: u64, what: u64, how: u64, times: Vec<f32>, values: Vec<f32> }
+priv fn Way.value(w: Way, i: u64, part: u64) -> [f64; 4] {
+    let n: u64 = if w.what == 1 { 4 } else { 3 }
+    let k = (if w.how == 2 { i * 3 + part } else { i }) * n
+    let out: [f64; 4] = [0.0; 4]
+    if k + n <= w.values.len() { for c in 0..n { out[c] = w.values[k + c].to_f64() } }
+    out
+}
+/// How many of its times are up to that one.
+priv fn Way.before(w: Way, t: f32) -> u64 {
+    let low: u64 = 0
+    let high = w.times.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if w.times[mid] <= t { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+priv fn Way.at(w: Way, t: f32) -> [f64; 4] {
+    let n = w.before(t)
+    let i = n.saturating_sub(1)
+    let a = w.value(i, 1)
+    if n == 0 || n >= w.times.len() || !(w.times[n] > w.times[i]) || w.how == 0 { return a }
+    let k = ((t - w.times[i]) / (w.times[n] - w.times[i])).to_f64()
+    let long = (w.times[n] - w.times[i]).to_f64()
+    let b = w.value(n, 1)
+    let out: [f64; 4] = [0.0; 4]
+    if w.how == 2 {
+        let u = w.value(i, 2)
+        let v = w.value(n, 0)
+        let k2 = k * k
+        let k3 = k * k * k
+        for c in 0..4 { out[c] = (2.0 * k3 - 3.0 * k2 + 1.0) * a[c] + long * (k3 - 2.0 * k2 + k) * u[c] + (3.0 * k2 - 2.0 * k3) * b[c] + long * (k3 - k2) * v[c] }
+        return out
+    }
+    let u = 1.0 - k
+    let v = k
+    if w.what == 1 {
+        // The shortest way around, as fast all along.
+        let c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+        let side: f64 = if c < 0.0 { -1.0 } else { 1.0 }
+        c = c * side
+        if c < 0.9995 {
+            let r = c.min(1.0).acos()
+            let d = r.sin()
+            u = ((1.0 - k) * r).sin() / d
+            v = (k * r).sin() / d
+        }
+        v = v * side
+    }
+    for c in 0..4 { out[c] = a[c] * u + b[c] * v }
+    out
+}
+
+/// How many frames there are in a second for what only knows seconds.
+priv const RATE: f32 = 24.0
+/// In the order of their nodes.
+fn ways_of(d: Data, mut lost: bee_blend.Losses) -> Vec<Way> {
+    let out: Vec<Way> = []
+    let j: view Json = d.j
+    // Each thing moves in one way: that of the first that has it.
+    let taken: Set<u64> = Set.new()
+    for a in j.list(j.top(), "animations") {
+        let mine = out.len()
+        for c in j.list(a, "channels") {
+            let path = j.go(c, ["target", "path"])
+            let node = j.whole(c, ["target", "node"])
+            if node.is_none() || j.sort(path) != .Text {
+                lost.miss("movement of what isn't an object")
+                continue
+            }
+            let what: u64 = match j.word(path) { "translation" => 0, "rotation" => 1, "scale" => 2, _ => 3 }
+            if what == 3 {
+                lost.miss("shape keys")
+                continue
+            }
+            if taken.contains(node ?? 0) {
+                lost.miss("other movements of the same things")
+                continue
+            }
+            let .Some(k) = j.whole(c, ["sampler"]) else { continue }
+            let s = j.one(a, "samplers", k)
+            if s == NONE { continue }
+            let how: u64 = match j.word(j.get(s, "interpolation")) { "STEP" => 0, "CUBICSPLINE" => 2, _ => 1 }
+            let times: Vec<f32> = []
+            let values: Vec<f32> = []
+            if j.whole(s, ["input"]) is .Some(i) && d.numbers(i) is .Some(r) && r.wide == 1 { times = r.all }
+            if j.whole(s, ["output"]) is .Some(i) && d.numbers(i) is .Some(r) { values = r.all }
+            let sorted = !times.is_empty() && !values.is_empty()
+            for i in 1..times.len() { if !(times[i - 1] <= times[i]) { sorted = false } }
+            if !sorted {
+                lost.miss("movement whose data can't be read")
+                continue
+            }
+            if out.len() < MOST { out.push(Way { node: node ?? 0, what, how, times, values }) }
+        }
+        for i in mine..out.len() { let _ = taken.insert(out[i].node) }
+    }
+    out.sort_by({ (a: Way, b: Way) -> Ordering => a.node.cmp(b.node) })
+    out
+}
+/// Those of one node: from which to which.
+priv fn of_node(all: [Way], i: u64) -> (u64, u64) {
+    let low: u64 = 0
+    let high = all.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if all[mid].node < i { low = mid + 1 } else { high = mid }
+    }
+    let end = low
+    while end < all.len() && all[end].node == i { end += 1 }
+    (low, end)
+}
+/// Where a node stands in the one that it is under, at that time.
+fn standing(j: Json, n: u32, all: [Way], t: f32) -> [f64; 16] {
+    let l = j.numbers(j.get(n, "rotation"))
+    let turn: [f64; 4] = if l.len() == 4 { [l[3], l[0], l[1], l[2]] } else { [1.0, 0.0, 0.0, 0.0] }
+    let at = j.three(j.get(n, "translation"), 0.0)
+    let size = j.three(j.get(n, "scale"), 1.0)
+    for w in all {
+        let v = w.at(t)
+        if w.what == 0 { at = [v[0], v[1], v[2]] } else if w.what == 1 { turn = [v[3], v[0], v[1], v[2]] } else { size = [v[0], v[1], v[2]] }
+    }
+    bee_blend.times(bee_blend.moved(at), bee_blend.times(bee_blend.spun(turn), bee_blend.scaled(size)))
+}
+/// Where all that moves is at each frame.
+fn Reader.move_all(mut r: Reader) {
+    if r.ways.is_empty() { return }
+    let from: f32 = std.f32.INFINITY
+    let to: f32 = 0.0
+    for a in r.ways {
+        from = from.min(a.times[0])
+        to = to.max(a.times[a.times.len() - 1])
+    }
+    from = (from.max(0.0).min(40_000.0) * RATE + 0.01).floor()
+    to = (to.min(40_000.0) * RATE - 0.01).ceil()
+    r.w.film = .Some(bee_blend.Film { first: from.to_i32(), last: to.max(from).to_i32(), now: from, rate: RATE })
+    // What is under something that moves.
+    let stirs: Vec<bool> = []
+    for s in r.steps {
+        let (a, b) = of_node(r.ways, s.node)
+        stirs.push(b > a || (s.under < stirs.len() && stirs[s.under]))
+    }
+    r.theirs.retain({ t => stirs[t.step] })
+    if (to - from + 1.0) * std.num.max(r.steps.len(), r.theirs.len()).to_f32() > 4.0e6 {
+        r.w.lost.miss("movement: there is too much of it")
+        return
+    }
+    if r.theirs.is_empty() { return }
+    let nodes = r.d.j.list(r.d.j.top(), "nodes").to_vec()
+    let f = from
+    while f <= to {
+        let now: Vec<[f64; 16]> = Vec.with_capacity(r.steps.len())
+        for s in r.steps {
+            let (a, b) = of_node(r.ways, s.node)
+            let mine = if b > a && s.node < nodes.len() { standing(r.d.j, nodes[s.node], r.ways[a..b], f / RATE) } else { s.own }
+            now.push(if s.under < now.len() { bee_blend.times(now[s.under], mine) } else { mine })
+        }
+        for t in r.theirs { r.w.things[t.thing].places.push((f, turned_up(bee_blend.times(now[t.step], t.own), t.back))) }
+        f += 1.0
+    }
+}

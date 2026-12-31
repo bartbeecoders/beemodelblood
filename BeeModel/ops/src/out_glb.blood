@@ -1,0 +1,382 @@
+/// GLB: glTF 2.0 in one file, with its pictures and how all moves, frame by frame. Y is up in it, and a unit is a metre.
+namespace bee_ops
+
+/// The part of it that isn't text, and what tells where everything is in that.
+priv struct Hold { bin: Vec<u8> = [], views: Listed = Listed {}, accessors: Listed = Listed {} }
+/// What stands in a list of the text, and how many there are.
+priv struct Listed { text: str = "", n: u64 = 0 }
+priv fn Listed.add(mut l: Listed, what: str) -> u64 {
+    if l.n > 0 { l.text.push(",") }
+    l.text.push(what)
+    l.n += 1
+    l.n - 1
+}
+fn quoted(s: str) -> str {
+    let out = "\""
+    for c in s.chars() { if c == '"' { out.push("\\\"") } else if c == '\\' { out.push("\\\\") } else if c < ' ' { out.push(" ") } else { out.push_char(c) } }
+    out.push("\"")
+    out
+}
+priv fn put_list(mut out: str, all: [f64]) {
+    out.push("[")
+    for k in 0..all.len() {
+        if k > 0 { out.push(",") }
+        bee_exchange.spell_wide(mut out, all[k])
+    }
+    out.push("]")
+}
+/// These are numbers of 32 bits: as they are written shortest.
+priv fn row(all: [f32]) -> str {
+    let out = "["
+    for k in 0..all.len() {
+        if k > 0 { out.push(",") }
+        bee_exchange.spell(mut out, all[k])
+    }
+    out.push("]")
+    out
+}
+priv fn Hold.view(mut g: Hold, from: u64, target: u64) -> u64 { g.views.add("{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":${g.bin.len() - from}${if target > 0 { ",\"target\":$target" } else { "" }}}") }
+priv fn Hold.accessor(mut g: Hold, view: u64, kind: u64, count: u64, sort: str, more: str) -> u64 { g.accessors.add("{\"bufferView\":$view,\"componentType\":$kind,\"count\":$count,\"type\":\"$sort\"$more}") }
+priv fn Hold.vectors(mut g: Hold, all: [bee_scene.Vec3], bounds: bool) -> u64 {
+    let from = g.bin.len()
+    let low = bee_scene.Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let high = low.times(-1.0)
+    for v in all {
+        low = bee_scene.Vec3.new(low.x.min(v.x), low.y.min(v.y), low.z.min(v.z))
+        high = bee_scene.Vec3.new(high.x.max(v.x), high.y.max(v.y), high.z.max(v.z))
+        put_vec(mut g.bin, v)
+    }
+    let more = ""
+    if bounds {
+        more.push(",\"min\":")
+        put_list(mut more, [low.x.to_f64(), low.y.to_f64(), low.z.to_f64()])
+        more.push(",\"max\":")
+        put_list(mut more, [high.x.to_f64(), high.y.to_f64(), high.z.to_f64()])
+    }
+    let v = g.view(from, 34962)
+    g.accessor(v, 5126, all.len(), "VEC3", more)
+}
+/// Rows of `n` numbers, for what moves.
+priv fn Hold.numbers(mut g: Hold, all: [f32], n: u64) -> u64 {
+    let from = g.bin.len()
+    for v in all { g.bin.push_u32_le(v.to_bits()) }
+    let more = ""
+    if n == 1 && !all.is_empty() {
+        more.push(",\"min\":")
+        put_list(mut more, [all[0].to_f64()])
+        more.push(",\"max\":")
+        put_list(mut more, [all[all.len() - 1].to_f64()])
+    }
+    let v = g.view(from, 0)
+    g.accessor(v, 5126, all.len() / n, match n { 1 => "SCALAR", 4 => "VEC4", _ => "VEC3" }, more)
+}
+/// Another file, as it is.
+priv fn Hold.file(mut g: Hold, d: [u8]) -> u64 {
+    let from = g.bin.len()
+    for b in d { g.bin.push(b) }
+    let v = g.view(from, 0)
+    while g.bin.len() % 4 != 0 { g.bin.push(0) }
+    v
+}
+/// Its places, normals and triangles, and where each corner is in a picture.
+@derive(Copy)
+priv struct Run { place: u64, normal: u64, order: u64, map: Option<u64> }
+/// All of it or the faces of one slot. `map`: of all its corners, or empty.
+priv fn Hold.shape(mut g: Hold, m: bee_scene.Mesh, smooth: bool, part: Option<u16>, map: [[f32; 2]]) -> Run {
+    let one = smooth && part.is_none() && map.is_empty() && m.is_even() && !m.has_slots()
+    let points: Vec<bee_scene.Vec3> = []
+    let normals: Vec<bee_scene.Vec3> = []
+    let mine: Vec<u64> = [f for f in 0..m.count() if part.is_none() || part == .Some(m.slot(f).to_u16())]
+    if one {
+        // A point for each of its own.
+        let sums: Vec<bee_scene.Vec3> = Vec.filled(m.point_count(), bee_scene.Vec3.zero())
+        for f in mine {
+            let n = m.normal(f)
+            for c in m.around(f) { sums[c.to_u64()] = sums[c.to_u64()].plus(n) }
+        }
+        for i in 0..sums.len() {
+            points.push(to_y(m.point_at(i.to_u32())))
+            normals.push(to_y(sums[i].unit()))
+        }
+    } else {
+        // One for each corner.
+        let looks = m.looks(smooth)
+        for f in mine {
+            let c = m.around(f)
+            let first = m.first_corner(f).to_u64()
+            for k in 0..c.len() {
+                points.push(to_y(m.point_at(c[k])))
+                normals.push(to_y(looks[first + k]))
+            }
+        }
+    }
+    // One that has none must still be one long.
+    for i in 0..normals.len() { if normals[i].length() < 0.5 { normals[i] = bee_scene.Vec3.new(0.0, 1.0, 0.0) } }
+    let place = g.vectors(points, true)
+    let normal = g.vectors(normals, false)
+    let laid: Option<u64> = .None
+    if !map.is_empty() {
+        let from = g.bin.len()
+        for f in mine { for k in m.first_corner(f).to_u64()..m.first_corner(f + 1).to_u64() {
+            g.bin.push_u32_le(map[k][0].to_bits())
+            g.bin.push_u32_le((1.0 - map[k][1]).to_bits())
+        } }
+        let v = g.view(from, 34962)
+        laid = .Some(g.accessor(v, 5126, points.len(), "VEC2", ""))
+    }
+    let from = g.bin.len()
+    let (at, n) = (0u32, 0u64)
+    let cut: Vec<[u32; 3]> = []
+    for f in mine {
+        let c = m.around(f)
+        let _ = m.cut(f, mut cut)
+        for t in cut { for i in t {
+            g.bin.push_u32_le(if one { c[i.to_u64()] } else { at + i })
+            n += 1
+        } }
+        at += c.len().to_u32()
+    }
+    let v = g.view(from, 34963)
+    Run { place, normal, order: g.accessor(v, 5125, n, "SCALAR", ""), map: laid }
+}
+
+/// What a material has that isn't in every glTF. `used`: which extensions are.
+priv fn more_glb(p: bee_scene.Look, holes: bool, mut used: Vec<str>) -> str {
+    let out = ""
+    let more = Listed {}
+    if p.alpha < 1.0 || holes { out.push(",\"alphaMode\":\"BLEND\"") }
+    if p.strength > 0.0 {
+        let k = p.strength.min(1.0)
+        out.push(",\"emissiveFactor\":${row([light_of(p.glow[0]) * k, light_of(p.glow[1]) * k, light_of(p.glow[2]) * k])}")
+        if p.strength > 1.0 { extend(mut more, mut used, "KHR_materials_emissive_strength", [("emissiveStrength", p.strength)]) }
+    }
+    if p.glass > 0.0 {
+        extend(mut more, mut used, "KHR_materials_transmission", [("transmissionFactor", p.glass)])
+        extend(mut more, mut used, "KHR_materials_volume", [("thicknessFactor", 1.0)])
+    }
+    if p.ior != 1.5 { extend(mut more, mut used, "KHR_materials_ior", [("ior", p.ior)]) }
+    if p.coat > 0.0 { extend(mut more, mut used, "KHR_materials_clearcoat", [("clearcoatFactor", p.coat), ("clearcoatRoughnessFactor", p.coat_roughness)]) }
+    if more.n > 0 { out.push(",\"extensions\":{${more.text}}") }
+    out
+}
+priv fn extend(mut more: Listed, mut used: Vec<str>, name: str, all: [(str, f32)]) {
+    if used.find_index({ u => u == name }).is_none() { used.push(name.clone()) }
+    let l = Listed {}
+    for v in all {
+        let one = "\"${v.0}\":"
+        bee_exchange.spell(mut one, v.1)
+        let _ = l.add(one)
+    }
+    let _ = more.add("\"$name\":{${l.text}}")
+}
+
+/// Of a turn about X, then Y, then Z: x, y, z and w.
+priv fn quaternion(turn: bee_scene.Vec3) -> [f64; 4] {
+    let (sx, cx) = half_turn(turn.x)
+    let (sy, cy) = half_turn(turn.y)
+    let (sz, cz) = half_turn(turn.z)
+    [sx * cy * cz - cx * sy * sz, cx * sy * cz + sx * cy * sz, cx * cy * sz - sx * sy * cz, cx * cy * cz + sx * sy * sz]
+}
+priv fn half_turn(d: f32) -> (f64, f64) { (d.to_f64() * 0.5 * (std.f64.PI / 180.0)).sin_cos() }
+/// By its own numbers, if it is where those say; or else as well as it can be said, with the slant that is left.
+priv fn stands(o: bee_scene.Object) -> Parted {
+    if o.hung.is_none() && o.own().place() == o.place { return Parted { stand: o.own(), slant: .None } }
+    let m: [f64; 16] = [0.0; 16]
+    for k in 0..16 { m[k] = o.place.m[k].to_f64() }
+    parted_of(m, 1.0)
+}
+
+/// Where one of them is at each frame of the film. `led`: it moves by keys, its own or those of what it hangs on.
+priv struct Walk { led: bool, at: Vec<f32> = [], turn: Vec<f32> = [], size: Vec<f32> = [], last: [f64; 4] = [0.0; 4], from: bee_scene.Mat4, moves: bool = false, slant: bool = false }
+priv fn Walk.step(mut w: Walk, o: bee_scene.Object, first: bool) {
+    if o.place != w.from { w.moves = true }
+    let p = stands(o)
+    if p.slant.is_some() { w.slant = true }
+    let v = to_y(p.stand.at)
+    for k in 0..3 { w.at.push(v.get(k)) }
+    let q = quaternion(p.stand.turn)
+    // The same turn, on the side of the one before it.
+    let l = w.last
+    if !first && l[0] * q[0] + l[1] * q[1] + l[2] * q[2] + l[3] * q[3] < 0.0 { q = [-q[0], -q[1], -q[2], -q[3]] }
+    w.last = q
+    for x in [q[0], q[2], -q[1], q[3]] { w.turn.push(x.to_f32()) }
+    for x in [p.stand.scale.x, p.stand.scale.z, p.stand.scale.y] { w.size.push(x) }
+}
+priv fn stands_as_first(all: [f32], n: u64) -> bool {
+    for k in n..all.len() { if all[k] != all[k - n] { return false } }
+    true
+}
+/// The seconds of its frames, and all that moves. `slanted` gets those of which it can't be said how they lie.
+priv fn film_of(mut s: bee_scene.Scene, ids: [u64], mut slanted: Set<u64>, stop: () -> bool) -> Result<(Vec<f32>, Vec<Walk>), str> {
+    let times: Vec<f32> = []
+    let falls = s.has_falls()
+    let all: Vec<Walk> = [Walk { led: s.is_led(i), from: s.objects[i].place } for i in ids]
+    if !falls && all.find_index({ w => w.led }).is_none() { return .Ok((times, all)) }
+    let here = s.frame()
+    for f in s.film.first..=s.film.last {
+        if stop() { return .Err("it was stopped") }
+        if !s.show_frame(f, std.u64.MAX) { break }
+        // As Blender has it: frame 24 is one second. A time can't be less than 0 there.
+        times.push((f - std.num.min(s.film.first, 0)).to_f32() / s.film.rate)
+        for n in 0..ids.len() {
+            if times.len() == 1 { all[n].from = s.objects[ids[n]].place }
+            if all[n].led || falls { all[n].step(s.objects[ids[n]], times.len() == 1) }
+        }
+    }
+    let _ = s.show_frame(here, std.u64.MAX)
+    for n in 0..ids.len() { if all[n].slant && (all[n].led || all[n].moves) { let _ = slanted.insert(ids[n]) } }
+    .Ok((times, all))
+}
+
+/// What is made while the objects are gone through.
+priv struct Glb {
+    g: Hold = Hold {}
+    paints: Listed = Listed {}
+    colors: Map<str, u64> = Map.new()
+    used: Vec<str> = []
+    /// Of each picture of the scene its number here, and whether it is clear in places.
+    shelf: Map<u64, (u64, bool)> = Map.new()
+    images: Listed = Listed {}
+    textures: Listed = Listed {}
+    runs: Map<str, Run> = Map.new()
+    meshes: Listed = Listed {}
+    made: Map<str, u64> = Map.new()
+}
+/// The number of a material.
+priv fn Glb.paint(mut b: Glb, s: bee_scene.Scene, had: [bee_files.Picture], l: bee_scene.Look, called: str) -> u64 {
+    let image = ""
+    let holes = false
+    if l.cover is .Some(c) {
+        if !b.shelf.contains(c.picture) {
+            let p: view bee_scene.Picture = s.pictures[c.picture]
+            let data = p.file(had)
+            let v = b.g.file(data)
+            let n = b.images.add("{\"name\":${quoted(p.name)},\"bufferView\":$v,\"mimeType\":\"image/${image_kind(data)}\"}")
+            let _ = b.textures.add("{\"source\":$n}")
+            b.shelf.insert(c.picture, (n, p.holes))
+        }
+        let (n, clear) = b.shelf.lookup(c.picture) ?? (0, false)
+        holes = clear
+        image = "\"baseColorTexture\":{\"index\":$n},"
+    }
+    let key = "${painted(l)}$image$called"
+    if b.colors.lookup(key) is .Some(n) { return n }
+    let n = b.paints.n
+    b.colors.insert(key, n)
+    let factors = row([light_of(l.color[0]), light_of(l.color[1]), light_of(l.color[2]), l.alpha])
+    let surface = "\"metallicFactor\":"
+    bee_exchange.spell(mut surface, l.metallic)
+    surface.push(",\"roughnessFactor\":")
+    bee_exchange.spell(mut surface, l.roughness)
+    let more = more_glb(l, holes, mut b.used)
+    let _ = b.paints.add("{\"name\":${if called.is_empty() { "\"Color ${n + 1}\"" } else { quoted(called) }},\"doubleSided\":true,\"pbrMetallicRoughness\":{$image\"baseColorFactor\":$factors,$surface}$more}")
+    n
+}
+/// The mesh of an object. Those that share one share it in the file, also if their colours differ. `slant`: a node can't hold
+/// that, so such a one has points of its own.
+priv fn Glb.mesh(mut b: Glb, s: bee_scene.Scene, had: [bee_files.Picture], i: u64, p: Parted) -> u64 {
+    let o: view bee_scene.Object = s.objects[i]
+    let long = if p.slant.is_some() { bee_scene.Vec3.new(p.stand.scale.x.abs(), p.stand.scale.y.abs(), p.stand.scale.z.abs()) } else { o.place.lengths() }
+    let which = if p.slant.is_some() { "own $i" } else { "${o.shown}" }
+    let own: Option<bee_scene.Mesh> = .None
+    if p.slant is .Some(k) {
+        let m: view bee_scene.Mesh = s.meshes[o.shown]
+        let points: Vec<bee_scene.Vec3> = []
+        for q in 0..m.point_count() {
+            let v = m.point_at(q.to_u32())
+            let (x, y, z) = (v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+            points.push(bee_scene.Vec3.new((k[0] * x + k[4] * y + k[8] * z).to_f32(), (k[1] * x + k[5] * y + k[9] * z).to_f32(), (k[2] * x + k[6] * y + k[10] * z).to_f32()))
+        }
+        own = .Some(m.moved_to(points))
+    }
+    let all = Listed {}
+    let key = ""
+    for part in s.drawn_parts(i) {
+        let l = o.looks[part.1]
+        let paint = b.paint(s, had, l, if part.1 < o.called.len() { o.called[part.1] } else { "" })
+        let mine = "$which ${o.smooth} ${if part.0 is .Some(k) { "$k" } else { "-" }}"
+        if l.cover is .Some(c) {
+            let how = s.pictures[c.picture].image
+            for v in [long.x, long.y, long.z, c.wrap.number().to_f32(), c.size, c.turn, how.w.to_f32() / how.h.to_f32()] { mine.push(" ${v.to_bits()}") }
+        }
+        if !b.runs.contains(mine) {
+            let made = if own is .Some(m) { b.shaped(s, m, o.smooth, part.0, long, l) } else { b.shaped(s, s.meshes[o.shown], o.smooth, part.0, long, l) }
+            b.runs.insert(mine.clone(), made)
+        }
+        let .Some(r) = b.runs.lookup(mine) else { continue }
+        key.push("${r.place} $paint ")
+        let _ = all.add("{\"attributes\":{\"POSITION\":${r.place},\"NORMAL\":${r.normal}${if r.map is .Some(t) { ",\"TEXCOORD_0\":$t" } else { "" }}},\"indices\":${r.order},\"material\":$paint}")
+    }
+    if b.made.lookup(key) is .Some(n) { return n }
+    let n = b.meshes.add("{\"name\":${quoted(o.name)},\"primitives\":[${all.text}]}")
+    b.made.insert(key, n)
+    n
+}
+/// As its picture lies; or with its own map, for a picture that it may get later.
+priv fn Glb.shaped(mut b: Glb, s: bee_scene.Scene, m: bee_scene.Mesh, smooth: bool, part: Option<u16>, long: bee_scene.Vec3, l: bee_scene.Look) -> Run {
+    let map = if l.cover is .Some(c) { lying(m, long, c, s.pictures[c.picture]) } else { m.map_places() }
+    b.g.shape(m, smooth, part, map)
+}
+
+fn write_glb(mut s: bee_scene.Scene, had: [bee_files.Picture], ids: [u64], mut e: Exported, mut slanted: Set<u64>, stop: () -> bool) -> Result<(), str> {
+    let (times, film) = match move film_of(mut s, ids, mut slanted, stop) { .Ok(f) => f, .Err(why) => return .Err(why) }
+    let b = Glb {}
+    let nodes = Listed {}
+    let channels = Listed {}
+    let samplers = Listed {}
+    let clock: Option<u64> = .None
+    let top = Listed {}
+    // What is in each group, in the order in which those come.
+    let groups: Vec<(str, Listed)> = []
+    for n in 0..ids.len() {
+        if stop() { return .Err("it was stopped") }
+        let i = ids[n]
+        let o: view bee_scene.Object = s.objects[i]
+        let p = stands(o)
+        let mesh = b.mesh(s, had, i, p)
+        let me = nodes.n
+        if o.group.is_empty() { let _ = top.add("$me") } else {
+            let k = groups.find_index({ g => g.0 == o.group }) ?? groups.len()
+            if k == groups.len() { groups.push((o.group.clone(), Listed {})) }
+            let _ = groups[k].1.add("$me")
+        }
+        let w: view Walk = film[n]
+        if times.len() > 1 && !w.at.is_empty() && !slanted.contains(i) {
+            let any = false
+            for part in [("translation", 3u64), ("rotation", 4u64), ("scale", 3u64)] {
+                let v = if part.0 == "translation" { w.at[..] } else if part.0 == "rotation" { w.turn[..] } else { w.size[..] }
+                if stands_as_first(v, part.1) { continue }
+                any = true
+                if clock.is_none() { clock = .Some(b.g.numbers(times, 1)) }
+                let output = b.g.numbers(v, part.1)
+                let _ = channels.add("{\"sampler\":${samplers.n},\"target\":{\"node\":$me,\"path\":\"${part.0}\"}}")
+                let _ = samplers.add("{\"input\":${clock ?? 0},\"output\":$output,\"interpolation\":\"LINEAR\"}")
+            }
+            if any { e.moving += 1 }
+        }
+        let at = to_y(p.stand.at)
+        let q = quaternion(p.stand.turn)
+        let turn = ""
+        put_list(mut turn, [q[0], q[2], -q[1], q[3]])
+        let _ = nodes.add("{\"name\":${quoted(o.name)},\"mesh\":$mesh,\"translation\":${row([at.x, at.y, at.z])},\"rotation\":$turn,\"scale\":${row([p.stand.scale.x, p.stand.scale.z, p.stand.scale.y])}}")
+    }
+    // A group is a node with its parts under it.
+    for g in groups { let _ = top.add("${nodes.add("{\"name\":${quoted(g.0)},\"children\":[${g.1.text}]}")}") }
+    let json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"BeeModel\"},"
+    if !b.used.is_empty() { json.push("\"extensionsUsed\":[\"${std.text.join(b.used, "\",\"")}\"],") }
+    if b.images.n > 0 { json.push("\"images\":[${b.images.text}],\"textures\":[${b.textures.text}],") }
+    if channels.n > 0 { json.push("\"animations\":[{\"name\":\"Film\",\"channels\":[${channels.text}],\"samplers\":[${samplers.text}]}],") }
+    json.push("\"scene\":0,\"scenes\":[{\"nodes\":[${top.text}]}],\"nodes\":[${nodes.text}],\"meshes\":[${b.meshes.text}],\"materials\":[${b.paints.text}],\"accessors\":[${b.g.accessors.text}],\"bufferViews\":[${b.g.views.text}],\"buffers\":[{\"byteLength\":${b.g.bin.len()}}]}")
+    while json.len() % 4 != 0 { json.push(" ") }
+    let size = 28 + json.len() + b.g.bin.len()
+    if size > std.u32.MAX.to_u64() { return .Err("a GLB file can't be larger than 4 GB: export a part of the scene") }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for v in [0x4654_6c67u32, 2, size.to_u32(), json.len().to_u32(), 0x4e4f_534a] { out.push_u32_le(v) }
+    let text: [u8] = json
+    for c in text { out.push(c) }
+    out.push_u32_le(b.g.bin.len().to_u32())
+    out.push_u32_le(0x004e_4942)
+    for c in b.g.bin { out.push(c) }
+    e.data = out
+    .Ok(())
+}

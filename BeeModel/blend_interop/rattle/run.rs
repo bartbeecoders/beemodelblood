@@ -100,15 +100,16 @@ impl Out {
 fn flat<const N: usize>(all: &[[f32; N]]) -> Vec<f64> { all.iter().flatten().map(|v| *v as f64).collect() }
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut names: Vec<String> = std::fs::read_dir(&args[0]).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".blend")).collect();
+    let mut names: Vec<String> = std::fs::read_dir(&args[0]).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| [".blend", ".glb", ".gltf"].iter().any(|e| n.ends_with(e))).collect();
     names.sort();
     let mut o = Out(String::new());
     for n in names {
         let data = std::fs::read(format!("{}/{n}", args[0])).unwrap();
         o.line(format!("== {n}"));
-        let files: Vec<(String, Vec<u8>)> = blend_needs(&data, "").into_iter().filter_map(|p| Some((p.clone(), std::fs::read(format!("{}/beside/{p}", args[0])).ok()?))).collect();
+        let whole = !n.ends_with(".blend");
+        let files: Vec<(String, Vec<u8>)> = if whole { gltf_needs(&data) } else { blend_needs(&data, "") }.into_iter().filter_map(|p| Some((p.clone(), std::fs::read(format!("{}/beside/{p}", args[0])).ok()?))).collect();
         o.word(is_old_blend(&data));
-        match std::panic::catch_unwind(|| read_blend(&data, &files)) { Ok(Ok(w)) => o.world(&w), Ok(Err(e)) => o.line(format!("no: {e}")), Err(_) => o.line("panic") }
+        match std::panic::catch_unwind(|| if whole { read_gltf(&data, "x", &files) } else { read_blend(&data, &files) }) { Ok(Ok(w)) => o.world(&w), Ok(Err(e)) => o.line(format!("no: {e}")), Err(_) => o.line("panic") }
     }
     std::fs::write(&args[1], o.0).unwrap();
 }

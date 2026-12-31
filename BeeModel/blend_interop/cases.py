@@ -1,11 +1,15 @@
 # For tools/test_blender.sh:
 #   cases.py harm IN OUT N       copies of the unpacked Blender files in IN, damaged in N ways each
+#   cases.py exports A B         whether two folders of files for other programs are the same, but for rounding
 #   cases.py compare A B MOST    whether two dumps say the same, but for MOST in a hundred files: words exactly, numbers to a
 #                                hundred thousandth
+import array
 import bisect
+import json
 import math
 import os
 import random
+import re
 import struct
 import sys
 
@@ -93,8 +97,10 @@ def parts(path):
 
 def compare(a, b):
     a, b = parts(a), parts(b)
-    if list(a) != list(b):
-        sys.exit("not the same files")
+    # One that only the other could make something of is another result.
+    for x, y in ((a, b), (b, a)):
+        for name in x:
+            y.setdefault(name, ["not there"])
     exact = near = refused = 0
     bad = []
     for n in a:
@@ -111,7 +117,80 @@ def compare(a, b):
     return bad
 
 
+def numbers_near(p, q, most):
+    return len(p) == len(q) and all(x == y or abs(x - y) <= 2e-5 * most for x, y in zip(p, q))
+
+
+def same_json(a, b):
+    if isinstance(a, dict):
+        return isinstance(b, dict) and list(a) == list(b) and all(same_json(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return isinstance(b, list) and len(a) == len(b) and all(same_json(x, y) for x, y in zip(a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+        return numbers_near([a], [b], max(1, abs(a)))
+    return a == b
+
+
+def same_file(a, b, end):
+    # Numbers to about a hundred thousandth, all else as it is.
+    if end in ("obj", "mtl", "step"):
+        n = re.compile(rb"-?\d+\.?\d*(?:[eE]-?\d+)?")
+        if n.sub(b"0", a) != n.sub(b"0", b):
+            return False
+        for x, y in zip(a.split(b"\n"), b.split(b"\n")):
+            if x.startswith(b"FILE_NAME"):  # When it was written.
+                continue
+            if x != y:
+                p, q = [[float(v) for v in n.findall(l)] for l in (x, y)]
+                if not numbers_near(p, q, max([1e-3 if end != "step" else 1.0] + [abs(v) for v in p])):
+                    return False
+        return True
+    if end == "stl":
+        if len(a) != len(b):
+            return False
+        rows = [[struct.unpack_from("<12f", d, k) for k in range(84, len(d), 50)] for d in (a, b)]
+        # A triangle with hardly an area looks anywhere.
+        return all(numbers_near(p[3:], q[3:], max([1e-3] + [abs(v) for v in p[3:]])) for p, q in zip(*rows))
+    (j, x), (k, y) = [(json.loads(d[20:20 + struct.unpack_from("<I", d, 12)[0]]), d[28 + struct.unpack_from("<I", d, 12)[0]:]) for d in (a, b)]
+    if not same_json(j, k):
+        return False
+    for i in j["accessors"]:
+        v = j["bufferViews"][i["bufferView"]]
+        at, long = v["byteOffset"], v["byteLength"]
+        if i["componentType"] != 5126:
+            if x[at:at + long] != y[at:at + long]:
+                return False
+            continue
+        p, q = [array.array("f", d[at:at + long]) for d in (x, y)]
+        if p != q and not numbers_near(p, q, max([1.0] + [abs(v) for v in p])):
+            return False
+    return True
+
+
+def exports(a, b, more):
+    told = [open(os.path.join(d, "told"), encoding="utf-8").read() for d in (a, b)]
+    names = [sorted(set(os.listdir(d)) - {"told"}) for d in (a, b)]
+    bad = [x for x in zip(*[t.split("\n") for t in told]) if x[0] != x[1]]
+    if names[0] != names[1]:
+        bad += [("files", n) for n in set(names[0]) ^ set(names[1])]
+    exact = near = 0
+    for n in set(names[0]) & set(names[1]):
+        x, y = [open(os.path.join(d, n), "rb").read() for d in (a, b)]
+        if x == y:
+            exact += 1
+        elif same_file(x, y, n.rsplit(".", 1)[1]):
+            near += 1
+        else:
+            bad.append((n, "%d and %d bytes" % (len(x), len(y))))
+    print("%d files: %d the same to the last bit, %d but for rounding, %d otherwise" % (len(names[0]), exact, near, len(bad)))
+    for x in bad[:more]:
+        print("  %s\n    %s" % (x[0][:300], x[1][:300]))
+    return bad
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "exports":
+        sys.exit(1 if exports(sys.argv[2], sys.argv[3], 12) else 0)
     if sys.argv[1] == "harm":
         harm(sys.argv[2], sys.argv[3], int(sys.argv[4]))
     else:

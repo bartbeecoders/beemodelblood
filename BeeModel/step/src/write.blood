@@ -1,0 +1,164 @@
+/// STEP out (ISO 10303-21, the schema AP214), which CAD programs read: solids with flat sides. Lengths there are millimetres.
+namespace bee_step
+
+/// Flat faces with corners that go around counterclockwise. `closed`: it has an inside.
+pub struct Block { pub points: Vec<[f64; 3]>, pub faces: Vec<Vec<u32>>, pub closed: bool }
+/// `color`: as a screen shows it. `solids`: each with the hollows in it after it: their faces look into the hollow.
+pub struct Written { pub name: str, pub color: [f32; 3], pub solids: Vec<Vec<Block>> = [] }
+
+priv struct Out { text: str, n: u64 = 0 }
+priv fn Out.put(mut o: Out, s: str) -> u64 {
+    o.n += 1
+    o.text.push("#${o.n}=")
+    o.text.push(s)
+    o.text.push(";\n")
+    o.n
+}
+/// Always with a point, as it has to be there.
+priv fn told(v: f64) -> str {
+    let t = std.text.fmt_f64_fixed_ties_even(if v.is_finite() { v + 0.0 } else { 0.0 }, 9)
+    let d: [u8] = t
+    let n = d.len()
+    while n > 0 && d[n - 1] == '0' { n -= 1 }
+    if t[..n] == "-0." { "0." } else { t[..n].clone() }
+}
+priv fn threefold(p: [f64; 3]) -> str { "(${told(p[0])},${told(p[1])},${told(p[2])})" }
+priv fn listed(all: [u64]) -> str {
+    let out = ""
+    for k in 0..all.len() { out.push(if k > 0 { ",#${all[k]}" } else { "#${all[k]}" }) }
+    out
+}
+/// Letters beyond ASCII by their numbers.
+priv fn lettered(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let k = c.to_u64()
+        if c == '\'' { out.push("''") } else if c == '\\' { out.push("\\\\") } else if k >= 32 && k < 127 { out.push_char(c) } else if k >= 0x10000 { out.push("\\X4\\${std.text.fmt_hex_u64_upper(k, 8)}\\X0\\") } else if k >= 127 { out.push("\\X2\\${std.text.fmt_hex_u64_upper(k, 4)}\\X0\\") }
+    }
+    out
+}
+priv fn Out.point(mut o: Out, p: [f64; 3]) -> u64 { o.put("CARTESIAN_POINT('',${threefold(p)})") }
+priv fn Out.way(mut o: Out, p: [f64; 3]) -> u64 { o.put("DIRECTION('',${threefold(p)})") }
+/// A place with its Z and its X.
+priv fn Out.place(mut o: Out, at: [f64; 3], z: [f64; 3], x: [f64; 3]) -> u64 {
+    let p = o.point(at)
+    let u = o.way(z)
+    let v = o.way(x)
+    o.put("AXIS2_PLACEMENT_3D('',#$p,#$u,#$v)")
+}
+priv fn Out.straight(mut o: Out, a: u64, b: u64, from: [f64; 3], to: [f64; 3]) -> u64 {
+    let p = o.point(from)
+    let d = o.way(one_long(minus3(to, from)))
+    let v = o.put("VECTOR('',#$d,1.0)")
+    let l = o.put("LINE('',#$p,#$v)")
+    o.put("EDGE_CURVE('',#$a,#$b,#$l,.T.)")
+}
+priv fn minus3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+priv fn over3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn one_long(a: [f64; 3]) -> [f64; 3] {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+    if l > 0.0 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 0.0, 1.0] }
+}
+/// Its faces.
+priv fn Out.block(mut o: Out, b: Block) -> Vec<u64> {
+    let corners: Vec<u64> = []
+    for p in b.points {
+        let k = o.point(p)
+        corners.push(o.put("VERTEX_POINT('',#$k)"))
+    }
+    // Each edge once, by its lower corner first.
+    let pairs: Vec<u64> = []
+    for f in b.faces { for k in 0..f.len() { pairs.push(edge_key(f[k], f[(k + 1) % f.len()])) } }
+    pairs.sort_u64()
+    pairs.dedup()
+    let edges: Map<u64, u64> = Map.new()
+    for p in pairs {
+        let (i, j) = (p >> 32, p & 0xffff_ffff)
+        edges.insert(p, o.straight(corners[i], corners[j], b.points[i], b.points[j]))
+    }
+    let out: Vec<u64> = []
+    for f in b.faces {
+        if f.len() < 2 { continue }
+        // As long as twice the face is large, and the way it looks.
+        let n: [f64; 3] = [0.0; 3]
+        let first = b.points[f[0].to_u64()]
+        let along: Vec<(u64, bool)> = []
+        for k in 0..f.len() {
+            let (i, j) = (f[k], f[(k + 1) % f.len()])
+            along.push((edges.lookup(edge_key(i, j)) ?? 0, i < j))
+            let v = over3(minus3(b.points[i.to_u64()], first), minus3(b.points[j.to_u64()], first))
+            n = [n[0] + v[0], n[1] + v[1], n[2] + v[2]]
+        }
+        let z = one_long(n)
+        // At a right angle to where it looks, whatever the first edge does.
+        let x = one_long(over3(over3(z, minus3(b.points[f[1].to_u64()], first)), z))
+        let p = o.place(first, z, x)
+        let plane = o.put("PLANE('',#$p)")
+        let ring: Vec<u64> = []
+        for e in along { ring.push(o.put("ORIENTED_EDGE('',*,*,#${e.0},${if e.1 { ".T." } else { ".F." }})")) }
+        let l = o.put("EDGE_LOOP('',(${listed(ring)}))")
+        let bound = o.put("FACE_OUTER_BOUND('',#$l,.T.)")
+        out.push(o.put("ADVANCED_FACE('',(#$bound),#$plane,.T.)"))
+    }
+    out
+}
+priv fn edge_key(a: u32, b: u32) -> u64 { std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64() }
+
+/// The whole file. `name`: what it is called; `when`: as in 2026-12-25T08:00:00.
+pub fn write_step(name: str, when: str, bodies: [Written]) -> Vec<u8> {
+    let o = Out { text: "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('BeeModel'),'2;1');\nFILE_NAME('${lettered(name)}','${lettered(when)}',(''),(''),'BeeModel','BeeModel','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n" }
+    let of = o.put("APPLICATION_CONTEXT('core data for automotive mechanical design processes')")
+    let _ = o.put("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#$of)")
+    let product = o.put("PRODUCT_CONTEXT('',#$of,'mechanical')")
+    let design = o.put("PRODUCT_DEFINITION_CONTEXT('part definition',#$of,'design')")
+    let long = o.put("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))")
+    let angle = o.put("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($$,.RADIAN.))")
+    let solid = o.put("(NAMED_UNIT(*)SI_UNIT($$,.STERADIAN.)SOLID_ANGLE_UNIT())")
+    let near = o.put("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-4),#$long,'distance_accuracy_value','confusion accuracy')")
+    let space = o.put("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#$near))GLOBAL_UNIT_ASSIGNED_CONTEXT((#$long,#$angle,#$solid))REPRESENTATION_CONTEXT('Context #1','3D'))")
+    let styled: Vec<u64> = []
+    for b in bodies {
+        let called = lettered(b.name)
+        let items: Vec<u64> = [o.place([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])]
+        let open = false
+        for s in b.solids {
+            let shells: Vec<Vec<u64>> = []
+            let closed = true
+            for k in s {
+                let l = o.block(k)
+                if !k.closed { closed = false }
+                if !l.is_empty() { shells.push(l) }
+            }
+            if shells.is_empty() { continue }
+            let shell = o.put("${if closed { "CLOSED_SHELL" } else { "OPEN_SHELL" }}('',(${listed(shells[0])}))")
+            let inner: Vec<u64> = []
+            for k in 1..shells.len() {
+                let h = o.put("CLOSED_SHELL('',(${listed(shells[k])}))")
+                inner.push(o.put("ORIENTED_CLOSED_SHELL('',*,#$h,.T.)"))
+            }
+            let item = if closed && !inner.is_empty() { o.put("BREP_WITH_VOIDS('$called',#$shell,(${listed(inner)}))") } else if closed { o.put("MANIFOLD_SOLID_BREP('$called',#$shell)") } else {
+                open = true
+                o.put("SHELL_BASED_SURFACE_MODEL('$called',(#$shell))")
+            }
+            items.push(item)
+            let c = o.put("COLOUR_RGB('',${told(b.color[0].to_f64())},${told(b.color[1].to_f64())},${told(b.color[2].to_f64())})")
+            c = o.put("FILL_AREA_STYLE_COLOUR('',#$c)")
+            c = o.put("FILL_AREA_STYLE('',(#$c))")
+            c = o.put("SURFACE_STYLE_FILL_AREA(#$c)")
+            c = o.put("SURFACE_SIDE_STYLE('',(#$c))")
+            c = o.put("SURFACE_STYLE_USAGE(.BOTH.,#$c)")
+            c = o.put("PRESENTATION_STYLE_ASSIGNMENT((#$c))")
+            styled.push(o.put("STYLED_ITEM('color',(#$c),#$item)"))
+        }
+        let p = o.put("PRODUCT('$called','$called','',(#$product))")
+        let _ = o.put("PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#$p))")
+        let d = o.put("PRODUCT_DEFINITION_FORMATION('','',#$p)")
+        d = o.put("PRODUCT_DEFINITION('design','',#$d,#$design)")
+        d = o.put("PRODUCT_DEFINITION_SHAPE('','',#$d)")
+        let r = o.put("${if open { "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" } else { "ADVANCED_BREP_SHAPE_REPRESENTATION" }}('$called',(${listed(items)}),#$space)")
+        let _ = o.put("SHAPE_DEFINITION_REPRESENTATION(#$d,#$r)")
+    }
+    if !styled.is_empty() { let _ = o.put("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(${listed(styled)}),#$space)") }
+    o.text.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    std.bytes.of_str(o.text)
+}

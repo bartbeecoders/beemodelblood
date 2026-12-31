@@ -1,0 +1,160 @@
+/// The meshes and materials of a glTF file.
+namespace bee_gltf
+
+/// Where a point or a direction is with Z up.
+priv fn risen(all: [f32], i: u32) -> [f32; 3] {
+    let k = i.to_u64() * 3
+    [all[k], 0.0 - all[k + 2], all[k + 1]]
+}
+/// Three corners of one face: whether they look in other directions than each other. A flat face that isn't in one plane has the
+/// same in all.
+priv fn is_round(up: [f32], c: [u32; 3]) -> bool {
+    for i in 0..3u64 {
+        let (k, l) = (c[i].to_u64() * 3, c[(i + 1) % 3].to_u64() * 3)
+        if k + 3 > up.len() || l + 3 > up.len() { continue }
+        let (x, y, z) = (up[k], up[k + 1], up[k + 2])
+        let (u, v, w) = (up[l], up[l + 1], up[l + 2])
+        if x * u + y * v + z * w < 0.9995 * ((x * x + y * y + z * z) * (u * u + v * v + w * w)).sqrt() { return true }
+    }
+    false
+}
+/// With the materials of its slots. `None`: its data isn't there, or in a way that isn't known.
+fn shape_of(d: Data, mesh: u32, mut lost: bee_blend.Losses) -> Option<(bee_blend.Shape, Vec<Option<u64>>)> {
+    let j: view Json = d.j
+    let weld = bee_exchange.Weld.new()
+    let s = bee_blend.Shape {}
+    let stuffs: Vec<Option<u64>> = []
+    let round: u64 = 0
+    let mapped = false
+    for p in j.list(mesh, "primitives") {
+        let mode = j.whole(p, ["mode"]) ?? 4
+        if mode < 4 || mode > 6 {
+            lost.miss("lines and loose points")
+            continue
+        }
+        if j.has(p, "targets") { lost.miss("shape keys") }
+        if j.go(p, ["attributes", "COLOR_0"]) != NONE { lost.miss("colours of vertices") }
+        let .Some(at) = j.whole(p, ["attributes", "POSITION"]) else { return .None }
+        let .Some(places) = d.numbers(at) else { return .None }
+        if places.wide != 3 { return .None }
+        let count = places.all.len() / 3
+        let up: Vec<f32> = []
+        if j.whole(p, ["attributes", "NORMAL"]) is .Some(i) && d.numbers(i) is .Some(r) && r.wide == 3 { up = r.all }
+        let map: Vec<f32> = []
+        if j.whole(p, ["attributes", "TEXCOORD_0"]) is .Some(i) && d.numbers(i) is .Some(r) && r.wide == 2 { map = r.all }
+        if !map.is_empty() { mapped = true }
+        let order: Vec<u32> = []
+        if j.whole(p, ["indices"]) is .Some(i) {
+            let .Some(l) = d.indices(i) else { return .None }
+            order = l
+        } else { order = [i.to_u32() for i in 0..count] }
+        let stuff = j.whole(p, ["material"])
+        let slot = stuffs.find_index({ s => s == stuff }) ?? stuffs.len()
+        if slot == stuffs.len() { stuffs.push(stuff) }
+        let faces = if mode == 4 { order.len() / 3 } else { order.len().saturating_sub(2) }
+        for f in 0..faces {
+            let c: [u32; 3] = if mode == 4 { [order[f * 3], order[f * 3 + 1], order[f * 3 + 2]] } else if mode == 6 { [order[0], order[f + 1], order[f + 2]] } else if f & 1 == 0 { [order[f], order[f + 1], order[f + 2]] } else { [order[f + 1], order[f], order[f + 2]] }
+            if c[0].to_u64() >= count || c[1].to_u64() >= count || c[2].to_u64() >= count {
+                lost.miss("damaged faces")
+                continue
+            }
+            let i: [u32; 3] = [weld.find(risen(places.all, c[0])), weld.find(risen(places.all, c[1])), weld.find(risen(places.all, c[2]))]
+            if i[0] == i[1] || i[1] == i[2] || i[0] == i[2] { continue }
+            for k in 0..3 {
+                s.corners.push(i[k])
+                let u = c[k].to_u64() * 2
+                s.uv.push(if u + 2 <= map.len() { [map[u], 1.0 - map[u + 1]] } else { [0.0, 0.0] })
+            }
+            s.starts.push(s.corners.len().to_u32())
+            s.slots.push(std.num.min(slot, 65535).to_u16())
+            if is_round(up, c) { round += 1 }
+        }
+    }
+    s.points = weld.points.clone()
+    if !mapped { s.uv = [] }
+    if stuffs.len() < 2 { s.slots = [] }
+    s.smooth = round * 2 > s.starts.len() - 1
+    .Some((s, stuffs))
+}
+
+/// Which picture a texture has.
+priv fn photo_of(j: Json, t: u64) -> Option<u64> {
+    let n = j.one(j.top(), "textures", t)
+    if j.whole(n, ["source"]) is .Some(i) { return .Some(i) }
+    j.whole(n, ["extensions", "EXT_texture_webp", "source"])
+}
+priv fn small(l: [f64]) -> [f32; 3] { [l[0].to_f32(), l[1].to_f32(), l[2].to_f32()] }
+fn stuff_of(j: Json, m: u32, called: str, mut lost: bee_blend.Losses) -> bee_blend.Stuff {
+    let s = bee_blend.Stuff { name: called.clone(), color: [1.0, 1.0, 1.0] }
+    let pbr = j.get(m, "pbrMetallicRoughness")
+    let base = j.numbers(j.get(pbr, "baseColorFactor"))
+    if base.len() >= 3 { s.color = small(base) }
+    let alpha: f32 = if base.len() >= 4 { base[3].to_f32() } else { 1.0 }
+    s.metallic = j.number(pbr, ["metallicFactor"], 1.0)
+    s.roughness = j.number(pbr, ["roughnessFactor"], 1.0)
+    let t = j.get(pbr, "baseColorTexture")
+    if j.whole(t, ["index"]) is .Some(i) {
+        s.picture = photo_of(j, i)
+        if (j.whole(t, ["texCoord"]) ?? 0) != 0 { lost.miss("second maps (UV)") }
+        let k = j.go(t, ["extensions", "KHR_texture_transform"])
+        if k != NONE {
+            let (x, y) = two(j, j.get(k, "offset"), 0.0)
+            let (w, h) = two(j, j.get(k, "scale"), 1.0)
+            let (sin, cos) = j.number(k, ["rotation"], 0.0).sin_cos()
+            // There up is down.
+            s.lie.by = [cos * w, 0.0 - sin * h, 0.0, x + h * sin, sin * w, cos * h, 0.0, 1.0 - y - h * cos, 0.0, 0.0, 1.0, 0.0]
+        }
+    }
+    if j.has(pbr, "metallicRoughnessTexture") || j.has(m, "emissiveTexture") { lost.miss("pictures for roughness, metal and glow") }
+    if j.has(m, "normalTexture") { lost.miss("bumps and normal maps") }
+    let mode = j.text(m, "alphaMode")
+    if mode == "BLEND" { s.alpha = alpha }
+    s.solid = mode != "BLEND" && mode != "MASK"
+    // All of it or nothing; what its picture says is in that.
+    if mode == "MASK" && alpha < j.number(m, ["alphaCutoff"], 0.5) { s.alpha = 0.0 }
+    let glow = j.numbers(j.get(m, "emissiveFactor"))
+    if glow.len() >= 3 && (glow[0] > 0.0 || glow[1] > 0.0 || glow[2] > 0.0) {
+        s.glow = small(glow)
+        s.strength = j.number(m, ["extensions", "KHR_materials_emissive_strength", "emissiveStrength"], 1.0)
+    }
+    let more = j.get(m, "extensions")
+    s.glass = j.number(more, ["KHR_materials_transmission", "transmissionFactor"], 0.0)
+    s.ior = j.number(more, ["KHR_materials_ior", "ior"], 1.5)
+    s.coat = j.number(more, ["KHR_materials_clearcoat", "clearcoatFactor"], 0.0)
+    if s.coat > 0.0 { s.coat_roughness = j.number(more, ["KHR_materials_clearcoat", "clearcoatRoughnessFactor"], 0.0) }
+    for n in j.names(more) { extension(j, m, n, j.get(more, n), mut s, mut lost) }
+    s
+}
+priv fn two(j: Json, n: u32, other: f32) -> (f32, f32) {
+    let l = j.numbers(n)
+    if l.len() >= 2 { (l[0].to_f32(), l[1].to_f32()) } else { (other, other) }
+}
+/// What more a material says of itself.
+priv fn extension(j: Json, m: u32, name: str, v: u32, mut s: bee_blend.Stuff, mut lost: bee_blend.Losses) {
+    match name {
+        "KHR_materials_unlit" => lost.miss("materials without light and shadow (unlit)")
+        "KHR_materials_sheen" => lost.miss("sheen")
+        "KHR_materials_volume" => if j.number(v, ["thicknessFactor"], 0.0) > 0.0 { lost.miss("fog and other volumes") }
+        "KHR_materials_iridescence" => lost.miss("thin films")
+        "KHR_materials_anisotropy" => lost.miss("brushed metal (Anisotropic)")
+        "KHR_materials_specular" => {
+            let k = j.number(v, ["specularFactor"], 1.0)
+            if j.has(v, "specularTexture") || j.has(v, "specularColorTexture") || (k != 1.0 && s.glass > 0.0) { lost.miss("how strong it mirrors (Specular)") }
+            if k != 1.0 && s.glass <= 0.0 { s.ior = bee_blend.mirrors(s.ior, k) }
+            let c = j.numbers(j.get(v, "specularColorFactor"))
+            if c.len() >= 3 && ((c[0] - 1.0).abs() > 0.01 || (c[1] - 1.0).abs() > 0.01 || (c[2] - 1.0).abs() > 0.01) { lost.miss("colours of what it mirrors") }
+        }
+        "KHR_materials_pbrSpecularGlossiness" => {
+            // An older way to say what it is: its colour and picture are of use.
+            if !j.has(m, "pbrMetallicRoughness") {
+                let c = j.numbers(j.get(v, "diffuseFactor"))
+                if c.len() >= 3 { s.color = small(c) }
+                s.metallic = 0.0
+                s.roughness = 1.0 - j.number(v, ["glossinessFactor"], 1.0)
+                if j.whole(v, ["diffuseTexture", "index"]) is .Some(t) { s.picture = photo_of(j, t) }
+            }
+            lost.miss("colours of what it mirrors")
+        }
+        _ => {}
+    }
+}

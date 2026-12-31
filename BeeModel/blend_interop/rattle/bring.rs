@@ -1,25 +1,25 @@
-//! `bring scenes IN OUT`: every Blender file in the folder IN as a scene that beemodelrt would have of it, NAME.bee in the folder OUT;
+//! `bring scenes IN OUT`: every Blender and glTF file in the folder IN as a scene that beemodelrt would have of it, NAME.bee in the folder OUT;
 //! and what it says that isn't there, or why there is none. `bring told IN OUT`: what is in all the .bee files of the folder IN, as text in
 //! the one file OUT. What the Blood version doesn't have yet is left out: how bones and normals set by hand do things, and a sky of photographs.
 use std::fmt::Write;
 use std::path::Path;
 
-fn files(from: &str, end: &str) -> Vec<String> {
-    let mut l: Vec<String> = std::fs::read_dir(from).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(end)).collect();
+fn files(from: &str, ends: &[&str]) -> Vec<String> {
+    let mut l: Vec<String> = std::fs::read_dir(from).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| ends.iter().any(|e| n.ends_with(e))).collect();
     l.sort();
     l
 }
 fn scenes(from: &str, to: &str) {
     use bee_ops::{Form, How, Incoming, Model};
     let mut told = String::new();
-    for n in files(from, ".blend") {
+    for n in files(from, &[".blend", ".glb", ".gltf"]) {
         let data = std::fs::read(Path::new(from).join(&n)).unwrap();
         let how = How { selected: false, y_up: false, scale: 1.0, round: 32.0 };
-        let got = Incoming::read(Form::Blend, &data, &how, "x", |p| std::fs::read(Path::new(from).join("beside").join(p)).ok());
+        let got = Incoming::read(Form::of(&n).unwrap(), &data, &how, "x", |p| std::fs::read(Path::new(from).join("beside").join(p)).ok());
         let mut m = Model::new();
         let _ = write!(told, "\n== {}", n);
         match got.and_then(|g| m.bring(g, false, &n)) {
-            Ok((says, lost)) => { let _ = write!(told, "\n{}", says); for l in lost { let _ = write!(told, "\n  {}", match l.split_once(": ") { Some((what, names)) => format!("{} ({})", what, names), None => l }); } std::fs::write(Path::new(to).join(n.replace(".blend", ".bee")), m.snapshot().write("")).unwrap(); }
+            Ok((says, lost)) => { let _ = write!(told, "\n{}", says); for l in lost { let _ = write!(told, "\n  {}", match l.split_once(": ") { Some((what, names)) => format!("{} ({})", what, names), None => l }); } std::fs::write(Path::new(to).join(format!("{}.bee", n)), m.snapshot().write("")).unwrap(); }
             Err(e) => { let _ = write!(told, "\nno: {}", e); }
         }
     }
@@ -105,10 +105,37 @@ fn told(o: &mut String, f: &bee_files::File) {
         for k in f.tracks.iter().filter(|k| k.thing as usize == i) { nums(o, &format!("track {}", k.prop), &k.keys.iter().flat_map(|k| [k.at, k.value, k.marks as f32, k.left[0], k.left[1], k.right[0], k.right[1]]).collect::<Vec<f32>>()); }
     }
 }
+/// Every .bee file of the folder in the forms of other programs, and what those can't hold.
+fn exports(from: &str, to: &str) {
+    use bee_ops::{Form, How, Model};
+    let mut told = String::new();
+    for n in files(from, &[".bee"]) {
+        let data = std::fs::read(Path::new(from).join(&n)).unwrap();
+        for (form, end) in [(Form::Glb, "glb"), (Form::Obj, "obj"), (Form::Stl, "stl"), (Form::Step, "step")] {
+            let mut m = Model::new();
+            match bee_ops::Opened::read(&data) { Ok(o) => m.open(o), Err(_) => continue }
+            // Every other one with the other axis up, and smaller.
+            let odd = n.len() % 2 == 1;
+            let how = How { selected: false, y_up: odd != (form == Form::Obj), scale: if odd { 0.01 } else { 1.0 }, round: 32.0 };
+            let _ = write!(told, "\n== {} {}", n, end);
+            match m.snapshot().export(form, &how, &n) {
+                Err(e) => { let _ = write!(told, "\nno: {}", e); }
+                Ok(e) => {
+                    let _ = write!(told, "\n{} open {} in {} crossed {} bare {} nets {} moving {} not {} cutters {} rough {}", e.objects, e.open, e.inside_out, e.crossed, e.bare, e.netted, e.moving, e.unmoved, e.cutters, e.rough);
+                    std::fs::write(Path::new(to).join(format!("{}.{}", n, end)), e.data).unwrap();
+                    if let Some(c) = e.colors { std::fs::write(Path::new(to).join(format!("{}.mtl", n)), c).unwrap(); }
+                    for (q, p) in e.pictures.iter() { let _ = write!(told, "\npicture {} {}", q, p.file().len()); }
+                }
+            }
+        }
+    }
+    std::fs::write(Path::new(to).join("told"), told).unwrap();
+}
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a[1] == "scenes" { return scenes(&a[2], &a[3]); }
+    if a[1] == "exports" { return exports(&a[2], &a[3]); }
     let mut o = String::new();
-    for n in files(&a[2], ".bee") { let _ = write!(o, "\n== {}", n); told(&mut o, &bee_files::read(&std::fs::read(Path::new(&a[2]).join(&n)).unwrap()).unwrap()); }
+    for n in files(&a[2], &[".bee"]) { let _ = write!(o, "\n== {}", n); told(&mut o, &bee_files::read(&std::fs::read(Path::new(&a[2]).join(&n)).unwrap()).unwrap()); }
     std::fs::write(&a[3], o).unwrap();
 }

@@ -1,0 +1,123 @@
+/// The numbers of a glTF file: which bytes they are, and what those say.
+namespace bee_gltf
+
+/// `buffers`: the files that it speaks of, as far as they are there.
+struct Data { j: Json, buffers: Vec<Vec<u8>> }
+/// Numbers in a row, and how many go together.
+struct Rows { all: Vec<f32>, wide: u64 }
+/// Where they are: bytes `from` to `to` of a buffer. `step`: from each to the next one; `size`: of one number. `part`: whole
+/// numbers that stand for parts of one.
+@derive(Copy)
+priv struct Spread { buffer: u64, from: u64, to: u64, count: u64, wide: u64, size: u64, step: u64, kind: u64, part: bool }
+/// More of them than that aren't believed if only their number is there.
+priv const CLAIMED: u64 = 48_000_000
+
+priv fn wide_of(t: str) -> Option<u64> { match t { "SCALAR" => .Some(1), "VEC2" => .Some(2), "VEC3" => .Some(3), "VEC4" => .Some(4), _ => .None } }
+priv fn size_of(kind: u64) -> Option<u64> { match kind { 5120 | 5121 => .Some(1), 5122 | 5123 => .Some(2), 5125 | 5126 => .Some(4), _ => .None } }
+priv fn number_at(d: [u8], at: u64, kind: u64, part: bool) -> f32 {
+    let v: f32 = match kind {
+        5126 => std.f32.from_bits(std.bytes.load_u32_le(d, at))
+        5125 => std.bytes.load_u32_le(d, at).to_f32()
+        5123 => if part { std.bytes.load_u16_le(d, at).to_f32() / 65535.0 } else { std.bytes.load_u16_le(d, at).to_f32() }
+        5122 => signed(std.bytes.load_u16_le(d, at).to_i32(), 0x8000, part)
+        5121 => if part { d[at].to_f32() / 255.0 } else { d[at].to_f32() }
+        _ => signed(d[at].to_i32(), 0x80, part)
+    }
+    if v.is_finite() { v } else { 0.0 }
+}
+priv fn signed(v: i32, half: i32, part: bool) -> f32 {
+    let k = (if v >= half { v - half * 2 } else { v }).to_f32()
+    if part { (k / (half - 1).to_f32()).max(-1.0) } else { k }
+}
+
+/// Bytes of a buffer: which one, from where to where, and the step in them, or 0.
+priv struct Span { buffer: u64, from: u64, to: u64, step: u64 }
+priv fn Data.span(d: Data, i: u64) -> Option<Span> {
+    let v = d.j.one(d.j.top(), "bufferViews", i)
+    if v == NONE || d.j.go(v, ["extensions", "EXT_meshopt_compression"]) != NONE || d.j.go(v, ["extensions", "KHR_meshopt_compression"]) != NONE { return .None }
+    let from = d.j.whole(v, ["byteOffset"]) ?? 0
+    let .Some(buffer) = d.j.whole(v, ["buffer"]) else { return .None }
+    let .Some(long) = d.j.whole(v, ["byteLength"]) else { return .None }
+    if buffer >= d.buffers.len() || from + long > d.buffers[buffer].len() { return .None }
+    .Some(Span { buffer, from, to: from + long, step: d.j.whole(v, ["byteStride"]) ?? 0 })
+}
+/// What is in one, as it is.
+fn Data.bytes(d: Data, i: u64) -> Option<Vec<u8>> { if d.span(i) is .Some(s) { .Some(d.buffers[s.buffer][s.from..s.to].to_vec()) } else { .None } }
+priv fn Data.spread(d: Data, i: u64) -> Option<Spread> {
+    let a = d.j.one(d.j.top(), "accessors", i)
+    let .Some(count) = d.j.whole(a, ["count"]) else { return .None }
+    let .Some(kind) = d.j.whole(a, ["componentType"]) else { return .None }
+    let .Some(wide) = wide_of(d.j.word(d.j.get(a, "type"))) else { return .None }
+    let .Some(size) = size_of(kind) else { return .None }
+    let .Some(k) = d.j.whole(a, ["bufferView"]) else { return .None }
+    let .Some(s) = d.span(k) else { return .None }
+    let from = s.from + (d.j.whole(a, ["byteOffset"]) ?? 0)
+    let step = if s.step == 0 { wide * size } else { s.step }
+    if from > s.to || step < wide * size || count == 0 || (count - 1) * step + wide * size > s.to - from { return .None }
+    .Some(Spread { buffer: s.buffer, from, to: s.to, count, wide, size, step, kind, part: d.j.is_true(d.j.get(a, "normalized")) })
+}
+/// `None`: they aren't there, or in a way that isn't known.
+fn Data.numbers(d: Data, i: u64) -> Option<Rows> {
+    let a = d.j.one(d.j.top(), "accessors", i)
+    if d.j.has(a, "sparse") { return d.few(a, i) }
+    if d.spread(i) is .Some(s) { .Some(Rows { all: d.floats(s), wide: s.wide }) } else { .None }
+}
+priv fn Data.floats(d: Data, s: Spread) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(s.count * s.wide)
+    let b = d.buffers[s.buffer][..]
+    for k in 0..s.count { for c in 0..s.wide { out.push(number_at(b, s.from + k * s.step + c * s.size, s.kind, s.part)) } }
+    out
+}
+/// Only some of them are said, over others or over nothing.
+priv fn Data.few(d: Data, a: u32, i: u64) -> Option<Rows> {
+    let j: view Json = d.j
+    let few = j.get(a, "sparse")
+    let .Some(wide) = wide_of(j.word(j.get(a, "type"))) else { return .None }
+    let out: Vec<f32> = []
+    if j.has(a, "bufferView") {
+        let .Some(s) = d.spread(i) else { return .None }
+        out = d.floats(s)
+    } else {
+        let .Some(count) = j.whole(a, ["count"]) else { return .None }
+        if count * wide > CLAIMED { return .None }
+        out = Vec.filled(count * wide, 0.0)
+    }
+    let .Some(count) = j.whole(few, ["count"]) else { return .None }
+    let .Some(kind) = j.whole(few, ["indices", "componentType"]) else { return .None }
+    if kind != 5121 && kind != 5123 && kind != 5125 { return .None }
+    let .Some(at) = d.beside(j.get(few, "indices"), count, 1, kind, false) else { return .None }
+    let .Some(real) = j.whole(a, ["componentType"]) else { return .None }
+    let .Some(new) = d.beside(j.get(few, "values"), count, wide, real, j.is_true(j.get(a, "normalized"))) else { return .None }
+    let which = d.wholes(at)
+    let values = d.floats(new)
+    for k in 0..count {
+        let to = which[k].to_u64() * wide
+        if to + wide > out.len() { return .None }
+        for c in 0..wide { out[to + c] = values[k * wide + c] }
+    }
+    .Some(Rows { all: out, wide })
+}
+priv fn Data.beside(d: Data, n: u32, count: u64, wide: u64, kind: u64, part: bool) -> Option<Spread> {
+    let .Some(size) = size_of(kind) else { return .None }
+    let .Some(k) = d.j.whole(n, ["bufferView"]) else { return .None }
+    let .Some(s) = d.span(k) else { return .None }
+    let from = s.from + (d.j.whole(n, ["byteOffset"]) ?? 0)
+    let step = if s.step == 0 { wide * size } else { s.step }
+    if from > s.to || (count > 0 && (count - 1) * step + wide * size > s.to - from) { return .None }
+    .Some(Spread { buffer: s.buffer, from, to: s.to, count, wide, size, step, kind, part })
+}
+priv fn Data.wholes(d: Data, s: Spread) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.count)
+    let b = d.buffers[s.buffer][..]
+    for k in 0..s.count {
+        let at = s.from + k * s.step
+        out.push(match s.kind { 5125 => std.bytes.load_u32_le(b, at), 5123 => std.bytes.load_u16_le(b, at).to_u32(), _ => b[at].to_u32() })
+    }
+    out
+}
+/// Which points the corners of triangles are.
+fn Data.indices(d: Data, i: u64) -> Option<Vec<u32>> {
+    let .Some(s) = d.spread(i) else { return .None }
+    if s.wide != 1 || (s.kind != 5121 && s.kind != 5123 && s.kind != 5125) || d.j.has(d.j.one(d.j.top(), "accessors", i), "sparse") { return .None }
+    .Some(d.wholes(s))
+}
