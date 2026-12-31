@@ -63,3 +63,22 @@ said="$(do_it --do "$empty; run view.top; $look a.ppm; run sketch.new; run sketc
 n="$(differ a b)"; ((n > 200)) || fail "a sketch without a solid isn't seen: $n"
 echo "ok: on a face, and without a solid"
 [[ "${1:-}" != quick ]] || exit 0
+
+rt="${1:-../beemodelrt}"
+[[ -f "$rt/BeeModel/scene/src/exact.rt" ]] || { echo "test_sketching.sh: no beemodelrt at $rt" >&2; exit 1; }
+blood build bee_sketch_interop.main -o "$tmp/blood"
+libs=(-L "$tmp")
+for c in BeeUi/calc BeeUi/wire BeeUi/commands BeeUi/mcp BeeModel/files BeeModel/exchange BeeModel/physics BeeModel/scene BeeModel/render BeeModel/ops; do
+    n="bee_$(basename "$c")"; mkdir "$tmp/$n"
+    for f in "$rt/$c"/src/*.rt; do sed '/^#!\[\(dialect(Rust)\|never_panics\)\]$/d' "$f" > "$tmp/$n/$(basename "$f" .rt).rs"; done
+    if [[ -d "$rt/$c/plain" ]]; then cp "$rt/$c"/plain/*.rs "$tmp/$n/"; fi
+    rustc --edition 2024 -O -Awarnings --crate-type rlib --crate-name "$n" "$tmp/$n/lib.rs" "${libs[@]}" -o "$tmp/lib$n.rlib"
+    libs+=(--extern "$n=$tmp/lib$n.rlib")
+done
+rustc --edition 2024 -O BeeModel/sketch_interop/rattle/run.rs "${libs[@]}" -o "$tmp/rattle"
+cases="BeeModel/sketch_interop/cases.py"
+python3 -I $cases make 600 "$tmp/cases"
+"$tmp/rattle" "$tmp/cases" "$tmp/by_rattle" & one=$!
+"$tmp/blood" "$tmp/cases" "$tmp/by_blood"
+wait $one
+python3 -I $cases compare "$tmp/cases" "$tmp/by_rattle" "$tmp/by_blood"

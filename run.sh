@@ -18,6 +18,9 @@
 #   ./run.sh shaping            a block for the knife, a sheet to pull hills out of, and two blocks shaded otherwise: Tab, then K or O
 #   ./run.sh sculpt             two balls of clay, one already a face, with the brush for sculpting in your hand
 #   ./run.sh weights            the figure with bones, in the colours of how much the chest moves: paint that
+#   ./run.sh sketch             a bracket that is a sketch, to draw on: L, R, C and A draw, a click on a size changes it, Tab ends it
+#   ./run.sh cad                parts that are made of sketches: a plate, a wheel, a pin
+#   ./run.sh cuts               parts that are cut from each other, which go into a STEP file with their true round sides
 #   ./run.sh blender            a file that Blender made, with its materials, lights and camera: F12 makes a picture of it
 #   ./run.sh rig                skeletons that Blender made, with what they move: Space plays them
 #   ./run.sh toys               a GLB file, which Blender made too, in which a ring turns: Space plays it
@@ -36,6 +39,7 @@
 #   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
 #   ./run.sh boning             test bones in BeeModel, without a window (tools/test_bones.sh)
 #   ./run.sh uv                 test unwrapping and the UV editor in BeeModel, without a window (tools/test_uv.sh)
+#   ./run.sh sketching [quick]  test sketches in BeeModel, and compare solids and STEP files with beemodelrt's (tools/test_sketching.sh)
 #   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
 #   ./run.sh importing          test importing Blender, OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
@@ -119,6 +123,7 @@ case "$what" in
     rendering) build_model; tools/test_rendering.sh "$@" ;;
     painting) build_model; tools/test_painting.sh "$@" ;;
     sculpting) build_model; tools/test_sculpting.sh "$@" ;;
+    sketching) build_model; tools/test_sketching.sh "$@" ;;
     unwrapping) exec tools/test_unwrapping.sh "$@" ;;
     physics) exec tools/test_physics.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;

@@ -37,7 +37,10 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 `BeeModel/scene` has the meshes, places and cameras, `BeeModel/view` gives them to the GPU, and `BeeModel/app` is the window.
 The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag with the middle button to turn, with Shift to pan and with
 Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines.
-Not yet: sketches.
+
+Sketches are lines, circles and arcs on a plane, with rules and sizes that they keep to, and the solid that is made of them. Add, Sketch begins one, and
+Tab goes into the one that is active: L, R, C and A draw, a click on a size changes it, and the Sketch tab of Properties has the depth and the round edges.
+`./run.sh sketch`, `cad` and `cuts` open samples.
 
 `./run.sh crates` opens a sample with pictures on its materials, which is an OBJ file with its pictures in `BeeModel/exchange/samples`.
 
