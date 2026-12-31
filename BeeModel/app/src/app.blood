@@ -45,6 +45,9 @@ struct Model {
     brush: Brushing = Brushing {}
     /// Nodes of materials, in the node editor.
     nodes: Weaving
+    /// When a pass left what falls to go on before the next drawing; and whether a script runs, which doesn't wait for that.
+    falls: Option<f64> = .None
+    scripted: bool = false
 }
 
 fn Model.new(move doc: Doc, move files: bee_shell.Files) -> Model {
@@ -173,6 +176,7 @@ priv fn menus(mut m: Model, mut u: bee_ui.Ui) {
             u.picture(icons[k])
             if u.item(bee_scene.PRIMITIVES[k], "") { let _ = m.run(u, "object.add kind=${bee_scene.PRIMITIVES[k]}") }
         }
+        add_moving(mut m, mut u)
         u.end_menu()
     }
     if !edits && u.menu("Object") {
@@ -221,6 +225,27 @@ priv fn entry(mut m: Model, mut u: bee_ui.Ui, order: str, on: bool) {
     if u.item_if(bee_ops.COMMANDS[k].label, bee_ops.hint(order), on, false) { let _ = m.run(u, order) }
     if !bee_ops.COMMANDS[k].about.is_empty() { u.tip(bee_ops.COMMANDS[k].about) }
 }
+/// What blows, sprays and pours, in the menu Add.
+priv fn add_moving(mut m: Model, mut u: bee_ui.Ui) {
+    u.group("Wind and forces")
+    if u.item("Wind", "") { let _ = m.run(u, "field.add kind=Wind") }
+    u.tip("It blows one way, on all that falls or bends")
+    if u.item("Fan", "") { let _ = m.run(u, "field.add kind=Wind name=Fan width=1 reach=8 strength=10") }
+    u.tip("A stream of air, only in front of it")
+    if u.item("Whirl", "") { let _ = m.run(u, "field.add kind=Whirl") }
+    u.tip("Air that goes round and up, as a tornado")
+    if u.item("Magnet", "") { let _ = m.run(u, "field.add kind=Force name=Magnet strength=-10") }
+    u.tip("Pulls all that falls to where it is")
+    if u.item("Force that pushes away", "") { let _ = m.run(u, "field.add kind=Force strength=10") }
+    u.group("Particles")
+    for k in bee_ops.SPRAYS { if u.item(k, "") { let _ = m.run(u, "particles.add kind=$k") } }
+    u.group("Liquid")
+    if u.item("Block of water", "") { let _ = m.run(u, "liquid.add kind=Water") }
+    u.tip("It falls apart and flows when it plays. Something passive has to hold it")
+    if u.item("Tap", "") { let _ = m.run(u, "liquid.add kind=Tap") }
+    u.tip("Pours water when it plays")
+    if u.item("Tap with honey", "") { let _ = m.run(u, "liquid.add kind=Tap of=Honey name=Honey") }
+}
 /// What can be done with what is selected: in the menu bar, and under the right button.
 priv fn of_object(mut m: Model, mut u: bee_ui.Ui) {
     let ids = m.doc.ed.scene.selected()
@@ -243,6 +268,15 @@ priv fn of_object(mut m: Model, mut u: bee_ui.Ui) {
     if u.item_if("Physics: let it fall", "", any, false) { let _ = m.run(u, "physics.add kind=Active") }
     if u.item_if("Physics: others hit it", "", any, false) { let _ = m.run(u, "physics.add kind=Passive") }
     entry(mut m, mut u, "physics.shatter", any)
+    if u.item_if("Physics: cloth", "", any, false) { let _ = m.run(u, "physics.cloth") }
+    u.tip("It hangs, falls and folds over others. Where it is held is chosen in Properties, Physics")
+    if u.item_if("Physics: soft body", "", any, false) { let _ = m.run(u, "physics.soft") }
+    u.tip("It gives way and comes back to its shape, as rubber or jelly")
+    if u.item_if("Physics: spray particles", "", any, false) { let _ = m.run(u, "particles.set") }
+    u.tip("Small things come out of its surface: sparks, drops, dust. The menu Add has rain, snow and more")
+    if u.item_if("Physics: make liquid", "", any, false) { let _ = m.run(u, "liquid.set") }
+    u.tip("A closed shape is full of water; out of an open one, as a plane, it pours")
+    entry(mut m, mut u, "physics.keep", any && m.doc.ed.scene.frame() != m.doc.ed.scene.film.first)
     if u.item_if("Joint: hinge to the active one", "", any, false) { let _ = m.run(u, "joint.add") }
     u.tip("Holds what is selected to the one that was clicked last, or one alone to the world. Its kind is chosen in Properties, Physics")
     if u.item_if("Joint: chain", "", ids.len() > 1, false) { let _ = m.run(u, "joint.add chain=true") }
@@ -359,7 +393,9 @@ impl bee_shell.App for Model {
             m.doc.fit = false
         }
         paint_frame(mut m)
-        if m.doc.ed.play(u.now) { m.view.changed() }
+        // A script has it at once, and a window before it draws.
+        if m.scripted { if m.doc.ed.play(u.now) { m.view.changed() } } else { m.falls = .Some(u.now) }
+        m.doc.ed.most = if m.scripted { std.u64.MAX } else { 100_000_000 }
         m.doc.ed.settle()
         let _ = m.doc.ed.edited()
         if std.mem.take(mut m.trade.first) is .Some(p) && begin_import(mut m, mut u, p, "Usual", 1.0, 32.0) is .Err(why) { m.doc.ed.say(why, true) }
@@ -490,6 +526,11 @@ fn end_step(mut m: Model, mut u: bee_ui.Ui) {
     m.doc.ed.end_open(m.tweak)
     m.view.changed()
     u.again = true
+}
+/// What falls and what has keys goes on before the scene is drawn, unless a page is in front of it. This is where the C of the
+/// view is at hand and threads are too: a pass has neither.
+fn Model.fall(mut m: Model, work: (mut bee_physics.World, f32, [bee_physics.Led]) -> bool) {
+    if std.mem.take(mut m.falls) is .Some(now) && m.doc.ed.play_by(now, work) { m.view.changed() }
 }
 /// Between the app and the threads that work for it.
 fn Model.carry(mut m: Model, p: Pier, t: Tray) {
@@ -637,18 +678,14 @@ priv fn key(mut m: Model, mut u: bee_ui.Ui, sym: u32, mods: i32) {
 /// What `main` does with the command line: a file may come first, ours or another program's.
 fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.os.Libc, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    // `falling`, `breaking` and `moving`: scenes to try physics and keys with.
-    let falling = !args.is_empty() && args[0] == "falling"
-    let moving = !args.is_empty() && args[0] == "moving"
-    let breaking = !args.is_empty() && args[0] == "breaking"
-    // And one with materials that are made of nodes.
-    let nodes = !args.is_empty() && args[0] == "nodes"
-    // And one to paint on.
-    let paint = !args.is_empty() && args[0] == "paint"
-    let path: Option<str> = if !falling && !breaking && !moving && !nodes && !paint && !args.is_empty() && !args[0].starts_with("--") { .Some(bee_shell.whole_path(args[0])) } else { .None }
+    // A word for a scene to try something with: see `run.sh`.
+    let word = if args.is_empty() { "" } else { args[0].clone() }
+    let bends = bee_ops.SAMPLES.find_index({ n => n == word }).is_some()
+    let tries = bends || (match word { "falling" | "breaking" | "moving" | "nodes" | "paint" => true, _ => false })
+    let path: Option<str> = if !tries && !word.is_empty() && !word.starts_with("--") { .Some(bee_shell.whole_path(word)) } else { .None }
     // A scene to make a picture of, with lights and a camera.
-    let still = !args.is_empty() && args[0] == "--still"
-    let rest = args.slice(if path.is_some() || still || falling || breaking || moving || nodes || paint { 1 } else { 0 }, args.len())
+    let still = word == "--still"
+    let rest = args.slice(if path.is_some() || still || tries { 1 } else { 0 }, args.len())
     let brings = if path is .Some(p) { bee_ops.Form.of(p).is_some() } else { false }
     let dock = Dock.new()
     defer dock.close()
@@ -657,15 +694,26 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
     defer darkroom.close()
     let t = darkroom.tray()
     // What is imported comes alone.
-    let m = Model.new(Doc.new(if brings { bee_files.File {} } else if still { bee_scene.still_file() } else if falling { bee_scene.falling_file() } else if breaking { bee_scene.breaking_file() } else if moving { bee_scene.moving_file() } else if nodes { bee_scene.patterned_file() } else if paint { bee_ops.painted_file("2048") } else { bee_scene.sample_file() }), new_files(bee_shell.home_folder()))
+    let file = if brings { bee_files.File {} } else if still { bee_scene.still_file() } else if bends { bee_ops.sampled_file(word) } else {
+        match word {
+            "falling" => bee_scene.falling_file()
+            "breaking" => bee_scene.breaking_file()
+            "moving" => bee_scene.moving_file()
+            "nodes" => bee_scene.patterned_file()
+            "paint" => bee_ops.painted_file("2048")
+            _ => bee_scene.sample_file()
+        }
+    }
+    let m = Model.new(Doc.new(file), new_files(bee_shell.home_folder()))
+    m.scripted = args.find_index({ a => a == "--do" }).is_some()
     m.home = bee_shell.home_folder()
-    m.doc.sample = args.is_empty() || args[0].starts_with("--do") || (path.is_none() && args[0].starts_with("--") && !still)
-    m.desk.animates = moving
-    m.desk.weaves = nodes
-    m.desk.paints = paint
-    if nodes || paint { m.doc.ed.shading = .Material }
-    if paint { m.doc.ed.tool = .Paint }
-    m.doc.ed.all_keys = moving
+    m.doc.sample = args.is_empty() || (path.is_none() && word.starts_with("--") && !still)
+    m.desk.animates = word == "moving"
+    m.desk.weaves = word == "nodes"
+    m.desk.paints = word == "paint"
+    if word == "nodes" || word == "paint" || bends { m.doc.ed.shading = .Material }
+    if word == "paint" { m.doc.ed.tool = .Paint }
+    m.doc.ed.all_keys = word == "moving"
     if brings { m.trade.first = path.clone() } else if path is .Some(at) {
         let why: Option<str> = match bee_shell.read_file(at) {
             .Ok(l) => match m.files.start_with(mut m.doc, at, l) { .Ok(_) => .None, .Err(w) => .Some(w.clone()) }
@@ -683,7 +731,10 @@ fn start() -> u8 needs { bee_view.Shim, bee_window.Shim, bee_window.Waker, std.o
         let hands = fork { bee_shell.serve(d) }
         let readers = fork { read_jobs(p, d) }
         let printer = fork { develop_pictures(t) }
-        let code = bee_shell.run_over("BeeModel", "beemodel-blood", rest, d, mut m, { (mut a: Model, scale: f32) -> () => a.show(scale) }, { (mut a: Model) -> () => a.carry(p, t) })
+        let code = bee_shell.run_over("BeeModel", "beemodel-blood", rest, d, mut m, { (mut a: Model, scale: f32) -> () =>
+            a.fall({ mut w, seconds, led => bee_scene.step_together(mut w, seconds, led) })
+            a.show(scale)
+        }, { (mut a: Model) -> () => a.carry(p, t) })
         std.sync.Channel.close(p.jobs)
         t.shut()
         std.tasks.Task.join_ok(move hands)

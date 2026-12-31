@@ -5,6 +5,12 @@
 #   ./run.sh FILE.bee           the same with a file; a .blend, .obj, .stl or .step file is imported
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
+#   ./run.sh cloth              a cloth over a table, a curtain and a net: Space plays it, here and in the next ones
+#   ./run.sh soft               jelly, rubber and a cushion under a weight
+#   ./run.sh wind               a flag, a fan, a whirl that lifts leaves, and a magnet
+#   ./run.sh rain               rain, snow, sparks, leaves and a fountain
+#   ./run.sh water              a tank in which a block of water falls over, and a tap that fills a bowl
+#   ./run.sh float              what floats in a pool and what sinks, and honey over a plate
 #   ./run.sh moving             a scene of things that move by keys, with the Timeline below it: Space plays it
 #   ./run.sh nodes              a scene of materials that are made of nodes: bricks, wood, marble, rust
 #   ./run.sh paint              a ball, a mug and a block to paint on, with the brush in your hand and the UV editor beside them
@@ -74,7 +80,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | moving | nodes | paint) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | moving | nodes | paint) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
