@@ -1,0 +1,126 @@
+/// Which faces of a mesh are beside each other, and which are one side of the solid.
+namespace bee_exact
+
+/// All that lies in one plane is one, and what is round is by its patch.
+struct Joined {
+    single: Vec<Surface>
+    /// Of each face: its surface in `single`, times 2^32, and its patch if it is round; or `NO_PATCH`.
+    kinds: Vec<u64>
+    /// Of each side of a face: that face, the side after it, and the same side of the face beside it.
+    face: Vec<u32>
+    next: Vec<u32>
+    twin: Vec<u32>
+    /// The first patch that lies in each surface, for a name.
+    flats: Vec<u32>
+}
+const NO_PATCH: u64 = 0xffff_ffff
+priv fn single_of(kind: u64) -> u64 { kind >> 32 }
+/// A patch for it.
+fn Joined.name(j: Joined, kind: u64) -> u32 { if kind & NO_PATCH == NO_PATCH { j.flats[single_of(kind)] } else { (kind & NO_PATCH).to_u32() } }
+
+priv fn joined(k: Known, size: f64) -> Option<Joined> {
+    let count = k.count()
+    if count == 0 || k.of.len() != count { return .None }
+    // Which patches are used, and which of their surfaces are one.
+    let used: Vec<bool> = Vec.filled(k.patches.len(), false)
+    for p in k.of { used[p.to_u64()] = true }
+    let single: Vec<Surface> = []
+    let to: Vec<u64> = Vec.filled(k.patches.len(), 0)
+    for p in 0..used.len() {
+        if !used[p] { continue }
+        let s = k.patches[p].surface
+        let at = single.len()
+        for i in 0..single.len() { if at == single.len() && single[i].is_one(s, size) { at = i } }
+        if at == single.len() { single.push(s) }
+        // All of one plane is one; of what is round each patch stays by itself.
+        to[p] = at << 32 | (if s.is_flat() { NO_PATCH } else { p })
+    }
+    let flats: Vec<u32> = [first_in(k.patches, s, size) for s in single]
+    let n = k.corners.len()
+    let face: Vec<u32> = Vec.filled(n, 0)
+    let next: Vec<u32> = Vec.filled(n, 0)
+    for f in 0..count {
+        let (from, end) = (k.starts[f], k.starts[f + 1])
+        for i in from..end {
+            face[i.to_u64()] = f.to_u32()
+            next[i.to_u64()] = if i + 1 < end { i + 1 } else { from }
+        }
+    }
+    let sides: Map<u64, u32> = Map.new()
+    for i in 0..n {
+        let key = side_key(k.corners[i], k.corners[next[i].to_u64()])
+        if sides.contains(key) { return .None }
+        sides.insert(key, i.to_u32())
+    }
+    let twin: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let .Some(t) = sides.lookup(side_key(k.corners[next[i].to_u64()], k.corners[i])) else { return .None }
+        twin.push(t)
+    }
+    let j = Joined { single, kinds: [to[p.to_u64()] for p in k.of], face, next, twin, flats }
+    if plump(k, mut j, size) { .Some(j) } else { .None }
+}
+priv fn first_in(l: [Patch], s: Surface, size: f64) -> u32 {
+    for p in 0..l.len() { if l[p].area > 0.0 && l[p].surface.is_one(s, size) { return p.to_u32() } }
+    for p in 0..l.len() { if l[p].surface.is_one(s, size) { return p.to_u32() } }
+    0
+}
+/// Where faces of the two lie on each other, a cut can leave some with next to no width. They become a part of what is beside them.
+/// `false`: one was no leftover, but a whole side that is as narrow.
+priv fn plump(k: Known, mut j: Joined, size: f64) -> bool {
+    for _ in 0..4 {
+        let group: Vec<bool> = Vec.filled(k.count(), false)
+        let done = true
+        for f in 0..k.count() {
+            if group[f] { continue }
+            let kind = j.kinds[f]
+            let list: Vec<u64> = [f]
+            let at: u64 = 0
+            group[f] = true
+            let area: f64 = 0.0
+            // How long it lies beside each other one.
+            let near: Vec<(u64, f64)> = []
+            while at < list.len() {
+                let f = list[at]
+                at += 1
+                area += long(times(k.double(f), 0.5))
+                for i in k.starts[f].to_u64()..k.starts[f + 1].to_u64() {
+                    let t = j.twin[i].to_u64()
+                    let g = j.face[t].to_u64()
+                    let other = j.kinds[g]
+                    if other == kind {
+                        if !group[g] {
+                            group[g] = true
+                            list.push(g)
+                        }
+                        continue
+                    }
+                    let l = long(less(k.points[k.corners[i].to_u64()], k.points[k.corners[t].to_u64()]))
+                    let had = false
+                    for b in 0..near.len() { if near[b].0 == other {
+                        near[b].1 += l
+                        had = true
+                    } }
+                    if !had { near.push((other, l)) }
+                }
+            }
+            let around: f64 = 0.0
+            for b in near { around += b.1 }
+            if near.is_empty() || area * 2.0 > around * k.grain { continue }
+            near.sort_by({ (a: (u64, f64), b: (u64, f64)) -> Ordering => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } })
+            // Within one other it is a flap that sticks out of that, and no border of anything.
+            let on: Option<u64> = .None
+            for b in near { if on.is_none() && (near.len() == 1 || lies_on(k, list, j.single[single_of(b.0)], size)) { on = .Some(b.0) } }
+            let .Some(new) = on else { continue }
+            for f in list { if area > k.patches[k.of[f].to_u64()].area * 0.5 { return false } }
+            for f in list { j.kinds[f] = new }
+            done = false
+        }
+        if done { return true }
+    }
+    true
+}
+priv fn lies_on(k: Known, faces: [u64], s: Surface, size: f64) -> bool {
+    for f in faces { for p in k.around(f) { if !(s.off(k.points[p.to_u64()]).0.abs() < size * 1.0e-3) { return false } } }
+    true
+}

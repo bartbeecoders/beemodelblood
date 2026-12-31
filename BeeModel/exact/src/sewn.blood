@@ -1,0 +1,420 @@
+/// The corners, edges and faces of a solid, from a mesh whose faces know what they are a part of.
+namespace bee_exact
+
+/// How far a corner may be from where the flat faces had it, for the size of the whole.
+const STRAY: f64 = 4.0e-3
+
+/// What the edges of the sides are, as it is worked out.
+struct Sewing {
+    k: Known
+    j: Joined
+    size: f64
+    /// Of each side of a face: whether another side of the solid is beyond it.
+    border: Vec<bool>
+    /// The borders that begin at each corner of the mesh.
+    leaving: Vec<Vec<u32>>
+    /// Whether a corner of the mesh is one of the solid.
+    corner: Vec<bool>
+    /// From corner to corner, the borders that are one edge; and of each border its edge, and whether it is gone along as it is.
+    chains: Vec<Vec<u32>> = []
+    chain: Vec<Option<(u32, bool)>> = []
+    /// Of each face: its side of the solid, and its skin; and how many of those there are.
+    side: Vec<u32>
+    skin: Vec<u32>
+    sides: u64
+    skins: u64
+}
+fn Sewing.from(s: Sewing, i: u32) -> u32 { s.k.corners[i.to_u64()] }
+fn Sewing.to(s: Sewing, i: u32) -> u32 { s.k.corners[s.j.next[i.to_u64()].to_u64()] }
+fn Sewing.place(s: Sewing, p: u32) -> [f64; 3] { s.k.points[p.to_u64()] }
+fn Sewing.kind(s: Sewing, i: u32) -> u64 { s.j.kinds[s.j.face[i.to_u64()].to_u64()] }
+fn Sewing.twin(s: Sewing, i: u32) -> u32 { s.j.twin[i.to_u64()] }
+/// What a border is between.
+priv fn Sewing.pair(s: Sewing, i: u32) -> (u64, u64) {
+    let (a, b) = (s.kind(i), s.kind(s.twin(i)))
+    (std.num.min(a, b), std.num.max(a, b))
+}
+/// The one that a border goes on in, where there are only two.
+priv fn Sewing.onward(s: Sewing, i: u32) -> Option<u32> {
+    let back = s.twin(i)
+    for o in s.leaving[s.to(i).to_u64()] { if o != back { return .Some(o) } }
+    .None
+}
+/// Faces that hang together: as one side, or as one skin.
+priv fn flood(k: Known, j: Joined, border: [bool], stop: bool) -> (Vec<u32>, u64) {
+    let none: u32 = 0xffff_ffff
+    let group: Vec<u32> = Vec.filled(k.count(), none)
+    let all: u64 = 0
+    for f in 0..k.count() {
+        if group[f] != none { continue }
+        let list: Vec<u64> = [f]
+        group[f] = all.to_u32()
+        while !list.is_empty() {
+            let f = list.pop() ?? 0
+            for i in k.starts[f].to_u64()..k.starts[f + 1].to_u64() {
+            if stop && border[i] { continue }
+            let g = j.face[j.twin[i].to_u64()].to_u64()
+            if group[g] == none {
+                group[g] = all.to_u32()
+                list.push(g)
+            }
+        } }
+        all += 1
+    }
+    (group, all)
+}
+priv fn sewing(k: Known) -> Option<Sewing> {
+    if k.count() == 0 { return .None }
+    let size = k.bounds().0
+    let .Some(j) = joined(k, size) else { return .None }
+    let n = k.corners.len()
+    let border: Vec<bool> = [j.kinds[j.face[i].to_u64()] != j.kinds[j.face[j.twin[i].to_u64()].to_u64()] for i in 0..n]
+    let (side, sides) = flood(k, j, border, true)
+    let (skin, skins) = flood(k, j, border, false)
+    let leaving: Vec<Vec<u32>> = [[] for _ in k.points]
+    for i in 0..n { if border[i] {
+        // A slit in one face.
+        if side[j.face[i].to_u64()] == side[j.face[j.twin[i].to_u64()].to_u64()] { return .None }
+        leaving[k.corners[i].to_u64()].push(i.to_u32())
+    } }
+    let s = Sewing { k: k.clone(), j, size, border, leaving, corner: Vec.filled(k.points.len(), false), side, skin, sides, skins }
+    if find_corners(mut s) && find_edges(mut s) { .Some(s) } else { .None }
+}
+/// Where an edge doesn't just go on.
+priv fn find_corners(mut s: Sewing) -> bool {
+    for p in 0..s.k.points.len() {
+        let l = s.leaving[p].clone()
+        if l.is_empty() { continue }
+        let is_one = l.len() != 2 || s.pair(l[0]) != s.pair(l[1])
+        for o in l {
+            let (a, b) = s.pair(o)
+            for i in [a, b] { for t in s.j.single[single_of(i)].tips() { if long(less(t, s.k.points[p])) < s.size * 1.0e-4 { is_one = true } } }
+        }
+        s.corner[p] = is_one
+    }
+    // What goes around without a corner gets two.
+    let n = s.border.len()
+    let round: Vec<bool> = Vec.filled(n, false)
+    for f in 0..n {
+        let first = f.to_u32()
+        if !s.border[f] || round[f] || s.corner[s.from(first).to_u64()] { continue }
+        let ring: Vec<u32> = [first]
+        let at = first
+        let whole = true
+        loop {
+            if s.corner[s.to(at).to_u64()] {
+                whole = false
+                break
+            }
+            let .Some(next) = s.onward(at) else { return false }
+            at = next
+            if at == first { break }
+            ring.push(at)
+            if ring.len() > n { return false }
+        }
+        for i in ring {
+            round[i.to_u64()] = true
+            round[s.twin(i).to_u64()] = true
+        }
+        if whole {
+            let other = s.from(ring[ring.len() / 2]).to_u64()
+            s.corner[s.k.corners[f].to_u64()] = true
+            s.corner[other] = true
+        }
+    }
+    true
+}
+/// From corner to corner.
+priv fn find_edges(mut s: Sewing) -> bool {
+    let n = s.border.len()
+    s.chain = Vec.filled(n, .None)
+    for f in 0..n {
+        if !s.border[f] || s.chain[f].is_some() || !s.corner[s.k.corners[f].to_u64()] { continue }
+        let list: Vec<u32> = []
+        let at = f.to_u32()
+        let e = s.chains.len().to_u32()
+        loop {
+            let back = s.twin(at).to_u64()
+            s.chain[at.to_u64()] = .Some((e, true))
+            s.chain[back] = .Some((e, false))
+            list.push(at)
+            if s.corner[s.to(at).to_u64()] { break }
+            let .Some(next) = s.onward(at) else { return false }
+            at = next
+            if list.len() > n { return false }
+        }
+        s.chains.push(list)
+    }
+    true
+}
+priv fn in_words(kind: u32, move l: Vec<u32>) -> str {
+    l.sort()
+    let out = "$kind"
+    for v in l { out.push(" $v") }
+    out
+}
+/// What meets what in it, without where.
+priv fn shape_of(s: Sewing) -> Vec<str> {
+    let out: Vec<str> = []
+    let names: Vec<Vec<u32>> = [[] for _ in 0..s.sides]
+    for f in 0..s.k.count() { if names[s.side[f].to_u64()].is_empty() { names[s.side[f].to_u64()].push(s.j.name(s.j.kinds[f])) } }
+    let own: Vec<u32> = [l[0] for l in names]
+    for i in 0..names.len() { names[i] = [] }
+    for c in s.chains {
+        let (a, b) = s.pair(c[0])
+        out.push(in_words(0, [s.j.name(a), s.j.name(b)]))
+        for i in [c[0], s.twin(c[0])] { names[s.side[s.j.face[i.to_u64()].to_u64()].to_u64()].push(s.j.name(s.kind(s.twin(i)))) }
+    }
+    for p in 0..s.corner.len() { if s.corner[p] && !s.leaving[p].is_empty() { out.push(in_words(1, [s.j.name(s.kind(o)) for o in s.leaving[p]])) } }
+    for i in 0..names.len() { out.push("${own[i]} of ${in_words(2, names[i].clone())}") }
+    out.push("3 ${s.skins}")
+    out.sort()
+    out
+}
+/// What an edge lies on. `None`: what is round goes on in another part of the same, and nothing says where.
+priv fn edge_on(s: Sewing, c: [u32]) -> Option<Vec<Surface>> {
+    let (a, b) = (single_of(s.kind(c[0])), single_of(s.kind(s.twin(c[0]))))
+    let (first, second) = (s.j.single[a], s.j.single[b])
+    let path = path_of(s, c)
+    let one = a == b
+    let both: Vec<Surface> = [first, second]
+    // Where one goes on into the other they don't say themselves where that is.
+    if !one { for p in path { if !(long(cross(first.off(p).1, second.off(p).1)) < 0.04) { return .Some(both) } } }
+    let best: Option<Surface> = .None
+    let least = std.f64.INFINITY
+    for i in c {
+        for j in [i, s.twin(i)] { for l in s.k.patches[s.k.of[s.j.face[j.to_u64()].to_u64()].to_u64()].borders {
+            // One that lies along the side itself says nothing.
+            let (d, along) = (0.0f64, false)
+            for p in path {
+                let (o, way) = l.off(p)
+                if long(cross(way, first.off(p).1)) < 0.5 { along = true }
+                d = d.max(o.abs())
+            }
+            if !along && (best.is_none() || d < least) {
+                best = .Some(l)
+                least = d
+            }
+        } }
+        if c.len() > 1 && best.is_some() && least < s.size * 1.0e-6 { break }
+    }
+    if best is .Some(l) { if least < s.size * STRAY { return .Some(if one { [first, l] } else { [first, second, l] }) } }
+    if one { .None } else { .Some(both) }
+}
+priv fn path_of(s: Sewing, c: [u32]) -> Vec<[f64; 3]> {
+    let path: Vec<[f64; 3]> = [s.place(s.from(i)) for i in c]
+    path.push(s.place(s.to(c[c.len() - 1])))
+    path
+}
+/// Corners go to where all that comes together there meets.
+priv fn corners_on(s: Sewing, on: [Vec<Surface>]) -> Option<Vec<[f64; 3]>> {
+    let all: Vec<Vec<Surface>> = [[] for _ in s.k.points]
+    for e in 0..s.chains.len() {
+        let c: view Vec<u32> = s.chains[e]
+        for p in [s.from(c[0]), s.to(c[c.len() - 1])] { for o in on[e] { if !all[p.to_u64()].contains(o) { all[p.to_u64()].push(o) } } }
+    }
+    let place = s.k.points.clone()
+    let near = s.size * 1.0e-6
+    for p in 0..place.len() {
+        if all[p].is_empty() { continue }
+        let was = place[p]
+        let tip: Option<[f64; 3]> = .None
+        for o in all[p] { for t in o.tips() { if tip.is_none() && long(less(t, was)) < s.size * 1.0e-4 && all[p].all({ s => s.off(t).0.abs() < near }) { tip = .Some(t) } } }
+        if tip.is_none() { tip = settle(was, all[p], s.size) }
+        let .Some(new) = tip else { return .None }
+        if long(less(new, was)) > s.size * STRAY * 10.0 { return .None }
+        place[p] = new
+    }
+    .Some(place)
+}
+/// The edges as they truly are: with places along each, and how far it had to move for that.
+struct Drawn { edges: Vec<Edge> = [], paths: Vec<Vec<[f64; 3]>> = [], moved: Vec<f64> = [], on: Vec<Vec<Surface>> }
+priv fn draw_edges(s: Sewing, on: Vec<Vec<Surface>>, place: [[f64; 3]]) -> Option<Drawn> {
+    let out = Drawn { on: on.clone() }
+    for e in 0..s.chains.len() {
+        let c: view Vec<u32> = s.chains[e]
+        let (from, to) = (s.from(c[0]), s.to(c[c.len() - 1]))
+        let (a, b) = (place[from.to_u64()], place[to.to_u64()])
+        let path = path_of(s, c[..])
+        let n = path.len()
+        path[0] = a
+        path[n - 1] = b
+        // It would go back: then the true sides don't meet as the flat ones did. Or it is too short to be one.
+        if from != to && (dot(less(b, a), less(s.place(to), s.place(from))) <= 0.0 || long(less(a, b)) < s.size * 1.0e-7) { return .None }
+        let .Some((curve, along, far)) = drawn(path, on[e], s.size) else { return .None }
+        out.moved.push(far.max(long(less(a, s.place(from)))).max(long(less(b, s.place(to)))))
+        out.edges.push(Edge { from, to, curve: curve.clone() })
+        out.paths.push(along.clone())
+    }
+    .Some(out)
+}
+/// Faces, by what goes around them; each with its skin.
+priv fn faces_of(s: Sewing, d: Drawn) -> Option<Vec<(u64, Face)>> {
+    let none = std.u64.MAX
+    let at: Vec<u64> = Vec.filled(s.sides, none)
+    let out: Vec<(u64, Face)> = []
+    // Which way each looks, by all of it: a needle says nothing about that. And the poles of a ball are far from each part of it.
+    let outward: Vec<f64> = Vec.filled(s.sides, 0.0)
+    let middles: Vec<[f64; 3]> = Vec.filled(s.sides, [0.0; 3])
+    for f in 0..s.k.count() {
+        let own = s.j.single[single_of(s.j.kinds[f])]
+        let g = s.side[f].to_u64()
+        outward[g] += dot(own.off(s.k.middle(f)).1, s.k.double(f))
+        if own is .Ball { at: c, .. } { for i in s.k.around(f) { middles[g] = add(middles[g], less(s.place(i), c), 1.0) } }
+    }
+    let n = s.border.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for f in 0..n {
+        if !s.border[f] || seen[f] || !s.corner[s.k.corners[f].to_u64()] { continue }
+        let face = s.j.face[f].to_u64()
+        let g = s.side[face].to_u64()
+        let path: Vec<(u32, bool)> = []
+        let i = f
+        loop {
+            seen[i] = true
+            let .Some(e) = s.chain[i] else { return .None }
+            if s.corner[s.k.corners[i].to_u64()] { path.push(e) }
+            i = s.j.next[i].to_u64()
+            let turns: u64 = 0
+            while !s.border[i] {
+                i = s.j.next[s.j.twin[i].to_u64()].to_u64()
+                turns += 1
+                if turns > n { return .None }
+            }
+            if i == f { break }
+            if seen[i] { return .None }
+        }
+        if at[g] == none {
+            at[g] = out.len()
+            let surface = s.j.single[single_of(s.j.kinds[face])]
+            if surface is .Ball { at, r, .. } { surface = .Ball { at, z: beside(unit(middles[g])), r } }
+            out.push((s.skin[face].to_u64(), Face { surface, out: outward[g] > 0.0 }))
+        }
+        if path.is_empty() { return .None }
+        // Where it comes by one corner twice it is two that touch there.
+        let open: Vec<(u32, bool)> = []
+        for e in path {
+            let first = begins(d.edges, e)
+            if open.find_index({ o => begins(d.edges, o) == first }) is .Some(i) {
+                let l: Vec<(u32, bool)> = open[i..].to_vec()
+                open.truncate(i)
+                out[at[g]].1.loops.push(l)
+            }
+            open.push(e)
+        }
+        out[at[g]].1.loops.push(open)
+    }
+    if at.contains(none) { .None } else { .Some(out) }
+}
+priv fn begins(edges: [Edge], e: (u32, bool)) -> u32 { if e.1 { edges[e.0.to_u64()].from } else { edges[e.0.to_u64()].to } }
+/// The outermost one first: the holes are in it.
+priv fn outer_first(s: Sewing, mut f: Face) {
+    let (best, most) = (0u64, -1.0f64)
+    for l in 0..f.loops.len() {
+        let b = Bounds.new()
+        for e in f.loops[l] { for i in s.chains[e.0.to_u64()] { b.add(s.place(s.from(i))) } }
+        if b.long() > most {
+            best = l
+            most = b.long()
+        }
+    }
+    f.loops.swap(0, best)
+}
+/// One skin by itself: only its own corners and edges.
+priv fn one_skin(faces: [(u64, Face)], n: u64, edges: [Edge], place: [[f64; 3]]) -> Option<Exact> {
+    let out = Exact {}
+    for f in faces { if f.0 == n { out.faces.push(f.1.clone()) } }
+    let often: Map<u32, u32> = Map.new()
+    for f in out.faces { for l in f.loops { for e in l { often.insert(e.0, (often.lookup(e.0) ?? 0) + 1) } } }
+    // Each is there once from each side.
+    let own: Vec<u32> = []
+    for e in 0u32..edges.len().to_u32() { if often.lookup(e) is .Some(n) {
+        if n != 2 { return .None }
+        own.push(e)
+    } }
+    let spots: Vec<u32> = []
+    let new: Map<u32, u32> = Map.new()
+    for e in own {
+        new.insert(e, new.len().to_u32())
+        spots.push(edges[e.to_u64()].from)
+        spots.push(edges[e.to_u64()].to)
+    }
+    spots.sort()
+    spots.dedup()
+    let spot: Map<u32, u32> = Map.new()
+    for p in spots {
+        spot.insert(p, spot.len().to_u32())
+        out.points.push(place[p.to_u64()])
+    }
+    for e in own {
+        let d: view Edge = edges[e.to_u64()]
+        out.edges.push(Edge { from: spot.lookup(d.from) ?? 0, to: spot.lookup(d.to) ?? 0, curve: d.curve.clone() })
+    }
+    for f in 0..out.faces.len() { for l in 0..out.faces[f].loops.len() { for e in 0..out.faces[f].loops[l].len() {
+        let had = out.faces[f].loops[l][e].0
+        out.faces[f].loops[l][e].0 = new.lookup(had) ?? 0
+    } } }
+    .Some(out)
+}
+/// Whether a place is within a skin: how far around it that goes, as seen from there.
+priv fn is_in(s: Sewing, q: [f64; 3], skin: u64) -> bool {
+    let all: f64 = 0.0
+    for f in 0..s.k.count() {
+        if s.skin[f].to_u64() != skin { continue }
+        let c = s.k.around(f)
+        for i in 1..c.len() - 1 {
+            let (a, b, d) = (less(s.place(c[0]), q), less(s.place(c[i]), q), less(s.place(c[i + 1]), q))
+            let (x, y, z) = (long(a), long(b), long(d))
+            all += 2.0 * dot(a, cross(b, d)).atan2(x * y * z + dot(a, b) * z + dot(b, d) * x + dot(d, a) * y)
+        }
+    }
+    all.abs() > std.f64.TAU
+}
+/// Skins that look inward are hollows of the smallest that they are in.
+priv fn with_hollows(s: Sewing, one: [Exact]) -> Option<Vec<Vec<Exact>>> {
+    let low = s.k.bounds().1
+    let volume: Vec<f64> = Vec.filled(s.skins, 0.0)
+    let some: Vec<[f64; 3]> = Vec.filled(s.skins, [0.0; 3])
+    for f in 0..s.k.count() {
+        let c = s.k.around(f)
+        let g = s.skin[f].to_u64()
+        some[g] = s.place(c[0])
+        for i in 1..c.len() - 1 { volume[g] += dot(less(s.place(c[0]), low), cross(less(s.place(c[i]), low), less(s.place(c[i + 1]), low))) }
+    }
+    let out: Vec<Vec<Exact>> = []
+    let home: Vec<u64> = Vec.filled(s.skins, 0)
+    for n in 0..s.skins { if volume[n] > 0.0 {
+        home[n] = out.len()
+        out.push([one[n].clone()])
+    } }
+    for n in 0..s.skins {
+        if volume[n] > 0.0 { continue }
+        let best: Option<u64> = .None
+        for t in 0..s.skins { if volume[t] > -volume[n] && volume[t] < (if best is .Some(b) { volume[b] } else { std.f64.INFINITY }) && is_in(s, some[n], t) { best = .Some(t) } }
+        let .Some(b) = best else { return .None }
+        out[home[b]].push(one[n].clone())
+    }
+    .Some(out)
+}
+/// The corners, edges and faces of all of it. `shape`: what meets what in it, without where. `only`: that is enough.
+priv fn sewn(k: Known, mut shape: Vec<str>, only: bool) -> Option<Vec<Vec<Exact>>> {
+    let .Some(s) = sewing(k) else { return .None }
+    shape = shape_of(s)
+    if only { return .Some([]) }
+    let on: Vec<Vec<Surface>> = []
+    for c in s.chains {
+        let .Some(l) = edge_on(s, c) else { return .None }
+        on.push(l)
+    }
+    let .Some(place) = corners_on(s, on) else { return .None }
+    let .Some(d) = draw_edges(s, on, place) else { return .None }
+    let .Some(faces) = faces_of(s, d) else { return .None }
+    for f in faces { if tangled(f.1, d, place, s.size) { return .None } }
+    for f in 0..faces.len() { outer_first(s, mut faces[f].1) }
+    let one: Vec<Exact> = []
+    for n in 0..s.skins {
+        let .Some(e) = one_skin(faces, n, d.edges, place) else { return .None }
+        one.push(e)
+    }
+    with_hollows(s, one)
+}

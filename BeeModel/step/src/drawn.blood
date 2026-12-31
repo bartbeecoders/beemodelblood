@@ -1,0 +1,219 @@
+/// STEP out: solids with exact sides, as sketches have them.
+namespace bee_step
+
+/// How the rounded edges of two walls meet: as a quarter of a circle, where the walls go on into each other; as one of an ellipse, between
+/// flat walls; or along a curve of these places, which are three for each part after the first. All go up.
+@derive(Eq)
+pub enum Bend { Circle, Ellipse, Free(Vec<[f64; 3]>) }
+/// Edges that are rounded, or cut off straight, `size` far. For each outline: how it is on the face at the end, with a wall for each that it
+/// has below, some with no radius; and what is between each wall and the one before it. `None`: that outline keeps its edge.
+pub struct EndRim { pub size: f64, pub flat: bool, pub loops: Vec<Option<(Vec<bee_sketch.Side>, Vec<Bend>)>> = [] }
+/// An outline that goes up from `low` to `high`: around it counterclockwise first, and then around its holes clockwise. `at`: where its
+/// middle is, and then its three axes, which are at right angles and one long. `under` and `over`: how its edges there are rounded.
+pub struct Upward { pub at: [[f64; 3]; 4], pub loops: Vec<Vec<bee_sketch.Side>>, pub low: f64, pub high: f64, pub under: Option<EndRim> = .None, pub over: Option<EndRim> = .None }
+/// An outline that turns around an axis, by an angle up to a whole turn. Its places are how far from the axis and how far along it, and it
+/// goes around counterclockwise as those two are drawn. `at`: a place on the axis, the way of the outline's first coordinate, the way it
+/// turns from there, and the axis.
+pub struct Turned { pub at: [[f64; 3]; 4], pub loops: Vec<Vec<bee_sketch.Side>>, pub angle: f64 }
+/// `Sewn`: what was cut from others.
+pub enum Solid { Flat(Block), Sewn(bee_exact.Exact), Up(Upward), Turn(Turned) }
+
+fn Out.corner(mut o: Out, p: [f64; 3]) -> u64 {
+    let k = o.point(p)
+    o.put("VERTEX_POINT('',#$k)")
+}
+fn Out.edge(mut o: Out, a: u64, b: u64, curve: u64) -> u64 { o.put("EDGE_CURVE('',#$a,#$b,#$curve,.T.)") }
+/// `x`: where it begins to go around.
+fn Out.circle(mut o: Out, at: [f64; 3], z: [f64; 3], x: [f64; 3], r: f64) -> u64 {
+    let p = o.place(at, z, x)
+    o.put("CIRCLE('',#$p,${told(r)})")
+}
+fn Out.plane(mut o: Out, at: [f64; 3], z: [f64; 3], x: [f64; 3]) -> u64 {
+    let p = o.place(at, z, x)
+    o.put("PLANE('',#$p)")
+}
+/// `along`: each edge, and whether it is gone along as it is.
+fn Out.bound(mut o: Out, along: [(u64, bool)], outer: bool) -> u64 {
+    let all: Vec<u64> = [o.put("ORIENTED_EDGE('',*,*,#${e.0},${if e.1 { ".T." } else { ".F." }})") for e in along]
+    let l = o.put("EDGE_LOOP('',(${listed(all)}))")
+    o.put("${if outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }}('',#$l,.T.)")
+}
+fn Out.face(mut o: Out, bounds: [u64], surface: u64, same: bool) -> u64 { o.put("ADVANCED_FACE('',(${listed(bounds)}),#$surface,${if same { ".T." } else { ".F." }})") }
+/// Of the third degree. `knots`: where each part begins and ends, as they are written.
+fn Out.free(mut o: Out, path: [[f64; 3]], knots: [str]) -> u64 {
+    let all: Vec<u64> = [o.point(p) for p in path]
+    let (often, at) = ("", "")
+    for k in 0..knots.len() {
+        if k > 0 {
+            often.push(",")
+            at.push(",")
+        }
+        often.push(if k == 0 || k + 1 == knots.len() { "4" } else { "3" })
+        at.push(knots[k])
+    }
+    o.put("B_SPLINE_CURVE_WITH_KNOTS('',3,(${listed(all)}),.UNSPECIFIED.,.F.,.F.,($often),($at),.UNSPECIFIED.)")
+}
+/// So far beside another.
+priv fn past(a: [f64; 3], z: [f64; 3], k: f64) -> [f64; 3] { [a[0] + z[0] * k, a[1] + z[1] * k, a[2] + z[2] * k] }
+priv fn scaled(a: [f64; 3], k: f64) -> [f64; 3] { [a[0] * k, a[1] * k, a[2] * k] }
+
+priv fn spot_at(at: [[f64; 3]; 4], p: [f64; 2], z: f64) -> [f64; 3] { past(at[0], way_at(at, p[0], p[1], z), 1.0) }
+priv fn way_at(at: [[f64; 3]; 4], x: f64, y: f64, z: f64) -> [f64; 3] { past(past(scaled(at[1], x), at[2], y), at[3], z) }
+priv fn away(a: [f64; 2], b: [f64; 2]) -> (f64, [f64; 2]) {
+    let l = ((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1])).sqrt()
+    (l, if l > 0.0 { [(b[0] - a[0]) / l, (b[1] - a[1]) / l] } else { [1.0, 0.0] })
+}
+/// An outline at one height: a corner where each wall begins, and the edges between them. A wall without a length has none.
+struct Floor { z: f64, walls: Vec<bee_sketch.Side>, corners: Vec<(u64, [f64; 2])> = [], edges: Vec<Option<u64>> = [] }
+/// What is between two of them: walls straight up, or a rounded `edge`: where its middle is, how large it is, and whether the outline is
+/// the wall's below it.
+struct Storey { edge: bool = false, middle: f64 = 0.0, size: f64 = 0.0, flat: bool = false, over: bool = false, bends: Vec<Bend> = [] }
+priv fn is_nothing(w: bee_sketch.Side) -> bool { if w is .Arc { radius, .. } { radius <= 0.0 } else { false } }
+priv fn floor_of(mut o: Out, at: [[f64; 3]; 4], z: f64, walls: [bee_sketch.Side]) -> Floor {
+    let out = Floor { z, walls: walls.to_vec() }
+    for i in 0..walls.len() {
+        // A wall that has come to one place has one corner, that of the next as well.
+        let c = if i > 0 && is_nothing(walls[i - 1]) { out.corners[i - 1] } else if i > 0 && i + 1 == walls.len() && is_nothing(walls[i]) { out.corners[0] } else { (o.corner(spot_at(at, walls[i].from(), z)), walls[i].from()) }
+        out.corners.push(c)
+    }
+    if walls.is_empty() { return out }
+    out.corners.push(out.corners[0])
+    for i in 0..walls.len() {
+        let (a, b) = (out.corners[i], out.corners[i + 1])
+        out.edges.push(if is_nothing(walls[i]) { .None } else {
+            match walls[i] {
+                .Line { .. } => .Some(o.straight(a.0, b.0, spot_at(at, a.1, z), spot_at(at, b.1, z)))
+                .Arc { middle, radius, from, left, .. } => {
+                    let d = away(middle, from).1
+                    // A circle goes counterclockwise around its Z.
+                    let c = o.circle(spot_at(at, middle, z), way_at(at, 0.0, 0.0, if left { 1.0 } else { -1.0 }), way_at(at, d[0], d[1], 0.0), radius)
+                    .Some(o.edge(a.0, b.0, c))
+                }
+            }
+        })
+    }
+    out
+}
+/// The edges that go up from the corners of one floor to those of the next.
+priv fn uprights(mut o: Out, at: [[f64; 3]; 4], low: Floor, high: Floor, how: Storey) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..low.walls.len() {
+        let (a, b) = (low.corners[i], high.corners[i])
+        if !how.edge || i >= how.bends.len() || (how.flat && !(how.bends[i] is .Free(_))) {
+            out.push(o.straight(a.0, b.0, spot_at(at, a.1, low.z), spot_at(at, b.1, high.z)))
+            continue
+        }
+        let c: u64 = 0
+        if how.bends[i] is .Free(path) {
+            c = o.free([spot_at(at, [p[0], p[1]], p[2]) for p in path], ["$k." for k in 0..path.len() / 3 + 1])
+        } else {
+            // Its middle is over the corner that is further in.
+            let (inner, outer) = if how.over { (b.1, a.1) } else { (a.1, b.1) }
+            let (l, d) = away(inner, outer)
+            let p = o.place(spot_at(at, inner, how.middle), way_at(at, d[1], -d[0], 0.0), way_at(at, d[0], d[1], 0.0))
+            c = o.put(if how.bends[i] == .Circle { "CIRCLE('',#$p,${told(how.size)})" } else { "ELLIPSE('',#$p,${told(l)},${told(how.size)})" })
+        }
+        out.push(o.edge(a.0, b.0, c))
+    }
+    if !out.is_empty() { out.push(out[0]) }
+    out
+}
+/// The surface over a wall, and whether it looks outward by itself. `w`: the wall, `n`: what is left of it at the end of a rounded edge.
+priv fn surface_over(mut o: Out, at: [[f64; 3]; 4], low: f64, w: bee_sketch.Side, n: bee_sketch.Side, how: Storey) -> (u64, bool) {
+    let up = way_at(at, 0.0, 0.0, 1.0)
+    let (z, size) = (how.middle, how.size)
+    match w {
+        .Line { from, to } => {
+            let d = away(from, to).1
+            let along = way_at(at, d[0], d[1], 0.0)
+            if !how.edge { return (o.plane(spot_at(at, from, low), way_at(at, d[1], -d[0], 0.0), along), true) }
+            if how.flat {
+                let h: f64 = 0.7071067811865476
+                return (o.plane(spot_at(at, from, z), way_at(at, d[1] * h, -d[0] * h, if how.over { h } else { -h }), along), true)
+            }
+            let p = o.place(spot_at(at, n.from(), z), along, up)
+            (o.put("CYLINDRICAL_SURFACE('',#$p,${told(size)})"), true)
+        }
+        .Arc { middle, radius, from, left, .. } => {
+            let d = away(middle, from).1
+            let first = way_at(at, d[0], d[1], 0.0)
+            if !how.edge {
+                let p = o.place(spot_at(at, middle, low), up, first)
+                return (o.put("CYLINDRICAL_SURFACE('',#$p,${told(radius)})"), left)
+            }
+            let inner = if n is .Arc { radius: r, .. } { r } else { 0.0 }
+            if how.flat {
+                // It widens along its axis, and begins where it is widest.
+                let end = if how.over { z + size } else { z - size }
+                let (wide, high, out) = if radius > inner { (radius, z, !how.over) } else { (inner, end, how.over) }
+                let p = o.place(spot_at(at, middle, high), way_at(at, 0.0, 0.0, if out { 1.0 } else { -1.0 }), first)
+                return (o.put("CONICAL_SURFACE('',#$p,${told(wide)},${told(std.f64.PI / 4.0)})"), left)
+            }
+            let p = o.place(spot_at(at, middle, z), up, first)
+            // One that would go through itself: only its outside is meant.
+            let s = if inner <= size * 1.0e-6 { "SPHERICAL_SURFACE('',#$p,${told(size)})" } else if inner > size * (1.0 + 1.0e-6) { "TOROIDAL_SURFACE('',#$p,${told(inner)},${told(size)})" } else { "DEGENERATE_TOROIDAL_SURFACE('',#$p,${told(inner)},${told(size)},.T.)" }
+            (o.put(s), true)
+        }
+    }
+}
+/// The outline that an edge ends in, if it is rounded.
+priv fn end_in(r: Option<EndRim>, n: u64) -> Option<(Vec<bee_sketch.Side>, Storey)> {
+    let .Some(r) = r else { return .None }
+    if n >= r.loops.len() { return .None }
+    let .Some(l) = r.loops[n] else { return .None }
+    .Some((l.0.clone(), Storey { edge: true, size: r.size, flat: r.flat, bends: l.1.clone() }))
+}
+/// An outline with what goes up from it. Gives its faces.
+fn Out.upward(mut o: Out, u: Upward) -> Vec<u64> {
+    let faces: Vec<u64> = []
+    let tops: Vec<u64> = []
+    let bottoms: Vec<u64> = []
+    for n in 0..u.loops.len() {
+        // From below: the face there, the wall from where to where, and the face above.
+        let floors: Vec<Floor> = []
+        let storeys: Vec<Storey> = []
+        let (from, to) = (u.low, u.high)
+        if end_in(u.under, n) is .Some(e) {
+            floors.push(floor_of(mut o, u.at, u.low, e.0))
+            from = u.low + e.1.size
+            storeys.push(Storey { middle: from, ..e.1.clone() })
+        }
+        floors.push(floor_of(mut o, u.at, from, u.loops[n]))
+        storeys.push(Storey {})
+        let above = end_in(u.over, n)
+        if above is .Some(e) { to = u.high - e.1.size }
+        floors.push(floor_of(mut o, u.at, to, u.loops[n]))
+        if above is .Some(e) {
+            floors.push(floor_of(mut o, u.at, u.high, e.0))
+            storeys.push(Storey { middle: to, over: true, ..e.1.clone() })
+        }
+        for s in 0..storeys.len() { storey(mut o, u.at, floors[s], floors[s + 1], storeys[s], mut faces) }
+        let first: Vec<(u64, bool)> = []
+        for e in floors[0].edges { if e is .Some(e) { first.push((e, false)) } }
+        first.reverse()
+        bottoms.push(o.bound(first, n == 0))
+        let last: Vec<(u64, bool)> = []
+        for e in floors[floors.len() - 1].edges { if e is .Some(e) { last.push((e, true)) } }
+        tops.push(o.bound(last, n == 0))
+    }
+    let along = way_at(u.at, 1.0, 0.0, 0.0)
+    let s = o.plane(spot_at(u.at, [0.0, 0.0], u.low), way_at(u.at, 0.0, 0.0, -1.0), along)
+    faces.push(o.face(bottoms, s, true))
+    let s = o.plane(spot_at(u.at, [0.0, 0.0], u.high), way_at(u.at, 0.0, 0.0, 1.0), along)
+    faces.push(o.face(tops, s, true))
+    faces
+}
+priv fn storey(mut o: Out, at: [[f64; 3]; 4], a: Floor, b: Floor, how: Storey, mut faces: Vec<u64>) {
+    let sides = uprights(mut o, at, a, b, how)
+    for i in 0..a.walls.len() {
+        // Of a rounded edge below the wall is above it.
+        let (s, same) = if how.edge && !how.over { surface_over(mut o, at, a.z, b.walls[i], a.walls[i], how) } else { surface_over(mut o, at, a.z, a.walls[i], b.walls[i], how) }
+        let path: Vec<(u64, bool)> = []
+        if a.edges[i] is .Some(e) { path.push((e, true)) }
+        path.push((sides[i + 1], true))
+        if b.edges[i] is .Some(e) { path.push((e, false)) }
+        path.push((sides[i], false))
+        let bound = o.bound(path, true)
+        faces.push(o.face([bound], s, same))
+    }
+}

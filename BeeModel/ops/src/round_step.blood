@@ -1,0 +1,190 @@
+/// The solids of sketches as they go into a STEP file: exactly as they were drawn.
+namespace bee_ops
+
+/// Where a solid goes in the file: a place, and three ways at right angles, each one long.
+struct Placed { at: [[f64; 3]; 4], size: f64, mirror: bool }
+/// `None`: it isn't as large every way, or not at right angles.
+priv fn placed_as(m: bee_scene.Mat4, k: f64, y_up: bool) -> Option<Placed> {
+    let (x, y, z) = (m.direction(bee_scene.Vec3.axis(0)), m.direction(bee_scene.Vec3.axis(1)), m.direction(bee_scene.Vec3.axis(2)))
+    let a = x.length()
+    let near = a * a * 1.0e-5
+    if !(a > 0.0 && (a - y.length()).abs() < a * 1.0e-5 && (a - z.length()).abs() < a * 1.0e-5 && x.dot(y).abs() < near && y.dot(z).abs() < near && x.dot(z).abs() < near) { return .None }
+    let one = one_way(in_file(x, 1.0, y_up))
+    let up = one_way(cross3(one, one_way(in_file(y, 1.0, y_up))))
+    // Whole numbers of what a length is worth: 1 stays 1. In a mirror image it goes up to where its own Z doesn't look.
+    .Some(Placed { at: [in_file(m.point(bee_scene.Vec3.zero()), k, y_up), one, cross3(up, one), up], size: (if (a - 1.0).abs() < 1.0e-5 { 1.0 } else { a.to_f64() }) * k, mirror: x.cross(y).dot(z) < 0.0 })
+}
+priv fn in_file(v: bee_scene.Vec3, k: f64, y_up: bool) -> [f64; 3] { if y_up { [v.x.to_f64() * k, v.z.to_f64() * k, -v.y.to_f64() * k] } else { [v.x.to_f64() * k, v.y.to_f64() * k, v.z.to_f64() * k] } }
+priv fn turned_back(v: [f64; 3], mirror: bool) -> [f64; 3] { if mirror { [0.0 - v[0], 0.0 - v[1], 0.0 - v[2]] } else { v } }
+priv fn Placed.way(p: Placed, v: [f64; 3]) -> [f64; 3] {
+    let w = if p.mirror { -v[2] } else { v[2] }
+    let (x, y, z) = (p.at[1], p.at[2], p.at[3])
+    [x[0] * v[0] + y[0] * v[1] + z[0] * w, x[1] * v[0] + y[1] * v[1] + z[1] * w, x[2] * v[0] + y[2] * v[1] + z[2] * w]
+}
+priv fn Placed.spot(p: Placed, q: [f64; 3]) -> [f64; 3] {
+    let v = p.way(q)
+    [p.at[0][0] + v[0] * p.size, p.at[0][1] + v[1] * p.size, p.at[0][2] + v[2] * p.size]
+}
+/// What goes counterclockwise around it still does.
+priv fn Placed.around(p: Placed, z: [f64; 3]) -> [f64; 3] { turned_back(p.way(z), p.mirror) }
+priv fn Placed.curve(p: Placed, c: bee_exact.Curve) -> bee_exact.Curve {
+    let k = p.size
+    match c {
+        .Line => .Line
+        .Circle { at, z, r } => .Circle { at: p.spot(at), z: p.around(z), r: r * k }
+        .Ellipse { at, z, x, a, b } => .Ellipse { at: p.spot(at), z: p.around(z), x: p.way(x), a: a * k, b: b * k }
+        .Free(path, knots) => .Free([p.spot(q) for q in path], [t * k for t in knots])
+    }
+}
+priv fn Placed.surface(p: Placed, s: bee_exact.Surface) -> bee_exact.Surface {
+    let k = p.size
+    match s {
+        .Plane { at, z } => .Plane { at: p.spot(at), z: p.way(z) }
+        .Cylinder { at, z, r } => .Cylinder { at: p.spot(at), z: p.way(z), r: r * k }
+        .Cone { at, z, half } => .Cone { at: p.spot(at), z: p.way(z), half }
+        .Ball { at, z, r } => .Ball { at: p.spot(at), z: p.way(z), r: r * k }
+        .Ring { at, z, big, small, arc } => .Ring { at: p.spot(at), z: p.way(z), big: big * k, small: small * k, arc }
+    }
+}
+/// What was cut from others.
+fn Placed.sewn(p: Placed, e: bee_exact.Exact) -> bee_step.Solid {
+    let out = bee_exact.Exact { points: [p.spot(q) for q in e.points] }
+    for d in e.edges { out.edges.push(bee_exact.Edge { from: d.from, to: d.to, curve: p.curve(d.curve) }) }
+    for f in e.faces {
+        let loops: Vec<Vec<(u32, bool)>> = []
+        for l in f.loops {
+            let some: Vec<(u32, bool)> = [(s.0, s.1 != p.mirror) for s in l]
+            if p.mirror { some.reverse() }
+            loops.push(some)
+        }
+        out.faces.push(bee_exact.Face { surface: p.surface(f.surface), out: f.out, loops })
+    }
+    .Sewn(out)
+}
+
+/// A side with all its places through `to`, and an arc's radius so many times.
+priv fn side_as(s: bee_sketch.Side, k: f64, to: ([f64; 2]) -> [f64; 2], middle_to: ([f64; 2]) -> [f64; 2]) -> bee_sketch.Side {
+    match s {
+        .Line { from, to: end } => .Line { from: to(from), to: to(end) }
+        .Arc { middle, radius, from, to: end, left } => .Arc { middle: middle_to(middle), radius: radius * k, from: to(from), to: to(end), left }
+    }
+}
+priv fn walls_of(l: [bee_sketch.Side], k: f64) -> Vec<bee_sketch.Side> { [side_as(s, k, { p => [p[0] * k, p[1] * k] }, { p => [p[0] * k, p[1] * k] }) for s in l] }
+/// A sketch as it was drawn, which nothing cut.
+fn Placed.whole(p: Placed, k: bee_sketch.Sketch) -> Result<Vec<Vec<bee_step.Solid>>, str> {
+    let .Ok(regions) = try k.regions() else { return .Err("a sketch has no solid") }
+    let out: Vec<Vec<bee_step.Solid>> = []
+    for r in regions {
+        if k.body.make == .Turn {
+            out.push([p.turned(k.body, r)])
+            continue
+        }
+        let (a, b) = k.span()
+        let (c, d) = k.rims()
+        let (low, high) = if p.mirror { (-b, -a) } else { (a, b) }
+        let (under, over) = if p.mirror { (d, c) } else { (c, d) }
+        let size = p.size
+        let up = bee_step.Upward { at: p.at, loops: [walls_of(r.ring(n), size) for n in 0..r.count()], low: low * size, high: high * size }
+        match try rim_of(k, r, under, (low + under, -1.0), size) {
+            .Ok(e) => up.under = e
+            .Err(w) => return .Err(w.text.clone())
+        }
+        match try rim_of(k, r, over, (high - over, 1.0), size) {
+            .Ok(e) => up.over = e
+            .Err(w) => return .Err(w.text.clone())
+        }
+        out.push([.Up(up)])
+    }
+    .Ok(out)
+}
+/// How the edges at one end are rounded or cut off. `z`: where that begins, and which way it goes from there.
+priv fn rim_of(k: bee_sketch.Sketch, r: bee_sketch.Region, d: f64, z: (f64, f64), size: f64) -> Option<bee_step.EndRim> fails { bee_sketch.SketchWhy } {
+    if !(d > 0.0) { return .None }
+    let end = k.rim(r, d)?
+    let out = bee_step.EndRim { size: d * size, flat: k.body.slant }
+    for n in 0..r.count() {
+        if n > 0 && !k.body.holes {
+            out.loops.push(.None)
+            continue
+        }
+        let l = r.ring(n)
+        let bends: Vec<bee_step.Bend> = []
+        for i in 0..l.len() { bends.push(bend_of(l[(i + l.len() - 1) % l.len()], l[i], d, k.body.slant, z, size)?) }
+        out.loops.push(.Some((walls_of(end.ring(n), size), bends)))
+    }
+    .Some(out)
+}
+/// Where the corner between two walls is, so far along a rounded edge.
+@derive(Copy)
+priv struct Corner { a: bee_sketch.Side, b: bee_sketch.Side, d: f64, flat: bool, z: (f64, f64), size: f64 }
+priv fn Corner.at(c: Corner, t: f64) -> Option<[f64; 3]> {
+    let (x, y) = if c.flat { (t, t) } else { (1.0 - t.cos(), t.sin()) }
+    let .Some(q) = bee_sketch.corner(c.a, c.b, c.d * x) else { return .None }
+    .Some([q[0] * c.size, q[1] * c.size, (c.z.0 + c.z.1 * c.d * y) * c.size])
+}
+/// Which way it goes there, by places `h` before and after it.
+priv fn Corner.slope(c: Corner, t: f64, h: f64, here: [f64; 3]) -> [f64; 3] {
+    let (p, q) = (c.at(t - h), c.at(t + h))
+    let w = ((if q.is_some() { t + h } else { t }) - (if p.is_some() { t - h } else { t })).max(h * 0.5)
+    let v = less3(q ?? here, p ?? here, 1.0)
+    [v[0] / w, v[1] / w, v[2] / w]
+}
+/// How the rounded edges over two walls meet.
+priv fn bend_of(a: bee_sketch.Side, b: bee_sketch.Side, d: f64, flat: bool, z: (f64, f64), size: f64) -> bee_step.Bend fails { bee_sketch.SketchWhy } {
+    if bee_sketch.smooth(a, b) { return .Circle }
+    if a.is_line() && b.is_line() { return .Ellipse }
+    // In small parts, each by where it begins and ends and which way it goes there.
+    let parts: u64 = 24
+    let end = if flat { 1.0 } else { std.f64.PI / 2.0 }
+    let c = Corner { a, b, d, flat, z, size }
+    let nodes: Vec<([f64; 3], [f64; 3])> = []
+    for i in 0..parts + 1 {
+        let t = end / parts.to_f64() * i.to_f64()
+        let .Some(p) = c.at(t) else { fail bee_sketch.SketchWhy { text: "there is no room to round the edge above or below" } }
+        nodes.push((p, c.slope(t, end * 1.0e-4, p)))
+    }
+    let by = end / parts.to_f64() / 3.0
+    let out: Vec<[f64; 3]> = [nodes[0].0]
+    for i in 0..parts {
+        out.push(less3(nodes[i].0, nodes[i].1, -by))
+        out.push(less3(nodes[i + 1].0, nodes[i + 1].1, by))
+        out.push(nodes[i + 1].0)
+    }
+    if z.1 < 0.0 { out.reverse() }
+    .Free(out)
+}
+/// Around its own axis: from the side that the outline is on, towards where the sketch looks.
+priv fn Placed.turned(p: Placed, b: bee_sketch.Body, r: bee_sketch.Region) -> bee_step.Solid {
+    let x = b.around_x
+    // Not by its corners alone: those of half a disc are all on the axis.
+    let far: f64 = 0.0
+    for q in bee_sketch.ring(r.outer, 64) {
+        let v = if x { q[1] } else { q[0] }
+        if v.abs() > far.abs() { far = v }
+    }
+    let s: f64 = if far < 0.0 { -1.0 } else { 1.0 }
+    let first = p.at[if x { 2 } else { 1 }]
+    let out: [f64; 3] = [first[0] * s + 0.0, first[1] * s + 0.0, first[2] * s + 0.0]
+    let side = turned_back(p.at[3], p.mirror)
+    let k = p.size
+    let up = if p.mirror { -s } else { s }
+    let loops: Vec<Vec<bee_sketch.Side>> = []
+    for n in 0..r.count() {
+        // The two swap places, or one of them turns around: that mirrors, so all goes the other way around and still has its inside on
+        // the left. Twice mirrored is as it was. The middle of an arc may lie beyond the axis.
+        let l: Vec<bee_sketch.Side> = [side_as(e, k, { q => if x { [(q[1] * s * k).max(0.0), q[0] * up * k] } else { [(q[0] * s * k).max(0.0), -q[1] * up * k] } }, { q => if x { [q[1] * s * k, q[0] * up * k] } else { [q[0] * s * k, -q[1] * up * k] } }) for e in r.ring(n)]
+        if !p.mirror {
+            l.reverse()
+            for i in 0..l.len() { l[i] = as_it_goes(l[i]) }
+        }
+        loops.push(l)
+    }
+    .Turn(bee_step.Turned { at: [p.at[0], out, side, cross3(out, side)], loops, angle: bee_sketch.radians(b.angle.min(360.0)) })
+}
+/// The other way around in a picture that is mirrored: which way an arc turns is as it was.
+priv fn as_it_goes(s: bee_sketch.Side) -> bee_sketch.Side {
+    match s {
+        .Line { from, to } => .Line { from: to, to: from }
+        .Arc { middle, radius, from, to, left } => .Arc { middle, radius, from: to, to: from, left }
+    }
+}

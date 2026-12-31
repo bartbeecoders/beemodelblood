@@ -1,0 +1,258 @@
+/// The surfaces of what is made of a sketch: outlines that go up, with rounded or cut edges, and outlines that turn.
+namespace bee_exact
+
+/// A part of a surface that goes at most half around it. `borders`: surfaces that go through it at a right angle where it may end. They say
+/// where that is if what comes next goes on smoothly, or is another part of the same. `area`: how large it was before anything was cut.
+struct Patch { surface: Surface, borders: Vec<Surface> = [], area: f64 = 0.0 }
+/// The patches of a sketch by the region, the ring in it (or `CAP`), and the side four times with its part.
+struct Named { patches: Vec<Patch> = [], at: Map<(u32, u32, u32), u32> = Map.new() }
+priv fn Named.put(mut n: Named, zone: u64, ring: u32, part: u32, move p: Patch) {
+    n.at.insert((zone.to_u32(), ring, part), n.patches.len().to_u32())
+    n.patches.push(move p)
+}
+
+/// The line through a place of an outline, at a right angle to it there.
+priv fn normal(s: bee_sketch.Side, p: [f64; 2]) -> [f64; 2] {
+    match s {
+        .Line { from, to } => {
+            let d = bee_sketch.less(to, from)
+            [d[1], -d[0]]
+        }
+        .Arc { middle, .. } => bee_sketch.less(p, middle)
+    }
+}
+/// An outline that goes up, as surfaces.
+priv fn upright(s: bee_sketch.Side) -> Surface {
+    match s {
+        .Line { from, .. } => {
+            let n = normal(s, from)
+            .Plane { at: [from[0], from[1], 0.0], z: unit([n[0], n[1], 0.0]) }
+        }
+        .Arc { middle, radius, .. } => .Cylinder { at: [middle[0], middle[1], 0.0], z: [0.0, 0.0, 1.0], r: radius }
+    }
+}
+priv fn radius_of(s: bee_sketch.Side) -> Option<f64> { if s is .Arc { radius, .. } { .Some(radius) } else { .None } }
+/// The edge of an outline that is rounded or cut off. `n`: the side as it is at the end; `z`: where the wall ends; `up`: 1 above, -1 below.
+priv fn rim_surface(s: bee_sketch.Side, n: bee_sketch.Side, z: f64, d: f64, up: f64, slant: bool) -> Surface {
+    match s {
+        .Line { from, to } => {
+            let w = bee_sketch.less(to, from)
+            if slant {
+                let h = 0.7071067811865476
+                let o = normal(s, from)
+                let l = unit([o[0], o[1], 0.0])
+                return .Plane { at: [from[0], from[1], z], z: [l[0] * h, l[1] * h, up * h] }
+            }
+            let p = n.from()
+            .Cylinder { at: [p[0], p[1], z], z: unit([w[0], w[1], 0.0]), r: d }
+        }
+        .Arc { middle, radius, left, .. } => {
+            let (x, y) = (middle[0], middle[1])
+            let inner = radius_of(n) ?? 0.0
+            if slant {
+                let open = if left { -up } else { up }
+                return .Cone { at: [x, y, z - open * radius], z: [0.0, 0.0, open], half: std.f64.PI / 4.0 }
+            }
+            if inner <= d * 1.0e-6 { return .Ball { at: [x, y, z], z: [0.0, 0.0, 1.0], r: d } }
+            let q = std.f64.PI / 2.0
+            let arc: [f64; 2] = if left { if up > 0.0 { [0.0, q] } else { [-q, 0.0] } } else if up > 0.0 { [q, q * 2.0] } else { [-q * 2.0, -q] }
+            .Ring { at: [x, y, z], z: [0.0, 0.0, 1.0], big: inner, small: d, arc }
+        }
+    }
+}
+priv fn level(z: f64) -> Surface { .Plane { at: [0.0, 0.0, z], z: [0.0, 0.0, 1.0] } }
+/// An outline as it is where its edges end that are rounded so far.
+priv fn at_end(k: bee_sketch.Sketch, r: bee_sketch.Region, d: f64) -> Option<bee_sketch.Region> { if d > 0.0 { k.within(r, d) } else { .Some(r.clone()) } }
+/// Of one that goes up.
+priv fn risen(k: bee_sketch.Sketch, b: bee_sketch.Built) -> Option<Named> {
+    let (low, high) = k.span()
+    let (under, over) = k.rims()
+    let out = Named {}
+    for zone in 0..b.regions.len() {
+        let r: view bee_sketch.Region = b.regions[zone]
+        let .Some(below) = at_end(k, r, under) else { return .None }
+        let .Some(above) = at_end(k, r, over) else { return .None }
+        for n in 0..r.count() { for i in 0..r.ring(n).len() {
+            let s = r.ring(n)[i]
+            let borders: Vec<Surface> = [level(low), level(low + under), level(high - over), level(high)]
+            for e in [s.from(), s.to()] {
+                let d = normal(s, e)
+                borders.push(.Plane { at: [e[0], e[1], 0.0], z: unit([-d[1], d[0], 0.0]) })
+            }
+            let wall = Patch { surface: upright(s), borders: borders.clone() }
+            // Below, the wall, and above.
+            for part in 0u32..3 {
+                let d = if part == 0 { under } else if part == 2 { over } else { 0.0 }
+                let patch = wall.clone()
+                if d > 0.0 && (n == 0 || k.body.holes) {
+                    let end = if part == 0 { below.clone() } else { above.clone() }
+                    if n >= end.count() || i >= end.ring(n).len() { return .None }
+                    let e = end.ring(n)[i]
+                    let some = borders.clone()
+                    if (radius_of(e) ?? 1.0e300) > d * 1.0e-6 {
+                        let one = e
+                        if s is .Line { from: a, to: c } { if e is .Line { from, .. } { one = .Line { from, to: [from[0] + c[0] - a[0], from[1] + c[1] - a[1]] } } }
+                        some.push(upright(one))
+                    }
+                    patch = Patch { surface: rim_surface(s, e, if part == 0 { low + under } else { high - over }, d, if part == 0 { -1.0 } else { 1.0 }, k.body.slant), borders: some }
+                }
+                out.put(zone, n.to_u32(), i.to_u32() * 4 + part, move patch)
+            }
+        } }
+        out.put(zone, bee_sketch.CAP, 0, Patch { surface: level(low) })
+        out.put(zone, bee_sketch.CAP, 1, Patch { surface: level(high) })
+    }
+    .Some(out)
+}
+/// What a line, in how far from the axis and how far along it, is when it turns.
+priv fn swept(p: [f64; 2], d: [f64; 2], axis: [f64; 3]) -> Surface {
+    let l = bee_sketch.long(d)
+    if d[1].abs() <= l * 1.0e-9 { return .Plane { at: times(axis, p[1]), z: axis } }
+    if d[0].abs() <= l * 1.0e-9 { return .Cylinder { at: [0.0; 3], z: axis, r: p[0] } }
+    let tip = p[1] - p[0] * d[1] / d[0]
+    .Cone { at: times(axis, tip), z: times(axis, if d[1] / d[0] > 0.0 { 1.0 } else { -1.0 }), half: (d[0] / d[1]).abs().atan() }
+}
+/// A sketch's place, as how far from the axis it is, on the side that the outline is on, and how far along it.
+priv fn from_axis(p: [f64; 2], around_x: bool, s: f64) -> [f64; 2] { if around_x { [p[1] * s, p[0]] } else { [p[0] * s, p[1]] } }
+/// On which side of the axis an outline is.
+fn side_of(r: bee_sketch.Region, around_x: bool) -> f64 {
+    let (s, most) = (1.0f64, 0.0f64)
+    for n in 0..r.count() { for e in r.ring(n) { for p in bee_sketch.ring([e], 32) {
+        let v = if around_x { p[1] } else { p[0] }
+        if v.abs() > most {
+            most = v.abs()
+            s = if v < 0.0 { -1.0 } else { 1.0 }
+        }
+    } } }
+    s
+}
+/// Of one that turns.
+priv fn spun(k: bee_sketch.Sketch, b: bee_sketch.Built, size: f64) -> Named {
+    let x = k.body.around_x
+    let axis: [f64; 3] = if x { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }
+    let parts = parts_of(b)
+    let out = Named {}
+    for zone in 0..b.regions.len() {
+        let r: view bee_sketch.Region = b.regions[zone]
+        let s = side_of(r, x)
+        let first: [f64; 3] = if x { [0.0, s, 0.0] } else { [s, 0.0, 0.0] }
+        // Through the axis, after so many layers.
+        let cuts: Vec<Surface> = []
+        for n in 0..5 {
+            let (sin, cos) = (bee_sketch.radians(k.body.angle * (parts * n / 4).to_f64() / parts.to_f64()) + (if b.closed { bee_sketch.ASKEW } else { 0.0 })).sin_cos()
+            cuts.push(.Plane { at: [0.0; 3], z: add(times(first, -sin), [0.0, 0.0, 1.0], cos) })
+        }
+        for n in 0..r.count() { for i in 0..r.ring(n).len() {
+            let e = r.ring(n)[i]
+            let (a, c) = (from_axis(e.from(), x, s), from_axis(e.to(), x, s))
+            let borders: Vec<Surface> = []
+            if a[0] > size * 1.0e-6 { borders.push(swept(a, from_axis(normal(e, e.from()), x, s), axis)) }
+            if c[0] > size * 1.0e-6 { borders.push(swept(c, from_axis(normal(e, e.to()), x, s), axis)) }
+            let surface: Surface = match e {
+                .Line { .. } => swept(a, bee_sketch.less(c, a), axis)
+                .Arc { middle, radius, left, .. } => {
+                    let m = from_axis(middle, x, s)
+                    let at = times(axis, m[1])
+                    if m[0].abs() <= size * 1.0e-6 { .Ball { at, z: axis, r: radius } } else {
+                        // Whether it goes counterclockwise there: both the other side and swapping the two turn that around.
+                        let on = left == ((s > 0.0) != x)
+                        let u = bee_sketch.less(if on { a } else { c }, m)
+                        let v = bee_sketch.less(if on { c } else { a }, m)
+                        let from = u[1].atan2(u[0])
+                        let end = v[1].atan2(v[0])
+                        while end <= from + 1.0e-9 { end += std.f64.TAU }
+                        .Ring { at, z: axis, big: m[0], small: radius, arc: [from, end] }
+                    }
+                }
+            }
+            for c in cuts { borders.push(c) }
+            for part in 0u32..4 { out.put(zone, n.to_u32(), i.to_u32() * 4 + part, Patch { surface, borders: borders.clone() }) }
+        } }
+        out.put(zone, bee_sketch.CAP, 0, Patch { surface: cuts[0] })
+        out.put(zone, bee_sketch.CAP, 1, Patch { surface: cuts[4] })
+    }
+    out
+}
+/// How many parts there are between the layers.
+priv fn parts_of(b: bee_sketch.Built) -> u64 { if b.closed { b.layers } else { b.layers - 1 } }
+/// In how many flat parts a circle is while the cut is worked out, at least.
+const STEPS: u32 = 92
+/// The solid of a sketch in so many parts for a whole circle, or as many as it has if those are more. `swell`: see `swollen`.
+priv fn of_sketch(sketch: bee_sketch.Sketch, steps: f64, swell: f64) -> Option<Known> {
+    if sketch.body.make == .Flat { return .None }
+    let k = sketch.clone()
+    k.body.steps = (std.num.max(k.body.steps, STEPS).to_f64() * steps).to_u32() / 4 * 4 + 4
+    let .Ok(b) = try k.built(true) else { return .None }
+    let count = b.starts.len() - 1
+    if b.of.len() != count { return .None }
+    let turns = k.body.make == .Turn
+    let named = Named {}
+    if turns { named = spun(k, b, k.extent()) } else {
+        let .Some(n) = risen(k, b) else { return .None }
+        named = n
+    }
+    // In which part each layer is.
+    let of: Vec<u32> = Vec.with_capacity(count)
+    for t in b.of {
+        let (zone, l, side, layer) = (t[0], t[1], t[2], t[3].to_u64())
+        let part = side
+        if l != bee_sketch.CAP {
+            let n: u32 = 0
+            if turns {
+                for q in 1..4 { if layer >= parts_of(b) * q / 4 { n += 1 } }
+                if !k.is_ball(b.regions[zone.to_u64()].ring(l.to_u64())[side.to_u64()]) { n = n / 2 * 2 }
+            } else { n = if layer < b.wall { 0 } else if layer == b.wall { 1 } else { 2 } }
+            part = side * 4 + n
+        }
+        let .Some(p) = named.at.lookup((zone, l, part)) else { return .None }
+        of.push(p)
+    }
+    let out = Known { points: [rounded(p) for p in b.points], starts: b.starts.clone(), corners: b.corners.clone(), of, patches: named.patches.clone(), drawn: true }
+    // Each corner is on what its faces are said to be a part of. How far the middles are off says how much the flat ones miss.
+    let size = out.reach()
+    let miss: Vec<f64> = Vec.filled(out.patches.len(), 0.0)
+    for f in 0..count {
+        let p = out.of[f].to_u64()
+        let s = out.patches[p].surface
+        let c = out.around(f)
+        for i in c { if s.off(out.points[i.to_u64()]).0.abs() > size * 2.0e-6 { return .None } }
+        if s.is_flat() { continue }
+        miss[p] = miss[p].max(s.off(out.middle(f)).0.abs())
+        for i in 0..c.len() { miss[p] = miss[p].max(s.off(mid(out.points[c[i].to_u64()], out.points[c[(i + 1) % c.len()].to_u64()])).0.abs()) }
+    }
+    for f in 0..count { out.patches[out.of[f].to_u64()].area += long(out.double(f)) * 0.5 }
+    if swell != 0.0 { swollen(mut out, miss, swell) }
+    .Some(out)
+}
+/// Moves what is round outward, so far that the flat faces are beyond the true sides instead of within them. What is flat stays where it is.
+priv fn swollen(mut k: Known, miss: [f64], much: f64) {
+    let on: Vec<Vec<u32>> = [[] for _ in k.points]
+    for f in 0..k.of.len() { for i in k.around(f) { if !on[i.to_u64()].contains(k.of[f]) { on[i.to_u64()].push(k.of[f]) } } }
+    for v in 0..k.points.len() {
+        let p = k.points[v]
+        let (way, far) = ([0.0f64, 0.0, 0.0], 0.0f64)
+        for i in on[v] {
+            let s = k.patches[i.to_u64()].surface
+            if s.is_flat() { continue }
+            way = add(way, s.off(p).1, 1.0)
+            far = far.max(miss[i.to_u64()])
+        }
+        if !(far > 0.0) || !(long(way) > 0.1) { continue }
+        way = unit(way)
+        let to = way
+        let flat: Vec<[f64; 3]> = []
+        for i in on[v] { if k.patches[i.to_u64()].surface is .Plane { z, .. } {
+            let w = z
+            for o in flat { w = add(w, o, -dot(w, o)) }
+            if long(w) > 1.0e-3 {
+                w = unit(w)
+                to = add(to, w, -dot(to, w))
+                flat.push(w)
+            }
+        } }
+        // Where it goes on smoothly into what is flat it is where it should be.
+        let by = dot(to, way)
+        if by < 0.1 { continue }
+        k.points[v] = rounded(add(p, to, far * 2.0 * much / by))
+    }
+}

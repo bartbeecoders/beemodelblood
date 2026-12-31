@@ -1,0 +1,192 @@
+/// Solids with their true sides, also after they were cut from each other. The cut itself is worked out with flat faces, as always. Each face
+/// that is left knows which side it was a part of: so every side becomes the true plane, cylinder, cone, ball or ring again, and the edges
+/// and corners go to where those truly meet.
+namespace bee_exact
+
+/// A mesh whose faces know their patch. `drawn`: something in it was made of a sketch. `grain`: how wide what is left over by the rounding of a
+/// cut can be. `coarse`: something in it is round, but has flat faces here.
+struct Known { points: Vec<[f64; 3]>, starts: Vec<u32>, corners: Vec<u32>, of: Vec<u32>, patches: Vec<Patch>, drawn: bool = false, grain: f64 = 0.0, coarse: bool = false }
+fn Known.count(k: Known) -> u64 { k.starts.len() - 1 }
+fn Known.around(k: Known, f: u64) -> [u32] { k.corners[k.starts[f].to_u64()..k.starts[f + 1].to_u64()] }
+fn Known.reach(k: Known) -> f64 {
+    let most: f64 = 0.0
+    for p in k.points { most = most.max(long(p)) }
+    most
+}
+fn Known.middle(k: Known, f: u64) -> [f64; 3] {
+    let c = k.around(f)
+    let m: [f64; 3] = [0.0; 3]
+    for i in c { m = add(m, k.points[i.to_u64()], 1.0 / c.len().to_f64()) }
+    m
+}
+/// The way a face looks, as long as twice how large it is.
+fn Known.double(k: Known, f: u64) -> [f64; 3] {
+    let c = k.around(f)
+    let o = k.points[c[0].to_u64()]
+    let n: [f64; 3] = [0.0; 3]
+    for i in 1..c.len() - 1 { n = add(n, cross(less(k.points[c[i].to_u64()], o), less(k.points[c[i + 1].to_u64()], o)), 1.0) }
+    n
+}
+/// How large the box around all that is used is, and where it begins.
+fn Known.bounds(k: Known) -> (f64, [f64; 3]) {
+    let b = Bounds.new()
+    for c in k.corners { b.add(k.points[c.to_u64()]) }
+    (b.long(), b.low)
+}
+priv fn Known.mesh(k: Known) -> Option<bee_scene.Mesh> { bee_scene.Mesh.from_shape(bee_files.Shape { points: [[p[0].to_f32(), p[1].to_f32(), p[2].to_f32()] for p in k.points], starts: k.starts.clone(), corners: k.corners.clone() }) }
+
+@derive(Copy)
+struct Bounds { low: [f64; 3], high: [f64; 3] }
+fn Bounds.new() -> Bounds { Bounds { low: [std.f64.INFINITY; 3], high: [-std.f64.INFINITY; 3] } }
+fn Bounds.add(mut b: Bounds, p: [f64; 3]) { for i in 0..3 {
+    b.low[i] = b.low[i].min(p[i])
+    b.high[i] = b.high[i].max(p[i])
+} }
+fn Bounds.long(b: Bounds) -> f64 { long(less(b.high, b.low)) }
+fn Bounds.widest(b: Bounds) -> f64 { (b.high[0] - b.low[0]).max(b.high[1] - b.low[1]).max(b.high[2] - b.low[2]) }
+
+/// Flat faces that something without a sketch may have.
+const FLAT: u64 = 3000
+/// And how many times as many parts as `STEPS` where it wasn't enough.
+const FINER: [f64; 3] = [1.0, 1.7, 2.8]
+/// With more flat faces than this finer ones would take too long.
+const PATIENCE: u64 = 30_000
+priv fn side_key(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+
+/// Flat faces as they are. `None` if one isn't flat, or there are too many.
+priv fn of_faces(m: bee_scene.Mesh) -> Option<Known> {
+    let count = m.count()
+    if count > FLAT || count == 0 { return .None }
+    let k = Known { points: [wide(m.point_at(p.to_u32())) for p in 0..m.point_count()], starts: [0], corners: [], of: [], patches: [] }
+    for f in 0..count {
+        for c in m.around(f) { k.corners.push(c) }
+        k.starts.push(k.corners.len().to_u32())
+    }
+    let size = k.reach()
+    for f in 0..count {
+        let n = k.double(f)
+        if !(long(n) > 0.0) { return .None }
+        let z = unit(neared3(unit(n), 1.0e-6))
+        let at = k.middle(f)
+        for i in k.around(f) { if dot(less(k.points[i.to_u64()], at), z).abs() > size * 1.0e-6 { return .None } }
+        k.patches.push(Patch { surface: .Plane { at, z }, area: long(n) * 0.5 })
+        k.of.push(f.to_u32())
+    }
+    // Faces that nearly go on in each other stand for something round.
+    let sides: Map<u64, u64> = Map.new()
+    for f in 0..count {
+        let c = k.around(f).to_vec()
+        for i in 0..c.len() {
+            let (a, b) = (c[i], c[(i + 1) % c.len()])
+            let key = side_key(std.num.min(a, b), std.num.max(a, b))
+            if sides.lookup(key) is .Some(g) {
+                let d = dot(look_of(k, f), look_of(k, g))
+                if d > 0.906 && d < 1.0 - 1.0e-6 { k.coarse = true }
+            }
+            sides.insert(key, f)
+        }
+    }
+    .Some(k)
+}
+priv fn look_of(k: Known, f: u64) -> [f64; 3] { if k.patches[f].surface is .Plane { z, .. } { z } else { [0.0; 3] } }
+priv fn patches_moved(l: [Patch], f: Frame, borders: bool) -> Option<Vec<Patch>> {
+    // How much smaller they become, at least that.
+    let large = std.f64.INFINITY
+    for a in f.axes { large = large.min(dot(a, a)) }
+    let out: Vec<Patch> = Vec.with_capacity(l.len())
+    for p in l {
+        let .Some(surface) = p.surface.moved(f) else { return .None }
+        let some: Vec<Surface> = []
+        if borders {
+            let .Some(b) = all_moved(p.borders, f) else { return .None }
+            some = b
+        }
+        out.push(Patch { surface, borders: some, area: p.area * large })
+    }
+    .Some(out)
+}
+priv fn known(s: bee_scene.Scene, i: u64, deep: u64, steps: f64, swell: f64, stop: () -> bool) -> Option<Known> {
+    if deep > 16 || i >= s.objects.len() || !s.objects[i].is_there() || s.objects[i].what != .Mesh { return .None }
+    let o: view bee_scene.Object = s.objects[i]
+    for m in o.modifiers { if m.on && m.kind != bee_scene.BOOLEAN { return of_faces(s.meshes[o.shown]) } }
+    let first: Option<Known> = if o.sketch is .Some(k) { of_sketch(k, steps, swell) } else { of_faces(s.meshes[o.mesh]) }
+    let .Some(k) = first else { return .None }
+    for m in o.modifiers {
+        if !m.on { continue }
+        if stop() { return .None }
+        let .Some(other) = m.object else { return .None }
+        let .Some((t, off)) = s.beside(i, other) else { return .None }
+        let .Some(p) = known(s, other, deep + 1, steps, swell, stop) else { return .None }
+        let f = frame_of(t)
+        // What isn't stretched evenly has other sides than these: then it counts as it is, with flat faces.
+        let moved = patches_moved(p.patches, f, true)
+        if moved.is_none() {
+            let .Some(q) = of_faces(s.meshes[s.objects[other].shown]) else { return .None }
+            p = q
+            moved = patches_moved(p.patches, f, false)
+        }
+        let .Some(more) = moved else { return .None }
+        if !cut_known(mut k, p, more, f, m.values[0].round().to_u64(), off) { return .None }
+    }
+    .Some(k)
+}
+/// `more`: the patches of the other one, here. `false`: it can't be done.
+priv fn cut_known(mut k: Known, p: Known, more: Vec<Patch>, f: Frame, operation: u64, off: [f64; 3]) -> bool {
+    let far = p.reach()
+    let b = Known { points: [rounded(f.place(v)) for v in p.points], starts: p.starts.clone(), corners: p.corners.clone(), of: [], patches: [] }
+    if f.is_mirror() { for n in 0..b.count() {
+        let (x, y) = (b.starts[n].to_u64(), b.starts[n + 1].to_u64())
+        for i in 0..(y - x) / 2 { b.corners.swap(x + i, y - 1 - i) }
+    } }
+    let loose: [f64; 3] = [0.0; 3]
+    for n in 0..3 { loose[n] = long([f.axes[0][n], f.axes[1][n], f.axes[2][n]]) * far + f.at[n].abs() }
+    let bounds = Bounds.new()
+    for v in k.points { bounds.add(v) }
+    for v in b.points { bounds.add(v) }
+    let .Some(x) = k.mesh() else { return false }
+    let .Some(y) = b.mesh() else { return false }
+    let .Ok(got) = bee_scene.combine(x, y, operation, loose, off) else { return false }
+    let n = k.count()
+    let first = k.patches.len().to_u32()
+    k.of = [if o.to_u64() < n { k.of[o.to_u64()] } else { first + p.of[o.to_u64() - n] } for o in got.1]
+    if p.drawn { k.drawn = true }
+    if p.coarse { k.coarse = true }
+    // Three cells of the grid on which it is cut.
+    k.grain = k.grain.max(p.grain).max(bounds.widest() * 3.0 / 131072.0)
+    for q in more { k.patches.push(q.clone()) }
+    let r: view bee_scene.Mesh = got.0
+    k.points = [wide(r.point_at(v.to_u32())) for v in 0..r.point_count()]
+    k.starts = [0]
+    k.corners = []
+    for n in 0..r.count() {
+        for c in r.around(n) { k.corners.push(c) }
+        k.starts.push(k.corners.len().to_u32())
+    }
+    true
+}
+/// What an object is, with the true surfaces of the sketches that it was made of. Each solid with the hollows in it. `None`: it isn't
+/// made of sketches that are only cut, joined or shared, or its true sides don't meet as the flat ones do; or it was told to `stop`. And whether
+/// something round in it, that isn't a sketch or was stretched, still has flat faces.
+pub fn exact(s: bee_scene.Scene, i: u64, stop: () -> bool) -> Option<(Vec<Vec<Exact>>, bool)> {
+    // Where it is a near thing the flat faces can meet in another way than the true ones, which are between those and swollen ones. So
+    // both have to meet alike. Where they don't, finer ones may tell.
+    for steps in FINER {
+        let .Some(k) = known(s, i, 0, steps, 0.0, stop) else { return .None }
+        if !k.drawn { return .None }
+        let shape: Vec<str> = []
+        if sewn(k, mut shape, false) is .Some(all) {
+            // The inside of a ring is hollow one way and round the other: the true one can be to either side.
+            let rings = false
+            for p in k.patches { if p.surface is .Ring { .. } { rings = true } }
+            let same = is_alike(s, i, steps, 1.0, shape, stop) && (!rings || is_alike(s, i, steps, -1.0, shape, stop))
+            if same { return .Some((all, k.coarse)) }
+        }
+        if k.count() > PATIENCE { return .None }
+    }
+    .None
+}
+priv fn is_alike(s: bee_scene.Scene, i: u64, steps: f64, swell: f64, shape: [str], stop: () -> bool) -> bool {
+    let .Some(k) = known(s, i, 0, steps, swell, stop) else { return false }
+    let other: Vec<str> = []
+    sewn(k, mut other, true).is_some() && other == shape
+}
