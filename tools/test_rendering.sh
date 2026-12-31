@@ -97,7 +97,9 @@ open(sys.argv[1] + '/dots.mtl', 'w').write('newmtl dots\nKd 1 1 1\nmap_Kd dots.p
 open(sys.argv[1] + '/dots.obj', 'w').write('mtllib dots.mtl\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl dots\no Wall\nv 0 0 0\nv 2 0 0\nv 2 2 0\nv 0 2 0\nf 1/1 2/2 3/3 4/4\no Floor\nv -2 0 -2\nv 4 0 -2\nv 4 0 3\nv -2 0 3\nf 5 8 7 6\no Glow\nusemtl glow\nv -1 0.1 1\nv -0.5 0.1 1\nv -0.5 1 1\nv -1 1 1\nf 9/1 10/2 11/3 12/4\n')
 P
 do_it dots.obj --do "run view.all; run render.set width=480 height=270 samples=32 denoise=false; key ctrl+s; type ~/dots; key Enter; title" >/dev/null
-for f in grain calm studio red dots; do
+# A photograph all around, turned, with a sun in it.
+do_it --still --do "run render.set width=480 height=270 samples=32 bounces=3 denoise=false turn=70 strength=1.5; run file.sky path=\"$PWD/BeeModel/exchange/samples/sky_dwab.exr\"; key ctrl+s; type ~/sky; key Enter; title" >/dev/null
+for f in grain calm studio red dots sky; do
     a="$("$tmp/blood" "$tmp/$f.bee" "$tmp/a.ppm" 2>&1)"; b="$("$tmp/rattle" "$tmp/$f.bee" "$tmp/b.ppm" 2>&1)"
     python3 -I - "$tmp/a.ppm" "$tmp/b.ppm" "$f: $a here, $b in beemodelrt" <<'P'
 import sys
