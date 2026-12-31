@@ -1,0 +1,67 @@
+/// How to talk with Claude Code as a program: a line for each thing said, both ways (its "stream-json").
+namespace bee_mcp
+
+@derive(Eq, Show)
+pub enum Heard {
+    /// It is there: the number of this talk, and the model.
+    Ready(str, str),
+    /// A new piece of text begins, and what comes of it.
+    Begins,
+    Text(str),
+    Thinks,
+    /// It uses a tool: which use this is, the tool, and what it is given.
+    Uses(str, str, Json),
+    /// How that went; the text if it went wrong.
+    Used(str, Option<str>),
+    /// It is done with what it was asked; or why not.
+    Over(Option<str>),
+}
+/// All the text in a list of parts, or a text itself.
+priv fn texts(j: Option<Json>) -> str {
+    let .Some(v) = j else { return "" }
+    if v is .Text(t) { return t.clone() }
+    std.text.join([p.word("text") for p in v.as_list() if p.get("text").is_some()], "\n")
+}
+priv fn said_parts(j: Json) -> Vec<Json> { ((j.get("message") ?? .Null).get("content") ?? .Null).as_list() }
+/// What a line says; what isn't known here is passed over.
+pub fn heard(line: str) -> Vec<Heard> {
+    let out: Vec<Heard> = []
+    let j = match Json.read(line) { .Ok(j) => j.clone(), .Err(_) => return out }
+    match j.word("type") {
+        "system" => if j.word("subtype") == "init" { out.push(.Ready(j.word("session_id"), j.word("model"))) }
+        "stream_event" => {
+            let e = j.get("event") ?? .Null
+            match e.word("type") {
+                "content_block_start" => match (e.get("content_block") ?? .Null).word("type") { "text" => out.push(.Begins), "thinking" => out.push(.Thinks), _ => {} }
+                "content_block_delta" => {
+                    let d = e.get("delta") ?? .Null
+                    if d.word("type") == "text_delta" { out.push(.Text(d.word("text"))) }
+                }
+                _ => {}
+            }
+        }
+        "assistant" => for p in said_parts(j) { if p.word("type") == "tool_use" { out.push(.Uses(p.word("id"), p.word("name"), p.get("input") ?? .Null)) } }
+        "user" => for p in said_parts(j) { if p.word("type") == "tool_result" { out.push(.Used(p.word("tool_use_id"), if p.says("is_error") { .Some(texts(p.get("content"))) } else { .None })) } }
+        "result" => {
+            if !j.says("is_error") && j.word("subtype") == "success" { out.push(.Over(.None)) } else {
+                let why = j.word("result")
+                if why.is_empty() {
+                    let l = (j.get("errors") ?? .Null).as_list()
+                    if !l.is_empty() { why = texts(.Some(l[0].clone())) }
+                }
+                out.push(.Over(.Some(why)))
+            }
+        }
+        _ => {}
+    }
+    out
+}
+/// What the user says to it, with a picture if there is one: its kind, as "image/png", and its file.
+pub fn asks(text: str, picture: Option<(str, Vec<u8>)>) -> str {
+    let l: Vec<Json> = []
+    if picture is .Some(p) { l.push(Json.map([("type", Json.text("image")), ("source", Json.map([("type", Json.text("base64")), ("media_type", Json.text(p.0)), ("data", Json.text(std.enc.base64_str(p.1, .Standard)))]))])) }
+    l.push(Json.map([("type", Json.text("text")), ("text", Json.text(text))]))
+    Json.map([("type", Json.text("user")), ("message", Json.map([("role", Json.text("user")), ("content", .List(l))]))]).write()
+}
+/// It should leave what it is at. It says then that it is over.
+pub fn interrupts(number: u32) -> str { Json.map([("type", Json.text("control_request")), ("request_id", Json.text("stop$number")), ("request", Json.map([("subtype", Json.text("interrupt"))]))]).write() }
