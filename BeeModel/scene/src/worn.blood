@@ -1,0 +1,116 @@
+/// The nets of all that is shown, as rows of words: for the GPU, whose shaders read them by net.glsl, and for the processor.
+namespace bee_scene
+
+/// What a place is times and plus to go from 0 to 1 in the box around a mesh, as Blender's "Generated". `long`: how long it is; 0
+/// where it is flat.
+@derive(Copy, Eq)
+pub struct Box01 { pub times: Vec3, pub plus: Vec3, pub long: Vec3 }
+pub fn Box01.of(m: Mesh) -> Box01 {
+    let b = Box01 { times: Vec3.new(1.0, 1.0, 1.0), plus: Vec3.zero(), long: Vec3.zero() }
+    for k in 0..3 {
+        let low = std.f32.INFINITY
+        let high = -std.f32.INFINITY
+        for p in m.points {
+            low = low.min(p.get(k))
+            high = high.max(p.get(k))
+        }
+        if !(low <= high) { continue }
+        let half = (high - low) * 0.5
+        // What is flat is in the middle of it.
+        let times: f32 = 0.5 / (if half == 0.0 { 1.0f32 } else { half.max(1.0e-5) })
+        b.times = b.times.with(k, times)
+        b.plus = b.plus.with(k, 0.5 - (low + high) * 0.5 * times)
+        if high > low { b.long = b.long.with(k, high - low) }
+    }
+    b
+}
+pub fn Box01.at(b: Box01, p: Vec3) -> Vec3 { Vec3.new(p.x * b.times.x + b.plus.x, p.y * b.times.y + b.plus.y, p.z * b.times.z + b.plus.z) }
+
+/// Its net worked out, with its own values where the surface has no line; `None` if there is none that does something. `nets`:
+/// those of the scene.
+pub fn Look.tape(l: Look, nets: [NodeNet]) -> Option<Tape> {
+    let .Some(k) = l.net else { return .None }
+    if !nets[k].does_something() { return .None }
+    let n = nets[k].clone()
+    n.nodes[0].ins[0].value = three_of(lights(l.color))
+    n.nodes[0].ins[1].value = [l.metallic; 3]
+    n.nodes[0].ins[2].value = [l.roughness; 3]
+    if n.tape() is .Ok(t) { .Some(t) } else { .None }
+}
+
+@derive(Copy, Eq, Hash)
+struct WornLook { net: u64, red: u32, green: u32, blue: u32, metallic: u32, roughness: u32 }
+/// Words before the orders of a tape: how many they are, where its numbers are, and where the surface gets its four.
+const TAPE_HEAD: u64 = 6
+/// What one object wears is eleven: its box (6), whether its mesh has a map, and where its tape is; and how long the box is (3).
+pub struct Worn {
+    /// The first is no net's: 0 is for what wears none.
+    pub words: Vec<u32> = [0]
+    /// The pictures in them: at which word each is, and which of the scene's. That word has its number from 1 where it is run on
+    /// the GPU, which whoever sends them puts there; until then it is 0, for none.
+    pub pictures: Vec<(u64, u64)> = []
+    /// Where each is among the words.
+    pub tapes: Vec<(u32, Tape)> = []
+    /// By the net and what the surface is without lines.
+    priv made: Map<WornLook, Option<u64>> = Map.new()
+    priv wears: Map<(u64, u64, bool), u32> = Map.new()
+    priv boxes: Map<u64, Box01> = Map.new()
+}
+pub fn Worn.new() -> Worn { Worn {} }
+/// For another state of the scene. Boxes stay until `forget`.
+pub fn Worn.clear(mut w: Worn) {
+    w.words = [0]
+    w.pictures.clear()
+    w.tapes.clear()
+    w.made.clear()
+    w.wears.clear()
+}
+/// A mesh of the scene isn't what it was.
+pub fn Worn.forget(mut w: Worn, mesh: u64) { let _ = w.boxes.remove(mesh) }
+pub fn Worn.forget_all(mut w: Worn) { w.boxes.clear() }
+pub fn Worn.around(mut w: Worn, s: Scene, mesh: u64) -> Box01 {
+    if w.boxes.lookup(mesh) is .Some(b) { return b }
+    let b = Box01.of(s.meshes[mesh])
+    w.boxes.insert(mesh, b)
+    b
+}
+/// What comes by a line is the same whatever its own value is.
+priv fn own_bits(n: NodeNet, i: u64, v: f32) -> u32 { if n.nodes[0].ins[i].from.is_some() { 0 } else { v.to_bits() } }
+/// Which of `tapes` its net is; `None` if it is as plain as without.
+pub fn Worn.tape(mut w: Worn, s: Scene, l: Look) -> Option<u64> {
+    let .Some(k) = l.net else { return .None }
+    let n: view NodeNet = s.nets[k]
+    let key = WornLook { net: k, red: own_bits(n, 0, l.color[0]), green: own_bits(n, 0, l.color[1]), blue: own_bits(n, 0, l.color[2]), metallic: own_bits(n, 1, l.metallic), roughness: own_bits(n, 2, l.roughness) }
+    if w.made.lookup(key) is .Some(t) { return t }
+    let made: Option<u64> = .None
+    if l.tape(s.nets) is .Some(t) {
+        made = .Some(w.tapes.len())
+        let at = w.words.len()
+        w.words.push(t.code.len().to_u32())
+        w.words.push((at + TAPE_HEAD + t.code.len()).to_u32())
+        for o in t.outs { w.words.push(o) }
+        for c in t.code { w.words.push(c) }
+        for p in t.pictures {
+            w.words[at + TAPE_HEAD + p.0] = 0
+            w.pictures.push((at + TAPE_HEAD + p.0, p.1))
+        }
+        for v in t.numbers { for x in v { w.words.push(x.to_bits()) } }
+        w.tapes.push((at.to_u32(), t.clone()))
+    }
+    w.made.insert(key, made)
+    made
+}
+/// Where the words are of what this wears, or 0. `own`: its mesh before its modifiers, by which the box is; `map`: what is
+/// shown has one.
+pub fn Worn.wear(mut w: Worn, s: Scene, l: Look, own: u64, map: bool) -> u32 {
+    let .Some(t) = w.tape(s, l) else { return 0 }
+    if w.wears.lookup((t, own, map)) is .Some(at) { return at }
+    let b = w.around(s, own)
+    let at = w.words.len().to_u32()
+    for v in [b.times.x, b.times.y, b.times.z, b.plus.x, b.plus.y, b.plus.z] { w.words.push(v.to_bits()) }
+    w.words.push(if map { 1 } else { 0 })
+    w.words.push(w.tapes[t].0)
+    for v in [b.long.x, b.long.y, b.long.z] { w.words.push(v.to_bits()) }
+    w.wears.insert((t, own, map), at)
+    at
+}

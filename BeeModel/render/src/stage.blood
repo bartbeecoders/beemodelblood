@@ -26,6 +26,9 @@ struct Item {
     /// Of the cover, and how long a metre of the object's own is along each of its axes.
     steps: [f32; 4]
     size: bee_scene.Vec3
+    /// Which of the stage's tapes its net of nodes is, and the box that is for.
+    net: Option<u64>
+    around: bee_scene.Box01
 }
 const NO_ITEM: u32 = 0xffffffff
 /// Where the picture is seen from.
@@ -54,6 +57,9 @@ pub struct Stage {
     lamps: Vec<Lit>
     /// Those of the scene that something here shows.
     pictures: Vec<Option<bee_scene.Picture>>
+    /// The nets worked out, and the pictures that are in those.
+    tapes: Vec<bee_scene.Tape>
+    inside: Vec<bee_scene.Picture>
     sky: bee_scene.Vec3
     pub look: Lookout
     /// There was no light in the scene, so it got some.
@@ -81,7 +87,34 @@ struct Spot {
     far: f32
     /// What rounding may have moved it by.
     slack: f32
+    /// Which item it is on; and for the net of that one where it is in its own space, how it looks there, and where in its map it
+    /// is and how that goes on.
+    item: u64
+    own: bee_scene.Vec3
+    own_looks: bee_scene.Vec3
+    map: [f32; 2]
+    lean: [bee_scene.Vec3; 2]
+    /// What that net says of this place: only from `look_for`.
+    feel: Option<bee_scene.Feel> = .None
 }
+/// How much of a surface a ray brings at once: how many metres across where it begins, and how much more for each metre it goes.
+/// `one`: what a pixel is across, a metre away, or everywhere if the camera is `flat`. All 0: every bit of detail is worked
+/// out. See `wide` of a `PointOn`.
+@derive(Copy, Eq)
+struct Cone { wide: f32, spread: f32, one: f32, flat: bool }
+/// Of a camera's ray.
+fn Cone.of(one: f32, flat: bool) -> Cone { if flat { Cone { wide: one, spread: 0.0, one, flat } } else { Cone { wide: 0.0, spread: one, one, flat } } }
+/// How wide it is after `far` metres, and about how much of that being scattered on the way made, without what the pixel is
+/// across: nothing for a camera's own ray, nearly all of it after something matt. By how fast it gets wider now, not by how it
+/// got that wide: just after something matt that is far away, that is more than it was.
+fn Cone.at(c: Cone, far: f32) -> (f32, f32) {
+    let wide = c.wide + far * c.spread
+    (wide, if c.flat { (wide - c.one).max(0.0) } else if c.spread > 0.0 { wide * (c.spread - c.one).max(0.0) / c.spread } else { 0.0 })
+}
+/// After `far` metres and a surface that sent it on with odds of `p`: a quarter of a metre wider for each metre after something
+/// matt, next to nothing after a mirror. The less likely the way was, the more ways there are beside it that bring light to the
+/// same pixel.
+fn Cone.on(c: Cone, far: f32, p: f32) -> Cone { Cone { wide: c.wide + far * c.spread, spread: c.spread + (if p > 0.0 { (0.25 / (p * PI).sqrt()).min(1.0) } else { 1.0f32 }), ..c } }
 /// What each thread needs for itself.
 pub struct Room { top: Vec<Later>, low: Vec<Later> }
 pub fn Room.new() -> Room { Room { top: Vec.with_capacity(128), low: Vec.with_capacity(128) } }
@@ -164,7 +197,8 @@ pub fn Lookout.of(view: bee_scene.Camera, aspect: f32, all: Bounds) -> Lookout {
 
 /// `view`: how to look if there is no camera. `None` if it was stopped.
 pub fn Stage.of(s: bee_scene.Scene, view: bee_scene.Camera, stop: Halt) -> Option<Stage> needs { std.tasks.Tasks } {
-    let props = Props.of(s)
+    let worn = bee_scene.Worn.new()
+    let props = Props.of(s, mut worn)
     // Those that share a mesh share all of this too.
     let need: Vec<(u64, bool, Option<u16>)> = []
     let items: Vec<Item> = []
@@ -174,8 +208,9 @@ pub fn Stage.of(s: bee_scene.Scene, view: bee_scene.Camera, stop: Halt) -> Optio
         let body = need.find_index({ q => q == key }) ?? need.len()
         if body == need.len() { need.push(key) }
         if p.cover is .Some(c) { used[c.picture] = true }
-        items.push(Item { body, to: p.to, back: p.back, matter: p.matter, lamp: p.lamp, rays: p.rays, cover: p.cover, steps: p.steps, size: p.size })
+        items.push(Item { body, to: p.to, back: p.back, matter: p.matter, lamp: p.lamp, rays: p.rays, cover: p.cover, steps: p.steps, size: p.size, net: p.net, around: p.around })
     }
+    let (tapes, inside) = tapes_of(s, worn)
     let bodies = std.tasks.par_map_dynamic(need, 1, { n => Body.of(s.meshes[n.0], n.1, n.2, stop) })
     if stop.is_over() { return .None }
     let triangles: u64 = 0
@@ -198,7 +233,23 @@ pub fn Stage.of(s: bee_scene.Scene, view: bee_scene.Camera, stop: Halt) -> Optio
     // The scene goes on being changed, so what is on something is copied.
     let pictures: Vec<Option<bee_scene.Picture>> = [if used[i] { .Some(s.pictures[i].clone()) } else { .None } for i in 0..used.len()]
     let Props { matters, lamps, .. } = move props
-    .Some(Stage { bodies, items, top, tables, thin, matters, lamps, pictures, sky: bee_scene.lights(s.setup.sky).times(s.setup.strength), look, lit, triangles })
+    .Some(Stage { bodies, items, top, tables, thin, matters, lamps, pictures, tapes, inside, sky: bee_scene.lights(s.setup.sky).times(s.setup.strength), look, lit, triangles })
+}
+
+/// The nets, whose pictures are named by their places in the second list.
+priv fn tapes_of(s: bee_scene.Scene, worn: bee_scene.Worn) -> (Vec<bee_scene.Tape>, Vec<bee_scene.Picture>) {
+    let had: Vec<u64> = []
+    let tapes: Vec<bee_scene.Tape> = []
+    for w in worn.tapes {
+        let t = w.1.clone()
+        for i in 0..t.pictures.len() {
+            let k = had.index_of(t.pictures[i].1) ?? had.len()
+            if k == had.len() { had.push(t.pictures[i].1) }
+            t.pictures[i] = (t.pictures[i].0, k)
+        }
+        tapes.push(move t)
+    }
+    (tapes, [s.pictures[k].clone() for k in had])
 }
 
 /// What a ray met: how far, which item, which pack and place in it, and where on the triangle.
@@ -340,6 +391,22 @@ priv fn Stage.meet(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32
     }
     let alpha = s.matters[item.matter].alpha
     let tint = grey(1.0)
+    let own_looks = grey(0.0)
+    let map: [f32; 2] = [0.0; 2]
+    let lean: [bee_scene.Vec3; 2] = [grey(0.0); 2]
+    if item.net.is_some() {
+        let w = 1.0 - best.u - best.v
+        own_looks = e.cross(g).unit()
+        if smooth {
+            let t = body.round[pack.id[i].to_u64()]
+            own_looks = body.looks[t[0].to_u64()].times(w).plus(body.looks[t[1].to_u64()].times(best.u)).plus(body.looks[t[2].to_u64()].times(best.v)).unit()
+        }
+        if !body.map.is_empty() {
+            let t = body.map[pack.id[i].to_u64()]
+            map = [t[0][0] * w + t[1][0] * best.u + t[2][0] * best.v, t[0][1] * w + t[1][1] * best.u + t[2][1] * best.v]
+            lean = bee_scene.map_lean(mul(e, item.size), mul(g, item.size), [t[1][0] - t[0][0], t[1][1] - t[0][1]], [t[2][0] - t[0][0], t[2][1] - t[0][1]])
+        }
+    }
     if item.cover is .Some(c) && s.pictures[c.picture] is .Some(p) {
         let (u, v) = if c.wrap == .Map && !body.map.is_empty() {
             let t = body.map[pack.id[i].to_u64()]
@@ -356,14 +423,36 @@ priv fn Stage.meet(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32
     // What a step in the object's space is here, for one that is far from its own middle.
     let m = item.to.m
     let big = most_of(vec(m[0], m[1], m[2])).max(most_of(vec(m[4], m[5], m[6]))).max(most_of(vec(m[8], m[9], m[10])))
-    .Some(Spot { at, flat, looks, round: at.plus(off), matter: item.matter, alpha, tint, lamp: item.lamp, out, curved: out && smooth, far: best.far, slack: (most_of(at) + (most_of(a) + most_of(e) + most_of(g)) * big) * 1.0e-6 + 1.0e-9 })
+    .Some(Spot { at, flat, looks, round: at.plus(off), matter: item.matter, alpha, tint, lamp: item.lamp, out, curved: out && smooth, far: best.far, slack: (most_of(at) + (most_of(a) + most_of(e) + most_of(g)) * big) * 1.0e-6 + 1.0e-9, item: best.item.to_u64(), own: local, own_looks, map, lean })
 }
 @inline priv fn lifted(off: bee_scene.Vec3, at: bee_scene.Vec3, p: bee_scene.Vec3, n: bee_scene.Vec3, w: f32) -> bee_scene.Vec3 {
     let d = at.minus(p).dot(n)
     if d < 0.0 { off.minus(n.times(d * w)) } else { off }
 }
+/// Along one of the object's axes in the world.
+@inline priv fn along_axis(m: [f32; 16], k: u64, v: f32, size: f32) -> bee_scene.Vec3 { if size > 0.0 { vec(m[k], m[k + 1], m[k + 2]).times(v / size) } else { grey(0.0) } }
+/// Works out the net of nodes of the place that a ray came to.
+priv fn Stage.feel_there(s: Stage, mut h: Spot, dir: bee_scene.Vec3, cone: Cone) {
+    let item: view Item = s.items[h.item]
+    let .Some(k) = item.net else { return }
+    let m = item.to.m
+    let d = h.flat
+    let flat = vec(m[0] * d.x + m[1] * d.y + m[2] * d.z, m[4] * d.x + m[5] * d.y + m[6] * d.z, m[8] * d.x + m[9] * d.y + m[10] * d.z)
+    let (wide, blur) = cone.at(h.far)
+    let b = item.around
+    let f = s.tapes[k].run(bee_scene.PointOn { own: h.own, whole: b.at(h.own), map: h.map, normal: h.own_looks, flat, size: item.size, part: b.times, long: b.long, lean: h.lean, wide, blur }, s.inside)
+    h.feel = .Some(f)
+    let .Some(n) = f.normal else { return }
+    let w = along_axis(m, 0, n.x, item.size.x).plus(along_axis(m, 4, n.y, item.size.y)).plus(along_axis(m, 8, n.z, item.size.z))
+    if !(w.length() > 0.0) { return }
+    w = if h.out { w.unit() } else { w.unit().times(-1.0) }
+    // Bent, it still doesn't look away from who sees it, nor into itself.
+    let c = -w.dot(dir)
+    if c < 0.01 { w = w.plus(dir.times(c - 0.01)).unit() }
+    if w.dot(h.flat) > 0.0 { h.looks = w }
+}
 /// The same, past what lets the ray pass this time. How far it is counts from where the ray began.
-fn Stage.look_for(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, rays: u32, mut dice: Dice, mut room: Room) -> Option<Spot> {
+fn Stage.look_for(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, rays: u32, cone: Cone, mut dice: Dice, mut room: Room) -> Option<Spot> {
     let at = from
     let gone: f32 = 0.0
     for _ in 0..64u32 {
@@ -371,6 +460,7 @@ fn Stage.look_for(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, rays: u32
         let a = k.alpha
         if a >= 1.0 || dice.one() < a {
             k.far += gone
+            s.feel_there(mut k, dir, cone)
             return .Some(k)
         }
         let next = k.at.minus(k.flat.times(k.slack * 4.0))

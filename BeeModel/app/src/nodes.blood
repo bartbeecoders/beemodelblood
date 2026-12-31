@@ -1,0 +1,557 @@
+/// The node editor: the nodes of the active object's material, with their values in them and the lines between them.
+namespace beemodel
+
+/// Below this no values can be changed in them: they would be too small to hit.
+const TINY: f32 = 0.5
+
+/// What an editor looks at: the place in the net that is in its middle, and how large it is.
+@derive(Copy, Eq)
+struct Pane { x: f32, y: f32, zoom: f32 }
+/// Where a line that is drawn begins: at an output, or at an input.
+@derive(Copy, Eq)
+enum End { Out(u32, u32), In(u32, u64) }
+@derive(Copy, Eq)
+enum Hit { None, Node(u32), End(End) }
+/// What a button that is down does there. `Press`: on which node, if it is one. `Carry`: whether the button is down, or a click
+/// ends it. `Line`: the end that it hangs on, and the input that it was taken from.
+@derive(Copy, Eq)
+enum Reins { None, Pan, Press { x: f32, y: f32, mods: i32, on: Option<u32> }, Box { x: f32, y: f32, mods: i32 }, Carry { x: f32, y: f32, held: bool }, Line { x: f32, y: f32, end: End, taken: Option<(u32, u64)> } }
+
+struct Weaving {
+    panes: Map<u32, Pane> = Map.new()
+    /// Whose nodes they are: of which document, the object, and the slot.
+    of: (u64, u64, u64)
+    chosen: Vec<u32> = []
+    pull: Reins = .None
+    /// The area in which that is.
+    on: u32 = 0
+    /// Where the next node goes, and what it is linked to.
+    place: Option<(f32, f32)> = .None
+    end: Option<End> = .None
+    /// The colour of a ramp that is worked at.
+    stop: (u32, u64)
+    /// What is carried are copies of these, that aren't there yet; and whether they keep their lines.
+    copies: Option<(Vec<u32>, bool)> = .None
+    /// What is typed to find a node to add.
+    seek: str = ""
+    /// The Picture that one is opened for.
+    opens: Option<u32> = .None
+    /// The menu that a command wants to open.
+    asks: str = ""
+    /// The menu to add one was just opened: the keys go to its search.
+    fresh: bool = false
+}
+fn Weaving.new() -> Weaving { Weaving { of: (0, 0, 0), stop: (0, 0) } }
+fn Weaving.floats(w: Weaving) -> bool { w.pull is .Carry { held, .. } && !held }
+/// Whatever is dragged is as it was.
+fn Weaving.leave(mut w: Weaving) {
+    w.pull = .None
+    if std.mem.take(mut w.copies) is .Some(c) { w.chosen = c.0.clone() }
+}
+/// It shows another net now.
+priv fn Weaving.anew(mut w: Weaving) {
+    w.leave()
+    w.chosen.clear()
+    w.panes = Map.new()
+}
+fn Weaving.has(w: Weaving, id: u32) -> bool { w.chosen.contains(id) }
+
+/// By steps of half a pixel in the size of letters: each size that there is takes room on the GPU.
+fn Pane.k(p: Pane) -> f32 { (p.zoom * 28.0).round().max(5.0) / 28.0 }
+fn Pane.place(p: Pane, r: bee_ui.Rect, x: f32, y: f32) -> (f32, f32) { ((x - r.x - r.w * 0.5) / p.k() + p.x, (y - r.y - r.h * 0.5) / p.k() + p.y) }
+/// All of a net in `r`, not larger than it is.
+fn whole_net(r: bee_ui.Rect, n: bee_scene.NodeNet) -> Pane {
+    let low = n.nodes[0].at
+    let high = low
+    for o in n.nodes {
+        low = (low.0.min(o.at.0), low.1.min(o.at.1))
+        high = (high.0.max(o.at.0 + bee_scene.NODE_WIDE), high.1.max(o.at.1 + o.tall()))
+    }
+    Pane { x: (low.0 + high.0) * 0.5, y: (low.1 + high.1) * 0.5, zoom: ((r.w - 50.0) / (high.0 - low.0)).min((r.h - 40.0) / (high.1 - low.1)).max(0.2).min(1.0) }
+}
+
+fn flow_color(f: bee_scene.Flow) -> bee_ui.Color { bee_ui.Color.hex(match f { .Number => 0xa1a1a1, .Color => 0xc7c729, .Vector => 0x7070d8, .Normal => 0xb27be0 }) }
+priv fn title_color(k: bee_scene.NodeKind) -> bee_ui.Color {
+    bee_ui.Color.hex(match k {
+        .Surface => 0x2b652b
+        .Value | .Color | .Place => 0x83314a
+        .Noise | .Voronoi | .Wave | .Checker | .Gradient | .Brick | .Magic | .Picture => 0x79461d
+        .Hue | .Bright | .Invert | .Gamma | .Mix => 0x6e6e1d
+        .Mapping | .Bump | .Relief => 0x3c3c83
+        _ => 0x246283
+    })
+}
+fn dot_out(i: u64) -> (f32, f32) { (bee_scene.NODE_WIDE, bee_scene.NODE_TITLE + (i.to_f32() + 0.5) * bee_scene.NODE_LINE) }
+fn dot_in(n: bee_scene.Node, i: u64) -> (f32, f32) { (0.0, bee_scene.NODE_TITLE + (n.line_of(i).to_f32() + 0.5) * bee_scene.NODE_LINE) }
+fn End.node(e: End) -> u32 { match e { .Out(id, _) => id, .In(id, _) => id } }
+fn end_at(n: bee_scene.NodeNet, e: End) -> Option<(f32, f32)> {
+    let .Some(i) = n.index(e.node()) else { return .None }
+    let d = match e { .Out(_, o) => dot_out(o.to_u64()), .In(_, k) => dot_in(n.nodes[i], k) }
+    .Some((n.nodes[i].at.0 + d.0, n.nodes[i].at.1 + d.1))
+}
+fn end_flow(n: bee_scene.NodeNet, e: End) -> bee_scene.Flow {
+    let .Some(i) = n.index(e.node()) else { return .Number }
+    let kind = n.nodes[i].kind
+    match e { .Out(_, o) => if o.to_u64() < kind.outs() { kind.out_sort(o.to_u64()) } else { .Number }, .In(_, k) => if k < kind.ins() { kind.in_sort(k) } else { .Number } }
+}
+/// From an output to an input, as a cord hangs.
+priv fn cord(mut u: bee_ui.Ui, a: (f32, f32), b: (f32, f32), wide: f32, c: bee_ui.Color) {
+    let bend = ((b.0 - a.0).abs() * 0.5).max(28.0).min(160.0)
+    let all = bee_ui.Rect.new(a.0.min(b.0) - bend, a.1.min(b.1) - 3.0, (a.0 - b.0).abs() + bend * 2.0, (a.1 - b.1).abs() + 6.0)
+    let part = all.meet(u.draw.clip())
+    if part.w <= 0.0 || part.h <= 0.0 { return }
+    let from = a
+    for i in 1..25u32 {
+        let t = i.to_f32() / 24.0
+        let v = 1.0 - t
+        let p = v * v * v
+        let q = 3.0 * v * v * t
+        let r = 3.0 * v * t * t
+        let s = t * t * t
+        let to = (p * a.0 + q * (a.0 + bend) + r * (b.0 - bend) + s * b.0, p * a.1 + q * a.1 + r * b.1 + s * b.1)
+        u.draw.line(from.0, from.1, to.0, to.1, wide, c)
+        from = to
+    }
+}
+priv fn tint_of(c: [f32; 3]) -> bee_ui.Color { bee_ui.Color { r: c[0], g: c[1], b: c[2], a: 1.0 } }
+/// The colour of a ramp at a place, as light.
+priv fn ramp_at(n: bee_scene.Node, t: f32) -> [f32; 3] {
+    let last = n.stops.len() - 1
+    let k = n.stops.find_index({ s => s.0 > t }) ?? n.stops.len()
+    if k == 0 { return n.stops[0].1 }
+    if k > last { return n.stops[last].1 }
+    let (a, p) = n.stops[k - 1]
+    let (b, q) = n.stops[k]
+    let v = if b > a { (t - a) / (b - a) } else { 1.0 }
+    v = match n.way { 1 => 0.0, 2 => v * v * (3.0 - 2.0 * v), _ => v }
+    [p[0] + (q[0] - p[0]) * v, p[1] + (q[1] - p[1]) * v, p[2] + (q[2] - p[2]) * v]
+}
+
+/// Whose nodes are shown: the active object, and the slot that Material in Properties is about.
+fn node_target(m: Model) -> Result<(u64, u64), str> {
+    let i = match m.doc.ed.node_owner() { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    .Ok((i, if m.slot.of == i { std.num.min(m.slot.at, m.doc.ed.scene.objects[i].looks.len() - 1) } else { 0 }))
+}
+fn node_net(m: Model) -> Option<bee_scene.NodeNet> { if node_target(m) is .Ok(t) { m.doc.ed.scene.net_at(t.0, t.1) } else { .None } }
+/// Behind a command: about which slot it is.
+fn node_slot(m: Model) -> str { if node_target(m) is .Ok(t) && t.1 > 0 { " slot=${t.1 + 1}" } else { "" } }
+
+fn node_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    let r = inner(a)
+    u.draw.push_clip(r)
+    u.draw.rect(r, 0.0, bee_ui.Color.hex(0x232323))
+    place_for(mut u, "Net of nodes", r)
+    match node_target(m) {
+        .Err(why) => {
+            m.nodes.leave()
+            u.text_middle(r, "${why[..1].upper()}${why[1..]}", u.theme.dim)
+        }
+        .Ok(t) => {
+            let of = (m.doc.nth, t.0, t.1)
+            if m.nodes.of != of {
+                m.nodes.of = of
+                m.nodes.anew()
+            }
+            if m.doc.ed.scene.net_at(t.0, t.1) is .Some(n) { node_draw(mut m, mut u, a.id, r, t, n) } else {
+                m.nodes.anew()
+                bare_nodes(mut m, mut u, a.id, r)
+            }
+        }
+    }
+    u.draw.pop_clip()
+}
+/// There are none yet: what to begin with.
+priv fn bare_nodes(mut m: Model, mut u: bee_ui.Ui, area: u32, r: bee_ui.Rect) {
+    let y = r.y + r.h * 0.5
+    u.text_middle(bee_ui.Rect.new(r.x, y - 62.0, r.w, 20.0), "Its material has no nodes yet", u.theme.text)
+    if r.w < 290.0 || r.h < 150.0 { return }
+    let order = ""
+    for i in 0..bee_scene.READY_NETS.len() + 1 {
+        let b = if i == 0 { bee_ui.Rect.new(r.x + r.w * 0.5 - 70.0, y - 34.0, 140.0, 22.0) } else { bee_ui.Rect.new(r.x + r.w * 0.5 - 133.0 + ((i - 1) % 3).to_f32() * 90.0, y + ((i - 1) / 3).to_f32() * 27.0, 86.0, 22.0) }
+        u.cover(b)
+        let name = if i == 0 { "Use nodes" } else { bee_scene.READY_NETS[i - 1] }
+        if u.button_in(b, "$name##nodes$area") { order = if i == 0 { "node.use" } else { "node.use like=$name" } }
+        u.tip(if i == 0 { "Only the surface: you add the rest" } else { "A pattern that is ready, to change as you like" })
+    }
+    if order.is_empty() { return }
+    let _ = m.run(u, "$order${node_slot(m)}")
+    show_materials(mut m)
+    u.again = true
+}
+/// Nodes aren't seen otherwise.
+fn show_materials(mut m: Model) {
+    if m.doc.ed.shading == .Solid || m.doc.ed.shading == .Wireframe { m.doc.ed.shading = .Material }
+    m.view.changed()
+}
+priv fn first_pane(r: bee_ui.Rect, n: bee_scene.NodeNet) -> Pane {
+    let p = whole_net(r, n)
+    if p.zoom >= 0.6 { return p }
+    // Where there is little room one begins at the surface, large enough to work in.
+    p.zoom = 0.6
+    Pane { x: n.nodes[0].at.0 + bee_scene.NODE_WIDE + 20.0 - r.w * 0.5 / p.k(), y: n.nodes[0].at.1 - 12.0 + r.h * 0.5 / p.k(), zoom: 0.6 }
+}
+fn pane_of(m: Model, area: u32) -> Option<Pane> { m.nodes.panes.lookup(area) }
+/// Over a value the wheel and the other buttons are still the canvas's.
+priv fn over_values(mut m: Model, mut u: bee_ui.Ui, area: u32, r: bee_ui.Rect) {
+    if u.has_menu() || u.holds() || m.nodes.pull != .None || !u.input.inside || !r.has(u.input.x, u.input.y) { return }
+    if u.input.scroll == 0.0 && !u.input.pressed[1] && !u.input.pressed[2] { return }
+    m.x = u.input.x
+    m.y = u.input.y
+    if u.input.scroll != 0.0 { node_zoom(mut m, area, r, u.input.scroll) }
+    if u.input.pressed[2] && u.input.down[2] {
+        m.nodes.pull = .Pan
+        m.nodes.on = area
+    }
+    if u.input.pressed[1] { node_context(mut m, mut u, area) }
+}
+/// Behind the nodes: whose they are.
+priv fn whose_nodes(m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, t: (u64, u64)) {
+    let many = m.doc.ed.scene.objects[t.0].looks.len() > 1
+    let name = m.doc.ed.scene.objects[t.0].material(t.1)
+    let what = m.doc.ed.scene.objects[t.0].name.clone()
+    if many || !name.is_empty() { what.push("  ›  ${if name.is_empty() { OWN } else { name }}") }
+    if many { what.push("  ›  slot ${t.1 + 1}") }
+    // It works on all that the nodes say.
+    if m.doc.ed.scene.objects[t.0].looks[t.1].cover is .Some(c) { what.push("      × ${m.doc.ed.scene.pictures[c.picture].name} (Picture in Properties)") }
+    u.text_fit(bee_ui.Rect.new(r.x + 10.0, r.y + 4.0, r.w - 20.0, 20.0), what, u.theme.dim)
+}
+/// Dots, further apart when they are small.
+priv fn ground(mut u: bee_ui.Ui, mid: (f32, f32), k: f32) {
+    let seen = u.draw.clip()
+    let step: f32 = if k < 0.4 { 100.0 } else { 50.0 }
+    let x = ((seen.x - mid.0) / step).floor()
+    let y = ((seen.y - mid.1) / step).floor()
+    let c = bee_ui.Color.hex(0x3d3d3d)
+    for j in 0..(seen.h / step).to_u32() + 2 { for i in 0..(seen.w / step).to_u32() + 2 { u.draw.rect(bee_ui.Rect.new(mid.0 + (x + i.to_f32()) * step - 0.75, mid.1 + (y + j.to_f32()) * step - 0.75, 1.5, 1.5), 0.0, c) } }
+}
+priv fn cords(m: Model, mut u: bee_ui.Ui, n: bee_scene.NodeNet, mid: (f32, f32)) {
+    // The line that is held isn't at its old input any more.
+    let held: Option<(u32, u64)> = if m.nodes.pull is .Line { taken, .. } { taken } else { .None }
+    for o in n.nodes { for i in 0..o.ins.len() {
+        let .Some(f) = o.ins[i].from else { continue }
+        if held is .Some(h) && h.0 == o.id && h.1 == i { continue }
+        let .Some(p) = end_at(n, .Out(f.0, f.1)) else { continue }
+        let q = dot_in(o, i)
+        let from = (p.0 + mid.0, p.1 + mid.1)
+        let to = (o.at.0 + q.0 + mid.0, o.at.1 + q.1 + mid.1)
+        cord(mut u, from, to, 3.4, bee_ui.Color.hex(0x101010).fade(0.8))
+        cord(mut u, from, to, 1.8, if m.nodes.has(f.0) || m.nodes.has(o.id) { bee_ui.Color.hex(0xffffff) } else { flow_color(end_flow(n, .Out(f.0, f.1))) })
+    } }
+}
+/// What the pointer draws now.
+priv fn in_hand(m: Model, mut u: bee_ui.Ui, n: bee_scene.NodeNet, mid: (f32, f32), k: f32) {
+    match m.nodes.pull {
+        .Line { end, .. } => {
+            let .Some(p) = end_at(n, end) else { return }
+            let from = (p.0 + mid.0, p.1 + mid.1)
+            let to = (m.x / k, m.y / k)
+            let c = flow_color(end_flow(n, end))
+            if end is .Out(_, _) { cord(mut u, from, to, 2.2, c) } else { cord(mut u, to, from, 2.2, c) }
+        }
+        .Box { x, y, .. } => {
+            let b = bee_ui.Rect.new(x.min(m.x) / k, y.min(m.y) / k, (m.x - x).abs() / k, (m.y - y).abs() / k)
+            u.draw.rect(b, 0.0, u.theme.accent.fade(0.12))
+            u.draw.border(b, 0.0, 1.0 / k, u.theme.accent)
+        }
+        _ => {}
+    }
+}
+/// What was changed in the nodes: its name, for the history, or "".
+struct Edit { own: bee_scene.Look, net: bee_scene.NodeNet, what: str }
+
+priv fn node_draw(mut m: Model, mut u: bee_ui.Ui, area: u32, r: bee_ui.Rect, t: (u64, u64), was: bee_scene.NodeNet) {
+    let n = was.clone()
+    if m.nodes.copies is .Some(c) && !(try bee_ops.node_copied(mut n, c.0, c.1)).is_ok() { m.nodes.leave() }
+    m.nodes.chosen = [i for i in m.nodes.chosen if n.index(i).is_some()]
+    if pane_of(m, area).is_none() { m.nodes.panes.insert(area, first_pane(r, n)) }
+    over_values(mut m, mut u, area, r)
+    let pane = pane_of(m, area) ?? first_pane(r, n)
+    let k = pane.k()
+    let free = m.nodes.pull == .None
+    // As they are drawn: what is carried has moved already.
+    if m.nodes.pull is .Carry { x, y, .. } { for i in 0..n.nodes.len() { if m.nodes.has(n.nodes[i].id) { n.nodes[i].at = (n.nodes[i].at.0 + (m.x - x) / k, n.nodes[i].at.1 + (m.y - y) / k) } } }
+    whose_nodes(m, mut u, r, t)
+    u.lens(k)
+    let mid = ((r.x + r.w * 0.5) / k - pane.x, (r.y + r.h * 0.5) / k - pane.y)
+    ground(mut u, mid, k)
+    cords(m, mut u, n, mid)
+    let e = Edit { own: m.doc.ed.scene.objects[t.0].looks[t.1], net: n.clone(), what: "" }
+    boxes(mut m, mut u, area, n, mid, k, mut e)
+    if m.nodes.on == area { in_hand(m, mut u, n, mid, k) }
+    u.end_lens()
+    if std.mem.take(mut m.nodes.opens) is .Some(id) {
+        if order_picture(mut m, mut u, "node=$id${node_slot(m)}") is .Err(why) { m.doc.ed.say(why, true) }
+        return
+    }
+    // Not while they are carried: they aren't there yet.
+    if e.what.is_empty() || !free { return }
+    if e.own != m.doc.ed.scene.objects[t.0].looks[t.1] { m.doc.ed.scene.paint(t.0, t.1, e.own) }
+    if e.net != was {
+        match try m.doc.ed.wear_net(t.0, t.1, e.net.clone()) {
+            .Ok(_) => {}
+            .Err(why) => m.doc.ed.say(why.text, true)
+        }
+    }
+    m.tweak = e.what.clone()
+    m.view.changed()
+}
+priv fn box_of(n: bee_scene.Node, mid: (f32, f32)) -> bee_ui.Rect { bee_ui.Rect.new(n.at.0 + mid.0, n.at.1 + mid.1, bee_scene.NODE_WIDE, n.tall()) }
+priv fn touches(a: bee_ui.Rect, b: bee_ui.Rect) -> bool {
+    let c = a.meet(b)
+    c.w > 0.0 && c.h > 0.0
+}
+/// All nodes. The chosen ones lie on top, and the pointer is only over the topmost.
+priv fn boxes(mut m: Model, mut u: bee_ui.Ui, area: u32, n: bee_scene.NodeNet, mid: (f32, f32), k: f32, mut e: Edit) {
+    let free = m.nodes.pull == .None
+    let line = [i for i in 0..n.nodes.len() if !m.nodes.has(n.nodes[i].id)]
+    for i in 0..n.nodes.len() { if m.nodes.has(n.nodes[i].id) { line.push(i) } }
+    let all = [box_of(o, mid) for o in n.nodes]
+    let top: Option<u64> = .None
+    for i in line { if all[i].has(u.input.x, u.input.y) { top = .Some(i) } }
+    let inside = u.input.inside
+    let seen = u.draw.clip()
+    for j in 0..line.len() {
+        let i = line[j]
+        let mine = top == .Some(i)
+        if !touches(all[i].inset(-8.0), seen) { continue }
+        if !u.has_menu() { u.input.inside = inside && free && mine }
+        // A widget keeps presses for itself; where another node may lie on it, only while the pointer is on this one.
+        let covers = free
+        if free && !mine { for o in j + 1..line.len() { if touches(all[line[o]], all[i]) { covers = false } } }
+        node_box(mut m, mut u, area, n.nodes[i], i, all[i], k, covers, mut e)
+    }
+    u.input.inside = inside
+}
+/// Where the widgets of a node go: which one, and whether they are there for the pointer.
+@derive(Copy)
+struct Place { area: u32, id: u32, i: u64, covers: bool, detail: bool, x: f32, y: f32, w: f32 }
+priv fn Place.line(p: Place, i: u64) -> bee_ui.Rect { bee_ui.Rect.new(p.x + 10.0, p.y + bee_scene.NODE_TITLE + i.to_f32() * bee_scene.NODE_LINE + 0.5, p.w - 20.0, 20.0) }
+priv fn Place.begin(p: Place, mut u: bee_ui.Ui, r: bee_ui.Rect) {
+    // A widget's place, which is the UI's and not the canvas's.
+    if p.covers { u.cover(r.meet(u.draw.clip())) }
+    u.spot_for("node${p.area} ${p.id}", r)
+}
+/// One node, with what can be changed in it.
+priv fn node_box(mut m: Model, mut u: bee_ui.Ui, area: u32, n: bee_scene.Node, i: u64, b: bee_ui.Rect, k: f32, covers: bool, mut e: Edit) {
+    let chosen = m.nodes.has(n.id)
+    u.draw.shadow(bee_ui.Rect.new(b.x, b.y + 2.0, b.w, b.h), 5.0, 7.0, bee_ui.Color.hex(0).fade(0.45))
+    u.draw.rect(b, 5.0, bee_ui.Color.hex(0x303030))
+    let c = title_color(n.kind)
+    u.draw.rect(bee_ui.Rect.new(b.x, b.y, b.w, bee_scene.NODE_TITLE), 5.0, c)
+    u.draw.rect(bee_ui.Rect.new(b.x, b.y + bee_scene.NODE_TITLE - 6.0, b.w, 6.0), 0.0, c)
+    u.draw.border(b, 5.0, if chosen { 1.6 } else { 1.0 }, bee_ui.Color.hex(if chosen { 0xf2f2f2 } else { 0x141414 }))
+    let name = n.kind.id()
+    u.text_fit(bee_ui.Rect.new(b.x + 9.0, b.y, b.w - 18.0, bee_scene.NODE_TITLE), name, bee_ui.Color.hex(0xf0f0f0))
+    u.mark("$name ${n.id}", bee_ui.Rect.new(b.x, b.y, b.w, bee_scene.NODE_TITLE))
+    if n.kind == .Relief || (n.kind == .Picture && n.way < 2 && n.ins[0].from.is_none()) {
+        let o = m.nodes.of.1
+        if !m.doc.ed.scene.meshes[m.doc.ed.scene.objects[o].shown].is_mapped() { u.text_fit(bee_ui.Rect.new(b.x + 4.0, b.y + b.h + 2.0, b.w - 4.0, 18.0), "Needs a map (U: unwrap)", u.theme.gold) }
+    }
+    let p = Place { area, id: n.id, i, covers, detail: k >= TINY, x: b.x, y: b.y, w: b.w }
+    for o in 0..n.kind.outs() {
+        u.text_right(p.line(o), n.kind.out_name(o), u.theme.text)
+        let d = dot_out(o)
+        node_dot(mut u, b.x + d.0, b.y + d.1, n.kind.out_sort(o), "$name ${n.id} gives ${n.kind.out_name(o)}")
+    }
+    let at = n.kind.outs()
+    if n.kind.ways() > 0 {
+        node_way(mut u, n, p, p.line(at), mut e)
+        at += 1
+    }
+    if n.kind == .Picture { node_photo(mut m, mut u, n, p, p.line(at), mut e) }
+    if n.kind == .Ramp { node_ramp(mut m, mut u, n, p, p.line(at), p.line(at + 1), mut e) }
+    for j in 0..n.ins.len() {
+        if !n.uses(j) { continue }
+        let d = dot_in(n, j)
+        node_dot(mut u, b.x + d.0, b.y + d.1, n.kind.in_sort(j), "$name ${n.id} takes ${n.kind.in_name(j)}")
+        node_input(mut u, n, j, p, mut e)
+    }
+}
+priv fn node_dot(mut u: bee_ui.Ui, x: f32, y: f32, f: bee_scene.Flow, name: str) {
+    let r = bee_ui.Rect.new(x - 5.0, y - 5.0, 10.0, 10.0)
+    u.draw.rect(r, 5.0, bee_ui.Color.hex(0x101010))
+    u.draw.rect(r.inset(1.0), 4.0, flow_color(f))
+    u.mark(name, r)
+}
+/// Which of its ways it works in.
+priv fn node_way(mut u: bee_ui.Ui, n: bee_scene.Node, p: Place, r: bee_ui.Rect, mut e: Edit) {
+    if !p.detail {
+        u.text_fit(r, n.way_name(), u.theme.text)
+        return
+    }
+    p.begin(mut u, r)
+    if u.chooser_in(r, "Way", n.way_name()) {
+        for i in 0..n.kind.ways() {
+            if n.kind == .Wave && i % 8 == 0 { u.group(["As a sine", "As a saw", "As a triangle"][i / 8 % 3]) }
+            if u.item_if("${n.kind.way_name(i)}##way $i", "", true, i == n.way.to_u64()) {
+                e.net.nodes[p.i].way = i.to_u32()
+                e.what = "${n.kind.id()}: ${n.kind.way_name(i)}"
+            }
+        }
+        u.end_menu()
+    }
+    u.end_spot()
+}
+const PARTS: [str; 4] = ["Randomness", "Detail Roughness", "Mortar Smooth", "Offset"]
+/// The value of an input, where no line goes. The surface's own values are those of the material.
+priv fn node_input(mut u: bee_ui.Ui, n: bee_scene.Node, i: u64, p: Place, mut e: Edit) {
+    let name = n.kind.in_name(i)
+    let r = p.line(n.line_of(i))
+    if n.ins[i].from.is_some() || n.kind.in_place(i) || !p.detail {
+        u.text_fit(r, name, u.theme.text)
+        return
+    }
+    let surface = n.kind == .Surface
+    let v = if !surface { bee_ops.node_told(n.kind, i, n.ins[i].value) } else if i == 0 { e.own.color } else if i == 1 { [e.own.metallic; 3] } else { [e.own.roughness; 3] }
+    let was = v
+    match n.kind.in_sort(i) {
+        .Color => {
+            p.begin(mut u, r)
+            let c: [f32; 3] = [v[0].max(0.0).min(1.0), v[1].max(0.0).min(1.0), v[2].max(0.0).min(1.0)]
+            if u.color(name, mut c) { v = c }
+            u.end_spot()
+        }
+        .Number => {
+            p.begin(mut u, r)
+            let part = surface || name.ends_with("Factor") || PARTS.find_index({ w => w == name }).is_some() || (n.kind == .Noise && name == "Roughness")
+            let x = v[0]
+            if part && x >= 0.0 && x <= 1.0 { let _ = u.slider(name, mut x, 0.0, 1.0) } else { let _ = u.number(name, mut x, (x.abs() * 0.01).max(0.005), -1.0e5, 1.0e5) }
+            v = [x; 3]
+            u.end_spot()
+        }
+        .Normal => {}
+        .Vector => {
+            u.text_fit(r, name, u.theme.text)
+            let low = p.line(n.line_of(i) + 1)
+            p.begin(mut u, low)
+            let w = (low.w + 3.0) / 3.0
+            let turns = name == "Rotation"
+            for j in 0..3 {
+                let x = v[j]
+                let _ = u.number_in(bee_ui.Rect.new(low.x + w * j.to_f32(), low.y, w - 3.0, low.h), "$name ${["X", "Y", "Z"][j]}", mut x, if turns { "°" } else { "" }, if turns { 0.5 } else { (x.abs() * 0.01).max(0.005) }, -1.0e5, 1.0e5, u.theme.axes[j])
+                v[j] = x
+            }
+            u.end_spot()
+        }
+    }
+    if v == was { return }
+    if surface { match i { 0 => e.own.color = v, 1 => e.own.metallic = v[0], _ => e.own.roughness = v[0] } } else {
+        // Only what was changed: the way there and back would move the others a little.
+        let to = bee_ops.node_kept(n.kind, i, v)
+        for j in 0..3 { if v[j] != was[j] { e.net.nodes[p.i].ins[i].value[j] = to[j] } }
+    }
+    e.what = "${n.kind.id()}: $name"
+}
+/// Which picture it shows.
+priv fn node_photo(mut m: Model, mut u: bee_ui.Ui, n: bee_scene.Node, p: Place, r: bee_ui.Rect, mut e: Edit) {
+    let name = if n.picture is .Some(k) { m.doc.ed.scene.pictures[k].name.clone() } else { "Choose a picture" }
+    if !p.detail {
+        u.text_fit(r, name, u.theme.text)
+        return
+    }
+    p.begin(mut u, r)
+    if u.chooser_in(r, "Which picture", name) {
+        if u.item("Open a picture…", "") { m.nodes.opens = .Some(n.id) }
+        let all = m.doc.ed.scene.pictures_used()
+        if !all.is_empty() { u.group("In this scene") }
+        for k in all {
+            let q: view bee_scene.Picture = m.doc.ed.scene.pictures[k]
+            let same = if n.picture is .Some(had) { had == k } else { false }
+            if u.item_if("${q.name}##picture $k", "${q.image.w} × ${q.image.h}", true, same) && !same {
+                e.net.nodes[p.i].picture = .Some(k)
+                e.what = "Picture"
+            }
+        }
+        u.group("")
+        if u.item_if("None##picture", "", true, n.picture.is_none()) && n.picture.is_some() {
+            e.net.nodes[p.i].picture = .None
+            e.what = "Picture"
+        }
+        u.end_menu()
+    }
+    u.end_spot()
+}
+/// The colours of a ramp: the strip with its marks, and the one that is worked at.
+priv fn node_ramp(mut m: Model, mut u: bee_ui.Ui, n: bee_scene.Node, p: Place, r: bee_ui.Rect, low: bee_ui.Rect, mut e: Edit) {
+    let bar = bee_ui.Rect.new(r.x + 3.0, r.y + 2.0, r.w - 6.0, r.h - 6.0)
+    let w = bar.w / 44.0
+    for i in 0..44u32 { u.draw.rect(bee_ui.Rect.new(bar.x + w * i.to_f32(), bar.y, w + 0.4, bar.h), 0.0, tint_of(bee_ops.node_told(.Color, 0, ramp_at(n, (i.to_f32() + 0.5) / 44.0)))) }
+    if !p.detail { return }
+    let last = n.stops.len() - 1
+    // Only one ramp is worked at: the others show their first colour, until one of their marks is taken.
+    let first: u64 = if m.nodes.stop.0 == n.id { std.num.min(m.nodes.stop.1, last) } else { 0 }
+    let k = first
+    p.begin(mut u, r)
+    u.spot(r, "Colours")
+    u.tip("Drag a mark. Its place and colour are below")
+    if u.slides() is .Some(by) {
+        let x = (u.input.x - bar.x) / bar.w
+        if u.input.pressed[0] {
+            m.nodes.stop = (n.id, k)
+            // Of those that lie together the one that can go that way.
+            k = 0
+            for i in 1..last + 1 { if (n.stops[i].0 - x).abs() < (n.stops[k].0 - x).abs() { k = i } }
+            while k < last && n.stops[k + 1].0 == n.stops[k].0 && x > n.stops[k].0 { k += 1 }
+        } else if by.0 != 0.0 {
+            let v = x.max(if k > 0 { n.stops[k - 1].0 } else { 0.0 }).min(if k < last { n.stops[k + 1].0 } else { 1.0 })
+            if !v.is_nan() && v != n.stops[k].0 {
+                e.net.nodes[p.i].stops[k].0 = v
+                e.what = "Ramp"
+            }
+        }
+    }
+    u.end_spot()
+    for i in 0..n.stops.len() {
+        let q = bee_ui.Rect.new(bar.x + n.stops[i].0 * bar.w - 3.0, bar.y + 3.0, 6.0, bar.h + 1.0)
+        u.draw.rect(q, 2.0, bee_ui.Color.hex(if i == k { 0xffffff } else { 0x101010 }))
+        u.draw.rect(q.inset(1.0), 1.0, tint_of(bee_ops.node_told(.Color, 0, n.stops[i].1)))
+    }
+    p.begin(mut u, low)
+    k = ramp_stop(mut m, mut u, n, p, low, k, mut e)
+    u.end_spot()
+    if k != first { m.nodes.stop = (n.id, k) }
+}
+/// More colours or fewer, and the place and the colour of the one that is worked at. Gives which one that is then.
+priv fn ramp_stop(mut m: Model, mut u: bee_ui.Ui, n: bee_scene.Node, p: Place, r: bee_ui.Rect, k: u64, mut e: Edit) -> u64 {
+    let last = n.stops.len() - 1
+    let adds = u.button_as(bee_ui.Rect.new(r.x, r.y, 18.0, r.h), "Add a colour", "+")
+    u.tip("One more colour")
+    let takes = u.button_as(bee_ui.Rect.new(r.x + 20.0, r.y, 18.0, r.h), "Remove the colour", "−") && last > 0
+    u.tip("Without this colour")
+    if adds {
+        if n.stops.len() >= bee_scene.STOPS {
+            m.doc.ed.say("${bee_scene.STOPS} colours at most", true)
+            return k
+        }
+        // In the widest gap beside it, or behind the last one.
+        let after = if k < last && (k == 0 || n.stops[k + 1].0 - n.stops[k].0 >= n.stops[k].0 - n.stops[k - 1].0) { k } else if k > 0 { k - 1 } else { k }
+        let t = if after < last { (n.stops[after].0 + n.stops[after + 1].0) * 0.5 } else { (n.stops[after].0 + 1.0) * 0.5 }
+        let new = [n.stops[i] for i in 0..after + 1]
+        new.push((t, ramp_at(n, t)))
+        for i in after + 1..last + 1 { new.push(n.stops[i]) }
+        e.net.nodes[p.i].stops = new
+        e.what = "Ramp"
+        return after + 1
+    }
+    if takes {
+        e.net.nodes[p.i].stops = [n.stops[i] for i in 0..last + 1 if i != k]
+        e.what = "Ramp"
+        return std.num.min(k, last - 1)
+    }
+    let v = n.stops[k].0
+    if u.number_in(bee_ui.Rect.new(r.x + 41.0, r.y, 46.0, r.h), "Place of the colour", mut v, "", 0.003, if k > 0 { n.stops[k - 1].0 } else { 0.0 }, if k < last { n.stops[k + 1].0 } else { 1.0 }, u.theme.dim) {
+        e.net.nodes[p.i].stops[k].0 = v
+        e.what = "Ramp"
+    }
+    let c = bee_ops.node_told(.Color, 0, n.stops[k].1)
+    if u.color_in(bee_ui.Rect.new(r.x + 90.0, r.y, r.w - 90.0, r.h), "The colour", mut c) {
+        e.net.nodes[p.i].stops[k].1 = bee_ops.node_kept(.Color, 0, c)
+        e.what = "Ramp"
+    }
+    k
+}
+/// What was kept of areas that are gone.
+fn forget_nodes(mut m: Model) {
+    let left = m.desk.areas.with_kind(NODES)
+    for id in m.nodes.panes.keys() { if !left.contains(id) { let _ = m.nodes.panes.remove(id) } }
+}

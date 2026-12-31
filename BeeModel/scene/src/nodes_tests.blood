@@ -1,0 +1,276 @@
+namespace bee_scene
+
+priv fn three_same(v: f32) -> [f32; 3] { [v; 3] }
+priv fn picture_of(w: u32, h: u32, move dots: Vec<u8>) -> Picture { Picture { name: "p", image: bee_exchange.Image { w, h, dots }, holes: true, bright: [lights([i.to_f32() / 255.0, 0.0, 0.0]).x for i in 0..256] } }
+/// Black and opaque, and white and half clear.
+priv fn two_dots() -> Picture { picture_of(2, 1, [0, 0, 0, 255, 255, 255, 255, 128]) }
+priv fn cloud_net() -> NodeNet {
+    let n = NodeNet.new()
+    let none: [(str, f32); 0] = []
+    let k = n.with_node(.Noise, "", none)
+    n.tied([(k, 0, 0, 0)])
+    n
+}
+const P: Vec3 = Vec3 { x: 0.31, y: 0.42, z: 0.53 }
+priv fn at_whole(p: Vec3, wide: f32) -> PointOn { PointOn { own: p, whole: p, wide, blur: wide, ..PointOn.none() } }
+
+priv fn numbers_of(s: str) -> Vec<f32> { [std.num.parse_f32(w) ?? 0.0 for w in s.split(" ") if !w.is_empty()] }
+/// `../samples/blender_nodes.txt` says how it is laid out.
+test "each kind of node gives what Blender gives" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read(std.path.join("BeeModel/scene/samples", "blender_nodes.txt"))?.to_str()?
+        // Of a ramp.
+        let stops: [[f32; 3]; 6] = [[0.1, 0.0, 0.0], [0.9, 0.2, 0.1], [0.4, 0.0, 0.0], [0.1, 0.8, 0.3], [0.85, 0.0, 0.0], [0.2, 0.3, 1.0]]
+        let lines: u64 = 0
+        for line in text.split("\n") {
+            if line.is_empty() || line.starts_with("#") { continue }
+            lines += 1
+            let parts = line.split("|")
+            let head = parts[0].split(" ")
+            let id = if head[0] == "Vectors" { "Vector Math" } else if head[0] == "Relief" { "Normal Map" } else { head[0] }
+            let .Some(kind) = NodeKind.of(id) else {
+                assert false
+                continue
+            }
+            let way = numbers_of(head[1])[0].to_u32()
+            let out = numbers_of(head[2])[0].to_u64()
+            let near = numbers_of(head[3])[0]
+            for k in 1..parts.len() {
+                let sides = parts[k].split("=")
+                let v = numbers_of(sides[0])
+                let want = numbers_of(sides[1])
+                let a: [[f32; 3]; 14] = [[0.0; 3]; 14]
+                for i in 0..v.len() { a[i / 3][i % 3] = v[i] }
+                let got = if kind == .Ramp { ramp_at(stops, 0, 3, way, a[0][0]) } else { node_gives(kind, way, out, a, PointOn.none()) }
+                if kind == .Split { for c in 0..3 { got[c] = node_gives(kind, way, c, a, PointOn.none())[0] } }
+                for c in 0..3 { if !((got[c] - want[c]).abs() < near + want[c].abs() * 2.0e-4) {
+                    dbg("${head[0]} $way $out at ${v[0]}: ${got[c]}, not ${want[c]}")
+                    assert false
+                } }
+            }
+        }
+        assert lines == 145
+    }
+}
+test "what a kind has is what its lists say" {
+    assert NodeKind.of("Vector Math") == .Some(.Vectors) && NodeKind.of("Nothing").is_none()
+    for i in 0..NODE_KINDS.len() { assert NODE_KINDS[i].number() == i && NodeKind.of(NODE_KINDS[i].id()) == .Some(NODE_KINDS[i]) }
+    let n: NodeKind = .Noise
+    assert n.ins() == 6 && n.outs() == 2 && n.ways() == 0 && n.in_name(2) == "Detail" && n.in_usual(1) == 5.0 && n.in_place(0) && n.out_sort(1) == .Color
+    let m: NodeKind = .Math
+    assert m.ways() == 41 && m.way_name(40) == "Floored Modulo"
+    let w: NodeKind = .Wave
+    assert w.ways() == 24 && w.way_name(14) == "Saw Rings Z"
+}
+test "a net is worked out and run" {
+    let none: Map<u64, u64> = Map.new()
+    let bare: [(str, f32); 0] = []
+    let n = cloud_net()
+    let ramp = n.with_node(.Ramp, "", bare)
+    let turned = n.with_node(.Invert, "", bare)
+    n.tied([(1, 0, ramp, 0), (ramp, 0, 0, 0), (ramp, 0, turned, 0), (turned, 0, 0, 2)])
+    let w = n.words([])
+    assert n.is_sound() && NodeNet.of_words(w, none) == .Some(n.clone())
+    assert NodeNet.of_words(w[..w.len() - 1], none).is_none()
+    let round = n.clone()
+    round.nodes[1].ins[1].from = .Some((turned, 0))
+    assert !round.is_sound() && NodeNet.of_words(round.words([]), none).is_none()
+    assert n.link(turned, 0, 1, 1) == .Err("that would go round in a circle")
+    let want = cloud(P.times(5.0), 2.0, 0.5, 2.0, 0.0)
+    if n.tape() is .Ok(t) {
+        let f = t.run(at_whole(P, 0.0), [])
+        assert (f.color.x - want).abs() < 1.0e-6 && (f.roughness - (1.0 - want)).abs() < 1.0e-5 && f.metallic == 0.0 && f.normal.is_none()
+    } else { assert false }
+    assert n.remove(ramp).is_ok() && n.is_sound() && n.remove(0).is_err()
+    if n.tape() is .Ok(t) { assert t.run(at_whole(P, 0.0), []).color == Vec3.new(0.8, 0.8, 0.8) } else { assert false }
+}
+test "many values at once fit, layer on layer" {
+    let bare: [(str, f32); 0] = []
+    let n = NodeNet.new()
+    let last = n.with_node(.Value, "", bare)
+    for _ in 0..200 {
+        let k = n.with_node(.Math, "Add", [("B", 0.001)])
+        n.tied([(last, 0, k, 0)])
+        last = k
+    }
+    n.tied([(last, 0, 0, 1)])
+    if n.tape() is .Ok(t) { assert (t.run(PointOn.none(), []).metallic - 0.7).abs() < 1.0e-3 } else { assert false }
+    // Each with a mask of its own, and all of it as the height of a bump too.
+    let m = NodeNet.new()
+    last = m.with_node(.Picture, "", bare)
+    m.nodes[1].picture = .Some(0)
+    for i in 0..40u32 {
+        let noise = m.with_node(.Noise, "", [("Scale", i.to_f32() + 1.0)])
+        let mix = m.with_node(.Mix, "", bare)
+        m.tied([(noise, 0, mix, 0), (last, 0, mix, 1)])
+        last = mix
+    }
+    m.tied([(last, 0, 0, 0)])
+    assert tape_of(m, false, true).is_ok()
+    let plain = if m.tape() is .Ok(t) { t.run(PointOn.none(), [two_dots()]).color } else { Vec3.zero() }
+    let bump = m.with_node(.Bump, "", bare)
+    m.tied([(last, 0, bump, 2), (bump, 0, 0, 3)])
+    assert tape_of(m, false, true).is_err()
+    if m.tape() is .Ok(t) { assert t.run(PointOn.none(), [two_dots()]).color == plain } else { assert false }
+    // A long row of bumps costs what it is, and not each what all before it cost.
+    let b = cloud_net()
+    last = 1
+    for _ in 0..60 {
+        let k = b.with_node(.Bump, "", bare)
+        b.tied([(last, 0, k, 2)])
+        last = k
+    }
+    b.tied([(last, 0, 0, 3)])
+    if b.tape() is .Ok(t) { assert t.code.len() < 1000 } else { assert false }
+}
+test "a picture is read, and a bump looks beside" {
+    let bare: [(str, f32); 0] = []
+    let n = NodeNet.new()
+    let at = n.with_node(.Place, "", bare)
+    let k = n.with_node(.Picture, "", bare)
+    let b = n.with_node(.Bump, "", bare)
+    n.nodes[2].picture = .Some(0)
+    n.tied([(at, 1, k, 0), (k, 0, 0, 0), (k, 1, 0, 2), (k, 0, b, 2), (b, 0, 0, 3)])
+    let .Ok(t) = n.tape() else {
+        assert false
+        return
+    }
+    // The picture is asked three times for the bump, and by itself for its colour and for how opaque it is.
+    assert t.pictures.len() == 5
+    for i in 0..5 { assert t.code[t.pictures[i].0] == i.to_u32() + 1 }
+    let f = t.run(PointOn { own: Vec3.new(0.5, 0.5, 0.0), ..PointOn.none() }, [two_dots()])
+    assert (f.color.x - 0.5).abs() < 1.0e-3 && (f.roughness - 0.75).abs() < 0.01 && f.normal is .Some(v) && v.x < -0.01 && v.y.abs() < 1.0e-4
+    let there: Map<u64, u64> = Map.new()
+    there.insert(4, 0)
+    assert NodeNet.of_words(n.words([4]), there) == .Some(n.clone()) && n.pictures() == [0]
+    assert NodeNet.of_words(n.words([4]), Map.new()) is .Some(m) && m.nodes[2].picture.is_none()
+    n.nodes[1].picture = .Some(0)
+    assert !n.is_sound()
+}
+test "a net tells how fine its noise is, and noise that is too fine to be seen is left out" {
+    // A look that is narrow enough has all of it, to the last bit: five layers, the finest sixteen times as fine.
+    let all = cloud(P, 4.0, 0.5, 2.0, 0.0)
+    assert cloud(P, 4.0, 0.5, 2.0, 2.0 / 3.0 / 16.0) == all && cloud(P, 4.0, 0.5, 2.0, 2.0 / 3.0 / 15.0) != all
+    // Noise by itself is in the box around the object, five cells along it. Its layers are as fine as each other, and all but the
+    // first so low that they go: at two cells there is only that one.
+    let n = cloud_net()
+    n.nodes[1].ins[3].value = three_same(0.1)
+    n.nodes[1].ins[4].value = three_same(1.0)
+    let gone: f32 = 1.0e6
+    let whole = cloud(P.times(5.0), 2.0, 0.1, 1.0, 0.0)
+    let high = cloud(P.times(5.0), 2.0, 0.1, 1.0, gone)
+    assert whole != high && stretched_to(n, 1, 0) is .Some(s) && s.0 == 2
+    if n.tape() is .Ok(t) {
+        assert t.run(at_whole(P, 0.0), []).color.x == whole && t.run(at_whole(P, 0.001), []).color.x == whole
+        assert t.run(at_whole(P, 0.4), []).color.x == high && t.run(at_whole(P, 0.39), []).color.x != high
+    } else { assert false }
+    // By way of the object's own space, three times as fine along X, and turned after that: a step along X is still three times as
+    // long, wherever it points now.
+    let bare: [(str, f32); 0] = []
+    let place = n.with_node(.Place, "", bare)
+    let map = n.with_node(.Mapping, "", bare)
+    n.tied([(place, 1, map, 0), (map, 0, 1, 0)])
+    n.nodes[3].ins[3].value = [3.0, 1.0, 1.0]
+    n.nodes[3].ins[2].value = [0.3, -1.1, 2.0]
+    if stretched_to(n, 1, 0) is .Some(s) { assert s.0 == 1 && (Vec3.of(s.1[0]).length() - 3.0).abs() < 1.0e-5 && (Vec3.of(s.1[1]).length() - 1.0).abs() < 1.0e-5 } else { assert false }
+    if n.tape() is .Ok(t) {
+        assert t.run(at_whole(P, 0.1334), []) == t.run(at_whole(P, gone), []) && t.run(at_whole(P, 0.13), []) != t.run(at_whole(P, gone), [])
+        // Only along the surface: a wall that looks along X has nothing of how fine it is that way.
+        let wall = PointOn { flat: Vec3.axis(0), ..at_whole(P, 0.39) }
+        assert t.run(wall, []) != t.run(PointOn { wide: gone, ..wall }, []) && t.run(PointOn { wide: 0.401, ..wall }, []) == t.run(PointOn { wide: gone, ..wall }, [])
+    } else { assert false }
+    // What comes from somewhere else isn't known: all of it is kept.
+    n.tied([(place, 3, 1, 0)])
+    assert stretched_to(n, 1, 0).is_none()
+}
+test "nets that are ready work, and none of their nodes lies on another" {
+    for name in READY_NETS {
+        if ready_net(name) is .Some(n) { assert n.is_sound() && n.tape().is_ok() && !n.is_crowded() } else { assert false }
+    }
+    assert ready_net("Nothing").is_none()
+    let n = NodeNet.new()
+    let k = n.with_node(.Math, "Sine", [("A", 1.0)])
+    assert n.nodes[1].uses(0) && !n.nodes[1].uses(1) && !n.nodes[1].uses(2) && n.nodes[1].line_of(3) == 3
+    n.tied([(k, 0, 0, 1)])
+    assert n.is_crowded()
+    n.tidy()
+    assert !n.is_crowded() && n.nodes[1].at.0 < n.nodes[0].at.0 && n.free_place(.Noise).1 > 0.0
+}
+test "what is the same is there once among the words" {
+    let s = Scene.of(sample_file())
+    let i = 0u64
+    while s.objects[i].what != .Mesh { i += 1 }
+    let l = s.objects[i].looks[0]
+    s.put_net(i, 0, .Some(NodeNet.new()))
+    let w = Worn {}
+    let mesh = s.objects[i].mesh
+    assert w.wear(s, s.objects[i].looks[0], mesh, false) == 0 && w.words.len() == 1
+    let n = cloud_net()
+    n.nodes[1].ins[0].from = .None
+    s.put_net(i, 0, .Some(n))
+    let own = s.objects[i].looks[0]
+    let a = w.wear(s, own, mesh, false)
+    let long = w.words.len()
+    assert a > 0 && w.wear(s, own, mesh, false) == a && w.words.len() == long
+    // The sliders count for what has no line, and only for that.
+    assert w.wear(s, Look { color: [0.1, 0.2, 0.3], ..own }, mesh, false) == a
+    let b = w.wear(s, Look { roughness: 0.1, ..own }, mesh, false)
+    assert b != a && w.tapes.len() == 2 && (w.tapes[1].1.run(PointOn.none(), []).roughness - 0.1).abs() < 1.0e-6
+    let x = w.around(s, mesh).at(s.meshes[mesh].points[0]).x
+    assert x >= -1.0e-5 && x <= 1.00001
+    s.put_net(i, 0, .None)
+    assert s.objects[i].looks[0] == l
+}
+test "nets go into the file and come back, and those that nothing wears any more go" {
+    let f = sample_file()
+    let s = Scene.of(f)
+    let l: Vec<u64> = [i for i in 0..s.objects.len() if s.objects[i].what == .Mesh]
+    s.put_net(l[0], 0, ready_net("Rust"))
+    s.put_net(l[1], 0, ready_net("Wood"))
+    let _ = s.commit("")
+    let g = s.to_file(f, Camera.new())
+    assert g.nets.len() == f.nets.len() + 2 && g.wears.len() == f.wears.len() + 2
+    let t = Scene.of(g)
+    assert t.net_at(l[0], 0) == ready_net("Rust") && t.net_at(l[1], 0) == ready_net("Wood") && t.missing == s.missing
+    // As it was, it is the same file; and without one, that one is gone.
+    assert t.to_file(g, Camera.new()).nets == g.nets && t.to_file(g, Camera.new()).wears == g.wears
+    t.put_net(l[0], 0, .None)
+    let _ = t.commit("")
+    let h = t.to_file(g, Camera.new())
+    assert h.nets.len() == g.nets.len() - 1 && Scene.of(h).net_at(l[1], 0) == ready_net("Wood") && Scene.of(h).net_at(l[0], 0).is_none()
+}
+test "a value that is dragged leaves one net, and undo brings back the one before" {
+    let s = Scene.of(sample_file())
+    let h = History.new()
+    let i = 0u64
+    while s.objects[i].what != .Mesh { i += 1 }
+    s.put_net(i, 0, ready_net("Clouds"))
+    h.push(s.commit("Nodes"))
+    let had = s.nets.len()
+    for k in 0..50 {
+        let n = s.net_at(i, 0) ?? NodeNet.new()
+        n.nodes[2].ins[1].value = three_same(k.to_f32() * 0.13)
+        s.put_net(i, 0, .Some(n))
+    }
+    h.push(s.commit("Set"))
+    assert s.nets.len() == had + 1 && s.net_at(i, 0) is .Some(n) && n.nodes[2].ins[1].value[0] == 49.0f32 * 0.13
+    let _ = h.undo(mut s)
+    assert s.net_at(i, 0) == ready_net("Clouds")
+    let _ = h.redo(mut s)
+    assert s.net_at(i, 0) != ready_net("Clouds")
+}
+test "a ramp whose colours begin far on among the numbers is run" {
+    let n = NodeNet.new()
+    let ramp = n.add(.Ramp).ok() ?? 0
+    let from = ramp
+    for i in 0..40 {
+        let m = n.add(.Math).ok() ?? 0
+        n.nodes[n.nodes.len() - 1].ins[1].value = three_same(i.to_f32() + 0.5)
+        if i > 0 { let _ = n.link(from, 0, m, 0) }
+        from = m
+    }
+    let _ = n.link(from, 0, ramp, 0)
+    let _ = n.link(ramp, 0, 0, 0)
+    let assert .Ok(t) = n.tape()
+    assert t.numbers.len() > 40 && t.run(PointOn.none(), []).color == Vec3.new(1.0, 1.0, 1.0)
+}

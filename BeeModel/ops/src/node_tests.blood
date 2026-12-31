@@ -1,0 +1,85 @@
+namespace bee_ops
+
+priv fn bare_editor(orders: [str]) -> Editor {
+    let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+    for o in orders { let _ = e.run(o) }
+    e
+}
+priv fn net_sizes(e: Editor) -> (u64, u64) {
+    let a: u64 = if e.scene.net_at(0, 0) is .Some(n) { n.nodes.len() } else { 0 }
+    let b: u64 = if e.scene.objects.len() > 1 && e.scene.net_at(1, 0) is .Some(n) { n.nodes.len() } else { 0 }
+    (a, b)
+}
+priv fn goes(mut e: Editor, order: str) -> bool {
+    match e.run(order) {
+        .Ok(_) => true
+        .Err(why) => {
+            dbg("$order: $why")
+            false
+        }
+    }
+}
+priv fn listed_nodes(mut e: Editor) -> str { e.run("node.list").ok() ?? "" }
+/// The way that the list tells for a node.
+priv fn way_of(mut e: Editor, id: u32) -> str {
+    for l in listed_nodes(mut e).split("\n") { if l.starts_with("$id ") { return ([p.clone() for p in l.split("\"")])[1].clone() } }
+    ""
+}
+test "nodes go on what is shown" {
+    let e = bare_editor(["object.add kind=Cube name=A", "object.add kind=Sphere name=B"])
+    // The active one alone, if nothing is selected; and with the others that are.
+    assert goes(mut e, "select.none") && goes(mut e, "select.object name=B") && goes(mut e, "node.use like=Wood")
+    assert net_sizes(e).0 == 0 && net_sizes(e).1 == 5
+    assert goes(mut e, "select.all") && goes(mut e, "node.use like=Checker") && net_sizes(e).0 == 3 && net_sizes(e).1 == 3
+    assert e.run("node.set id=2 input=Scale vector=1,2,3").is_err() && e.run("node.set id=0 input=Metallic vector=1,1,1").is_err()
+    let state = e.history.state()
+    assert goes(mut e, "node.copy ids=1,2") && e.history.state() != state && listed_nodes(mut e).contains("4 Checker \"Vector\"=<3.Object")
+    // Without the lines from others, unless they are asked for.
+    assert goes(mut e, "node.copy ids=4") && listed_nodes(mut e).contains("5 Checker \"Vector\"=<place")
+    assert goes(mut e, "node.copy ids=4 lines=true") && listed_nodes(mut e).contains("6 Checker \"Vector\"=<3.Object")
+    assert goes(mut e, "node.link from=6 to=4 input=Vector") && e.run("node.link from=4 to=6 input=Scale").is_err()
+    for _ in 0..4u32 { let _ = e.run("edit.undo") }
+    assert net_sizes(e).0 == 3 && net_sizes(e).1 == 3
+    assert e.run("node.use") == .Ok("Only the Surface is left: 2 nodes are gone")
+    assert goes(mut e, "node.clear") && net_sizes(e).0 == 0 && net_sizes(e).1 == 0 && e.run("node.clear").is_err()
+}
+test "pictures and bumps among the nodes" {
+    let e = bare_editor(["object.add kind=Cube name=A", "node.use"])
+    let .Ok(p) = bee_scene.Picture.of("wood.png", DOTS.to_vec()) else { assert false; return }
+    // What bends goes to the normal, and a pattern doesn't; without a map it lies as on a box.
+    assert goes(mut e, "node.add kind=Picture to=0") && goes(mut e, "node.add kind=Bump to=0") && goes(mut e, "node.add kind=Noise to=2")
+    let l = listed_nodes(mut e)
+    for t in ["\"Color\"=<1.Color", "\"Normal\"=<2.Normal", "\"Height\"=<3.Factor", "Picture way=\"Box\"", "picture=none"] { assert l.contains(t) }
+    assert e.run("node.set id=0 input=Normal value=1").is_err() && e.run("node.set id=2 input=Normal vector=0,0,1").is_err() && e.run("node.set id=1 picture=wood.png").is_err()
+    assert e.node_picture(0, 0, 1, .Some(p.clone())).is_ok()
+    assert e.node_picture(0, 0, 2, .Some(p.clone())).is_err() && e.node_picture(0, 0, 9, .Some(p.clone())).is_err() && e.node_picture(0, 3, 1, .Some(p.clone())).is_err()
+    assert e.scene.pictures_used().len() == 1 && listed_nodes(mut e).contains("picture=\"wood.png\" ")
+    assert goes(mut e, "node.set id=1 picture=\"\"") && e.scene.pictures_used().is_empty()
+    assert goes(mut e, "edit.undo") && e.scene.pictures_used().len() == 1
+    assert goes(mut e, "node.add kind=Picture") && goes(mut e, "node.set id=4 picture=wood.png") && e.scene.pictures_used().len() == 1
+    assert e.run("node.set id=3 picture=wood.png").is_err()
+    // What goes to a height is of numbers from then on, unless something takes it for a colour; and no colour goes to a normal.
+    assert goes(mut e, "node.link from=1 to=2 input=Height") && way_of(mut e, 1) == "Box"
+    assert goes(mut e, "node.link from=4 to=2 input=Height") && way_of(mut e, 4) == "Box Numbers"
+    assert goes(mut e, "node.add kind=\"Normal Map\"") && goes(mut e, "node.link from=4 to=5 input=Color") && way_of(mut e, 4) == "Flat Numbers"
+    assert goes(mut e, "node.add kind=Picture way=Ball to=5 input=Color") && way_of(mut e, 6) == "Ball"
+    assert e.run("node.link from=1 to=0 input=Normal").is_err() && goes(mut e, "node.remove ids=4,5,6")
+    // With its picture in a file and back.
+    let f = e.scene.to_file(bee_files.File {}, e.camera)
+    assert f.pictures.len() == 1 && f.nets.len() == 1
+    let again = bee_scene.Scene.of(f)
+    assert again.net_at(0, 0) is .Some(n) && n.nodes.len() == 4 && n.nodes[1].picture == .Some(0u64)
+}
+test "values, ways and colours of nodes" {
+    let e = bare_editor(["object.add kind=Cube name=A", "node.add kind=Ramp to=0", "node.add kind=mix"])
+    assert net_sizes(e).0 == 2 && goes(mut e, "node.add kind=Mix way=multiply x=-400 y=7")
+    assert goes(mut e, "node.set id=1 way=Ease stops=\"1:1,1,1 0:0,0,0 0.5:1,0.4,0\"") && listed_nodes(mut e).contains("way=\"Ease\" \"Factor\"=0.5000 stops=\"0.000:0.000,0.000,0.000 0.500:1.000,0.400,0.000 1.000:1.000,1.000,1.000\"")
+    assert goes(mut e, "node.set id=2 input=a vector=1,0.5,0") && listed_nodes(mut e).contains("\"A\"=1.000,0.500,0.000")
+    assert goes(mut e, "node.set id=0 input=Roughness value=0.25") && e.scene.objects[0].looks[0].roughness == 0.25
+    assert goes(mut e, "node.move ids=2 x=10 y=1") && e.scene.net_at(0, 0) is .Some(n) && n.nodes[2].at == (-390.0f32, 8.0f32)
+    assert goes(mut e, "node.link from=1 to=2 input=B") && goes(mut e, "node.unlink id=2 input=B") && goes(mut e, "node.tidy")
+    let state = e.history.state()
+    for bad in ["node.unlink id=2 input=B", "node.add kind=Nothing", "node.add kind=Surface", "node.remove ids=0", "node.remove ids=1,x", "node.set id=1", "node.set id=1 stops=\"0:0,0\"", "node.set id=1 stops=\"2:0,0,0\"", "node.set id=2 way=Sideways", "node.set id=2 input=A vector=2,0,0", "node.set id=9 way=Mix", "node.link from=1 to=1 input=Factor", "node.link from=1 output=Nothing to=0 input=Color", "node.set id=0 input=Roughness value=2", "node.add kind=Noise slot=2", "node.move ids=1 x=0 y=nan"] {
+        assert e.run(bad).is_err() && e.history.state() == state && !e.scene.is_open()
+    }
+}

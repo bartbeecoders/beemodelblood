@@ -137,21 +137,109 @@ pub fn Scene.put_picture(mut s: Scene, i: u64, slot: u64, picture: Option<u64>) 
     }
     s.paint(i, slot, l)
 }
-/// The pictures that something shows.
+/// The pictures that something shows, or has in its nodes.
 pub fn Scene.pictures_used(s: Scene) -> Vec<u64> {
     let used: Vec<bool> = Vec.filled(s.pictures.len(), false)
-    for o in s.objects { if !o.gone { for l in o.looks { if l.cover is .Some(c) { used[c.picture] = true } } } }
+    mark_pictures(s, mut used)
     [i for i in 0..used.len() if used[i]]
+}
+/// Marks the pictures that lie on something or are in its nodes.
+priv fn mark_pictures(s: Scene, mut used: Vec<bool>) {
+    let seen: Set<u64> = Set.new()
+    for o in s.objects { if !o.gone { for l in o.looks {
+        if l.cover is .Some(c) { used[c.picture] = true }
+        if l.net is .Some(k) && seen.insert(k) { for p in s.nets[k].pictures() { used[p] = true } }
+    } } }
 }
 /// Puts one among the scene's, unless it is there, and says where.
 pub fn Scene.keep_picture(mut s: Scene, move p: Picture) -> u64 { take_picture(mut s, move p) }
 
 // ---- in files
-/// Which net of nodes the slots of things have: by the thing and the slot.
-priv fn worn_in(f: bee_files.File) -> Map<(u32, u32), u32> {
-    let out: Map<(u32, u32), u32> = Map.new()
-    for w in f.wears { out.insert((w[0], w[1]), w[2]) }
+/// Gives a slot, and all that is of its material, a net of nodes, or with `None` takes it off.
+pub fn Scene.put_net(mut s: Scene, i: u64, slot: u64, move n: Option<NodeNet>) {
+    s.touch(i)
+    let l = Look { net: .None, odd_net: .None, ..s.objects[i].looks[slot] }
+    let was = s.objects[i].looks[slot].net
+    if move n is .Some(new) {
+        if s.nets.find_index({ o => o == new }) is .Some(k) { l.net = .Some(k) } else if s.is_own_net(was) {
+            // One that this very change made takes the new state: a value that is dragged doesn't leave a net for each step.
+            let k = s.nets.len() - 1
+            s.nets[k] = new
+            l.net = .Some(k)
+        } else {
+            l.net = .Some(s.nets.len())
+            s.nets.push(move new)
+            s.net_origins.push(.None)
+        }
+    }
+    s.paint(i, slot, l)
+}
+/// The last net, and the open transaction made it.
+priv fn Scene.is_own_net(s: Scene, net: Option<u64>) -> bool { if net is .Some(k) && s.open is .Some(o) { k + 1 == s.nets.len() && k >= o.nets } else { false } }
+/// The net of a slot.
+pub fn Scene.net_at(s: Scene, i: u64, slot: u64) -> Option<NodeNet> { if s.objects[i].looks[slot].net is .Some(k) { .Some(s.nets[k].clone()) } else { .None } }
+
+/// Which net of nodes the slots of things have, by the thing and the slot: among the scene's, or in the file if it can't be
+/// shown.
+priv fn worn_in(s: Scene, f: bee_files.File) -> Map<(u32, u32), (Option<u64>, Option<u32>)> {
+    let places: Map<u32, u64> = Map.new()
+    for i in 0..s.nets.len() { if s.net_origins[i] is .Some(k) { places.insert(k, i) } }
+    let out: Map<(u32, u32), (Option<u64>, Option<u32>)> = Map.new()
+    for w in f.wears {
+        let own = places.lookup(w[2])
+        out.insert((w[0], w[1]), (own, if own.is_none() { .Some(w[2]) } else { .None }))
+    }
     out
+}
+/// Takes over the nets of the file that this version knows.
+priv fn load_nets(mut s: Scene, f: bee_files.File) {
+    let pictures = pictures_in(s)
+    for i in 0..f.nets.len() { if NodeNet.of_words(f.nets[i], pictures) is .Some(n) {
+        s.nets.push(move n)
+        s.net_origins.push(.Some(i.to_u32()))
+    } }
+}
+/// The numbers of the file's pictures that are in a net of its, from 1.
+priv fn pictures_named(f: bee_files.File, net: u64) -> Vec<u64> {
+    let all: Map<u64, u64> = Map.new()
+    for i in 0..f.pictures.len() { all.insert(i + 1, i + 1) }
+    if NodeNet.of_words(f.nets[net], all) is .Some(n) { n.pictures() } else { [] }
+}
+/// How many pictures of its nets couldn't be read.
+priv fn pictures_lost(s: Scene, f: bee_files.File) -> u64 {
+    let there = pictures_in(s)
+    let lost: Set<u64> = Set.new()
+    for i in 0..f.nets.len() { for p in pictures_named(f, i) { if !there.contains(p) { let _ = lost.insert(p) } } }
+    lost.len()
+}
+/// The number that each net of the scene has in the file, from 0. Those that something has and that aren't there yet are added.
+/// `pictures`: see `keep_pictures`.
+priv fn keep_nets(s: Scene, pictures: [u32], mut f: bee_files.File) -> Vec<u32> {
+    let used: Vec<bool> = Vec.filled(s.nets.len(), false)
+    for o in s.objects { if !o.gone { for l in o.looks { if l.net is .Some(k) { used[k] = true } } } }
+    let out: Vec<u32> = []
+    for i in 0..s.nets.len() {
+        if s.net_origins[i] is .Some(k) { out.push(k) } else {
+            out.push(f.nets.len().to_u32())
+            if used[i] { f.nets.push(s.nets[i].words(pictures)) }
+        }
+    }
+    out
+}
+/// Takes those out of the file that something wore, `had`, and that nothing wears any more.
+priv fn drop_nets(had: [[u32; 3]], mut f: bee_files.File) {
+    let wore: Set<u32> = Set.new()
+    for w in had { let _ = wore.insert(w[2]) }
+    let wears: Set<u32> = Set.new()
+    for w in f.wears { let _ = wears.insert(w[2]) }
+    let to: Vec<u32> = []
+    let left: Vec<Vec<u32>> = []
+    for i in 0..f.nets.len() {
+        to.push(left.len().to_u32())
+        if wears.contains(i.to_u32()) || !wore.contains(i.to_u32()) { left.push(f.nets[i].clone()) }
+    }
+    f.nets = left
+    for i in 0..f.wears.len() { if f.wears[i][2].to_u64() < to.len() { f.wears[i][2] = to[f.wears[i][2].to_u64()] } }
 }
 /// Where among the scene's each picture of its file is, by its number there, from 1.
 priv fn pictures_in(s: Scene) -> Map<u64, u64> {
@@ -166,17 +254,20 @@ priv fn load_pictures(mut s: Scene, f: bee_files.File) {
         if t.paint is .Some(p) { load_picture(mut s, f, p.values, mut tried) }
         for m in t.more { if m.values.len() > 5 { load_picture(mut s, f, m.values[5..], mut tried) } }
     }
+    for i in 0..f.nets.len() { for p in pictures_named(f, i) { load_numbered(mut s, f, p, mut tried) } }
 }
 /// `v`: as `cover_of` has it. One that can't be read is left out.
 priv fn load_picture(mut s: Scene, f: bee_files.File, v: [f32], mut tried: Set<u64>) {
     if v.len() < 13 { return }
-    let n = v[9].to_u64()
+    load_numbered(mut s, f, v[9].to_u64(), mut tried)
+}
+priv fn load_numbered(mut s: Scene, f: bee_files.File, n: u64, mut tried: Set<u64>) {
     if n < 1 || n > f.pictures.len() || !tried.insert(n) { return }
     // Its file isn't kept a second time.
     if Picture.of(f.pictures[n - 1].name, f.pictures[n - 1].data.clone()) is .Ok(p) { s.pictures.push(Picture { origin: .Some((n - 1).to_u32()), data: [], ..p }) }
 }
 /// What the thing at that place is made of, and what its materials are called: one for each slot.
-priv fn made_in(t: bee_files.Thing, at: u64, pictures: Map<u64, u64>, worn: Map<(u32, u32), u32>) -> (Vec<Look>, Vec<str>) {
+priv fn made_in(t: bee_files.Thing, at: u64, pictures: Map<u64, u64>, worn: Map<(u32, u32), (Option<u64>, Option<u32>)>) -> (Vec<Look>, Vec<str>) {
     let first = Look { color: t.color, metallic: t.surface[0], roughness: t.surface[1] }
     let called = ""
     if t.paint is .Some(p) {
@@ -190,7 +281,10 @@ priv fn made_in(t: bee_files.Thing, at: u64, pictures: Map<u64, u64>, worn: Map<
         looks.push(if v.len() < 5 { looks[0] } else { painted(Look { color: [v[0], v[1], v[2]], metallic: v[3], roughness: v[4] }, v.slice(5, v.len()), pictures) })
         names.push(m.name.clone())
     }
-    for k in 0..looks.len() { looks[k].net = worn.lookup((at.to_u32(), k.to_u32())) }
+    for k in 0..looks.len() { if worn.lookup((at.to_u32(), k.to_u32())) is .Some(w) {
+        looks[k].net = w.0
+        looks[k].odd_net = w.1
+    } }
     (looks, names)
 }
 /// `v`: the glow (3), how strong, glass, ior, coat, that one's roughness, alpha; and then what lies on it.
@@ -216,7 +310,7 @@ priv fn put_looks(o: Object, pictures: [u32], mut t: bee_files.Thing) {
         if i == 0 {
             t.color = l.color
             t.surface = [l.metallic, l.roughness]
-            if !called.is_empty() || l != (Look { color: l.color, metallic: l.metallic, roughness: l.roughness, net: l.net }) { t.paint = .Some(bee_files.Paint { name: called, values: rest }) }
+            if !called.is_empty() || l != (Look { color: l.color, metallic: l.metallic, roughness: l.roughness, net: l.net, odd_net: l.odd_net }) { t.paint = .Some(bee_files.Paint { name: called, values: rest }) }
             continue
         }
         let v: Vec<f32> = [l.color[0], l.color[1], l.color[2], l.metallic, l.roughness]
