@@ -284,14 +284,14 @@ it ends. Scripts leave none, unless `BEE_COPIES` names a folder. `./run.sh savin
 
 ## Importing
 
-File, Import… adds the objects of a Blender, GLB, glTF, OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
+File, Import… adds the objects of a Blender, Rhino, GLB, glTF, OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
 faces, and the colours and pictures (PNG and JPEG) that the OBJ's .mtl file names, if they are beside it. The pictures become part of the scene, and of the file when it is saved. At the bottom
 of the page one chooses which axis is up and a scale, as one unit is a metre here. What isn't taken over is listed.
 
 STEP files (.step, .stp) have solids with exact curves and surfaces. They become meshes, in the size that the file says, with the
 place, name and colours of each part; Round says how fine they become: 16, 32 or 64 parts in a circle. Parts that are there more
 than once share a mesh. An assembly comes as a folder. `./run.sh FILE.obj` starts
-with that file alone, and `run file.import path=x.stl scale=0.001` does it in a script, with `round=64` for STEP.
+with that file alone, and `run file.import path=x.stl scale=0.001` does it in a script, with `round=64` for STEP and Rhino files.
 
 Blender files (.blend) of Blender 4.1 to 5.3 bring a whole scene: meshes, materials with their nodes and pictures, lights, cameras,
 the sky and the settings of pictures, collections as folders, copies, modifiers, keys, and things that fall or are joined. What such a
@@ -301,13 +301,21 @@ sample: F12 makes a picture of it, as Blender does. Bones come with their weight
 movement, and bend here as they do there, normals that were set by hand stay, and a photograph all around gives its light.
 Not yet: modifiers that aren't here.
 
+Rhino files (.3dm) of Rhino 2 to 8 bring their objects in the size that the file says: solids, surfaces, extrusions, meshes, SubDs and
+lights, with names, colours, materials and pictures, layers as folders, and what is hidden or locked. Blocks share their meshes. Solids are made
+from their exact surfaces, as fine as Round says, also when Rhino saved no display meshes (SaveSmall); where that doesn't give a
+closed one, the mesh that Rhino saved is taken. A SubD keeps its few points, with a Subdivision modifier. Lights are bright enough for what
+they point at, as Rhino's have no watts. `./run.sh FILE.3dm` opens one, and `./run.sh rhino` a sample. Not yet: curves by themselves. Left out,
+and listed: points, dimensions and text, hatches, pages for printing, history and what plug-ins put in. Files of Rhino 1 are refused.
+
 GLB and glTF files (.glb, .gltf) bring a whole scene too: meshes, materials, pictures, lights, cameras, and what moves, with a key for each
 frame. Data beside a .gltf comes along if it is in the same folder. `./run.sh toys` opens a sample from Blender. Not yet: bones that bend
 a mesh, shape keys, normals set by hand, and packed meshes (Draco, meshopt).
 
-`BeeModel/exchange` reads OBJ and STL, `BeeModel/gltf` GLB and glTF, `BeeModel/step` STEP and `BeeModel/blend` Blender files, on another thread, so the window goes on. `./run.sh importing`
+`BeeModel/exchange` reads OBJ and STL, `BeeModel/gltf` GLB and glTF, `BeeModel/step` STEP, `BeeModel/rhino` Rhino and `BeeModel/blend` Blender files, on another thread, so the window goes on. `./run.sh importing`
 tests it, and `./run.sh exchange` reads thousands of files, whole and damaged, here and in beemodelrt, and compares what was
-found. `./run.sh blending` does so for Blender and glTF files, and compares the scenes that come of them too, and what is exported. Both need `rustc` and a checkout of beemodelrt beside this one.
+found. `./run.sh blending` does so for Blender and glTF files, and compares the scenes that come of them too, and what is exported. Both need `rustc` and a checkout of beemodelrt beside this one. `./run.sh rhinos FOLDER` compares what is read in Rhino files with what
+McNeel's own `rhino3dm` for Python finds in them, and reads thousands of damaged ones.
 
 ## Exporting
 

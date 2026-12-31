@@ -1,0 +1,369 @@
+/// Curves: straight ones, arcs, B-splines, and those that are put together from others. In metres.
+namespace bee_rhino
+
+/// An arc goes from the angle `from` to `to`, beginning at `x`.
+enum Line { Straight([f64; 3], [f64; 3]), Arc { o: [f64; 3], x: [f64; 3], y: [f64; 3], r: f64, from: f64, to: f64 }, Free(bee_step.Bent) }
+/// A part of a curve, and from which number to which it goes there.
+struct Piece { line: Line, t: (f64, f64) }
+/// Curves in curves, at most.
+const DEEP: u64 = 12
+/// Parts of one curve, at most.
+priv const PIECES: u64 = 200_000
+
+fn is_curve(kind: u64) -> bool { match kind { NURBS_CURVE | LINE_CURVE | ARC_CURVE | POLY_CURVE | POLYLINE_CURVE | CURVE_ON_SURFACE => true, _ => false } }
+fn File.curve(f: File, i: Item, deep: u64) -> Option<Vec<Piece>> {
+    let c = i.body
+    match i.kind {
+        LINE_CURVE => {
+            let _ = f.first(mut c)?
+            let a = f.point(mut c)?
+            let b = f.point(mut c)?
+            .Some([Piece { line: .Straight(a, b), t: f.span(mut c)? }])
+        }
+        ARC_CURVE => {
+            let _ = f.first(mut c)?
+            let o = f.point(mut c)?
+            let x = unit(f.three(mut c)?)?
+            let y = f.three(mut c)?
+            c.skip(24 + 32)?
+            // At right angles, whatever it says.
+            y = unit(plus(y, x, 0.0 - dot(x, y)))?
+            let r = f.f64(mut c)? * f.k
+            c.skip(72)?
+            let (from, to) = f.span(mut c)?
+            if !(r > 0.0 && r.is_finite()) || !(to > from) || to - from > 6.2832 { return .None }
+            .Some([Piece { line: .Arc { o, x, y, r, from, to }, t: f.span(mut c)? }])
+        }
+        NURBS_CURVE => {
+            let b = f.bent(c)?
+            let t = range_of(b)
+            .Some([Piece { line: .Free(b), t }])
+        }
+        POLYLINE_CURVE => {
+            let _ = f.first(mut c)?
+            let n = f.count(mut c, 24)?
+            if n < 2 { return .None }
+            let points: Vec<[f64; 4]> = Vec.with_capacity(n)
+            for _ in 0..n {
+                let p = f.point(mut c)?
+                points.push([p[0], p[1], p[2], 1.0])
+            }
+            let m = f.count(mut c, 8)?
+            if m != n { return .None }
+            let knots: Vec<f64> = Vec.with_capacity(n + 2)
+            for k in 0..n {
+                let t = f.f64(mut c)?
+                if !t.is_finite() || (k > 0 && !(t > knots[knots.len() - 1])) { return .None }
+                knots.push(t)
+                if k == 0 { knots.push(t) }
+            }
+            knots.push(knots[knots.len() - 1])
+            let b = bee_step.Bent { degree: 1, points, knots }
+            let t = range_of(b)
+            .Some([Piece { line: .Free(b), t }])
+        }
+        POLY_CURVE => if deep == 0 { .None } else { f.many(mut c, deep - 1) }
+        _ => .None
+    }
+}
+/// The form of one whose first number has to be 1; and then the second.
+fn File.first(f: File, mut c: Cur) -> Option<u32> {
+    let (major, minor) = f.form(mut c)?
+    if major == 1 { .Some(minor) } else { .None }
+}
+/// One that is put together from others.
+fn File.many(f: File, mut c: Cur, deep: u64) -> Option<Vec<Piece>> {
+    let _ = f.first(mut c)?
+    let n = f.count(mut c, 8)?
+    c.skip(8 + 48)?
+    let m = f.count(mut c, 8)?
+    if m != n + 1 || n == 0 { return .None }
+    let ts: Vec<f64> = Vec.with_capacity(m)
+    for _ in 0..m { ts.push(f.f64(mut c)?) }
+    let out: Vec<Piece> = []
+    for i in 0..n {
+        let part = f.curve(f.item(mut c)?, deep)?
+        if part.is_empty() || out.len() + part.len() > PIECES || !(ts[i + 1] > ts[i]) || !ts[i].is_finite() { return .None }
+        let from = part[0].t.0
+        let to = part[part.len() - 1].t.1
+        if !(to > from) { return .None }
+        let k = (ts[i + 1] - ts[i]) / (to - from)
+        for p in part { out.push(Piece { line: p.line.clone(), t: (ts[i] + (p.t.0 - from) * k, ts[i] + (p.t.1 - from) * k) }) }
+    }
+    .Some(out)
+}
+/// Knots in a file lack the first and the last one, which don't count.
+fn File.knots(f: File, mut c: Cur, n: u64) -> Option<Vec<f64>> {
+    if n * 8 > c.left() || n == 0 { return .None }
+    let out: Vec<f64> = Vec.with_capacity(n + 2)
+    for i in 0..n {
+        let t = f.f64(mut c)?
+        if !t.is_finite() || (i > 0 && t < out[out.len() - 1]) { return .None }
+        out.push(t)
+        if i == 0 { out.push(t) }
+    }
+    out.push(out[out.len() - 1])
+    .Some(out)
+}
+/// A point with its weight. Those of flat curves have no Z.
+fn File.weighed(f: File, mut c: Cur, dim: u64, heavy: bool) -> Option<[f64; 4]> {
+    let p: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    for k in 0..dim {
+        let v = f.f64(mut c)? * f.k
+        if k < 3 { p[k] = v }
+    }
+    if heavy { p[3] = f.f64(mut c)? }
+    for v in p { if !v.is_finite() { return .None } }
+    if p[3] > 0.0 { .Some(p) } else { .None }
+}
+priv fn File.bent(f: File, move c: Cur) -> Option<bee_step.Bent> {
+    let _ = f.first(mut c)?
+    let dim = f.i32(mut c)?
+    let heavy = f.i32(mut c)? != 0
+    let order = f.i32(mut c)?
+    let n = f.count(mut c, 8)?
+    if (dim != 2 && dim != 3) || order < 2 || order > 26 || n < order.to_u64() { return .None }
+    c.skip(8 + 48)?
+    let m = f.count(mut c, 8)?
+    let degree = order.to_u64() - 1
+    if m + 1 != n + degree { return .None }
+    let knots = f.knots(mut c, m)?
+    if !(knots[degree] < knots[n]) || f.count(mut c, dim.to_u64() * 8)? != n { return .None }
+    let points: Vec<[f64; 4]> = Vec.with_capacity(n)
+    for _ in 0..n { points.push(f.weighed(mut c, dim.to_u64(), heavy)?) }
+    .Some(bee_step.Bent { degree, points, knots })
+}
+fn range_of(b: bee_step.Bent) -> (f64, f64) { (b.knots[b.degree], b.knots[b.points.len()]) }
+
+// ---- what can be done with one
+priv fn between(a: [f64; 4], b: [f64; 4], k: f64) -> [f64; 4] { [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, a[3] + (b[3] - a[3]) * k] }
+fn flat(p: [f64; 4]) -> [f64; 3] { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] }
+/// With so many knots at `t` that it can be cut there: a list of the points, of the knots, and which of the points is there.
+priv fn opened(b: bee_step.Bent, t: f64) -> (Vec<[f64; 4]>, Vec<f64>, u64) {
+    let p = b.degree
+    let points = b.points.clone()
+    let knots = b.knots.clone()
+    let (low, high) = range_of(b)
+    let t = t.max(low).min(high)
+    loop {
+        // After the last knot that isn't beyond.
+        let k: u64 = 0
+        let had: u64 = 0
+        for i in 0..knots.len() {
+            if knots[i] <= t { k = i }
+            if knots[i] == t { had += 1 }
+        }
+        if had >= p { return (points, knots, std.num.min(k - p, points.len() - 1)) }
+        let new: Vec<[f64; 4]> = Vec.with_capacity(points.len() + 1)
+        for i in 0..=points.len() {
+            if i + p <= k { new.push(points[i]) } else if i > k - had { new.push(points[i - 1]) } else {
+                let low = knots[i]
+                let a = (t - low) / (knots[i + p] - low)
+                new.push(between(points[i - 1], points[i], a))
+            }
+        }
+        points = new
+        let all: Vec<f64> = Vec.with_capacity(knots.len() + 1)
+        for i in 0..=k { all.push(knots[i]) }
+        all.push(t)
+        for i in k + 1..knots.len() { all.push(knots[i]) }
+        knots = all
+    }
+}
+/// Only from `a` to `b`, with as many knots at its ends as go there.
+fn cut(b: bee_step.Bent, from: f64, to: f64) -> bee_step.Bent {
+    let p = b.degree
+    let (low, high) = range_of(b)
+    let from = from.max(low).min(high)
+    let to = to.max(low).min(high)
+    let out = b.clone()
+    if to < high || b.knots[b.points.len() + p] != b.knots[b.points.len() + 1] || b.knots[b.points.len() + 1] != high {
+        let (points, knots, i) = opened(out, to)
+        // The point that is there is the last one.
+        points.truncate(i + 1)
+        knots.truncate(i + 1 + p)
+        knots.push(to)
+        for k in i + 1..knots.len() { knots[k] = to }
+        out = bee_step.Bent { degree: p, points, knots }
+    }
+    if from > low || b.knots[0] != b.knots[p] {
+        let (points, knots, i) = opened(out, from)
+        let ks = knots[i..].to_vec()
+        ks[0] = from
+        out = bee_step.Bent { degree: p, points: points[i..].to_vec(), knots: ks }
+    }
+    out
+}
+/// So far along it, from 0 to 1.
+fn Line.at(l: Line, k: f64) -> [f64; 3] {
+    match l {
+        .Straight(a, b) => plus(plus([0.0, 0.0, 0.0], a, 1.0 - k), b, k)
+        .Arc { o, x, y, r, from, to } => {
+            let t = from + (to - from) * k
+            plus(plus(o, x, r * t.cos()), y, r * t.sin())
+        }
+        .Free(b) => {
+            let (low, high) = range_of(b)
+            let (points, _, i) = opened(b, low + (high - low) * k)
+            flat(points[i])
+        }
+    }
+}
+fn Line.part(l: Line, a: f64, b: f64) -> Line {
+    if a <= 0.0 && b >= 1.0 && !(l is .Free(_)) { return l.clone() }
+    match l {
+        .Straight(_, _) => .Straight(l.at(a), l.at(b))
+        .Arc { o, x, y, r, from, to } => .Arc { o, x, y, r, from: from + (to - from) * a, to: from + (to - from) * b }
+        .Free(s) => {
+            let (low, high) = range_of(s)
+            .Free(cut(s, low + (high - low) * a, low + (high - low) * b))
+        }
+    }
+}
+/// The other way around.
+fn Line.turned(l: Line) -> Line {
+    match l {
+        .Straight(a, b) => .Straight(b, a)
+        // Seen from the other side it goes up again.
+        .Arc { o, x, y, r, from, to } => .Arc { o, x, y: minus([0.0, 0.0, 0.0], y), r, from: 0.0 - to, to: 0.0 - from }
+        .Free(b) => {
+            let points = b.points.clone()
+            points.reverse()
+            let knots: Vec<f64> = [0.0 - k for k in b.knots]
+            knots.reverse()
+            .Free(bee_step.Bent { degree: b.degree, points, knots })
+        }
+    }
+}
+/// Those between two numbers.
+fn within(l: [Piece], t: (f64, f64)) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if l.is_empty() { return out }
+    let near = (l[l.len() - 1].t.1 - l[0].t.0).abs() * 1.0e-9
+    for p in l {
+        let from = p.t.0.max(t.0)
+        let to = p.t.1.min(t.1)
+        if to - from <= near { continue }
+        let w = p.t.1 - p.t.0
+        let a = (from - p.t.0) / w
+        let b = (to - p.t.0) / w
+        out.push(Piece { line: p.line.part(if a < 1.0e-9 { 0.0 } else { a }, if b > 1.0 - 1.0e-9 { 1.0 } else { b }), t: (from, to) })
+    }
+    out
+}
+/// As a B-spline, if it isn't one.
+fn Line.bent(l: Line) -> bee_step.Bent {
+    match l {
+        .Free(b) => b.clone()
+        .Straight(a, b) => bee_step.Bent { degree: 1, points: [[a[0], a[1], a[2], 1.0], [b[0], b[1], b[2], 1.0]], knots: [0.0, 0.0, 1.0, 1.0] }
+        .Arc { o, x, y, r, from, to } => {
+            let n = std.num.clamp(((to - from).abs() / 1.5707963267948966 - 1.0e-9).ceil().to_u64(), 1, 5)
+            let step = (to - from) / n.to_f64()
+            let w = (step * 0.5).cos()
+            let points: Vec<[f64; 4]> = []
+            let knots: Vec<f64> = [from, from, from]
+            for i in 0..=n * 2 {
+                let t = from + step * 0.5 * i.to_f64()
+                // Between two places on it is the corner of their tangents.
+                let k = if i % 2 == 1 { w } else { 1.0 }
+                let p = plus(plus(o, x, r * t.cos() / k), y, r * t.sin() / k)
+                points.push([p[0] * k, p[1] * k, p[2] * k, k])
+                if i % 2 == 0 && i > 0 {
+                    knots.push(t)
+                    knots.push(t)
+                }
+            }
+            knots.push(knots[knots.len() - 1])
+            bee_step.Bent { degree: 2, points, knots }
+        }
+    }
+}
+/// Its parts between knots, each with only its own points.
+priv fn parts(b: bee_step.Bent) -> Vec<Vec<[f64; 4]>> {
+    let (low, high) = range_of(b)
+    let all = cut(b, low, high)
+    let stops: Vec<f64> = []
+    for k in all.knots { if k > low && k < high && (stops.is_empty() || stops[stops.len() - 1] != k) { stops.push(k) } }
+    for t in stops {
+        let (points, knots, _) = opened(all, t)
+        all = bee_step.Bent { degree: b.degree, points, knots }
+    }
+    let p = b.degree
+    let out: Vec<Vec<[f64; 4]>> = []
+    let i: u64 = 0
+    while i + p < all.points.len() {
+        // Where it was cut already, by more knots than it takes, it goes on with a point of its own.
+        out.push(all.points[i..=i + p].to_vec())
+        i += p
+        if i + 1 < all.points.len() && i + p + 1 < all.knots.len() && all.knots[i + 1] == all.knots[i + p + 1] { i += 1 }
+    }
+    out
+}
+/// One degree more, and the same curve.
+priv fn raised(l: [[f64; 4]]) -> Vec<[f64; 4]> {
+    let n = l.len()
+    let out: Vec<[f64; 4]> = [l[0]]
+    for i in 1..n { out.push(between(l[i], l[i - 1], i.to_f64() / n.to_f64())) }
+    out.push(l[n - 1])
+    out
+}
+/// All of them as one.
+fn joined(l: [Piece]) -> Option<Line> {
+    if l.is_empty() { return .None }
+    if l.len() == 1 { return .Some(l[0].line.clone()) }
+    let degree: u64 = 1
+    let all: Vec<bee_step.Bent> = [p.line.bent() for p in l]
+    for b in all { degree = std.num.max(degree, b.degree) }
+    let points: Vec<[f64; 4]> = []
+    let knots: Vec<f64> = []
+    for i in 0..all.len() {
+        let some = parts(all[i])
+        let (from, to) = l[i].t
+        for k in 0..some.len() {
+            let c = some[k].clone()
+            while c.len() <= degree { c = raised(c) }
+            // As heavy where they meet.
+            let by = if points.is_empty() { 1.0 } else { points[points.len() - 1][3] / c[0][3] }
+            let t = from + (to - from) * k.to_f64() / some.len().to_f64()
+            if points.is_empty() {
+                points.push(c[0])
+                knots.push(t)
+            }
+            for _ in 0..degree { knots.push(t) }
+            for j in 1..c.len() { points.push([c[j][0] * by, c[j][1] * by, c[j][2] * by, c[j][3] * by]) }
+        }
+    }
+    let end = l[l.len() - 1].t.1
+    for _ in 0..=degree { knots.push(end) }
+    .Some(.Free(bee_step.Bent { degree, points, knots }))
+}
+/// For whoever makes solids of them: and whether it goes the way that it should.
+fn Line.path(l: Line) -> bee_step.Path {
+    match l {
+        .Straight(a, b) => .Straight(a, b)
+        .Arc { o, x, y, r, .. } => .Arc { o, x, y, r }
+        .Free(b) => .Bent(b.clone())
+    }
+}
+/// By a matrix, which can shear it.
+fn Line.by(l: Line, m: [f64; 16]) -> Line {
+    match l {
+        .Straight(a, b) => .Straight(put(m, a), put(m, b))
+        .Arc { o, x, y, r, from, to } => {
+            let u = turn(m, x)
+            let v = turn(m, y)
+            // Only if it stays round.
+            if (long(u) - long(v)).abs() <= long(u) * 1.0e-12 && dot(u, v).abs() <= long(u) * long(v) * 1.0e-12 && unit(u) is .Some(x) && unit(v) is .Some(y) { .Arc { o: put(m, o), x, y, r: r * long(u), from, to } } else { Line.by(.Free(l.bent()), m) }
+        }
+        .Free(b) => {
+            let points: Vec<[f64; 4]> = []
+            for p in b.points {
+                let q = put(m, flat(p))
+                points.push([q[0] * p[3], q[1] * p[3], q[2] * p[3], p[3]])
+            }
+            .Free(bee_step.Bent { degree: b.degree, points, knots: b.knots.clone() })
+        }
+    }
+}
+fn put(m: [f64; 16], p: [f64; 3]) -> [f64; 3] { plus(turn(m, p), [m[12], m[13], m[14]], 1.0) }
+fn turn(m: [f64; 16], p: [f64; 3]) -> [f64; 3] { [m[0] * p[0] + m[4] * p[1] + m[8] * p[2], m[1] * p[0] + m[5] * p[1] + m[9] * p[2], m[2] * p[0] + m[6] * p[1] + m[10] * p[2]] }

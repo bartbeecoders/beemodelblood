@@ -1,0 +1,129 @@
+/// SubD: a coarse mesh that is rounded as Catmull and Clark did, which is what a Subdivision modifier does here.
+namespace bee_rhino
+
+/// Edges that stay sharp, by their ends, and how much: 1 for ever.
+struct Coarse { points: Vec<[f64; 3]> = [], starts: Vec<u32> = [0], corners: Vec<u32> = [], hard: Vec<bee_blend.Mark> = [] }
+/// After the last thing that is said of a part of one, and before a piece that isn't known.
+priv const ENOUGH: u8 = 255
+priv const UNKNOWN: u8 = 254
+
+fn File.subd(f: File, move c: Cur) -> Option<Coarse> {
+    if f.u8(mut c)? != 1 { return .None }
+    let (b, major, _) = f.plain(mut c)?
+    let levels = f.u32(mut b)?
+    if major != 1 || levels == 0 { return .None }
+    b.skip(12 + 48)?
+    // Only the first level: the others come of it.
+    let (l, _, _) = f.plain(mut b)?
+    l.skip(2 + 3 + 48)?
+    let v0 = f.u32(mut l)?
+    let e0 = f.u32(mut l)?
+    let f0 = f.u32(mut l)?
+    let end = f.u32(mut l)?
+    if v0 > e0 || e0 > f0 || f0 > end || (end - v0).to_u64() * 8 > l.left() { return .None }
+    let out = Coarse {}
+    for _ in v0..e0 {
+        f.base(mut l)?
+        l.skip(1)?
+        out.points.push(f.point(mut l)?)
+        l.skip(4)?
+        // Where it ends up when it is cut for ever.
+        if f.u8(mut l)? != 0 {
+            let n = f.count(mut l, 101)?
+            l.skip(n * 101)?
+        }
+        f.links(mut l)?
+        f.links(mut l)?
+        f.rest(mut l)?
+    }
+    let edges: Vec<(u32, u32)> = []
+    for _ in e0..f0 {
+        f.base(mut l)?
+        let tag = f.u8(mut l)?
+        l.skip(2 + 16)?
+        let sharp = f.f64(mut l)?
+        if f.u16(mut l)? != 2 { return .None }
+        let ends: [u32; 2] = [0, 0]
+        for k in 0..2 {
+            let v = f.u32(mut l)?
+            l.skip(1)?
+            if v < v0 || v >= e0 { return .None }
+            ends[k] = v - v0
+        }
+        f.links(mut l)?
+        if f.version >= 80 {
+            // From one end to the other it can be less sharp.
+            let more = f.u8(mut l)?
+            if more == 8 { sharp = (sharp + f.f64(mut l)?) * 0.5 } else if more != ENOUGH { return .None }
+            if more != ENOUGH { f.rest(mut l)? }
+        } else { f.rest(mut l)? }
+        edges.push((ends[0], ends[1]))
+        if tag == 2 { out.hard.push(bee_blend.Mark { ends, sharp: true, crease: 1.0 }) } else if sharp > 0.0 && sharp.is_finite() { out.hard.push(bee_blend.Mark { ends, sharp: false, crease: (sharp * 0.1).sqrt().min(0.99).to_f32() }) }
+    }
+    for _ in f0..end {
+        f.base(mut l)?
+        l.skip(8)?
+        let n = f.u16(mut l)?
+        if f.u16(mut l)? != n || n < 3 { return .None }
+        for _ in 0..n {
+            let e = f.u32(mut l)?
+            let back = f.u8(mut l)? & 1 != 0
+            if e < e0 || e >= f0 { return .None }
+            let (p, q) = edges[(e - e0).to_u64()]
+            out.corners.push(if back { q } else { p })
+        }
+        out.starts.push(out.corners.len().to_u32())
+        if f.version < 70 { l.skip(1)? } else { f.said_of_face(mut l)? }
+    }
+    if out.corners.is_empty() { .None } else { .Some(move out) }
+}
+/// What every point, edge and face begins with.
+priv fn File.base(f: File, mut c: Cur) -> Option<()> {
+    c.skip(4 + 4 + 2)?
+    if f.version < 70 {
+        for _ in 0..2 { if f.u8(mut c)? != 0 { c.skip(24)? } }
+        return .Some(())
+    }
+    for size in [24u8, 4, 5] {
+        let n = f.u8(mut c)?
+        if n == ENOUGH { return .Some(()) }
+        if n != 0 && n != size { return .None }
+        c.skip(n.to_u64())?
+    }
+    f.rest(mut c)
+}
+/// What a later version may say of it.
+priv fn File.rest(f: File, mut c: Cur) -> Option<()> {
+    if f.version < 70 { return c.skip(1) }
+    loop {
+        let n = f.u8(mut c)?
+        if n == ENOUGH { return .Some(()) }
+        if n == UNKNOWN { let _ = f.part(mut c, PLAIN)? } else { c.skip(n.to_u64())? }
+    }
+}
+/// Which edges or faces are at it.
+priv fn File.links(f: File, mut c: Cur) -> Option<()> {
+    let n = f.u16(mut c)?
+    c.skip(n * 5)
+}
+priv fn File.said_of_face(f: File, mut c: Cur) -> Option<()> {
+    for size in [34u8, 4, 4, 4] {
+        let n = f.u8(mut c)?
+        if n == ENOUGH { return .Some(()) }
+        if n != 0 && n != size { return .None }
+        c.skip(n.to_u64())?
+    }
+    // Places in pictures, whose number is said first; each piece of them has its size in front.
+    let n = f.u8(mut c)?
+    if n == ENOUGH { return .Some(()) }
+    if n != 0 && n != 4 { return .None }
+    c.skip(n.to_u64())?
+    f.rest(mut c)
+}
+/// Seen from its middle, and where that is.
+fn Coarse.shape(s: Coarse) -> (bee_blend.Shape, [f64; 3]) {
+    let b = Box {}
+    for p in s.points { b.grow(p) }
+    let mid = b.middle()
+    (bee_blend.Shape { points: [narrow(minus(p, mid)) for p in s.points], starts: s.starts.clone(), corners: s.corners.clone(), smooth: true, marks: s.hard.clone() }, mid)
+}

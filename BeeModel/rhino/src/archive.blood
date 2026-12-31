@@ -1,0 +1,243 @@
+/// How a .3dm file is put together: pieces in pieces, each with a number that says what it is and how long it is. As openNURBS,
+/// which Rhino's makers gave away, reads and writes them.
+///
+/// Each `None` is a file that was cut off or changed.
+namespace bee_rhino
+
+/// `version`: 2 to 4 with short lengths, 50 and more with long ones. `by`: which openNURBS wrote it. `k`: metres in a unit.
+struct File { d: Vec<u8>, version: u32 = 0, by: u32 = 0, k: f64 = 0.001 }
+/// A part of the file that is still to be read.
+@derive(Copy)
+struct Cur { at: u64, to: u64 }
+/// `value`: what one without a body says.
+@derive(Copy)
+struct Chunk { code: u32, value: i64, body: Cur }
+
+/// Pieces of no kind of their own.
+const PLAIN: u32 = 0x4000_8000
+/// More than this isn't believed, whatever the file says.
+const MANY: u64 = 60_000_000
+
+fn Cur.left(c: Cur) -> u64 { c.to - c.at }
+fn Cur.skip(mut c: Cur, n: u64) -> Option<()> {
+    if n > c.left() { return .None }
+    c.at += n
+    .Some(())
+}
+fn File.u8(f: File, mut c: Cur) -> Option<u8> {
+    if c.at >= c.to { return .None }
+    c.at += 1
+    .Some(f.d[c.at - 1])
+}
+fn File.yes(f: File, mut c: Cur) -> Option<bool> { .Some(f.u8(mut c)? != 0) }
+fn File.u16(f: File, mut c: Cur) -> Option<u64> {
+    c.skip(2)?
+    .Some(std.bytes.load_u16_le(f.d, c.at - 2).to_u64())
+}
+fn File.u32(f: File, mut c: Cur) -> Option<u32> {
+    c.skip(4)?
+    .Some(std.bytes.load_u32_le(f.d, c.at - 4))
+}
+fn File.i32(f: File, mut c: Cur) -> Option<i32> {
+    c.skip(4)?
+    .Some(std.bytes.load_i32_le(f.d, c.at - 4))
+}
+/// So many things, each of at least `size` bytes.
+fn File.count(f: File, mut c: Cur, size: u64) -> Option<u64> {
+    let n = f.i32(mut c)?
+    if n < 0 || n.to_u64() > MANY || n.to_u64() * size > c.left() { return .None }
+    .Some(n.to_u64())
+}
+fn File.f64(f: File, mut c: Cur) -> Option<f64> {
+    c.skip(8)?
+    .Some(std.f64.from_bits(std.bytes.load_u64_le(f.d, c.at - 8)))
+}
+fn File.f32(f: File, mut c: Cur) -> Option<f32> { .Some(std.f32.from_bits(f.u32(mut c)?)) }
+/// A name for one thing that no other has.
+fn File.id(f: File, mut c: Cur) -> Option<(u64, u64)> {
+    c.skip(16)?
+    .Some((std.bytes.load_u64_le(f.d, c.at - 16), std.bytes.load_u64_le(f.d, c.at - 8)))
+}
+const NOBODY: (u64, u64) = (0, 0)
+/// A place or a way, without its unit.
+fn File.three(f: File, mut c: Cur) -> Option<[f64; 3]> {
+    let x = f.f64(mut c)?
+    let y = f.f64(mut c)?
+    let z = f.f64(mut c)?
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) { return .None }
+    .Some([x, y, z])
+}
+/// A place, in metres.
+fn File.point(f: File, mut c: Cur) -> Option<[f64; 3]> {
+    let p = f.three(mut c)?
+    .Some([p[0] * f.k, p[1] * f.k, p[2] * f.k])
+}
+/// From where to where a number goes.
+fn File.span(f: File, mut c: Cur) -> Option<(f64, f64)> {
+    let a = f.f64(mut c)?
+    let b = f.f64(mut c)?
+    if a.is_finite() && b.is_finite() { .Some((a, b)) } else { .None }
+}
+/// Red, green, blue, and how clear: 0 is solid.
+fn File.color(f: File, mut c: Cur) -> Option<[u8; 4]> {
+    c.skip(4)?
+    .Some([f.d[c.at - 4], f.d[c.at - 3], f.d[c.at - 2], f.d[c.at - 1]])
+}
+/// In words of 16 bits, the last of which is 0.
+fn File.text(f: File, mut c: Cur) -> Option<str> {
+    let n = f.u32(mut c)?.to_u64()
+    let from = c.at
+    if n * 2 > c.left() { return .None }
+    c.at += n * 2
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let u = std.bytes.load_u16_le(f.d, from + i * 2).to_u32()
+        i += 1
+        if u == 0 { break }
+        if u >= 0xD800 && u < 0xE000 {
+            // Two of them make one letter.
+            let v: u32 = if i < n { std.bytes.load_u16_le(f.d, from + i * 2).to_u32() } else { 0 }
+            if u < 0xDC00 && v >= 0xDC00 && v < 0xE000 {
+                i += 1
+                push_letter(mut out, 0x10000 + (u - 0xD800) * 1024 + (v - 0xDC00))
+            } else { push_letter(mut out, 0xFFFD) }
+        } else { push_letter(mut out, u) }
+    }
+    .Some(out)
+}
+priv fn push_letter(mut out: str, u: u32) { if std.text.Char.check(u) is .Some(c) { std.text.push_char(mut out, c) } }
+
+fn File.chunk(f: File, mut c: Cur) -> Option<Chunk> {
+    let code = f.u32(mut c)?
+    let value: i64 = if f.version >= 50 {
+        c.skip(8)?
+        std.bytes.load_i64_le(f.d, c.at - 8)
+    } else { f.i32(mut c)?.to_i64() }
+    if code & 0x8000_0000 != 0 { return .Some(Chunk { code, value, body: Cur { at: c.at, to: c.at } }) }
+    if value < 0 || value.to_u64() > c.left() { return .None }
+    let from = c.at
+    c.at += value.to_u64()
+    // A sum over all of it is at its end.
+    let sum: u64 = if code & 0x8000 != 0 && value >= 4 { 4 } else { 0 }
+    .Some(Chunk { code, value, body: Cur { at: from, to: c.at - sum } })
+}
+/// The next one, which has to be of this kind.
+fn File.part(f: File, mut c: Cur, code: u32) -> Option<Cur> {
+    let k = f.chunk(mut c)?
+    if k.code == code { .Some(k.body) } else { .None }
+}
+/// Which form of it this is, in one byte: its first number, and its second.
+fn File.form(f: File, mut c: Cur) -> Option<(u32, u32)> {
+    let b = f.u8(mut c)?.to_u32()
+    .Some((b >> 4, b & 15))
+}
+/// One of no kind of its own, which begins with two whole numbers that say its form.
+fn File.plain(f: File, mut c: Cur) -> Option<(Cur, i32, i32)> { f.formed(mut c, PLAIN) }
+fn File.formed(f: File, mut c: Cur, code: u32) -> Option<(Cur, i32, i32)> {
+    let b = f.part(mut c, code)?
+    let major = f.i32(mut b)?
+    let minor = f.i32(mut b)?
+    if major < 1 || minor < 0 { return .None }
+    .Some((b, major, minor))
+}
+/// A list of things in such a piece, with its form in one byte: what is left of it, how many, and its form.
+fn File.listed(f: File, mut c: Cur, size: u64) -> Option<(Cur, u64, u32)> {
+    let b = f.part(mut c, PLAIN)?
+    let (major, minor) = f.form(mut b)?
+    if major != 1 { return .None }
+    let n = f.count(mut b, size)?
+    .Some((b, n, minor))
+}
+/// Bytes that may be packed. How many they are when they aren't is written first.
+fn File.packed(f: File, mut c: Cur) -> Option<Vec<u8>> {
+    let want = f.u32(mut c)?.to_u64()
+    if want == 0 { return .Some([]) }
+    let _ = f.u32(mut c)?
+    let how = f.u8(mut c)?
+    if how == 0 {
+        c.skip(want)?
+        return .Some(f.d[c.at - want..c.at].to_vec())
+    }
+    if how != 1 { return .None }
+    let b = f.part(mut c, PLAIN)?
+    f.unpacked(b, want)
+}
+priv fn File.unpacked(f: File, move b: Cur, want: u64) -> Option<Vec<u8>> {
+    // It packs a thousand to one at best.
+    if b.left() < 3 || want / 1100 > b.left() { return .None }
+    let raw: Vec<u8> = []
+    match try std.compress.deflate.inflate_prefix_into(f.d[b.at + 2..b.to], std.compress.deflate.Options { max_out: want, size_hint: want }, 32768, mut raw) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    if raw.len() == want { .Some(raw) } else { .None }
+}
+
+/// One of openNURBS's own things. `kind`: the first half of the name of what it is; `more`: what others hung on it, by the same.
+struct Item { kind: u64, body: Cur, more: Vec<(u64, Cur)> = [] }
+fn File.item(f: File, mut c: Cur) -> Option<Item> {
+    let b = f.part(mut c, 0x0002_7FFA)?
+    let id = f.part(mut b, 0x0002_FFFB)?
+    let (first, _) = f.id(mut id)?
+    if first == 0 { return .Some(Item { kind: 0, body: Cur { at: b.at, to: b.at } }) }
+    let it = Item { kind: usual(named(first)), body: f.part(mut b, 0x0002_FFFC)? }
+    while f.chunk(mut b) is .Some(k) {
+        if k.code == 0x8002_7FFF { break }
+        if k.code == 0x0002_7FFD && f.hung(k.body) is .Some(m) { it.more.push(m) }
+    }
+    .Some(it)
+}
+/// Rhino itself has names of its own for some, and older versions had others.
+priv fn usual(v: u64) -> u64 {
+    match v {
+        0x5EAF1119_0B51_11D4 | 0x76A709D5_1550_11D4 => NURBS_CURVE
+        0x4760C817_0BE3_11D4 | 0xFA4FD4B5_1613_11D4 => NURBS_SURFACE
+        0xEF638317_154B_11D4 => POLY_CURVE
+        0x0705FDEF_3E2A_11D4 | 0x2D4CFEDB_3E2A_11D4 | 0xF06FC243_A32A_4608 => BREP
+        0x0A8401B6_4D34_4B99 => REV_SURFACE
+        0x665F6331_2A66_4CCE => SUM_SURFACE
+        _ => v
+    }
+}
+/// The bytes are in another order than how such a name is written.
+priv fn named(v: u64) -> u64 { (v & 0xffff_ffff) << 32 | (v >> 32 & 0xffff) << 16 | v >> 48 }
+/// What a program hung on a thing: whose kind it is, and what it says.
+priv fn File.hung(f: File, move b: Cur) -> Option<(u64, Cur)> {
+    let (major, _) = f.form(mut b)?
+    let head = if major == 2 { f.part(mut b, 0x0002_FFF9)? } else { b }
+    let (first, _) = f.id(mut head)?
+    if major != 2 { b.skip(16 + 16 + 4 + 128)? }
+    .Some((named(first), f.part(mut b, PLAIN)?))
+}
+
+// The first halves of the names of their kinds.
+const MESH: u64 = 0x4ED7D4E4_E947_11D3
+const BREP: u64 = 0x60B5DBC5_E660_11D3
+const EXTRUSION: u64 = 0x36F53175_72B8_4D47
+const SUBD: u64 = 0xF09BA4D9_455B_42C3
+const NURBS_CURVE: u64 = 0x4ED7D4DD_E947_11D3
+const NURBS_SURFACE: u64 = 0x4ED7D4DE_E947_11D3
+const LINE_CURVE: u64 = 0x4ED7D4DB_E947_11D3
+const ARC_CURVE: u64 = 0xCF33BE2A_09B4_11D4
+const POLY_CURVE: u64 = 0x4ED7D4E0_E947_11D3
+const POLYLINE_CURVE: u64 = 0x4ED7D4E6_E947_11D3
+const CURVE_ON_SURFACE: u64 = 0x4ED7D4D8_E947_11D3
+const PLANE_SURFACE: u64 = 0x4ED7D4DF_E947_11D3
+const REV_SURFACE: u64 = 0xA16220D3_163B_11D4
+const SUM_SURFACE: u64 = 0xC4CD5359_446D_4690
+const CLIPPING_PLANE: u64 = 0xDBC5A584_CE3F_4170
+const BLOCK: u64 = 0xF9CFB638_B9D4_4340
+const BLOCK_KIND: u64 = 0x26F8BFF6_2618_417F
+const LAYER: u64 = 0x95809813_E985_11D3
+const MATERIAL: u64 = 0x60B5DBBC_E660_11D3
+const TEXTURE: u64 = 0xD6FF106D_329B_4F29
+const POINT: u64 = 0xC3101A1D_F157_11D3
+const POINT_CLOUD: u64 = 0x2488F347_F8FA_11D3
+const HATCH: u64 = 0x0559733B_5332_49D1
+const LIGHT: u64 = 0x85A08513_F383_11D3
+const DETAIL: u64 = 0xC8C66EFA_B3CB_4E00
+const DOT: u64 = 0x74198302_CDF4_4F95
+/// The SubD of a mesh that stands for it in files for Rhino 5 and 6.
+const SUBD_OF_MESH: u64 = 0x2868B9CD_28AE_4EA7
+const NGONS: u64 = 0x31F55AA3_71FB_49F5

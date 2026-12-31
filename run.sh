@@ -2,7 +2,7 @@
 # Build and run. It says what is missing, and how to install that.
 #
 #   ./run.sh                    BeeModel, in a window, with a few shapes
-#   ./run.sh FILE.bee           the same with a file; a .blend, .glb, .gltf, .obj, .stl or .step file is imported
+#   ./run.sh FILE.bee           the same with a file; a .3dm, .blend, .glb, .gltf, .obj, .stl or .step file is imported
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh cloth              a cloth over a table, a curtain and a net: Space plays it, here and in the next ones
@@ -20,6 +20,7 @@
 #   ./run.sh weights            the figure with bones, in the colours of how much the chest moves: paint that
 #   ./run.sh sketch             a bracket that is a sketch, to draw on: L, R, C and A draw, a click on a size changes it, Tab ends it
 #   ./run.sh cad                parts that are made of sketches: a plate, a wheel, a pin
+#   ./run.sh rhino              things on a desk from a Rhino file, made from its exact surfaces
 #   ./run.sh cuts               parts that are cut from each other, which go into a STEP file with their true round sides
 #   ./run.sh rounds             parts whose cuts have round edges, or edges that are cut off
 #   ./run.sh blender            a file that Blender made, with its materials, lights and camera: F12 makes a picture of it
@@ -43,13 +44,14 @@
 #   ./run.sh sketching [quick]  test sketches in BeeModel, and compare solids and STEP files with beemodelrt's (tools/test_sketching.sh)
 #   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
-#   ./run.sh importing          test importing Blender, OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
+#   ./run.sh importing          test importing Blender, Rhino, OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh exporting          test exporting GLB, OBJ, STL and STEP files from BeeModel, without a window (tools/test_exporting.sh)
 #   ./run.sh ai [PART...]       test the assistant, and other AI programs at the controls, without a window (tools/test_ai.sh)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
 #   ./run.sh cutting            compare the knife, normals set by hand and proportional editing with beemodelrt (tools/test_cutting.sh)
+#   ./run.sh rhinos FOLDER      compare what is read in a folder of Rhino files with what Rhino's own library reads (tools/test_rhino.sh)
 #   ./run.sh exchange           compare what is read in OBJ, STL, STEP, HDR and EXR files with what beemodelrt reads (tools/test_exchange.sh)
 #   ./run.sh blending           compare what comes of Blender and glTF files, and what is exported, with what beemodelrt makes (tools/test_blender.sh)
 #   ./run.sh unwrapping         compare how meshes are laid flat with what beemodelrt does (tools/test_unwrapping.sh)
@@ -83,7 +85,7 @@ if ! command -v blood >/dev/null; then
 fi
 what="${1:-model}"
 shopt -s nocasematch
-if [[ "$what" == *.bee || "$what" == *.blend || "$what" == *.glb || "$what" == *.gltf || "$what" == *.obj || "$what" == *.stl || "$what" == *.step || "$what" == *.stp ]]; then what=model; else shift || true; fi
+if [[ "$what" == *.bee || "$what" == *.3dm || "$what" == *.blend || "$what" == *.glb || "$what" == *.gltf || "$what" == *.obj || "$what" == *.stl || "$what" == *.step || "$what" == *.stp ]]; then what=model; else shift || true; fi
 shopt -u nocasematch
 # What the C includes, made anew if a source of it changed.
 gen=BeeUi/window/gen/window
@@ -101,6 +103,7 @@ case "$what" in
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
+    rhino) build_model; exec build/beemodel BeeModel/rhino/samples/desk.3dm "$@" ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
@@ -122,6 +125,7 @@ case "$what" in
     modifiers) exec tools/test_modifiers.sh "$@" ;;
     cutting) exec tools/test_cutting.sh "$@" ;;
     exchange) exec tools/test_exchange.sh "$@" ;;
+    rhinos) exec tools/test_rhino.sh "$@" ;;
     blending) exec tools/test_blender.sh "$@" ;;
     rendering) build_model; tools/test_rendering.sh "$@" ;;
     painting) build_model; tools/test_painting.sh "$@" ;;

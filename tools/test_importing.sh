@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 samples="$PWD/BeeModel/step/samples"
 crates="$PWD/BeeModel/exchange/samples"
 blends="$PWD/BeeModel/blend/samples"
+rhinos="$PWD/BeeModel/rhino/samples"
 model="$PWD/build/beemodel"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME
@@ -48,7 +49,7 @@ echo "ok: from the page, with how it was done the last time"
 
 said="$(do_it --do "run file.import path=flat.stl scale=0.001 up=Z; run scene.list; key ctrl+z; run scene.list; try file.import path=likes; try file.import path=flat.stl scale=0")"
 [[ "$(grep -c '"flat" at=1.000,0.000,2.000' <<<"$said")" == 1 ]] || fail "by a command, and undone: $said"
-has "only Blender, GLB, glTF, OBJ, STL and STEP files can be imported"; has "the scale has to be more than 0"
+has "only Blender, Rhino, GLB, glTF, OBJ, STL and STEP files can be imported"; has "the scale has to be more than 0"
 echo "ok: by a command, as one step to undo"
 
 # On the command line it comes alone, with its colours, and is saved as a scene.
@@ -120,10 +121,20 @@ P
 said="$(do_it near.gltf --do "run scene.list; title")"; has '"Sail" at=0.000,0.000,2.000'
 said="$(do_it --do "run file.import path=\"From elsewhere/far.gltf\"; run scene.list; title")"; hasnt '"Sail"'; hasnt "* Untitled"
 echo "ok: glTF, with its data beside it"
-printf 'hello' > bad.blend; printf '\x1f\x8b old' > old.blend
+
+# Rhino: from exact surfaces, in metres, on its layers; and beside others, with only what it doesn't have in the list.
+cp "$rhinos/desk.3dm" "On a desk.3dm"
+said="$(do_it "On a desk.3dm" --do "dump; key Escape; run scene.list; key ctrl+s; type ~/desk; key Enter; title")"
+hasnt '"Cube"'; has 'item "Close"'; has '"Ring" at=0.270,0.120,0.020'; has '"Table"'; has "desk.bee - BeeModel"
+[[ "$(grep -c '"Shaft.* linked=3' <<<"$said")" == 3 ]] || fail "the pegs share no mesh: $said"
+coarse="$(faces "$(do_it --do "run file.import path=\"On a desk.3dm\" round=16; run scene.list")")"; ((coarse > 0 && $(faces "$said") > 2 * coarse)) || fail "Coarse isn't coarser: $coarse"
+said="$(do_it --do "run object.add kind=Cube name=Mine; run file.import path=\"On a desk.3dm\"; dump; run scene.list")"
+has '"Cube"'; has '"Ring"'; hasnt "its sky, camera choice"
+echo "ok: a Rhino file, in metres and as fine as chosen"
+printf 'hello' > bad.3dm; printf 'hello' > bad.blend; printf '\x1f\x8b old' > old.blend
 printf 'hello' > bad.obj; printf 'hello' > bad.stp; head -c 90 /dev/zero > bad.stl
 printf 'v 0 0 0\nv 9e6 0 0\nv 0 1 0\nf 1 2 3\n' > far.obj
-for one in "bad.blend it isn't a Blender file" "old.blend it is from Blender 2.9 or older: save it again with a newer one" "bad.obj it isn't an OBJ file" "bad.stl it isn't an STL file" "bad.stp it isn't a STEP file" "far.obj it reaches farther than a million metres"; do
+for one in "bad.3dm it isn't a Rhino file" "bad.blend it isn't a Blender file" "old.blend it is from Blender 2.9 or older: save it again with a newer one" "bad.obj it isn't an OBJ file" "bad.stl it isn't an STL file" "bad.stp it isn't a STEP file" "far.obj it reaches farther than a million metres"; do
     said="$(do_it --do "click File; click Import…; type ~/${one%% *}; key Enter; dump; key Escape; key Escape; run scene.list; title")"
     has "${one%% *} can't be imported: ${one#* }"; has '"Cube"'; hasnt "* Untitled"
 done
