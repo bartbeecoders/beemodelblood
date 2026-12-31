@@ -16,6 +16,9 @@ pub struct Editor {
     pub shading: bee_scene.Shading = .Material
     /// Which view that is, or 0; and how the others look at it: see `eye.blood`.
     pub view: u32 = 0
+    /// The camera that it looks through; and how wide it saw before that, and whether it was without perspective.
+    pub inside: Option<u64> = .None
+    before: Option<(f32, bool)> = .None
     priv others: Vec<Eye> = []
     pub grid: bool = true
     /// What the left button does.
@@ -81,6 +84,8 @@ pub struct Editor {
 pub fn Editor.new(move scene: bee_scene.Scene) -> Editor { Editor { camera: scene.camera ?? bee_scene.Camera.new(), scene, history: bee_scene.History.new(), net: bee_scene.Mesh.empty().topo(), net_of: (0, 0), drafting: no_drafting() } }
 /// Another scene in place of this one.
 pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
+    e.inside = .None
+    e.before = .None
     e.camera = scene.camera ?? bee_scene.Camera.new()
     turn_others(mut e)
     e.scene = scene
@@ -155,7 +160,7 @@ priv fn undrawn(s: bee_scene.Scene, had: [u64]) -> Option<str> {
     let gone = [i for i in had if s.is_there(i) && s.objects[i].sketch.is_none()].len()
     if gone == 0 { .None } else { .Some("${if gone == 1 { "It isn't made of its sketch any more, but an ordinary mesh" } else { "They aren't made of their sketches any more, but ordinary meshes" }}: Ctrl+Z brings that back") }
 }
-const MOVES: [str; 5] = ["object.move", "object.rotate", "object.scale", "object.set", "object.clear"]
+const MOVES: [str; 7] = ["light.set", "camera.set", "object.move", "object.rotate", "object.scale", "object.set", "object.clear"]
 priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
     let (id, rest) = bee_commands.parted(order)
     let .Some(k) = COMMANDS.find_index({ c => c.id == id }) else { return .Err("no command \"$id\"") }
@@ -183,7 +188,7 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
         if id == "object.duplicate_move" || id == "object.duplicate_linked_move" { return copy_and_move(mut e, id == "object.duplicate_linked_move") }
         if id == "bone.grow_turn" { return grow_and_turn(mut e) }
         let to = e.camera.target
-        let r = if id.starts_with("bone.") { bone_order(mut e.scene, id, g, to) } else if id.starts_with("physics.") { physics(mut e.scene, id, g) } else if id.starts_with("field.") { field_order(mut e.scene, id, g, to) } else if id.starts_with("particles.") { grain_order(mut e.scene, id, g, to) } else if id.starts_with("liquid.") { liquid_order(mut e.scene, id, g, to) } else if id == "joint.add" { add_joints(mut e.scene, g) } else if id == "joint.set" { set_joints(mut e.scene, g) } else { change(mut e.scene, id, g) }
+        let r = if id.starts_with("bone.") { bone_order(mut e.scene, id, g, to) } else if id.starts_with("physics.") { physics(mut e.scene, id, g) } else if id.starts_with("field.") { field_order(mut e.scene, id, g, to) } else if id.starts_with("particles.") { grain_order(mut e.scene, id, g, to) } else if id.starts_with("liquid.") { liquid_order(mut e.scene, id, g, to) } else if id == "joint.add" { add_joints(mut e.scene, g) } else if id == "joint.set" { set_joints(mut e.scene, g) } else { if id == "object.add" { add_object(mut e.scene, e.camera, g) } else { change(mut e.scene, id, g) } }
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
         return r
     }
@@ -213,6 +218,13 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
         let r = if id.starts_with("node.") { node_order(mut e, id, g) } else { material(mut e, id, g) }
         e.only = .None
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
+    if id.starts_with("light.") || id.starts_with("camera.") {
+        if e.is_editing() { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let r = if id == "light.set" { set_light(mut e.scene, g) } else if id == "camera.set" { set_camera(mut e.scene, g) } else { camera_here(mut e) }
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        if r.is_ok() && id == "camera.here" { e.look_through() }
         return r
     }
     if id.starts_with("render.") {
@@ -284,6 +296,14 @@ priv fn run_order(mut e: Editor, order: str) -> Result<str, str> {
 priv fn look(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
     let way = g.text("way") ?? ""
     match id {
+        "view.camera" => {
+            if e.inside.is_some() { e.leave() } else if e.scene.eye().is_none() { return .Err("there is no camera: the menu Add has one, or ${hint("camera.here")} makes one here") } else { e.look_through() }
+            return .Ok("")
+        }
+        "view.wireframe" | "view.shading" | "view.grid" => {}
+        _ => e.leave()
+    }
+    match id {
         "view.all" => e.frame(.None)
         "view.selected" => {
             if e.edited() is .Some(i) {
@@ -315,11 +335,13 @@ priv fn look(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> 
     .Ok("")
 }
 priv fn along(mut e: Editor, yaw: f32, pitch: f32) {
+    e.leave()
     e.camera.yaw = yaw
     e.camera.pitch = pitch
 }
 /// Shows all of these, or all that there is.
 pub fn Editor.frame(mut e: Editor, only: Option<[u64]>) {
+    e.leave()
     let (middle, radius) = e.scene.ball(only)
     e.camera.frame(middle, radius, e.w / e.h.max(1.0))
 }
