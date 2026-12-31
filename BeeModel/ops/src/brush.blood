@@ -1,0 +1,375 @@
+/// Painting on the pictures of an object, in the view and on its map. A stroke is one step to undo.
+namespace bee_ops
+
+/// What a press does: Draw lays the colour on, Soften blurs what is there, Fill gives a whole side the colour.
+@derive(Copy, Eq, Show)
+pub enum Hand { Draw, Soften, Fill }
+pub const HANDS: [(str, Hand); 3] = [("Draw", .Draw), ("Soften", .Soften), ("Fill", .Fill)]
+/// How large a picture is that is made to paint on.
+pub const SIDES: [str; 4] = ["512", "1024", "2048", "4096"]
+pub const THINNEST: f32 = 1.0
+pub const THICKEST: f32 = 500.0
+/// A stroke goes on over all materials of an object with this many or fewer.
+priv const FEW: u64 = 8
+
+/// The brush as it is set.
+@derive(Copy, Eq)
+pub struct Tip {
+    pub hand: Hand = .Draw
+    pub color: [f32; 3] = [0.85, 0.16, 0.10]
+    /// What is painted with Ctrl, and what X changes places with.
+    pub other: [f32; 3] = [1.0, 1.0, 1.0]
+    /// In points of the screen.
+    pub radius: f32 = 30.0
+    pub strength: f32 = 1.0
+    pub hard: f32 = 0.5
+    /// Of new pictures.
+    pub side: u32 = 2048
+}
+priv fn color_bytes(c: [f32; 3]) -> [u8; 3] { [byte_of(c[0]), byte_of(c[1]), byte_of(c[2])] }
+priv fn byte_of(v: f32) -> u8 { (v.max(0.0).min(1.0) * 255.0 + 0.5).to_u8() }
+
+/// A stroke that is being made.
+priv struct Painting {
+    stroke: bee_scene.Stroke
+    skin: bee_scene.Skin
+    /// In the view: what is seen from there, and from where that is. Else it is on the map, on this one of its pictures.
+    seen: Option<bee_scene.Deep>
+    camera: bee_scene.Camera
+    w: f32
+    h: f32
+    which: u64
+    last: (f32, f32)
+    /// Where the pointer has been since.
+    todo: Vec<(f32, f32)>
+    name: str
+}
+
+/// Which slots its faces have.
+priv fn used_slots(s: bee_scene.Scene, i: u64) -> Vec<bool> { [n > 0 for n in s.slot_faces(i)] }
+/// The slots that can't be painted on yet; or that one, if it can't.
+priv fn bare_slots(s: bee_scene.Scene, i: u64, only: Option<u64>) -> Vec<u64> {
+    let used = used_slots(s, i)
+    [k for k in 0..used.len() if used[k] && s.objects[i].looks[k].cover.is_none() && (only ?? k) == k]
+}
+/// A name that no picture has that something shows: `Cube.png`, and then `Cube 2.png`.
+priv fn picture_name(s: bee_scene.Scene, stem: str) -> str {
+    let had: Set<str> = Set.new()
+    for k in s.pictures_used() { let _ = had.insert(s.pictures[k].name.clone()) }
+    let name = "$stem.png"
+    let n: u64 = 2
+    while had.contains(name) {
+        name = "$stem $n.png"
+        n += 1
+    }
+    name
+}
+/// Gives an object what it lacks to be painted on: a map, and a picture in its own colour. `only`: for one of its slots.
+priv fn prepare(mut e: Editor, i: u64, side: u32, only: Option<u64>) -> Result<str, str> {
+    let bare = bare_slots(e.scene, i, only)
+    if bare.is_empty() { return .Err("it has a picture already") }
+    let says = ""
+    if !e.scene.meshes[e.scene.objects[i].mesh].is_mapped() {
+        // Paint goes a little beyond the end of an island, so there has to be room between them.
+        if lay_these(mut e, [i], .By(.Even), 0.01, true) is .Err(why) { return .Err(why.clone()) }
+        says = "It was laid flat (UV), and "
+    }
+    for k in bare {
+        let l = e.scene.objects[i].looks[k]
+        let name = e.scene.objects[i].material(k)
+        // Others that are made of the same stay as they are.
+        if !name.is_empty() && e.scene.made_of(name).len() > 1 {
+            let all = e.scene.materials()
+            let n: u64 = 2
+            while all.contains("$name $n") { n += 1 }
+            name = "$name $n"
+        }
+        let c = color_bytes(l.color)
+        let title = picture_name(e.scene, e.scene.objects[i].name)
+        let p = e.scene.add_picture(bee_scene.Picture.plain(title, side, side, [c[0], c[1], c[2], 255]))
+        e.scene.put_material(i, k, bee_scene.Look { color: [1.0, 1.0, 1.0], cover: .Some(bee_scene.Cover { picture: p, wrap: .Map, under: .Some(l.color) }), odd: .None, ..l }, name)
+    }
+    .Ok("$says${e.scene.objects[i].name} got ${if bare.len() == 1 { "a picture" } else { "${bare.len()} pictures" }} of $side by $side to paint on")
+}
+priv fn paint_target(s: bee_scene.Scene) -> Result<u64, str> {
+    if (if s.editing.is_some() { s.editing } else { s.active }) is .Some(i) && s.is_there(i) && s.objects[i].what == .Mesh { return .Ok(i) }
+    .Err("select a shape to paint on first")
+}
+/// Where nothing is wrong but that there is no picture yet, that is what to do about it.
+priv fn told_why(why: str) -> str { if why.is_empty() { "it has no picture yet: paint.picture makes one" } else { why.clone() } }
+/// The faces that are selected in edit mode, or all of it.
+priv fn fill_all(mut e: Editor, c: [f32; 3]) -> Result<str, str> {
+    if !is_color(c) { return .Err(NO_COLOR) }
+    let i = match paint_target(e.scene) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    let says = ""
+    if !bare_slots(e.scene, i, .None).is_empty() {
+        says = match prepare(mut e, i, 2048, .None) { .Ok(t) => "$t. ", .Err(why) => return .Err(why.clone()) }
+        // What its modifiers make of it has the map too.
+        e.scene.settle(true)
+    }
+    let edits = e.scene.editing == .Some(i)
+    let skin = match (if edits { bee_scene.Skin.on(e.scene, i, e.scene.objects[i].mesh, .None) } else { bee_scene.Skin.of(e.scene, i, .None) }) { .Ok(k) => k, .Err(why) => return .Err(told_why(why)) }
+    let on: Vec<bool> = Vec.filled(skin.faces(), true)
+    if edits && e.map_target() is .Ok(t) { on = t.on.clone() }
+    let k = bee_scene.Stroke.new(bee_scene.Brush { color: color_bytes(c), radius: 1.0 }, skin.surfaces())
+    k.fill(skin, on)
+    if !k.settle(mut e.scene) && says.is_empty() { return .Err("it has that colour already") }
+    .Ok("$says${if on.contains(false) { "The selected faces have the colour now" } else { "All of it has the colour now" }}")
+}
+/// Copies that share a picture go their own way.
+priv fn single_pictures(mut e: Editor) -> Result<str, str> {
+    let n: u64 = 0
+    for i in e.scene.selected() {
+        let had: Map<u64, u64> = Map.new()
+        for k in 0..e.scene.objects[i].looks.len() {
+            let l = e.scene.objects[i].looks[k]
+            let .Some(c) = l.cover else { continue }
+            if !had.contains(c.picture) {
+                let old = e.scene.pictures[c.picture].name.clone()
+                let stem = if old.contains(".") { old[..(try old.rfind(".")).ok() ?? old.len()].clone() } else { old }
+                let title = picture_name(e.scene, stem)
+                had.insert(c.picture, e.scene.twin_picture(c.picture, title))
+                n += 1
+            }
+            e.scene.put_material(i, k, bee_scene.Look { cover: .Some(bee_scene.Cover { picture: had.lookup(c.picture) ?? c.picture, ..c }), ..l }, "")
+        }
+    }
+    if n == 0 { return .Err("select something with a picture first") }
+    .Ok(if n == 1 { "1 picture of its own" } else { "$n pictures of their own" })
+}
+priv fn set_brush(mut t: Tip, g: bee_commands.Given) -> Result<str, str> {
+    let new = t
+    if g.text("kind") is .Some(name) && HANDS.find_index({ h => h.0 == name }) is .Some(k) { new.hand = HANDS[k].1 }
+    if g.vector("color") is .Some(c) {
+        if !is_color(c) { return .Err(NO_COLOR) }
+        new.color = c
+    }
+    if g.number("radius") is .Some(r) {
+        if !(r >= THINNEST && r <= THICKEST) { return .Err("the radius is from 1 to 500") }
+        new.radius = r
+    }
+    for name in ["strength", "hardness"] { if g.number(name) is .Some(v) {
+        if !(v >= 0.0 && v <= 1.0) { return .Err("the $name is from 0 to 1") }
+        if name == "strength" { new.strength = v } else { new.hard = v }
+    } }
+    if g.text("size") is .Some(s) { new.side = side_of(s) }
+    t = new
+    .Ok("${new.hand.name()}, radius ${plain(new.radius, 0.5, 0)}, strength ${plain(new.strength, 0.005, 2)}, hardness ${plain(new.hard, 0.005, 2)}")
+}
+pub fn Hand.name(h: Hand) -> str { match h { .Draw => "Draw", .Soften => "Soften", .Fill => "Fill" } }
+priv fn side_of(t: str) -> u32 { match t { "512" => 512, "1024" => 1024, "4096" => 4096, _ => 2048 } }
+/// The pixel at a place of the map.
+priv fn dot_at(p: bee_scene.Picture, u: [f32; 2]) -> [f32; 3] {
+    let x = std.num.min(((u[0] - u[0].floor()) * p.image.w.to_f32()).to_u64(), p.image.w.to_u64() - 1)
+    let v = 1.0 - u[1]
+    let y = std.num.min(((v - v.floor()) * p.image.h.to_f32()).to_u64(), p.image.h.to_u64() - 1)
+    let at = (y * p.image.w.to_u64() + x) * 4
+    [p.image.dots[at].to_f32() / 255.0, p.image.dots[at + 1].to_f32() / 255.0, p.image.dots[at + 2].to_f32() / 255.0]
+}
+/// What is under the pointer: which object, face and slot, and the place of its map.
+priv fn paint_under(e: Editor) -> Option<(u64, u64, u64, Option<[f32; 2]>)> {
+    let ray = e.sight().ray(e.x, e.y)
+    let .Some(h) = bee_scene.pick(e.scene, ray) else { return .None }
+    let .Some(t) = e.scene.touched(h.0, ray) else { return .None }
+    .Some((h.0, t.0, t.1, t.2))
+}
+/// The colour under the pointer.
+priv fn pick_color(mut e: Editor) -> Result<str, str> {
+    let .Some(p) = paint_under(e) else { return .Err("there is nothing under the pointer") }
+    let l = e.scene.objects[p.0].looks[p.2]
+    if l.cover is .Some(c) {
+        let .Some(u) = p.3 else { return .Err(NOT_BY_MAP) }
+        if c.wrap != .Map { return .Err(NOT_BY_MAP) }
+        e.tip.color = dot_at(e.scene.pictures[c.picture], u)
+    } else { e.tip.color = l.color }
+    .Ok("The brush has this colour now")
+}
+priv const NOT_BY_MAP: str = "the picture there doesn't lie by a map (UV)"
+/// The same at a place of the picture that the UV editor shows.
+pub fn Editor.pick_flat(mut e: Editor, u: [f32; 2]) -> Result<str, str> {
+    let t = match e.map_target() { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+    let .Some(k) = e.picture_on(t.id, t.on) else { return .Err("it has no picture yet") }
+    if !(u[0] >= 0.0 && u[0] <= 1.0 && u[1] >= 0.0 && u[1] <= 1.0) { return .Err("there is nothing under the pointer") }
+    e.tip.color = dot_at(e.scene.pictures[k], u)
+    .Ok("The brush has this colour now")
+}
+/// One of the commands for painting.
+priv fn paint_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "paint.picture" => {
+            let i = match paint_target(e.scene) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+            prepare(mut e, i, side_of(g.text("size") ?? ""), .None)
+        }
+        "paint.fill" => fill_all(mut e, g.vector("color") ?? e.tip.color)
+        "paint.single" => single_pictures(mut e)
+        "paint.brush" => set_brush(mut e.tip, g)
+        "paint.swap" => {
+            let c = e.tip.color
+            e.tip.color = e.tip.other
+            e.tip.other = c
+            .Ok("")
+        }
+        _ => pick_color(mut e)
+    }
+}
+/// The left button paints from now on. That is not for edit mode, and without materials there is nothing to see of it.
+priv fn take_brush(mut e: Editor) -> Result<str, str> {
+    if e.is_editing() { let _ = e.run("mesh.edit") }
+    if e.shading == .Solid || e.shading == .Wireframe { e.shading = .Material }
+    e.tool = .Paint
+    .Ok("")
+}
+
+pub fn Editor.paints(e: Editor) -> bool { e.painting.is_some() }
+/// Its strokes go here now: the tool is chosen, and it isn't edit mode.
+pub fn Editor.brushes(e: Editor) -> bool { e.tool == .Paint && !e.is_editing() }
+priv fn brush_of(t: Tip, less: bool, soft: bool) -> bee_scene.Brush {
+    bee_scene.Brush { touch: if soft || t.hand == .Soften { .Soften } else { .Draw }, color: color_bytes(if less { t.other } else { t.color }), radius: t.radius, strength: t.strength, hard: t.hard }
+}
+priv fn begin_painting(mut e: Editor) -> Result<(), str> {
+    if e.transform.is_some() { return .Err("finish or cancel the move first") }
+    e.paint_end()
+    e.end_open("Edit")
+    if e.is_editing() { return .Err("leave edit mode first, with Tab") }
+    // What falls would be gone from under the brush.
+    e.scene.plays = false
+    .Ok(())
+}
+/// The object that is painted on has all it needs; what was done for that is a step of its own.
+priv fn make_ready(mut e: Editor, i: u64, slot: Option<u64>) -> Result<(), str> {
+    if bare_slots(e.scene, i, slot).is_empty() { return .Ok(()) }
+    e.follows = .Nothing
+    defer e.follows = .All
+    let side = e.tip.side
+    match prepare(mut e, i, side, if e.scene.objects[i].looks.len() <= FEW { .None } else { slot }) {
+        .Err(why) => {
+            e.scene.roll_back()
+            return .Err(why.clone())
+        }
+        .Ok(t) => {
+            if e.keep("Picture to paint on") is .Err(why) { return .Err(why.clone()) }
+            e.say(t, false)
+        }
+    }
+    .Ok(())
+}
+priv fn take_skin(mut e: Editor, i: u64) -> Result<bee_scene.Skin, str> {
+    let last = std.mem.take(mut e.skin)
+    match bee_scene.Skin.of(e.scene, i, move last) { .Ok(k) => .Ok(k), .Err(why) => .Err(told_why(why)) }
+}
+/// The button went down in the view. `less`: with the other colour; `soft`: softens, whatever the brush does.
+pub fn Editor.paint_start(mut e: Editor, less: bool, soft: bool) -> Result<(), str> {
+    if begin_painting(mut e) is .Err(why) { return .Err(why.clone()) }
+    // What it begins on is what is painted; beside everything it is what is selected.
+    let on = paint_under(e)
+    let i = if on is .Some(p) { p.0 } else { match paint_target(e.scene) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) } }
+    if e.scene.active != .Some(i) || !e.scene.objects[i].selected { e.choose(i, [i], false) }
+    if make_ready(mut e, i, if on is .Some(p) { .Some(p.2) } else { .None }) is .Err(why) { return .Err(why.clone()) }
+    let skin = match take_skin(mut e, i) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) }
+    if e.tip.hand == .Fill && !soft {
+        let .Some(p) = on else { return .Err("press on a side of it") }
+        return fill_side(mut e, i, move skin, p.1, less)
+    }
+    let b = brush_of(e.tip, less, soft)
+    let seen = bee_scene.Deep.of(e.scene, skin, e.camera, e.w, e.h)
+    e.painting = .Some(Painting { stroke: bee_scene.Stroke.on(b, skin), skin, seen: .Some(seen), camera: e.camera, w: e.w, h: e.h, which: 0, last: (e.x, e.y), todo: [(e.x, e.y)], name: if b.touch == .Soften { "Soften" } else { "Paint" } })
+    let _ = e.paint_now()
+    .Ok(())
+}
+/// The same on the map. `at`: from 0 to 1; `radius`: as a part of the picture's height.
+pub fn Editor.paint_start_flat(mut e: Editor, at: [f32; 2], radius: f32, less: bool, soft: bool) -> Result<(), str> {
+    if begin_painting(mut e) is .Err(why) { return .Err(why.clone()) }
+    let i = match paint_target(e.scene) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    if picture_shown(mut e).is_none() { if make_ready(mut e, i, .None) is .Err(why) { return .Err(why.clone()) } }
+    let .Some(p) = picture_shown(mut e) else { return .Err("it has no picture yet") }
+    let skin = match take_skin(mut e, i) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) }
+    let .Some(which) = skin.surfaces().find_index({ s => s.picture == p }) else { return .Err("this picture can't be painted on") }
+    let w = e.scene.pictures[p].image.w.to_f32()
+    let h = e.scene.pictures[p].image.h.to_f32()
+    let q = (at[0] * w, (1.0 - at[1]) * h)
+    if e.tip.hand == .Fill && !soft {
+        let .Some(f) = skin.face_at(which, [q.0, q.1]) else { return .Err("press on a face") }
+        return fill_side(mut e, i, move skin, f, less)
+    }
+    let b = bee_scene.Brush { radius: (radius * h).max(0.75), ..brush_of(e.tip, less, soft) }
+    e.painting = .Some(Painting { stroke: bee_scene.Stroke.on(b, skin), skin, seen: .None, camera: e.camera, w: e.w, h: e.h, which, last: q, todo: [q], name: if b.touch == .Soften { "Soften" } else { "Paint" } })
+    let _ = e.paint_now()
+    .Ok(())
+}
+priv fn picture_shown(mut e: Editor) -> Option<u64> { if e.map_target() is .Ok(t) { e.picture_on(t.id, t.on) } else { .None } }
+/// The side that this face is a part of: up to where it bends.
+priv fn fill_side(mut e: Editor, i: u64, move skin: bee_scene.Skin, at: u64, less: bool) -> Result<(), str> {
+    let on = bee_scene.faces_around(e.scene.meshes[e.scene.objects[i].shown], at, 30.0)
+    let b = brush_of(e.tip, less, false)
+    let k = bee_scene.Stroke.new(bee_scene.Brush { touch: .Draw, ..b }, skin.surfaces())
+    k.fill(skin, on)
+    e.skin = .Some(skin)
+    if k.settle(mut e.scene) { end_paint(mut e, "Fill") }
+    .Ok(())
+}
+priv fn end_paint(mut e: Editor, name: str) {
+    e.follows = .Nothing
+    if e.keep(name) is .Err(why) { e.say(why, true) }
+    e.follows = .All
+}
+/// The pointer moved: in points of the view, or pixels of the picture. What it paints is done with the next frame.
+pub fn Editor.paint_to(mut e: Editor, x: f32, y: f32) {
+    let .Some(p) = std.mem.take(mut e.painting) else { return }
+    p.todo.push((x, y))
+    e.painting = .Some(p)
+}
+/// The size of the picture that is painted on by its map.
+pub fn Editor.paint_size(e: Editor) -> Option<(f32, f32)> { if e.painting is .Some(p) && p.seen.is_none() { .Some(p.stroke.size(p.which)) } else { .None } }
+/// Paints where the pointer has been. `true` if something changed.
+pub fn Editor.paint_now(mut e: Editor) -> bool {
+    let .Some(p) = std.mem.take(mut e.painting) else { return false }
+    let any = !p.todo.is_empty()
+    if any { any = paint_along(mut e, mut p) }
+    e.painting = .Some(p)
+    any
+}
+priv fn paint_along(mut e: Editor, mut p: Painting) -> bool {
+    let list = std.mem.take(mut p.todo)
+    // The view moved under it: what is seen is another, and the line goes on from there.
+    if p.seen.is_some() && (p.camera != e.camera || p.w != e.w || p.h != e.h) {
+        p.camera = e.camera
+        p.w = e.w
+        p.h = e.h
+        p.seen = .Some(bee_scene.Deep.of(e.scene, p.skin, e.camera, e.w, e.h))
+        p.last = list[0]
+    }
+    // A mouse tells more often where it is than is of use.
+    let least = p.stroke.radius() * 0.1
+    let line: Vec<(f32, f32)> = [p.last]
+    for i in 0..list.len() {
+        let x = list[i].0 - p.last.0
+        let y = list[i].1 - p.last.1
+        if i + 1 < list.len() && x * x + y * y < least * least { continue }
+        line.push(list[i])
+        p.last = list[i]
+    }
+    // All of it at once, so that it keeps up also when a frame took long. A long line in parts that are near each other.
+    let from: u64 = 0
+    while from + 1 < line.len() {
+        let to = std.num.min(from + 8, line.len() - 1)
+        if p.seen is .Some(v) { p.stroke.along(p.skin, v, line[from..to + 1]) } else { p.stroke.flat(p.which, line[from..to + 1]) }
+        from = to
+    }
+    p.stroke.settle(mut e.scene)
+}
+/// The button was let go.
+pub fn Editor.paint_end(mut e: Editor) {
+    if e.painting.is_none() { return }
+    let _ = e.paint_now()
+    let .Some(p) = std.mem.take(mut e.painting) else { return }
+    let Painting { skin, name, .. } = move p
+    e.skin = .Some(skin)
+    end_paint(mut e, name)
+}
+/// As if the stroke hadn't been.
+pub fn Editor.paint_drop(mut e: Editor) {
+    let .Some(p) = std.mem.take(mut e.painting) else { return }
+    let Painting { skin, .. } = move p
+    e.skin = .Some(skin)
+    e.scene.roll_back()
+}

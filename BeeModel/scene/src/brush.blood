@@ -1,0 +1,329 @@
+/// Painting on a picture, through a view of the object that it is on, or flat. What is seen is what is painted: each pixel of
+/// the picture is looked up on the screen, so the brush is round there whatever the map is like, and goes over seams.
+namespace bee_scene
+
+/// Draw lays its colour on; Soften mixes what lies beside each other.
+@derive(Copy, Eq, Show)
+pub enum Touch { Draw, Soften }
+@derive(Copy, Eq)
+pub struct Brush {
+    pub touch: Touch = .Draw
+    pub color: [u8; 3]
+    /// In pixels of the view, or of the picture if that is painted on flat.
+    pub radius: f32
+    /// From 0 to 1: how much of what was there goes. One stroke never does more, however often it goes over a place.
+    pub strength: f32 = 1.0
+    /// From 0 to 1: how much of it is full before it gets less towards its edge.
+    pub hard: f32 = 1.0
+}
+/// How much it does so far from its middle, from 0 to 255. `d2`: that, squared.
+@inline
+fn Brush.at(b: Brush, d2: f32) -> u8 {
+    let r = b.radius
+    if d2 >= r * r { return 0 }
+    // The edge is never sharper than a pixel or so.
+    let full = (r * b.hard).min(r - 1.0).max(0.0)
+    if d2 <= full * full { return 255 }
+    let k = ((r - d2.sqrt()) / (r - full)).min(1.0)
+    (k * k * (3.0 - 2.0 * k) * 255.0 + 0.5).to_u8()
+}
+/// How far a place is from the line between two, squared.
+@inline
+priv fn away(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let qx = x - a.0
+    let qy = y - a.1
+    let long = dx * dx + dy * dy
+    let t: f32 = if long > 0.0 { ((qx * dx + qy * dy) / long).max(0.0).min(1.0) } else { 0.0 }
+    let ex = qx - dx * t
+    let ey = qy - dy * t
+    ex * ex + ey * ey
+}
+/// The same for the line through all of these.
+@inline
+priv fn beside(x: f32, y: f32, line: [(f32, f32)]) -> f32 {
+    if line.len() == 1 { return away(x, y, line[0], line[0]) }
+    let best = std.f32.INFINITY
+    for i in 1..line.len() { best = best.min(away(x, y, line[i - 1], line[i])) }
+    best
+}
+
+/// How large a picture is that lies on something, and which one of the scene that is.
+@derive(Copy, Eq)
+pub struct Surface { pub picture: u64, pub w: u32, pub h: u32 }
+/// Tiles of it beside each other.
+@inline
+priv fn surface_across(p: Surface) -> u64 { (p.w.to_u64() + TILE - 1) / TILE }
+priv fn surface_tiles(p: Surface) -> u64 { surface_across(p) * ((p.h.to_u64() + TILE - 1) / TILE) }
+/// Which pixel this is: its tile, and the place in that. `x`, `y`: from the upper left; beyond an edge it begins again.
+@inline
+priv fn dot_place(p: Surface, x: i32, y: i32) -> u64 {
+    let w = p.w.to_i32()
+    let h = p.h.to_i32()
+    let i = (if x >= 0 && x < w { x } else { ((x % w) + w) % w }).to_u64()
+    let j = (if y >= 0 && y < h { y } else { ((y % h) + h) % h }).to_u64()
+    (j / TILE * surface_across(p) + i / TILE) * TILE * TILE + j % TILE * TILE + i % TILE
+}
+/// How far paint goes beyond where a map ends, in pixels: the pixels there are mixed with those beside them when it is seen,
+/// and from afar, those of a large picture with others further away.
+priv fn bleed(p: Surface) -> f32 { (std.num.max(p.w, p.h).to_f32() / 256.0).max(2.5) }
+
+/// What tells a skin from another: which mesh and its state, where it is, and how each slot's picture lies.
+@derive(Eq)
+priv struct SkinOf { mesh: u64, turns: u64, place: [f32; 16], slots: Vec<Option<u16>>, surfaces: Vec<Surface> }
+/// The triangles of an object that have a picture by its map, as they are in the scene.
+pub struct Skin {
+    priv key: SkinOf
+    priv corners: Vec<[Vec3; 3]> = []
+    /// In pixels of the picture, from its upper left.
+    priv map: Vec<[[f32; 2]; 3]> = []
+    priv of: Vec<u16> = []
+    priv face: Vec<u32> = []
+    /// Which are at an end of the map, if only with a corner: their paint goes on beyond it.
+    priv ends: Vec<bool> = []
+    priv mirrored: bool
+    priv faces: u64
+    /// How far paint goes beyond the ends, for each picture; and a bit for each pixel that a face has itself: no paint of
+    /// another goes there.
+    priv bleeds: Vec<f32>
+    priv taken: Vec<Vec<u64>> = []
+}
+/// Its pictures, each once.
+pub fn Skin.surfaces(k: Skin) -> Vec<Surface> { k.key.surfaces.clone() }
+pub fn Skin.faces(k: Skin) -> u64 { k.faces }
+/// Of what an object shows. `last`: that of before, which stays if it is still right. `Err`: why it can't be painted on; "" if
+/// nothing is wrong but that it has no picture yet.
+pub fn Skin.of(s: Scene, i: u64, move last: Option<Skin>) -> Result<Skin, str> {
+    let k = s.objects[i].shown
+    Skin.on(s, i, k, move last)
+}
+/// With another mesh than the one that shows: the one that is worked on, without what modifiers make of it.
+pub fn Skin.on(s: Scene, i: u64, mesh: u64, move last: Option<Skin>) -> Result<Skin, str> {
+    let o = s.objects[i]
+    if o.what != .Mesh { return .Err("only a shape can be painted on") }
+    let m: view Mesh = s.meshes[mesh]
+    let surfaces: Vec<Surface> = []
+    let slots: Vec<Option<u16>> = []
+    let other = false
+    for l in o.looks {
+        let .Some(c) = l.cover else {
+            slots.push(.None)
+            continue
+        }
+        if c.on(m).wrap != .Map {
+            other = true
+            slots.push(.None)
+            continue
+        }
+        let at = surfaces.find_index({ p => p.picture == c.picture }) ?? surfaces.len()
+        if at == surfaces.len() { surfaces.push(Surface { picture: c.picture, w: s.pictures[c.picture].image.w, h: s.pictures[c.picture].image.h }) }
+        slots.push(.Some(at.to_u16()))
+    }
+    if surfaces.is_empty() { return .Err(if other { "its picture doesn't lie by a map (UV): unwrap it, and set Lies to Map" } else { "" }) }
+    if !m.is_mapped() { return .Err("") }
+    let key = SkinOf { mesh, turns: s.turns, place: o.place.m, slots, surfaces }
+    if move last is .Some(l) && l.key == key { return .Ok(move l) }
+    .Ok(skin_from(m, o.place, move key))
+}
+priv fn map_key(point: u32, q: [f32; 2]) -> u64 { point.to_u64().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (q[0].to_bits().to_u64() << 32) ^ q[1].to_bits().to_u64() }
+priv fn skin_from(m: Mesh, to: Mat4, move key: SkinOf) -> Skin {
+    let place: Vec<Vec3> = [to.point(p) for p in m.points]
+    let n = key.surfaces.len()
+    let out = Skin { mirrored: to.volume() < 0.0, faces: m.count(), bleeds: [bleed(p) for p in key.surfaces], key }
+    // An edge that two triangles have in the same place of the map is no end of it.
+    let had: Map<(u64, u64), u32> = Map.new()
+    let all: Vec<[u64; 3]> = []
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        let .Some(k) = out.key.slots[std.num.min(slot_of(m, f).to_u64(), out.key.slots.len() - 1)] else { continue }
+        let w = out.key.surfaces[k.to_u64()].w.to_f32()
+        let h = out.key.surfaces[k.to_u64()].h.to_f32()
+        let from = m.starts[f].to_u64()
+        let _ = m.cut(f, mut cut)
+        for t in cut {
+            let keys: [u64; 3] = [0, 0, 0]
+            let at: [Vec3; 3] = [Vec3.zero(), Vec3.zero(), Vec3.zero()]
+            let map: [[f32; 2]; 3] = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+            for i in 0..3 {
+                let c = from + t[i].to_u64()
+                let q = m.map[c]
+                keys[i] = map_key(m.corners[c], q)
+                at[i] = place[m.corners[c].to_u64()]
+                map[i] = [q[0] * w, (1.0 - q[1]) * h]
+            }
+            for i in 0..3 {
+                let e = (std.num.min(keys[i], keys[(i + 1) % 3]), std.num.max(keys[i], keys[(i + 1) % 3]))
+                had.insert(e, (had.lookup(e) ?? 0) + 1)
+            }
+            all.push(keys)
+            out.corners.push(at)
+            out.map.push(map)
+            out.of.push(k)
+            out.face.push(f.to_u32())
+        }
+    }
+    let last: Set<u64> = Set.new()
+    for k in all { for i in 0..3 {
+        let e = (std.num.min(k[i], k[(i + 1) % 3]), std.num.max(k[i], k[(i + 1) % 3]))
+        if (had.lookup(e) ?? 0) < 2 {
+            let _ = last.insert(e.0)
+            let _ = last.insert(e.1)
+        }
+    } }
+    for k in all { out.ends.push(last.contains(k[0]) || last.contains(k[1]) || last.contains(k[2])) }
+    for k in 0..n {
+        let bits = interior(out, k.to_u16())
+        out.taken.push(bits)
+    }
+    out
+}
+/// The face at a place of a picture, in its pixels from the upper left.
+pub fn Skin.face_at(k: Skin, which: u64, at: [f32; 2]) -> Option<u64> {
+    for i in 0..k.of.len() {
+        if k.of[i].to_u64() != which { continue }
+        let .Some(e) = flat_sides(k.map[i]) else { continue }
+        if e[0][0] * at[0] + e[0][1] * at[1] + e[0][2] >= -1.0e-3 && e[1][0] * at[0] + e[1][1] * at[1] + e[1][2] >= -1.0e-3 && e[2][0] * at[0] + e[2][1] * at[1] + e[2][2] >= -1.0e-3 { return .Some(k.face[i].to_u64()) }
+    }
+    .None
+}
+/// How far beyond each side its paint goes.
+priv fn least_of(k: Skin, i: u64) -> f32 { if k.ends[i] { -k.bleeds[k.of[i].to_u64()] } else { -1.0e-3 } }
+@inline
+priv fn is_taken(k: Skin, of: u16, at: u64) -> bool { k.taken[of.to_u64()][at / 64] >> (at % 64) & 1 == 1 }
+/// The pixels whose middle lies on a face.
+priv fn interior(k: Skin, of: u16) -> Vec<u64> {
+    let p = k.key.surfaces[of.to_u64()]
+    let out: Vec<u64> = Vec.filled(surface_tiles(p) * TILE * TILE / 64, 0)
+    for i in 0..k.of.len() {
+        if k.of[i] != of { continue }
+        let m = k.map[i]
+        let .Some(e) = flat_sides(m) else { continue }
+        let x0 = least_at(m, 0).floor()
+        let x1 = most_at(m, 0).ceil()
+        let y0 = least_at(m, 1).floor()
+        let y1 = most_at(m, 1).ceil()
+        if !(x1 - x0 < 1.0e5 && y1 - y0 < 1.0e5 && x0.abs() < 1.0e7 && y0.abs() < 1.0e7) { continue }
+        for y in y0.to_i32()..y1.to_i32() {
+            let (a, b) = row_within(e, 0.0, y.to_f32() + 0.5, x0, x1)
+            for x in a..b {
+                let at = dot_place(p, x, y)
+                out[at / 64] = out[at / 64] | 1 << (at % 64)
+            }
+        }
+    }
+    out
+}
+@inline
+priv fn least_at(m: [[f32; 2]; 3], k: u64) -> f32 { m[0][k].min(m[1][k]).min(m[2][k]) }
+@inline
+priv fn most_at(m: [[f32; 2]; 3], k: u64) -> f32 { m[0][k].max(m[1][k]).max(m[2][k]) }
+
+/// Which pixels of a row may lie within these sides, or as far beyond them as `least` says.
+priv fn row_within(sides: [[f32; 3]; 3], least: f32, y: f32, x0: f32, x1: f32) -> (i32, i32) {
+    // The first and the last whose middle is in it.
+    let from = x0
+    let to = x1 - 1.0
+    for k in 0..3 {
+        let d = sides[k][0]
+        let rest = sides[k][1] * y + sides[k][2] - least
+        if d > 1.0e-7 { from = from.max(-rest / d - 0.5) } else if d < -1.0e-7 { to = to.min(-rest / d - 0.5) } else if rest < 0.0 { return (0, 0) }
+    }
+    (from.ceil().to_i32(), to.floor().to_i32() + 1)
+}
+/// How far within each side of a triangle a pixel is: what to multiply it with, and add. `None` for one without an area.
+priv fn flat_sides(m: [[f32; 2]; 3]) -> Option<[[f32; 3]; 3]> {
+    let area = map_area(m)
+    if !(area.abs() > 1.0e-6) { return .None }
+    let out: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    let way: f32 = if area < 0.0 { -1.0 } else { 1.0 }
+    for k in 0..3 {
+        let p = m[k]
+        let q = m[(k + 1) % 3]
+        let dx = q[0] - p[0]
+        let dy = q[1] - p[1]
+        let n = way / (dx * dx + dy * dy).sqrt().max(1.0e-9)
+        out[k] = [-dy * n, dx * n, (dy * p[0] - dx * p[1]) * n]
+    }
+    .Some(out)
+}
+priv fn map_area(m: [[f32; 2]; 3]) -> f32 { (m[1][0] - m[0][0]) * (m[2][1] - m[0][1]) - (m[1][1] - m[0][1]) * (m[2][0] - m[0][0]) }
+
+/// The faces around one, up to where it bends by more than so many degrees.
+pub fn faces_around(m: Mesh, face_at: u64, degrees: f32) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(m.count(), false)
+    if face_at >= out.len() { return out }
+    // Around each edge: the last face there, and for each corner the one before it at the same edge.
+    let last: Map<(u32, u32), u32> = Map.new()
+    let before: Vec<u32> = Vec.filled(m.corners.len(), 0)
+    for f in 0..m.count() {
+        let c = face(m, f)
+        for i in 0..c.len() {
+            let e = (std.num.min(c[i], c[(i + 1) % c.len()]), std.num.max(c[i], c[(i + 1) % c.len()]))
+            let at = m.starts[f].to_u64() + i
+            before[at] = last.lookup(e) ?? 0
+            last.insert(e, at.to_u32() + 1)
+        }
+    }
+    let of: Vec<u32> = Vec.with_capacity(m.corners.len())
+    for f in 0..m.count() { for _ in face(m, f) { of.push(f.to_u32()) } }
+    let least = (degrees * RAD).cos()
+    let todo: Vec<u64> = [face_at]
+    out[face_at] = true
+    while todo.try_pop() is .Some(f) {
+        let n = m.normal(f)
+        let c = face(m, f)
+        for i in 0..c.len() {
+            let k = last.lookup((std.num.min(c[i], c[(i + 1) % c.len()]), std.num.max(c[i], c[(i + 1) % c.len()]))) ?? 0
+            while k > 0 {
+                let g = of[k.to_u64() - 1].to_u64()
+                if !out[g] && m.normal(g).dot(n) >= least {
+                    out[g] = true
+                    todo.push(g)
+                }
+                k = before[k.to_u64() - 1]
+            }
+        }
+    }
+    out
+}
+/// Where a ray meets an object first: the face, its slot, and the place on its map.
+pub fn Scene.touched(s: Scene, i: u64, ray: Ray) -> Option<(u64, u64, Option<[f32; 2]>)> {
+    let o = s.objects[i]
+    let m: view Mesh = s.meshes[o.shown]
+    let .Some(back) = o.place.inverse() else { return .None }
+    let from = back.point(ray.from)
+    let dir = back.direction(ray.dir)
+    let .Some(hit) = first_hit(m, from, dir) else { return .None }
+    let f = hit.1
+    let slot = std.num.min(slot_of(m, f).to_u64(), o.looks.len() - 1)
+    if !m.is_mapped() { return .Some((f, slot, .None)) }
+    let first = m.starts[f].to_u64()
+    let cut: Vec<[u32; 3]> = []
+    let _ = m.cut(f, mut cut)
+    let best: Option<[f32; 2]> = .None
+    let least = std.f32.INFINITY
+    for t in cut {
+        let a = first + t[0].to_u64()
+        let b = first + t[1].to_u64()
+        let c = first + t[2].to_u64()
+        let p = m.points[m.corners[a].to_u64()]
+        let e = m.points[m.corners[b].to_u64()].minus(p)
+        let g = m.points[m.corners[c].to_u64()].minus(p)
+        let q = from.minus(p)
+        let k = dir.cross(g)
+        let det = e.dot(k)
+        if det == 0.0 { continue }
+        let x = q.dot(k) / det
+        let y = dir.dot(q.cross(e)) / det
+        // On a line between two of them neither may have it: then the nearest does.
+        let off = (-x).max(-y).max(x + y - 1.0)
+        if least <= off { continue }
+        least = off
+        let u = m.map[a]
+        let v = m.map[b]
+        let w = m.map[c]
+        best = .Some([u[0] + (v[0] - u[0]) * x + (w[0] - u[0]) * y, u[1] + (v[1] - u[1]) * x + (w[1] - u[1]) * y])
+    }
+    .Some((f, slot, best))
+}

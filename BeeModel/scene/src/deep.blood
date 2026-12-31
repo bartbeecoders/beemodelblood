@@ -1,0 +1,192 @@
+/// What is seen of the scene from somewhere: how far away the nearest thing is in each pixel. So a brush paints only that.
+namespace bee_scene
+
+/// How a view turns places into pixels: across and up times how far away they are, that, and how far they are.
+@derive(Copy)
+priv struct Looking { eye: Vec3, right: Vec3, up: Vec3, back: Vec3, flat: bool, k: f32, w: f32, h: f32, near: f32 }
+priv fn looking(c: Camera, w: f32, h: f32) -> Looking {
+    let a = c.axes()
+    let size = c.half() * 2.0 / h.max(1.0)
+    // So many pixels is a metre at a distance of one, or anywhere if it is flat.
+    Looking { eye: c.eye(), right: a.right, up: a.up, back: a.back, flat: c.flat, k: if c.flat { 1.0 / size } else { c.distance / size }, w, h, near: if c.flat { -std.f32.INFINITY } else { c.distance * 1.0e-3 } }
+}
+@inline
+priv fn look_at(l: Looking, p: Vec3) -> [f32; 4] {
+    let d = p.minus(l.eye)
+    let far = -d.dot(l.back)
+    let w: f32 = if l.flat { 1.0 } else { far }
+    [l.w * 0.5 * w + d.dot(l.right) * l.k, l.h * 0.5 * w - d.dot(l.up) * l.k, w, far]
+}
+/// How long a pixel is so far away.
+@inline
+priv fn pixel_long(l: Looking, far: f32) -> f32 { if l.flat { 1.0 / l.k } else { far / l.k } }
+
+pub struct Deep {
+    priv lens: Looking
+    priv wide: u64
+    priv high: u64
+    priv far: Vec<f32>
+    /// Whether that is seen from behind.
+    priv back: Vec<bool>
+    /// Those of the skin: where they are in the view.
+    priv corners: Vec<[[f32; 4]; 3]> = []
+    /// What each covers of the view: from x and y to x and y.
+    priv boxes: Vec<[f32; 4]> = []
+    /// How much each faces the eye; below 0 from behind.
+    priv faces: Vec<f32> = []
+}
+pub fn Deep.of(s: Scene, skin: Skin, c: Camera, w: f32, h: f32) -> Deep {
+    let wide = std.num.clamp(w.ceil().to_u64(), 1, 8192)
+    let high = std.num.clamp(h.ceil().to_u64(), 1, 8192)
+    let out = Deep { lens: looking(c, w, h), wide, high, far: Vec.filled(wide * high, std.f32.INFINITY), back: Vec.filled(wide * high, false) }
+    let edges = s.cutters()
+    let cut: Vec<[u32; 3]> = []
+    for i in s.visible() {
+        if s.objects[i].what != .Mesh || edges[i] || s.objects[i].absent { continue }
+        let m: view Mesh = s.meshes[s.objects[i].shown]
+        let to = s.objects[i].place
+        let p: Vec<[f32; 4]> = [look_at(out.lens, to.point(q)) for q in m.points]
+        let turned = to.volume() < 0.0
+        for f in 0..m.count() {
+            let c = face(m, f)
+            if c.len() == 3 {
+                fill_seen(mut out, turned, [p[c[0].to_u64()], p[c[1].to_u64()], p[c[2].to_u64()]])
+                continue
+            }
+            let _ = m.cut(f, mut cut)
+            for t in cut { fill_seen(mut out, turned, [p[c[t[0].to_u64()].to_u64()], p[c[t[1].to_u64()].to_u64()], p[c[t[2].to_u64()].to_u64()]]) }
+        }
+    }
+    let side: f32 = if skin.mirrored { -1.0 } else { 1.0 }
+    for t in skin.corners { aim(mut out, t, side) }
+    // Those that nothing can be painted on from here are out of it: seen from too far aside, or behind something.
+    let (across, coarse) = coarse_of(out)
+    for i in 0..out.faces.len() { if out.faces[i].abs() < 0.05 || hides(out, i, across, coarse) { out.faces[i] = 0.0 } }
+    out
+}
+/// One triangle of the skin.
+priv fn aim(mut v: Deep, t: [Vec3; 3], side: f32) {
+    let c: [[f32; 4]; 3] = [look_at(v.lens, t[0]), look_at(v.lens, t[1]), look_at(v.lens, t[2])]
+    v.corners.push(c)
+    // One that goes on behind the eye may be anywhere.
+    let near = v.lens.near
+    let far = std.f32.INFINITY
+    let b: [f32; 4] = [far, far, -far, -far]
+    let before = (if c[0][2] > near { 1u32 } else { 0u32 }) + (if c[1][2] > near { 1u32 } else { 0u32 }) + (if c[2][2] > near { 1u32 } else { 0u32 })
+    if before == 3 {
+        for q in c {
+            let x = q[0] / q[2]
+            let y = q[1] / q[2]
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+        }
+    } else if before > 0 { b = [-far, -far, far, far] }
+    v.boxes.push(b)
+    let n = t[1].minus(t[0]).cross(t[2].minus(t[0]))
+    let to = if v.lens.flat { v.lens.back } else { v.lens.eye.minus(t[0].plus(t[1]).plus(t[2]).times(1.0 / 3.0)) }
+    let long = n.length() * to.length()
+    v.faces.push(if long > 0.0 { n.dot(to) / long * side } else { 0.0 })
+}
+/// The farthest that is seen in each square of 8 by 8 pixels, and how many of those are beside each other.
+priv fn coarse_of(v: Deep) -> (u64, Vec<f32>) {
+    let w = (v.wide + 7) / 8
+    let out: Vec<f32> = Vec.filled(w * ((v.high + 7) / 8), -std.f32.INFINITY)
+    for y in 0..v.high { for x in 0..v.wide {
+        let f = v.far[y * v.wide + x]
+        if f > out[y / 8 * w + x / 8] { out[y / 8 * w + x / 8] = f }
+    } }
+    (w, out)
+}
+/// All of a triangle is behind what is seen there, or beside the view.
+priv fn hides(v: Deep, i: u64, w: u64, coarse: [f32]) -> bool {
+    let b = v.boxes[i]
+    if !(b[0] <= b[2]) { return true }
+    if !(b[2] - b[0] < 1.0e6 && b[3] - b[1] < 1.0e6) { return false }
+    if b[2] < 0.0 || b[3] < 0.0 || b[0] > v.wide.to_f32() || b[1] > v.high.to_f32() { return true }
+    // With the pixel around it that is looked at too.
+    let x0 = std.num.min((b[0] - 1.5).max(0.0).to_u64(), v.wide - 1) / 8
+    let x1 = std.num.min((b[2] + 1.5).to_u64(), v.wide - 1) / 8
+    let y0 = std.num.min((b[1] - 1.5).max(0.0).to_u64(), v.high - 1) / 8
+    let y1 = std.num.min((b[3] + 1.5).to_u64(), v.high - 1) / 8
+    // A large one isn't worth the search: its pixels are looked at one by one.
+    if (x1 - x0 + 1) * (y1 - y0 + 1) > 1024 { return false }
+    let near = v.corners[i][0][3].min(v.corners[i][1][3]).min(v.corners[i][2][3])
+    let least = near - pixel_long(v.lens, near) * 20.0 - near.abs() * 1.0e-3
+    for y in y0..y1 + 1 { for x in x0..x1 + 1 { if coarse[y * w + x] >= least { return false } } }
+    true
+}
+priv fn fill_seen(mut v: Deep, turned: bool, t: [[f32; 4]; 3]) {
+    let near = v.lens.near
+    if t[0][2] > near && t[1][2] > near && t[2][2] > near {
+        fill_whole(mut v, turned, t[0], t[1], t[2])
+        return
+    }
+    if !(t[0][2] > near) && !(t[1][2] > near) && !(t[2][2] > near) { return }
+    // The part before the eye: a triangle, or two.
+    let part: Vec<[f32; 4]> = Vec.with_capacity(4)
+    for i in 0..3 {
+        let a = t[i]
+        let b = t[(i + 1) % 3]
+        if a[2] > near { part.push(a) }
+        if (a[2] > near) != (b[2] > near) {
+            let k = (near * 1.001 - a[2]) / (b[2] - a[2])
+            part.push([a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, a[3] + (b[3] - a[3]) * k])
+        }
+    }
+    for i in 2..part.len() { fill_whole(mut v, turned, part[0], part[i - 1], part[i]) }
+}
+priv fn fill_whole(mut v: Deep, turned: bool, p: [f32; 4], q: [f32; 4], r: [f32; 4]) {
+    let ax = p[0] / p[2]
+    let ay = p[1] / p[2]
+    let bx = q[0] / q[2]
+    let by = q[1] / q[2]
+    let cx = r[0] / r[2]
+    let cy = r[1] / r[2]
+    let left = ax.min(bx).min(cx)
+    let top = ay.min(by).min(cy)
+    let right = ax.max(bx).max(cx)
+    let low = ay.max(by).max(cy)
+    if !(right > 0.0 && low > 0.0 && left < v.wide.to_f32() && top < v.high.to_f32()) { return }
+    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if !(area.abs() > 1.0e-9) { return }
+    // One over the distance, and the distance by that, are even over the screen.
+    let i0 = 1.0 / p[2]
+    let i1 = 1.0 / q[2]
+    let i2 = 1.0 / r[2]
+    let f0 = p[3] / p[2]
+    let f1 = q[3] / q[2]
+    let f2 = r[3] / r[2]
+    let x0 = left.max(0.0).to_u64()
+    let x1 = std.num.min(right.ceil().max(0.0).to_u64(), v.wide)
+    let y0 = top.max(0.0).to_u64()
+    let y1 = std.num.min(low.ceil().max(0.0).to_u64(), v.high)
+    // From the front its corners go round against the clock, and here down is more.
+    let back = (area > 0.0) != turned
+    let k = 1.0 / area
+    for y in y0..y1 { for x in x0..x1 {
+        let qx = x.to_f32() + 0.5
+        let qy = y.to_f32() + 0.5
+        let u = ((bx - qx) * (cy - qy) - (by - qy) * (cx - qx)) * k
+        let w = ((cx - qx) * (ay - qy) - (cy - qy) * (ax - qx)) * k
+        let z = 1.0 - u - w
+        if u < -1.0e-5 || w < -1.0e-5 || z < -1.0e-5 { continue }
+        let d = (u * f0 + w * f1 + z * f2) / (u * i0 + w * i1 + z * i2)
+        let i = y * v.wide + x
+        if d < v.far[i] {
+            v.far[i] = d
+            v.back[i] = back
+        }
+    } }
+}
+/// Nothing is before it. `front`: how much its face looks at the eye.
+priv fn sees_past(v: Deep, x: f32, y: f32, far: f32, front: f32) -> bool {
+    if !(x >= 0.0 && y >= 0.0 && x < v.wide.to_f32() && y < v.high.to_f32()) { return false }
+    let i = (x - 0.5).max(0.0).to_u64()
+    let j = (y - 0.5).max(0.0).to_u64()
+    let i2 = std.num.min(i + 1, v.wide - 1)
+    let j2 = std.num.min(j + 1, v.high - 1)
+    // At an outline one of the four is enough. What is seen from behind shows only where nothing is before it: not just beyond
+    // the edge of what is seen from the front.
+    let least = far - pixel_long(v.lens, far) * 2.0 / front.abs().max(0.2) - far.abs() * 1.0e-4
+    for p in [j * v.wide + i, j * v.wide + i2, j2 * v.wide + i, j2 * v.wide + i2] { if v.far[p] >= least && (front > 0.0 || v.back[p]) { return true } }
+    false
+}

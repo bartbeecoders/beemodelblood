@@ -1,0 +1,194 @@
+/// The pixels of pictures as a brush changes them: in place and tile by tile, so that undoing it, and showing it, take only the
+/// tiles where it was.
+namespace bee_scene
+
+/// Pixels on a side of a tile. Those at the right and below have some that aren't part of the picture.
+pub const TILE: u64 = 64
+/// Of a tile: four for each pixel.
+const TILE_BYTES: u64 = 16384
+
+/// What a transaction changed of a picture: what it was, or, once that is undone, what it will be again.
+priv struct Repaint { picture: u64, name: str, turn: u64, holes: bool, tiles: Vec<(u32, Vec<u8>)> }
+/// The same while it is open: a tile that didn't change is empty.
+priv struct Repainting { picture: u64, name: str, turn: u64, holes: bool, was: Vec<Vec<u8>> }
+
+/// How bright each number that is bent for a screen is.
+priv fn brights() -> Vec<f32> { [lights([i.to_f32() / 255.0, 0.0, 0.0]).x for i in 0..256] }
+/// All of one colour.
+pub fn Picture.plain(name: str, w: u32, h: u32, color: [u8; 4]) -> Picture {
+    let n = w.to_u64() * h.to_u64()
+    let dots: Vec<u8> = Vec.with_capacity(n * 4)
+    for _ in 0..n { for c in color { dots.push(c) } }
+    Picture { name: name.clone(), image: bee_exchange.Image { w, h, dots }, holes: color[3] < 255, bright: brights(), plain: true }
+}
+/// How many tiles are beside each other, and how many there are.
+pub fn Picture.across(p: Picture) -> u64 { (p.image.w.to_u64() + TILE - 1) / TILE }
+pub fn Picture.tile_count(p: Picture) -> u64 { p.across() * ((p.image.h.to_u64() + TILE - 1) / TILE) }
+/// What a tile has of the picture, in its pixels from the upper left: from where, and how wide and high.
+pub fn Picture.tile_box(p: Picture, i: u64) -> [u64; 4] {
+    let x = i % p.across() * TILE
+    let y = i / p.across() * TILE
+    [x, y, std.num.min(TILE, p.image.w.to_u64() - x), std.num.min(TILE, p.image.h.to_u64() - y)]
+}
+/// Its pixels, row by row; those beside the picture are clear.
+priv fn tile_of(p: Picture, i: u64) -> Vec<u8> {
+    let b = p.tile_box(i)
+    let wide = p.image.w.to_u64()
+    let out: Vec<u8> = Vec.filled(TILE_BYTES, 0)
+    for y in 0..b[3] { out.copy_from_slice(y * TILE * 4, p.image.dots, ((b[1] + y) * wide + b[0]) * 4, b[2] * 4) }
+    out
+}
+priv fn lay_tile(mut p: Picture, i: u64, tile: [u8]) {
+    let b = p.tile_box(i)
+    let wide = p.image.w.to_u64()
+    for y in 0..b[3] { p.image.dots.copy_from_slice(((b[1] + y) * wide + b[0]) * 4, tile, y * TILE * 4, b[2] * 4) }
+}
+/// Which tiles changed since the scene's count of strokes was this.
+pub fn Picture.changed(p: Picture, since: u64) -> Vec<u64> { [i for i in 0..p.marks.len() if p.marks[i] > since] }
+/// Another number for each state of its pixels, and the same again after undoing back to it. 0: as it was read.
+pub fn Picture.state(p: Picture) -> u64 { p.turn }
+/// Counts all that was painted, undone, and done again.
+pub fn Scene.strokes(s: Scene) -> u64 { s.strokes }
+
+/// What is written of it is a PNG from now on.
+priv fn png_name(name: str) -> str {
+    let low = std.text.lower(name)
+    for end in [".jpg", ".jpeg"] { if low.ends_with(end) { return "${name[..name.len() - end.len()]}.png" } }
+    name.clone()
+}
+/// Puts these tiles in a picture, as a part of the transaction.
+priv fn put_tiles(mut s: Scene, k: u64, move tiles: Vec<(u64, Vec<u8>)>) {
+    if tiles.is_empty() { return }
+    open(mut s)
+    let n = s.pictures[k].tile_count()
+    if s.pictures[k].marks.is_empty() { s.pictures[k].marks = Vec.filled(n, 0) }
+    let at = match s.paints_were.find_index({ r => r.picture == k }) {
+        .Some(i) => i
+        .None => {
+            let was: Vec<Vec<u8>> = [[] for _ in 0..n]
+            s.paints_were.push(Repainting { picture: k, name: s.pictures[k].name.clone(), turn: s.pictures[k].turn, holes: s.pictures[k].holes, was })
+            s.pictures[k].name = png_name(s.pictures[k].name)
+            s.paints_were.len() - 1
+        }
+    }
+    s.strokes += 1
+    s.pictures[k].turn = s.strokes
+    for t in move tiles {
+        let (i, new) = move t
+        if s.paints_were[at].was[i].is_empty() { s.paints_were[at].was[i] = tile_of(s.pictures[k], i) }
+        lay_tile(mut s.pictures[k], i, new)
+        s.pictures[k].marks[i] = s.strokes
+    }
+}
+/// What the open transaction changed of pictures, for its step.
+priv fn end_paints(mut s: Scene) -> Vec<Repaint> {
+    let out: Vec<Repaint> = []
+    for r in move std.mem.take(mut s.paints_were) {
+        let Repainting { picture, name, turn, holes, was } = move r
+        let tiles: Vec<(u32, Vec<u8>)> = []
+        let i: u32 = 0
+        for t in move was {
+            if !t.is_empty() && t != tile_of(s.pictures[picture], i.to_u64()) { tiles.push((i, move t)) }
+            i += 1
+        }
+        if tiles.is_empty() {
+            // Painted over and over until it was as before.
+            s.pictures[picture].name = name
+            s.pictures[picture].turn = turn
+            continue
+        }
+        // Paint can fill holes, and can't make any.
+        if holes { s.pictures[picture].holes = s.pictures[picture].image.has_holes() }
+        out.push(Repaint { picture, name, turn, holes, tiles })
+    }
+    out
+}
+/// All pictures are as they were before the open transaction.
+priv fn drop_paints(mut s: Scene) {
+    for r in move std.mem.take(mut s.paints_were) {
+        let Repainting { picture, name, turn, holes, was } = move r
+        s.strokes += 1
+        for i in 0..was.len() { if !was[i].is_empty() {
+            lay_tile(mut s.pictures[picture], i, was[i])
+            s.pictures[picture].marks[i] = s.strokes
+        } }
+        s.pictures[picture].name = name
+        s.pictures[picture].turn = turn
+        s.pictures[picture].holes = holes
+    }
+}
+/// Changes places with what is there.
+priv fn swap_paints(mut s: Scene, mut c: Step) {
+    let back: Vec<Repaint> = []
+    for r in move std.mem.take(mut c.paints) {
+        let Repaint { picture, name, turn, holes, tiles } = move r
+        s.strokes += 1
+        let had: Vec<(u32, Vec<u8>)> = Vec.with_capacity(tiles.len())
+        for t in tiles {
+            had.push((t.0, tile_of(s.pictures[picture], t.0.to_u64())))
+            lay_tile(mut s.pictures[picture], t.0.to_u64(), t.1)
+            s.pictures[picture].marks[t.0.to_u64()] = s.strokes
+        }
+        back.push(Repaint { picture, name: std.mem.replace(mut s.pictures[picture].name, move name), turn: s.pictures[picture].turn, holes: s.pictures[picture].holes, tiles: had })
+        s.pictures[picture].turn = turn
+        s.pictures[picture].holes = holes
+    }
+    c.paints = back
+}
+/// How many tiles a step holds.
+priv fn tiles_in(c: Step) -> u64 {
+    let sum: u64 = 0
+    for r in c.paints { sum += r.tiles.len() }
+    sum
+}
+
+/// One like another that is painted on by itself. Gives its place.
+pub fn Scene.twin_picture(mut s: Scene, k: u64, name: str) -> u64 {
+    let p = s.pictures[k]
+    let new = Picture { name: name.clone(), image: bee_exchange.Image { w: p.image.w, h: p.image.h, dots: p.image.dots.clone() }, holes: p.holes, bright: p.bright.clone(), plain: true }
+    s.add_picture(move new)
+}
+/// Puts a new one among the scene's, as a part of the transaction, and says where.
+pub fn Scene.add_picture(mut s: Scene, move p: Picture) -> u64 {
+    open(mut s)
+    s.strokes += 1
+    p.turn = s.strokes
+    s.pictures.push(move p)
+    s.pictures.len() - 1
+}
+/// Pictures that were made here and that neither the scene nor any step has any more take no room.
+priv fn give_back_pictures(mut s: Scene, h: History) {
+    let any = false
+    for p in s.pictures { if p.plain && p.image.dots.len() > 4 { any = true } }
+    if !any { return }
+    let used: Vec<bool> = Vec.filled(s.pictures.len(), false)
+    mark_pictures(s, mut used)
+    let nets: Vec<bool> = Vec.filled(s.nets.len(), false)
+    for l in [h.done.view_of(), h.undone.view_of()] { for d in l { for k in d.objects { for l in k.object.looks {
+        if l.cover is .Some(c) { used[c.picture] = true }
+        if l.net is .Some(n) { nets[n] = true }
+    } } } }
+    for n in 0..nets.len() { if nets[n] { for p in s.nets[n].pictures() { used[p] = true } } }
+    for i in 0..used.len() { if s.pictures[i].plain && !used[i] && s.pictures[i].image.dots.len() > 4 {
+        s.pictures[i].name = ""
+        s.pictures[i].image = bee_exchange.Image { w: 1, h: 1, dots: [0, 0, 0, 255] }
+        s.pictures[i].marks = []
+        s.pictures[i].png = []
+    } }
+}
+
+/// Before the scene becomes a file: those that were painted get one of their own. Only what changed since the last time takes
+/// long.
+pub fn Scene.ready_pictures(mut s: Scene) {
+    let used: Vec<bool> = Vec.filled(s.pictures.len(), false)
+    mark_pictures(s, mut used)
+    for i in 0..s.pictures.len() { if s.pictures[i].turn > 0 && s.pictures[i].png_of != s.pictures[i].turn && (used[i] || s.pictures[i].origin.is_some()) {
+        s.pictures[i].png = s.pictures[i].image.to_png()
+        s.pictures[i].png_of = s.pictures[i].turn
+    } }
+}
+/// What a file gets of it: as it was read, or as it was painted.
+priv fn file_of(p: Picture) -> Vec<u8> {
+    if p.turn == 0 { return p.data.clone() }
+    if p.png_of == p.turn { p.png.clone() } else { p.image.to_png() }
+}
