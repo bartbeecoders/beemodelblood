@@ -27,7 +27,7 @@
 #   ./run.sh toys               a GLB file, which Blender made too, in which a ring turns: Space plays it
 #   ./run.sh crates             a sample with pictures on materials: try Shading, Rendered
 #   ./run.sh model [FILE.bee] --do "shot OUT.ppm"      without a window, by a script, as below
-#   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it
+#   ./run.sh render             the same with a table, lights and a camera: F12 makes a picture of it, and Render, Make a film… a film
 #   ./run.sh widgets            the widgets of the interface, in a window
 #   ./run.sh widgets --do "click File; shot OUT.ppm"   without a window, by a script (BeeUi/shell/src/script.blood)
 #   ./run.sh build              only build, into build/
@@ -49,12 +49,12 @@
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
 #   ./run.sh cutting            compare the knife, normals set by hand and proportional editing with beemodelrt (tools/test_cutting.sh)
-#   ./run.sh exchange           compare what is read in OBJ, STL and STEP files with what beemodelrt reads (tools/test_exchange.sh)
+#   ./run.sh exchange           compare what is read in OBJ, STL, STEP, HDR and EXR files with what beemodelrt reads (tools/test_exchange.sh)
 #   ./run.sh blending           compare what comes of Blender and glTF files, and what is exported, with what beemodelrt makes (tools/test_blender.sh)
 #   ./run.sh unwrapping         compare how meshes are laid flat with what beemodelrt does (tools/test_unwrapping.sh)
 #   ./run.sh painting [quick]   test painting in BeeModel, and compare strokes with beemodelrt's (tools/test_painting.sh)
 #   ./run.sh sculpting [quick]  test sculpting and painting bone weights in BeeModel, and compare strokes with beemodelrt's (tools/test_sculpting.sh)
-#   ./run.sh rendering [quick]  test making pictures in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
+#   ./run.sh rendering [quick]  test making pictures and films in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
 #   ./run.sh physics            compare how things fall with beemodelrt, frame by frame (tools/test_physics.sh)
 set -euo pipefail
 from="$PWD"

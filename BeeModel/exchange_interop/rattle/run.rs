@@ -54,8 +54,8 @@ fn main() {
         }
         if n.ends_with(".pic") {
             match bee_exchange::read_picture(&data) {
-                Err(w) => writeln!(out, "no: {}", w.replace("HDR, EXR, ", "")).unwrap(),
-                Ok(p) => { write!(out, "{} {}", p.w, p.h).unwrap(); for d in &p.dots { write!(out, " {},{},{},{}", d[0], d[1], d[2], d[3]).unwrap(); } out.push('\n'); }
+                Err(w) => writeln!(out, "no: {}", w).unwrap(),
+                Ok(p) => { write!(out, "{} {} {}", p.w, p.h, p.light).unwrap(); for d in &p.dots { write!(out, " {},{},{},{}", d[0], d[1], d[2], d[3]).unwrap(); } out.push('\n'); }
             }
             continue;
         }

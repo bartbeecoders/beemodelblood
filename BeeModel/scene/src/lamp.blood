@@ -1,0 +1,82 @@
+/// Lights and cameras that are added and changed, and how a view looks through a camera.
+namespace bee_scene
+
+pub const LAMPS: [str; 4] = ["Point", "Sun", "Spot", "Area"]
+pub fn lamp_named(name: str) -> Option<Lamp> { match name { "Point" => .Some(.Point), "Sun" => .Some(.Sun), "Spot" => .Some(.Spot), "Area" => .Some(.Area), _ => .None } }
+pub fn Lamp.name(l: Lamp) -> str { LAMPS[l.number().to_u64()].clone() }
+/// As files have it.
+fn Lamp.number(l: Lamp) -> u32 { match l { .Point => 0, .Sun => 1, .Spot => 2, .Area => 3 } }
+/// As Blender adds them, but bright enough for a scene of a few metres.
+pub fn Light.new(lamp: Lamp) -> Light {
+    let (power, size): (f32, f32) = match lamp { .Point => (500.0, 0.1), .Sun => (3.0, 0.5), .Spot => (1000.0, 0.1), .Area => (300.0, 1.0) }
+    Light { lamp, power, size, height: size }
+}
+priv fn Light.values(l: Light) -> Vec<f32> { [l.power, l.size, l.height, l.cone, l.soft] }
+priv fn Optics.values(l: Optics) -> Vec<f32> { [l.length, l.stop, l.focus, l.wide, l.shift[0], l.shift[1], l.near] }
+/// The lens that sees this many degrees from the bottom to the top of a picture this much wider than high.
+pub fn lens_of(fov: f32, aspect: f32) -> f32 { (18.0 / (fov * 0.5 * RAD).tan().max(1.0e-4) / aspect.max(1.0)).max(1.0).min(5000.0) }
+
+/// An empty: a place for others to hang on, which pictures don't have. It is so large.
+pub fn Object.empty(o: Object) -> Option<f32> { if o.lamp is .Some(l) && l.kind == EMPTY && !l.values.is_empty() { .Some(l.values[0]) } else { .None } }
+const EMPTY: u32 = 17
+const CAMERA: u32 = 16
+
+/// Another light, lens or size: a part of the transaction. What a file has besides stays.
+priv fn put_lamp(mut s: Scene, i: u64, kind: u32, move values: Vec<f32>) {
+    if s.objects[i].lamp is .Some(had) && had.kind == kind { for k in values.len()..std.num.max(had.values.len(), values.len()) { values.push(had.values[k]) } }
+    let new: Option<bee_files.Lamp> = .Some(bee_files.Lamp { kind, values })
+    if s.objects[i].lamp == new { return }
+    s.touch_place(i)
+    s.objects[i].lamp = move new
+}
+pub fn Scene.set_light(mut s: Scene, i: u64, l: Light) { put_lamp(mut s, i, l.lamp.number(), l.values()) }
+pub fn Scene.set_lens(mut s: Scene, i: u64, l: Optics) { put_lamp(mut s, i, CAMERA, l.values()) }
+pub fn Scene.set_empty(mut s: Scene, i: u64, size: f32) { put_lamp(mut s, i, EMPTY, [size]) }
+
+/// A new one, selected alone.
+priv fn add_lamp(mut s: Scene, name: str, kind: u32, move values: Vec<f32>, at: Vec3, turn: Vec3) -> u64 {
+    let names = Names.of(s)
+    let mesh = new_place_in(mut s)
+    s.shares += 1
+    let i = put_in(mut s, Object { name: names.take(name), what: .Other, lamp: .Some(bee_files.Lamp { kind, values }), mesh, share: s.shares, shown: mesh, at, turn, looks: [Look { color: [1.0, 1.0, 1.0] }], place: Mat4.identity() })
+    s.select_only([i])
+    i
+}
+pub fn Scene.add_light(mut s: Scene, name: str, l: Light, at: Vec3, turn: Vec3) -> u64 { add_lamp(mut s, name, l.lamp.number(), l.values(), at, turn) }
+/// The first is the one that pictures are made with.
+pub fn Scene.add_camera(mut s: Scene, name: str, l: Optics, at: Vec3, turn: Vec3) -> u64 {
+    let first = s.eye().is_none()
+    let i = add_lamp(mut s, name, CAMERA, l.values(), at, turn)
+    if first { s.use_camera(i) }
+    i
+}
+pub fn Scene.add_empty(mut s: Scene, name: str, size: f32, at: Vec3, turn: Vec3) -> u64 { add_lamp(mut s, name, EMPTY, [size], at, turn) }
+/// Pictures are made with that one from now on.
+pub fn Scene.use_camera(mut s: Scene, i: u64) {
+    if s.setup.camera == .Some(i) { return }
+    let _ = s.set_up(Setup { camera: .Some(i), ..s.setup.clone() })
+}
+
+/// Through a camera, as a view sees: `room` is how much of the view's height the picture takes, and `near` how far away what
+/// it turns about is.
+pub fn Scene.through(s: Scene, i: u64, near: f32, room: f32) -> Option<Camera> {
+    let .Some(l) = s.objects[i].lens() else { return .None }
+    let o = s.stand(i)
+    let w = axes_of(o.turn)
+    let half = l.half(s.setup.aspect()) / room.max(0.01)
+    // Without perspective it is as good from anywhere; from here it isn't seen too steeply.
+    let far = if l.wide > 0.0 { near.max(half) } else { near }.max(0.05)
+    let c = Camera.new()
+    c.fov = ((if l.wide > 0.0 { half / far } else { half }).atan() * 2.0 * DEG).max(0.01).min(179.0)
+    c.pitch = w.back.z.max(-1.0).min(1.0).asin() * DEG
+    // Straight up or down, its right says where it is turned.
+    c.yaw = (if w.back.x.abs() + w.back.y.abs() > 1.0e-5 { w.back.y.atan2(w.back.x) } else { (-w.right.x).atan2(w.right.y) }) * DEG
+    let a = c.axes()
+    c.roll = w.right.dot(a.up).atan2(w.right.dot(a.right)) * DEG
+    c.distance = far
+    c.flat = l.wide > 0.0
+    // Without perspective a view would show what is behind it as well.
+    c.near = if c.flat { l.near.max(1.0e-4) } else { l.near }
+    c.target = o.at.minus(w.back.times(far))
+    .Some(c)
+}

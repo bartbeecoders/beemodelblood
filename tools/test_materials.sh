@@ -66,7 +66,7 @@ bare, wood, without, again = map(view, sys.argv[1:])
 assert off(bare, wood) > 5000 and off(bare, without) < 50 and off(wood, again) < 50, (off(bare, wood), off(bare, without), off(wood, again))
 P
 said="$(do_it $tall --do "run app.tab name=Material; run select.object name=Cube; click Picture; click Open a picture…; type ~/My pictures/bad.png; key Enter; dump; key Escape; title")"
-has "bad.png can't be shown: it is no PNG or JPEG"; hasnt "* Untitled"
+has "bad.png can't be shown: it is no HDR, EXR, PNG or JPEG"; hasnt "* Untitled"
 echo "ok: a picture is put on, taken off, and saved"
 
 # Its light is in the view that follows light, at once.

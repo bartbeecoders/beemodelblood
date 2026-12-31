@@ -1,0 +1,192 @@
+/// DWAA and DWAB of an EXR: each 8 by 8 as waves, as JPEG has it, in halves that are bent as eyes see them.
+namespace bee_exchange
+
+/// What each half that is bent as eyes see it is as light.
+priv fn straight() -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(65536)
+    for i in 0..65536u32 {
+        let v = whole_of(i.to_u16()).to_f64()
+        let a = v.abs()
+        let l = if a <= 1.0 { a.pow(2.200000047683716) } else { (2.200000047683716 * (a - 1.0)).exp() }.to_f32()
+        out.push(if i & 0x7c00 == 0x7c00 { 0 } else { halved(if v < 0.0 { -l } else { l }) })
+    }
+    out
+}
+const WAVE_A: f32 = 0.3535534
+const WAVE_B: f32 = 0.49039265
+const WAVE_C: f32 = 0.46193978
+const WAVE_D: f32 = 0.4157348
+const WAVE_E: f32 = 0.27778512
+const WAVE_F: f32 = 0.19134172
+const WAVE_G: f32 = 0.09754516
+/// Eight numbers from the waves that they are made of: `step` apart, from `at` on.
+priv fn line_of(mut m: [f32; 64], at: u64, step: u64) {
+    let a = m[at]
+    let b = m[at + step]
+    let c = m[at + step * 2]
+    let d = m[at + step * 3]
+    let e = m[at + step * 4]
+    let f = m[at + step * 5]
+    let g = m[at + step * 6]
+    let h = m[at + step * 7]
+    let o0 = WAVE_B * b + WAVE_D * d + WAVE_E * f + WAVE_G * h
+    let o1 = WAVE_D * b - WAVE_G * d - WAVE_B * f - WAVE_E * h
+    let o2 = WAVE_E * b - WAVE_B * d + WAVE_G * f + WAVE_D * h
+    let o3 = WAVE_G * b - WAVE_E * d + WAVE_D * f - WAVE_B * h
+    let s = WAVE_A * (a + e)
+    let t = WAVE_A * (a - e)
+    let u = WAVE_C * c + WAVE_F * g
+    let w = WAVE_F * c - WAVE_C * g
+    let all: [f32; 8] = [s + u + o0, t + w + o1, t - w + o2, s - u + o3, s - u - o3, t - w - o2, t + w - o1, s + u - o0]
+    for k in 0..8u64 { m[at + step * k] = all[k] }
+}
+/// How a channel is packed: 0 as it is, 1 as waves, 2 as runs. And which of red, green and blue it is.
+priv struct Rule { name: Vec<u8>, how: u8, kind: u32 }
+priv fn small(d: [u8]) -> Vec<u8> { [if b >= 'A' && b <= 'Z' { b + 32 } else { b } for b in d] }
+priv fn way_of(c: Channel, rules: [Rule]) -> (u8, Option<u64>) {
+    let name = c.name[layer_name(c.name).len()..]
+    for r in rules {
+        if r.kind != c.kind || !(std.bytes.eq(r.name, name) || (r.how & 1 == 1 && std.bytes.eq(small(r.name), small(name)))) { continue }
+        return (r.how >> 2 & 3, match r.how >> 4 { 1 => .Some(0), 2 => .Some(1), 3 => .Some(2), _ => .None })
+    }
+    (0, .None)
+}
+priv fn rules_in(mut r: std.bytes.Reader, version: u64) -> Option<Vec<Rule>> {
+    let out: Vec<Rule> = []
+    if version < 2 {
+        // What was so before files said it themselves.
+        for n in [("r", 0x15u8), ("red", 0x15u8), ("g", 0x25u8), ("grn", 0x25u8), ("green", 0x25u8), ("b", 0x35u8), ("blu", 0x35u8), ("blue", 0x35u8), ("y", 5u8), ("by", 5u8), ("ry", 5u8)] { for kind in 1u32..3 {
+            let t: [u8] = n.0
+            out.push(Rule { name: t.to_vec(), how: n.1, kind })
+        } }
+        for kind in 0u32..3 { out.push(Rule { name: ['a'], how: 9, kind }) }
+        return .Some(out)
+    }
+    let n = r.u16_le()?
+    if n < 2 || n > 4096 { return .None }
+    let own = std.bytes.Reader.new(r.take(n.to_u64() - 2)?)
+    while own.remaining() > 0 {
+        let name = exr_text(mut own)?
+        let how = own.u8()?
+        out.push(Rule { name, how, kind: own.u8()?.to_u32() })
+    }
+    .Some(out)
+}
+priv fn eights(p: ExrPart, d: [u8], nx: u64, ny: u64, bend: [u16]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(d)
+    // The version; then how many bytes there are of what is as it is, of the fine waves, of the means and of the runs.
+    let sizes: [u64; 11] = [0; 11]
+    for k in 0..11u64 { sizes[k] = r.u64_le()? }
+    let rules = rules_in(mut r, sizes[0])?
+    let plain = r.take(sizes[2])?
+    let fine = r.take(sizes[3])?
+    let mean = r.take(sizes[4])?
+    let runs = r.take(sizes[5])?
+    let ways = [way_of(c, rules) for c in p.channels]
+    let sets = sets_of(p, ways)
+    let wants: [u64; 2] = [0, 0]
+    for i in 0..ways.len() { if ways[i].0 != 1 { wants[if ways[i].0 == 2 { 1 } else { 0 }] += p.channels[i].size() * nx * ny } }
+    let waved: u64 = 0
+    for s in sets { waved += s.len() }
+    let blocks = (nx + 7) / 8 * ((ny + 7) / 8) * waved
+    if sizes[1] != wants[0] || sizes[7] != wants[1] || sizes[9] != blocks || sizes[8] > blocks * 64 || sizes[6] > sizes[7] * 2 + 1024 { return .None }
+    let plain = unzipped(plain, sizes[1])?
+    let runs = unrun(unzipped(runs, sizes[6])?, sizes[7])?
+    let means: Vec<u8> = []
+    woven(unzipped(mean, blocks * 2)?, mut means)
+    let small: Vec<u16> = []
+    if sizes[10] == 0 { small = uncoded(fine, sizes[8])? } else {
+        let raw = unzipped(fine, sizes[8] * 2)?
+        for i in 0..sizes[8] { small.push(raw[i * 2].to_u16() | raw[i * 2 + 1].to_u16() << 8) }
+    }
+    let out: Vec<u8> = Vec.filled(p.each * nx * ny, 0)
+    let at_plain: u64 = 0
+    let at_runs: u64 = 0
+    for i in 0..ways.len() {
+        let size = p.channels[i].size()
+        let own = p.channels[i].from * nx * ny
+        let n = nx * ny
+        if ways[i].0 == 2 {
+            // The first bytes of all, then the second ones.
+            for k in 0..size { for q in 0..n { out[own + q * size + k] = runs[at_runs + k * n + q] } }
+            at_runs += n * size
+        } else if ways[i].0 != 1 {
+            for q in 0..n * size { out[own + q] = plain[at_plain + q] }
+            at_plain += n * size
+        }
+    }
+    let w = Waving { p, nx, ny, bend, means, small }
+    for s in sets { put_waves(mut w, s, mut out)? }
+    .Some(out)
+}
+/// Three that are one colour go together; the rest one by one.
+priv fn sets_of(p: ExrPart, ways: [(u8, Option<u64>)]) -> Vec<Vec<u64>> {
+    let layers: Vec<[Option<u64>; 3]> = Vec.filled(p.channels.len(), [.None, .None, .None])
+    for i in 0..ways.len() { if ways[i].0 == 1 && ways[i].1 is .Some(k) { layers[p.channels[i].layer][k] = .Some(i) } }
+    let sets: Vec<Vec<u64>> = []
+    let is_in: Vec<bool> = Vec.filled(ways.len(), false)
+    for l in layers { if l[0] is .Some(r) && l[1] is .Some(g) && l[2] is .Some(b) {
+        for i in [r, g, b] { is_in[i] = true }
+        sets.push([r, g, b])
+    } }
+    for i in 0..ways.len() { if ways[i].0 == 1 && !is_in[i] { sets.push([i]) } }
+    sets
+}
+/// How far the means and the fine waves have been read.
+priv struct Waving { p: view ExrPart, nx: u64, ny: u64, bend: [u16], means: Vec<u8>, small: Vec<u16>, at_mean: u64 = 0, next: u64 = 0 }
+priv fn put_waves(mut w: Waving, set: [u64], mut out: Vec<u8>) -> Option<()> {
+    let bx = (w.nx + 7) / 8
+    let by = (w.ny + 7) / 8
+    for y in 0..by { for x in 0..bx {
+        let three: [[f32; 64]; 3] = [[0.0; 64]; 3]
+        for k in 0..set.len() { three[k] = one_eight(mut w, w.at_mean + k * bx * by + y * bx + x)? }
+        if set.len() == 3 {
+            for i in 0..64u64 {
+                let l = three[0][i]
+                let u = three[1][i]
+                let v = three[2][i]
+                three[0][i] = l + 1.5747 * v
+                three[1][i] = l - 0.1873 * u - 0.4682 * v
+                three[2][i] = l + 1.8556 * u
+            }
+        }
+        for k in 0..set.len() {
+            let size = w.p.channels[set[k]].size()
+            let even = w.p.channels[set[k]].even && set.len() == 1
+            let own = w.p.channels[set[k]].from * w.nx * w.ny
+            for r in 0..std.num.min(8, w.ny - y * 8) { for c in 0..std.num.min(8, w.nx - x * 8) {
+                let h = halved(three[k][r * 8 + c])
+                if !even { h = w.bend[h.to_u64()] }
+                let at = own + ((y * 8 + r) * w.nx + x * 8 + c) * size
+                let v = if size == 2 { h.to_u32() } else { whole_of(h).to_bits() }
+                for b in 0..size { out[at + b] = (v >> (b * 8).to_u32() & 255).to_u8() }
+            } }
+        }
+    } }
+    w.at_mean += set.len() * bx * by
+    .Some(())
+}
+priv fn one_eight(mut w: Waving, place: u64) -> Option<[f32; 64]> {
+    let m: [f32; 64] = [0.0; 64]
+    let first = whole_of(w.means[place * 2].to_u16() | w.means[place * 2 + 1].to_u16() << 8)
+    m[0] = first
+    let i: u64 = 1
+    let some = false
+    while i < 64 {
+        if w.next >= w.small.len() { return .None }
+        let v = w.small[w.next]
+        w.next += 1
+        if v == 0xff00 { break }
+        if v >= 0xff00 {
+            i += (v & 255).to_u64()
+            continue
+        }
+        m[ZIG[i].to_u64()] = whole_of(v)
+        some = true
+        i += 1
+    }
+    if !some { return .Some([first / 8.0; 64]) }
+    for r in 0..8u64 { line_of(mut m, r * 8, 1) }
+    for c in 0..8u64 { line_of(mut m, c, 8) }
+    .Some(m)
+}

@@ -1,0 +1,72 @@
+/// What a GPU sends becomes the picture that the processor would have made.
+namespace bee_render
+
+/// So many numbers for each pixel of 40 by 36: more than a tile each way, and none that it goes into evenly.
+priv fn grains_of(n: u64, make: (u64, u64) -> f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(40 * 36 * n)
+    for i in 0..40u64 * 36 * n { out.push(make(i / n, i % n)) }
+    out
+}
+priv fn packed(a: u32, b: u32) -> f32 { std.f32.from_bits(a | b << 16) }
+test "a picture of four numbers a pixel" {
+    provide { std.tasks.PoolTasks } {
+        let e = Exposed.empty(40, 36)
+        assert !e.take([1.0], (1, 1), 0.0)
+        assert e.most() == 0
+        // Sums of 8 rays, but 4 in the tile at the lower right.
+        let g = grains_of(4, { i, k =>
+            let few = i % 40 >= 32 && i / 40 >= 32
+            let n: f32 = if few { 4.0 } else { 8.0 }
+            if k == 3 { n } else { i.to_f32() * n + k.to_f32() }
+        })
+        assert !e.take(g, (4, 4), 0.5)
+        assert e.most() == 8 && !e.is_clean()
+        let l = e.light()
+        for i in 0..40u64 * 36 { assert (l[i].x - i.to_f32()).abs() < 0.001 }
+        assert (l[0].y - 0.125).abs() < 1.0e-6 && (l[1439].z - 1439.5).abs() < 0.001
+    }
+}
+test "a picture whose grain the GPU took out" {
+    provide { std.tasks.PoolTasks } {
+        let e = Exposed.empty(40, 36)
+        let all = grains_of(4, { _, k => if k == 3 { 2.0 } else { 1.0 } })
+        for i in 0..40u64 * 36 { for k in 0..4u64 { all.push(if k == 1 { 0.25 } else { (i % 2).to_f32() }) } }
+        assert !e.take(all, (1, 1), 0.0)
+        assert e.is_clean()
+        let tone = bee_scene.Tone { film: .Standard }
+        let (rough, clean) = (e.develop(tone, false), e.develop(tone, true))
+        // Half the light is 188 on a screen, and a quarter is 137.
+        assert rough.rgb[0] == 188 && rough.rgb[1] == 188
+        assert clean.rgb[0] == 0 && clean.rgb[1] == 137 && clean.rgb[3] == 255
+        assert clean.w == 40 && clean.h == 36 && clean.rgb.len() == 40 * 36 * 3
+    }
+}
+test "the two halves of a picture, and what is there" {
+    provide { std.tasks.PoolTasks } {
+        // A half has 3 rays and the other 1; colours 1, 0.5 and 0, and a direction of -1, 0 and 1, as halves of numbers.
+        let g = grains_of(16, { _, _ => 0.0 })
+        for i in 0..40u64 * 36 { for h in 0..2u64 {
+            let k = (i + h * 40 * 36) * 8
+            let n: f32 = if h == 0 { 3.0 } else { 1.0 }
+            for c in 0..3u64 { g[k + c] = n * 0.5 }
+            g[k + 3] = n
+            g[k + 4] = packed(0x3c00, 0x3800)
+            g[k + 5] = packed(0, 0x3c00)
+            g[k + 6] = packed(0xbc00, 0)
+        } }
+        let e = Exposed.empty(40, 36)
+        assert e.take(g, (3, 1), 0.01)
+        assert e.most() == 4
+        assert e.tiles[3].half_rays == 1
+        assert e.tiles[3].base[0] == bee_scene.Vec3.new(4.0, 2.0, 0.0)
+        assert e.tiles[3].looks[0] == bee_scene.Vec3.new(-4.0, 0.0, 4.0)
+        // Of a half that has no rays yet nothing is looked at.
+        for i in 40u64 * 36 * 8..g.len() { g[i] = std.f32.NAN }
+        assert !e.take(g, (3, 0), 0.01)
+        assert e.most() == 3 && (e.light()[5].x - 0.5).abs() < 1.0e-6
+        // And where the halves differ there is grain.
+        for i in 40u64 * 36 * 8..g.len() { g[i] = if i % 8 == 3 { 1.0 } else { 0.0 } }
+        assert !e.take(g, (3, 1), 0.01)
+        assert e.most() == 4
+    }
+}
