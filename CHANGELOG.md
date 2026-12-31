@@ -25,7 +25,7 @@ Voices and sound. `./run.sh voices` opens the film about the cookie with its lin
 - Playing the scene or the film plays its sound, in time with the picture. The loudspeaker beside the play button turns it off, and Volume here in Properties says how loud it is.
 - Films have their sound: MP4, MOV and MKV as AAC with 48,000 samples a second, as YouTube asks for, and WebM as Opus. Numbered pictures get a WAV file beside them, and a name that ends with .wav makes the sound alone.
 
-Earlier versions of BeeModel show such a file without its sounds, and say that it has more than they know.
+Earlier versions of BeeModel show such a file without its sounds, and say before they write over it that it holds more than they know.
 
 ## [0.14.0] - 2026-12-31
 
