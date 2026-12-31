@@ -16,6 +16,8 @@
 #   ./run.sh nodes              a scene of materials that are made of nodes: bricks, wood, marble, rust
 #   ./run.sh paint              a ball, a mug and a block to paint on, with the brush in your hand and the UV editor beside them
 #   ./run.sh shaping            a block for the knife, a sheet to pull hills out of, and two blocks shaded otherwise: Tab, then K or O
+#   ./run.sh sculpt             two balls of clay, one already a face, with the brush for sculpting in your hand
+#   ./run.sh weights            the figure with bones, in the colours of how much the chest moves: paint that
 #   ./run.sh blender            a file that Blender made, with its materials, lights and camera: F12 makes a picture of it
 #   ./run.sh rig                skeletons that Blender made, with what they move: Space plays them
 #   ./run.sh toys               a GLB file, which Blender made too, in which a ring turns: Space plays it
@@ -88,7 +90,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint | shaping) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint | shaping | sculpt | weights) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
