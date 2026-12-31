@@ -1,0 +1,217 @@
+/// Where the things of a Blender file are here, and the points and maps of their meshes.
+namespace bee_ops
+
+priv fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+priv fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+priv fn less3(a: [f64; 3], b: [f64; 3], k: f64) -> [f64; 3] { [a[0] - b[0] * k, a[1] - b[1] * k, a[2] - b[2] * k] }
+priv fn long3(a: [f64; 3]) -> f64 { dot3(a, a).sqrt() }
+priv fn one_long(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l = long3(a)
+    if l > 1.0e-9 { .Some([a[0] / l, a[1] / l, a[2] / l]) } else { .None }
+}
+priv fn turn_of(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> bee_scene.Vec3 {
+    let m = bee_scene.Mat4.identity()
+    for i in 0..3 {
+        m.m[i] = x[i].to_f32()
+        m.m[4 + i] = y[i].to_f32()
+        m.m[8 + i] = z[i].to_f32()
+    }
+    m.euler(bee_scene.Vec3.zero())
+}
+/// Something across `a`.
+priv fn across(a: [f64; 3]) -> [f64; 3] { one_long(cross3(a, if a[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] })) ?? [0.0, 1.0, 0.0] }
+/// The turn of what looks along its own -Z, whatever was done to its other axes.
+priv fn looks_along(m: [f64; 16]) -> bee_scene.Vec3 {
+    let up: [f64; 3] = [m[4], m[5], m[6]]
+    let z = one_long([m[8], m[9], m[10]]) ?? (one_long(cross3([m[0], m[1], m[2]], up)) ?? [0.0, 0.0, 1.0])
+    let y = one_long(less3(up, z, dot3(up, z))) ?? across(z)
+    turn_of(cross3(y, z), y, z)
+}
+/// Its place, turn and scale; and what is to be done to the points themselves before that, for one that is skewed or flat.
+@derive(Copy)
+struct Parted { stand: bee_scene.Stand, slant: Option<[f64; 16]> }
+fn parted_of(m: [f64; 16], scale: f64) -> Parted {
+    let a: [f64; 3] = [m[0] * scale, m[1] * scale, m[2] * scale]
+    let b: [f64; 3] = [m[4] * scale, m[5] * scale, m[6] * scale]
+    let c: [f64; 3] = [m[8] * scale, m[9] * scale, m[10] * scale]
+    let at = bee_scene.Vec3.new((m[12] * scale).to_f32(), (m[13] * scale).to_f32(), (m[14] * scale).to_f32())
+    let (la, lb, lc) = (long3(a), long3(b), long3(c))
+    if la > 1.0e-9 && lb > 1.0e-9 && lc > 1.0e-9 && dot3(a, b).abs() <= 1.0e-4 * la * lb && dot3(b, c).abs() <= 1.0e-4 * lb * lc && dot3(a, c).abs() <= 1.0e-4 * la * lc {
+        // A mirrored one is so along X.
+        let sign: f64 = if dot3(cross3(a, b), c) < 0.0 { -1.0 } else { 1.0 }
+        let k = la * sign
+        let turn = turn_of([a[0] / k, a[1] / k, a[2] / k], [b[0] / lb, b[1] / lb, b[2] / lb], [c[0] / lc, c[1] / lc, c[2] / lc])
+        return Parted { stand: bee_scene.Stand { at, turn, scale: bee_scene.Vec3.new(k.to_f32(), lb.to_f32(), lc.to_f32()) }, slant: .None }
+    }
+    // Its own X stays that, Y is as near to its own as it can be, and what is left is a slant: modifiers go along those.
+    let x = one_long(a) ?? (one_long(cross3(b, c)) ?? [1.0, 0.0, 0.0])
+    let y = one_long(less3(b, x, dot3(b, x))) ?? (one_long(cross3(c, x)) ?? across(x))
+    let z = cross3(x, y)
+    if dot3(z, c) < 0.0 {
+        x = [-x[0], -x[1], -x[2]]
+        z = [-z[0], -z[1], -z[2]]
+    }
+    let (sx, sy, sz) = (unless_flat(dot3(x, a)), unless_flat(dot3(y, b)), unless_flat(dot3(z, c)))
+    let k: [f64; 16] = [dot3(x, a) / sx, 0.0, 0.0, 0.0, dot3(x, b) / sx, dot3(y, b) / sy, 0.0, 0.0, dot3(x, c) / sx, dot3(y, c) / sy, dot3(z, c) / sz, 0.0, 0.0, 0.0, 0.0, 1.0]
+    Parted { stand: bee_scene.Stand { at, turn: turn_of(x, y, z), scale: bee_scene.Vec3.new(sx.to_f32(), sy.to_f32(), sz.to_f32()) }, slant: .Some(k) }
+}
+priv fn unless_flat(v: f64) -> f64 { if v.abs() > 1.0e-6 { v } else { 1.0 } }
+fn narrow16(m: [f64; 16]) -> bee_scene.Mat4 {
+    let out = bee_scene.Mat4.identity()
+    for i in 0..16 { out.m[i] = m[i].to_f32() }
+    out
+}
+
+/// The corner of a box around its points, and the one across.
+priv fn box_in(s: bee_blend.Shape) -> ([f32; 3], [f32; 3]) {
+    if s.points.is_empty() { return ([0.0; 3], [0.0; 3]) }
+    let low: [f32; 3] = [s.points[0][0], s.points[0][1], s.points[0][2]]
+    let high = low
+    for p in s.points { for i in 0..3 {
+        low[i] = low[i].min(p[i])
+        high[i] = high[i].max(p[i])
+    } }
+    (low, high)
+}
+fn size_of(s: bee_blend.Shape) -> [f32; 3] {
+    let (low, high) = box_in(s)
+    [high[0] - low[0], high[1] - low[1], high[2] - low[2]]
+}
+/// Twice the area that a face has, seen along each axis.
+priv fn face_side(s: bee_blend.Shape, from: u64, to: u64) -> [f32; 3] {
+    let side: [f32; 3] = [0.0; 3]
+    let k = s.corners[to - 1].to_u64()
+    for c in from..to {
+        let n = s.corners[c].to_u64()
+        let a = [s.points[k][0], s.points[k][1], s.points[k][2]]
+        let b = [s.points[n][0], s.points[n][1], s.points[n][2]]
+        side = [side[0] + (a[1] - b[1]) * (a[2] + b[2]), side[1] + (a[2] - b[2]) * (a[0] + b[0]), side[2] + (a[0] - b[0]) * (a[1] + b[1])]
+        k = n
+    }
+    side
+}
+/// Which of its maps a picture goes by; `None` for the usual one.
+priv fn map_named(s: bee_blend.Shape, name: str) -> Option<u64> { if name.is_empty() { .None } else { s.others.find_index({ o => o.name == name && o.uv.len() == s.corners.len() }) } }
+/// Where each corner is in the picture, or nothing if it has no map to go by.
+fn laid(s: bee_blend.Shape, lie: bee_blend.Lie) -> Vec<[f32; 2]> {
+    if lie == (bee_blend.Lie {}) { return s.uv.clone() }
+    let map: Vec<[f32; 2]> = if map_named(s, lie.named) is .Some(k) { s.others[k].uv.clone() } else { s.uv.clone() }
+    if lie.from == .Map && map.is_empty() { return [] }
+    let (low, high) = box_in(s)
+    let out: Vec<[f32; 2]> = Vec.with_capacity(s.corners.len())
+    for f in 1..s.starts.len() {
+        let (from, to) = (s.starts[f - 1].to_u64(), s.starts[f].to_u64())
+        let side: [f32; 3] = if lie.boxed { face_side(s, from, to) } else { [0.0; 3] }
+        for c in from..to {
+            let i = s.corners[c].to_u64()
+            let q: [f32; 3] = [s.points[i][0], s.points[i][1], s.points[i][2]]
+            if lie.from == .Map { q = [map[c][0], map[c][1], 0.0] }
+            if lie.from == .Whole { for k in 0..3 { q[k] = if high[k] > low[k] { (q[k] - low[k]) / (high[k] - low[k]) } else { 0.5 } } }
+            out.push(lie.place(q, side))
+        }
+    }
+    out
+}
+/// Something of it is beside the picture.
+fn goes_beyond(s: bee_blend.Shape, lie: bee_blend.Lie) -> bool {
+    for p in laid(s, lie) { if p[0] < -0.001 || p[0] > 1.001 || p[1] < -0.001 || p[1] > 1.001 { return true } }
+    false
+}
+/// The same, if faces of another slot lie by another one of these.
+fn laid_each(s: bee_blend.Shape, lies: [bee_blend.Lie]) -> Vec<[f32; 2]> {
+    if lies.is_empty() { return s.uv.clone() }
+    let same = true
+    for l in lies { if l != lies[0] { same = false } }
+    if same { return laid(s, lies[0]) }
+    let out: Vec<[f32; 2]> = if s.uv.is_empty() { Vec.filled(s.corners.len(), [0.0f32, 0.0]) } else { s.uv.clone() }
+    for i in 0..lies.len() {
+        let had = false
+        for k in 0..i { if lies[k] == lies[i] { had = true } }
+        if had { continue }
+        let map = laid(s, lies[i])
+        if map.len() != out.len() { continue }
+        for f in 1..s.starts.len() {
+            let slot = if f <= s.slots.len() { s.slots[f - 1].to_u64() } else { 0 }
+            if lies[std.num.min(slot, lies.len() - 1)] == lies[i] { for c in s.starts[f - 1].to_u64()..s.starts[f].to_u64() { out[c] = map[c] } }
+        }
+    }
+    out
+}
+/// `by`: what is done to its points. `lies`: how the picture of each slot lies; one is for all.
+fn mesh_of(s: bee_blend.Shape, by: Option<[f64; 16]>, lies: [bee_blend.Lie], slotted: bool) -> Option<bee_scene.Mesh> {
+    let points: Vec<[f32; 3]> = Vec.with_capacity(s.points.len())
+    for p in s.points {
+        let q: [f32; 3] = [p[0], p[1], p[2]]
+        if by is .Some(m) {
+            let (x, y, z) = (p[0].to_f64(), p[1].to_f64(), p[2].to_f64())
+            q = [(m[0] * x + m[4] * y + m[8] * z).to_f32(), (m[1] * x + m[5] * y + m[9] * z).to_f32(), (m[2] * x + m[6] * y + m[10] * z).to_f32()]
+        }
+        if !(q[0].abs() <= FAR && q[1].abs() <= FAR && q[2].abs() <= FAR) { return .None }
+        points.push(q)
+    }
+    let shape = bee_files.Shape { points, starts: s.starts.clone(), corners: s.corners.clone(), map: laid_each(s, lies), seams: s.seams.clone() }
+    if slotted { shape.slots = [std.num.min(k.to_u64(), bee_scene.SLOTS - 1).to_u16() for k in s.slots] }
+    for i in 0..s.flat.len() { if s.flat[i] { shape.flat.push(i.to_u32()) } }
+    for k in s.marks { shape.marks.push(bee_files.Mark { ends: k.ends, how: if k.sharp { 1 } else { 0 }, crease: k.crease }) }
+    bee_scene.Mesh.from_shape(shape)
+}
+/// How wide a picture is on it, going by the size of its map: for one that doesn't go by that.
+fn wide_on(s: bee_blend.Shape, m: [f64; 16]) -> f32 {
+    if s.uv.is_empty() { return 1.0 }
+    let there: f64 = 0.0
+    let here: f64 = 0.0
+    for f in 1..s.starts.len() {
+        let from = s.starts[f - 1].to_u64()
+        for c in from + 1..s.starts[f].to_u64() - 1 {
+            let a = spot_in(s, m, from)
+            let n = cross3(less3(spot_in(s, m, c), a, 1.0), less3(spot_in(s, m, c + 1), a, 1.0))
+            here += long3(n)
+            let (u, v, w) = (s.uv[from], s.uv[c], s.uv[c + 1])
+            there += ((v[0] - u[0]).to_f64() * (w[1] - u[1]).to_f64() - (v[1] - u[1]).to_f64() * (w[0] - u[0]).to_f64()).abs()
+        }
+    }
+    let k = (here / there.max(1.0e-12)).sqrt().to_f32()
+    if k >= 1.0e-3 && k <= 1.0e5 { k } else { 1.0 }
+}
+priv fn spot_in(s: bee_blend.Shape, m: [f64; 16], corner: u64) -> [f64; 3] {
+    let i = s.corners[corner].to_u64()
+    let (x, y, z) = (s.points[i][0].to_f64(), s.points[i][1].to_f64(), s.points[i][2].to_f64())
+    [m[0] * x + m[4] * y + m[8] * z, m[1] * x + m[5] * y + m[9] * z, m[2] * x + m[6] * y + m[10] * z]
+}
+/// Of which things their own numbers, with those that they hang on, say exactly where they are here.
+fn exact_ones(w: bee_blend.World) -> Vec<bool> {
+    let known: Vec<Option<bool>> = Vec.filled(w.things.len(), .None)
+    for i in 0..w.things.len() {
+        let line: Vec<u64> = [i]
+        let at = i
+        let yes: Option<bool> = .None
+        while yes.is_none() {
+            if known[at].is_some() { yes = known[at] } else if exact_one(w, at) is .Some(k) { yes = .Some(k) } else if w.things[at].parent is .Some(p) && line.len() < DEEPEST_LINE {
+                line.push(p)
+                at = p
+            } else { yes = .Some(false) }
+        }
+        while line.try_pop() is .Some(j) { if known[j].is_some() { yes = known[j] } else { known[j] = yes } }
+    }
+    [k == .Some(true) for k in known]
+}
+/// As many objects may hang below each other here.
+priv const DEEPEST_LINE: u64 = 200
+/// `None`: if what it hangs on is.
+priv fn exact_one(w: bee_blend.World, i: u64) -> Option<bool> {
+    let t = w.things[i]
+    match t.kind {
+        // A bone goes by its own numbers, whatever it hangs on: that is how it bends something.
+        .Bone(_, _) => if t.own.is_some() && t.parent.is_some() { return .Some(true) }
+        // Lights and cameras have no scale of their own here.
+        .Light(_) | .Camera(_) => {
+            let m = if t.own is .Some(o) { o.1 } else { t.matrix }
+            for k in [0u64, 4, 8] { if !((dot3([m[k], m[k + 1], m[k + 2]], [m[k], m[k + 1], m[k + 2]]) - 1.0).abs() < 1.0e-4) { return .Some(false) } }
+            if t.moves.is_empty() && t.places.is_empty() { return .Some(false) }
+        }
+        _ => {}
+    }
+    let .Some(p) = t.parent else { return .Some(parted_of(t.matrix, 1.0).slant.is_none()) }
+    let .Some(o) = t.own else { return .Some(false) }
+    if p < w.things.len() && parted_of(o.1, 1.0).slant.is_none() { .None } else { .Some(false) }
+}

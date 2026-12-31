@@ -217,7 +217,7 @@ it ends. Scripts leave none, unless `BEE_COPIES` names a folder. `./run.sh savin
 
 ## Importing
 
-File, Import… adds the objects of an OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
+File, Import… adds the objects of a Blender, OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
 faces, and the colours and pictures (PNG and JPEG) that the OBJ's .mtl file names, if they are beside it. The pictures become part of the scene, and of the file when it is saved. At the bottom
 of the page one chooses which axis is up and a scale, as one unit is a metre here. What isn't taken over is listed.
 
@@ -226,9 +226,16 @@ place, name and colours of each part; Round says how fine they become: 16, 32 or
 than once share a mesh. An assembly comes as a folder. `./run.sh FILE.obj` starts
 with that file alone, and `run file.import path=x.stl scale=0.001` does it in a script, with `round=64` for STEP.
 
-`BeeModel/exchange` reads OBJ and STL, and `BeeModel/step` STEP, on another thread, so the window goes on. `./run.sh importing`
+Blender files (.blend) of Blender 4.1 to 5.3 bring a whole scene: meshes, materials with their nodes and pictures, lights, cameras,
+the sky and the settings of pictures, collections as folders, copies, modifiers, keys, and things that fall or are joined. What such a
+file has from other files comes too, if those lie where it says. An older file has to be saved again with a newer Blender. In a scene that
+has something already the sky, the film and the settings stay as they are. `./run.sh FILE.blend` opens one, and `./run.sh blender` a
+sample: F12 makes a picture of it, as Blender does. Not yet: bones that bend a mesh, normals set by hand, a photograph all around, and
+modifiers that aren't here.
+
+`BeeModel/exchange` reads OBJ and STL, `BeeModel/step` STEP and `BeeModel/blend` Blender files, on another thread, so the window goes on. `./run.sh importing`
 tests it, and `./run.sh exchange` reads thousands of files, whole and damaged, here and in beemodelrt, and compares what was
-found. That one needs `rustc` and a checkout of beemodelrt beside this one.
+found. `./run.sh blending` does so for Blender files, and compares the scenes that come of them too. Both need `rustc` and a checkout of beemodelrt beside this one.
 
 ## .bee files
 

@@ -1,0 +1,213 @@
+/// The materials of a Blender file: their nets of nodes, and their pictures.
+namespace bee_ops
+
+/// The net that was read, with its pictures, which are places among the scene's. `None`: it can't be one here.
+fn woven(w: bee_blend.Web, pictures: [Option<u64>]) -> Option<bee_scene.NodeNet> {
+    if w.knots.is_empty() { return .None }
+    let n = bee_scene.NodeNet.new()
+    for i in 1..w.knots.len() { if n.add(bee_scene.NodeKind.of(w.knots[i].kind)?).is_err() { return .None } }
+    for i in 0..w.knots.len() { knot_in(mut n, i, w, pictures)? }
+    pass_through(mut n)
+    // What leads to nothing isn't needed.
+    loop {
+        let idle = idle_in(n)
+        if idle.is_empty() { break }
+        for i in idle { let _ = n.remove(i) }
+    }
+    if n.is_crowded() { n.tidy() }
+    if !n.is_sound() || n.tape().is_err() { return .None }
+    .Some(n)
+}
+priv fn knot_in(mut n: bee_scene.NodeNet, i: u64, w: bee_blend.Web, pictures: [Option<u64>]) -> Option<()> {
+    let k: view bee_blend.Knot = w.knots[i]
+    let kind = n.nodes[i].kind
+    n.nodes[i].at = (k.at[0] - w.knots[0].at[0], k.at[1] - w.knots[0].at[1])
+    if !k.way.is_empty() {
+        let way: Option<u32> = .None
+        for j in 0..kind.ways() { if way.is_none() && kind.way_name(j) == k.way { way = .Some(j.to_u32()) } }
+        n.nodes[i].way = way?
+    }
+    for v in k.ins {
+        let at: Option<u64> = .None
+        for j in 0..kind.ins() { if at.is_none() && kind.in_name(j) == v.name { at = .Some(j) } }
+        n.nodes[i].ins[at?] = bee_scene.NodeInput { value: v.value, from: if v.from is .Some(f) { .Some((f.0.to_u32(), f.1.to_u32())) } else { .None } }
+    }
+    if kind == .Ramp { n.nodes[i].stops = k.stops.clone() }
+    if k.picture is .Some(p) && p < pictures.len() { n.nodes[i].picture = pictures[p] }
+    .Some(())
+}
+/// A mix with nothing of its other colour only makes a colour of what goes in: that matters where a number is wanted.
+priv fn pass_through(mut n: bee_scene.NodeNet) {
+    let through: Vec<Option<(u32, u32)>> = []
+    for k in n.nodes { through.push(if k.kind == .Mix && k.way == 0 && k.ins[0].from.is_none() && k.ins[0].value[0] <= 0.0 { k.ins[1].from } else { .None }) }
+    for i in 0..n.nodes.len() { for j in 0..n.nodes[i].ins.len() {
+        if n.nodes[i].kind.in_sort(j) == .Number { continue }
+        for _ in 0..through.len() {
+            let .Some(f) = n.nodes[i].ins[j].from else { break }
+            if f.0.to_u64() >= through.len() || through[f.0.to_u64()].is_none() { break }
+            n.nodes[i].ins[j].from = through[f.0.to_u64()]
+        }
+    } }
+}
+priv fn idle_in(n: bee_scene.NodeNet) -> Vec<u32> {
+    let used: Set<u32> = Set.new()
+    for k in n.nodes { for i in k.ins { if i.from is .Some(f) { let _ = used.insert(f.0) } } }
+    [n.nodes[i].id for i in 1..n.nodes.len() if !used.contains(n.nodes[i].id)]
+}
+/// About what colour it has, as a screen shows it: where nodes aren't shown, and for files that have none.
+fn mostly(n: bee_scene.NodeNet, pictures: [bee_scene.Picture]) -> Option<[f32; 3]> {
+    let t = match n.tape() { .Ok(t) => t.clone(), .Err(_) => return .None }
+    let sum: [f32; 3] = [0.0; 3]
+    let seed: u32 = 7
+    for _ in 0..256 {
+        let v: [f32; 5] = [0.0; 5]
+        for i in 0..5 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+            v[i] = (seed >> 8).to_f32() / 16777216.0
+        }
+        let whole = bee_scene.Vec3.new(v[0], v[1], v[2])
+        let c = t.run(bee_scene.PointOn { own: whole, whole, map: [v[3], v[4]], ..bee_scene.PointOn.none() }, pictures).color
+        sum = [sum[0] + c.x / 256.0, sum[1] + c.y / 256.0, sum[2] + c.z / 256.0]
+    }
+    .Some(shown_all(sum))
+}
+
+/// So many pixels may all pictures have that nodes change: some 1 GB with their files.
+const ROOM_FOR: u64 = 160_000_000
+/// How many of its pixels become one, along each side, so that it isn't longer than `side`.
+priv fn smaller(p: bee_scene.Picture, side: u32) -> u32 {
+    let k: u32 = 1
+    while std.num.max(p.image.w, p.image.h) / k > side { k *= 2 }
+    k
+}
+/// Between two colours, as light mixes.
+priv fn fade(a: u8, b: u8, k: u8) -> u8 {
+    let (x, y) = (bee_blend.unbent(a.to_f32() / 255.0), bee_blend.unbent(b.to_f32() / 255.0))
+    (bee_blend.bent(x + (y - x) * k.to_f32() / 255.0) * 255.0 + 0.5).to_u8()
+}
+/// A picture that nodes change: which one, how, whether it isn't clear anywhere, and is as dark as it is clear; and for which
+/// material first.
+priv struct Bath { picture: u64, tone: Option<bee_blend.Tone>, solid: bool, dims: bool, name: str }
+/// One pixel, or the mean of some of them.
+priv fn dot_of(p: bee_scene.Picture, x: u32, y: u32, k: u32) -> [u8; 4] {
+    let wide = p.image.w.to_u64()
+    if k == 1 {
+        let at = (y.to_u64() * wide + x.to_u64()) * 4
+        return [p.image.dots[at], p.image.dots[at + 1], p.image.dots[at + 2], p.image.dots[at + 3]]
+    }
+    let sum: [u32; 4] = [0; 4]
+    for j in 0..k { for i in 0..k {
+        let at = (std.num.min(y * k + j, p.image.h - 1).to_u64() * wide + std.num.min(x * k + i, p.image.w - 1).to_u64()) * 4
+        for n in 0..4u64 { sum[n] += p.image.dots[at + n].to_u32() }
+    } }
+    let n = k * k
+    [(sum[0] / n).to_u8(), (sum[1] / n).to_u8(), (sum[2] / n).to_u8(), (sum[3] / n).to_u8()]
+}
+/// A picture with each of its colours made another.
+priv fn bathed(p: bee_scene.Picture, b: Bath, k: u32) -> bee_scene.Picture {
+    let (w, h) = (std.num.max(p.image.w / k, 1), std.num.max(p.image.h / k, 1))
+    let holes = !b.solid && p.holes
+    let dots: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let last: [u8; 3] = [0; 3]
+    let now: [u8; 3] = if b.tone is .Some(t) { t.of(last) } else { last }
+    for y in 0..h { for x in 0..w {
+        let d = dot_of(p, x, y, k)
+        let c: [u8; 3] = [d[0], d[1], d[2]]
+        if b.dims && d[3] < 255 { for i in 0..3 { c[i] = fade(0, c[i], d[3]) } }
+        if c != last {
+            last = c
+            now = if b.tone is .Some(t) { t.of(c) } else { c }
+        }
+        let out = now
+        if d[3] < 255 && b.tone is .Some(t) && !t.clear.is_empty() {
+            let u = t.clear[0].of(c)
+            for i in 0..3 { out[i] = fade(u[i], out[i], d[3]) }
+        }
+        for v in out { dots.push(v) }
+        dots.push(if holes { d[3] } else { 255 })
+    } }
+    let short = p.name[..(try p.name.rfind(".")).ok() ?? p.name.len()].clone()
+    bee_scene.Picture.made("$short ${b.name}.png", bee_exchange.Image { w, h, dots })
+}
+/// The pictures that its materials have, put into the scene; and where each is there. What nodes do to the colours of one gives
+/// another; so does it if where it is clear doesn't count.
+fn develop(mut w: bee_blend.World, mut s: bee_scene.Scene, beside: str -> Option<Vec<u8>> from { beside }) -> Vec<Option<u64>> {
+    let used: Vec<bool> = Vec.filled(w.photos.len(), false)
+    for m in w.stuffs {
+        if m.picture is .Some(p) && p < used.len() { used[p] = true }
+        for n in m.web { for k in n.knots { if k.picture is .Some(p) && p < used.len() { used[p] = true } } }
+    }
+    let out: Vec<Option<u64>> = []
+    let photos = std.mem.take(mut w.photos)
+    for p in move photos {
+        if !used[out.len()] {
+            out.push(.None)
+            continue
+        }
+        w.lost.about(p.name)
+        let bee_blend.Photo { name, data, path } = move p
+        let file: Option<Vec<u8>> = if data.is_empty() { beside(path) } else { .Some(data) }
+        out.push(match move file {
+            .None => {
+                w.lost.miss("pictures that aren't beside it, or are too large")
+                .None
+            }
+            .Some(d) => match bee_scene.Picture.of(name, move d) {
+                .Ok(q) => {
+                    s.pictures.push(move q)
+                    .Some(s.pictures.len() - 1)
+                }
+                .Err(_) => {
+                    w.lost.miss("pictures of a kind that can't be read")
+                    .None
+                }
+            }
+        })
+    }
+    w.lost.about("")
+    let first = out.len()
+    let baths = baths_of(mut w, s, out)
+    // Many large ones would take all memory: then they are made smaller.
+    let side: u32 = 8192
+    while side > 256 && room_for(s, baths, side) > ROOM_FOR { side /= 2 }
+    for b in baths {
+        let k = smaller(s.pictures[b.picture], side)
+        if k > 1 {
+            w.lost.about(b.name)
+            w.lost.miss("the full size of pictures that nodes change (they would take too much memory)")
+        }
+        let q = bathed(s.pictures[b.picture], b, k)
+        s.pictures.push(move q)
+        out.push(.Some(s.pictures.len() - 1))
+    }
+    w.lost.about("")
+    // They were counted from the first that is new.
+    for i in 0..w.stuffs.len() { if w.stuffs[i].picture is .Some(p) && p >= NEW_ONES { w.stuffs[i].picture = .Some(first + (p - NEW_ONES)) } }
+    out
+}
+/// What isn't one of the file's is counted from here.
+priv const NEW_ONES: u64 = 1_000_000_000
+priv fn room_for(s: bee_scene.Scene, baths: [Bath], side: u32) -> u64 {
+    let sum: u64 = 0
+    for b in baths {
+        let k = smaller(s.pictures[b.picture], side)
+        sum += (s.pictures[b.picture].image.w / k).to_u64() * (s.pictures[b.picture].image.h / k).to_u64()
+    }
+    sum
+}
+priv fn baths_of(mut w: bee_blend.World, s: bee_scene.Scene, at: [Option<u64>]) -> Vec<Bath> {
+    let out: Vec<Bath> = []
+    for i in 0..w.stuffs.len() {
+        let tone = std.mem.take(mut w.stuffs[i].tone)
+        let .Some(p) = w.stuffs[i].picture else { continue }
+        if p >= at.len() { continue }
+        let .Some(q) = at[p] else { continue }
+        let holes = s.pictures[q].holes
+        let b = Bath { picture: q, tone, solid: w.stuffs[i].solid && holes, dims: w.stuffs[i].dims && holes, name: w.stuffs[i].name.clone() }
+        if b.tone.is_none() && !b.solid { continue }
+        let k = out.find_index({ o => o.picture == b.picture && o.solid == b.solid && o.dims == b.dims && o.tone == b.tone }) ?? out.len()
+        if k == out.len() { out.push(move b) }
+        w.stuffs[i].picture = .Some(NEW_ONES + k)
+    }
+    out
+}

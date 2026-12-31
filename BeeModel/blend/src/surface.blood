@@ -1,0 +1,224 @@
+/// What a material's nodes come to: one surface with a colour or a picture, as BeeModel has them.
+namespace bee_blend
+
+priv const PARTS: str = "mixed materials (only their main part)"
+priv const BUMPY: str = "bumps and normal maps"
+priv const CUTS: str = "how pictures and nodes make things clear (Alpha)"
+/// Of which kind a shader is: 0 a body, 1 a mirror, 2 glass, 3 nothing, 4 light, 5 Blender's main one, which can be all of them.
+priv fn kind_of(name: str) -> Option<u64> {
+    .Some(match name {
+        "ShaderNodeBsdfPrincipled" => 5
+        "ShaderNodeBsdfDiffuse" | "ShaderNodeBsdfSheen" | "ShaderNodeBsdfVelvet" | "ShaderNodeBsdfTranslucent" | "ShaderNodeSubsurfaceScattering" | "ShaderNodeBsdfToon" => 0
+        "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" | "ShaderNodeBsdfMetallic" => 1
+        "ShaderNodeBsdfGlass" | "ShaderNodeBsdfRefraction" => 2
+        "ShaderNodeBsdfTransparent" | "ShaderNodeHoldout" => 3
+        "ShaderNodeEmission" | "ShaderNodeBackground" => 4
+        _ => return .None
+    })
+}
+priv fn Layer.is_solid(l: Layer) -> bool { (l.name.starts_with("ShaderNodeBsdf") && l.name != "ShaderNodeBsdfTransparent") || l.name == "ShaderNodeSubsurfaceScattering" }
+/// How much there is of each kind, and the most of each.
+priv struct Sums { much: [f32; 5] = [0.0; 5], best: [Option<u64>; 5] = [.None; 5], whole: Option<u64> = .None, wholes: u64 = 0 }
+priv fn sums_of(all: [Layer], mut lost: Losses) -> Sums {
+    let s = Sums {}
+    for i in 0..all.len() {
+        let .Some(k) = kind_of(all[i].name) else {
+            lost.miss("materials that are made in another way")
+            continue
+        }
+        if k == 5 {
+            if all[i].much > 0.05 && !all[i].rim { s.wholes += 1 }
+            if (if s.whole is .Some(w) { all[i].much > all[w].much } else { true }) { s.whole = .Some(i) }
+            continue
+        }
+        s.much[k] = s.much[k] + all[i].much
+        if (if s.best[k] is .Some(b) { all[i].much > all[b].much } else { true }) { s.best[k] = .Some(i) }
+    }
+    s
+}
+priv fn Nodes.has_bump(n: Nodes, l: Layer) -> bool { if input(l.node, ["Normal"]) is .Some(i) { n.from(l.level, i.old, l.node).is_some() } else { false } }
+/// Its main shader: what a surface looks like without nodes, and the picture that is its colour. `m`: the material.
+fn Nodes.surface(mut n: Nodes, m: At, mut s: Stuff, mut lost: Losses) -> Option<Tex> {
+    let all = n.layers("ShaderNodeOutputMaterial", m)
+    let fog = n.has_volume("ShaderNodeOutputMaterial", m)
+    if fog { lost.miss("fog and other volumes") }
+    if n.is_fed("ShaderNodeOutputMaterial", "Displacement", m) { lost.miss(BUMPY) }
+    // Without a shader there is nothing to see but black.
+    if all.is_empty() {
+        if fog { s.alpha = 0.0 } else {
+            s.color = [0.0; 3]
+            s.metallic = 0.0
+            s.roughness = 1.0
+            s.ior = 1.0
+        }
+        return .None
+    }
+    let sum = sums_of(all, mut lost)
+    // Which of two surfaces it is hangs on the place; and what bends light on those that aren't Blender's main one.
+    let solids: u64 = 0
+    for l in all { if l.is_solid() { solids += 1 } }
+    if (n.varies || n.adds) && solids > 1 { lost.miss(PARTS) }
+    for l in all { if l.is_solid() && n.has_bump(l) { lost.miss(BUMPY) } }
+    if n.path { lost.miss("materials that are others for light than for the camera (Light Path)") }
+    let (body, mirror, glass, clear, light) = (sum.much[0], sum.much[1], sum.much[2], sum.much[3], sum.much[4])
+    if n.varies && (clear > 0.0 || light > 0.0) { lost.miss("what is clear or glows in places only") }
+    let photo: Option<Tex> = .None
+    if sum.whole is .Some(w) {
+        photo = n.principled(all[w], mut s, mut lost)
+        if sum.wholes > 1 || (all.len() > 1 && body + mirror + glass > 0.05) { lost.miss(PARTS) }
+    } else { photo = n.plain_surface(all, sum, mut s, mut lost) }
+    if sum.best[4] is .Some(i) && (sum.whole.is_none() || s.strength <= 0.0) {
+        let (c, p) = n.color(all[i], mut lost)
+        s.glow = c
+        s.strength = n.amount(all[i], ["Strength"], 1.0, mut lost) * all[i].most
+        if body + mirror + glass <= 0.0 && p.is_some() { lost.miss("pictures that glow") }
+    }
+    if sum.whole.is_none() { s.solid = photo.is_some() }
+    // What is only there in part, unless its picture says where.
+    if clear > 0.0 {
+        let holes = false
+        for l in all { if l.most > l.much && photo.is_some() { holes = true } }
+        // Of a mirror over nothing only as much is seen as it mirrors.
+        let there = body + glass + (if glass <= 0.0 && body <= 0.0 { mirror * grey(s.color).max(0.05) } else { mirror }) + (if light > 0.0 && sum.best[2].is_none() { 1.0 } else { 0.0 }) + (if sum.whole is .Some(w) { all[w].much } else { 0.0 })
+        if holes { s.solid = false }
+        if !holes && glass <= 0.0 { s.alpha = s.alpha * within(there / (there + clear).max(1.0e-6)) }
+    }
+    // Something that glows and is mixed with a surface leaves less of that.
+    let main = if sum.whole.is_some() { sum.whole } else { sum.best[0] }
+    if light > 0.0 && clear <= 0.0 && !n.varies && !n.adds && main is .Some(i) && all[i].much > 0.0 && all[i].much < 0.999 { for k in 0..3 { s.color[k] = s.color[k] * all[i].much } }
+    if photo.is_some() { s.tone = std.mem.replace(mut n.tone, .None) }
+    if n.cut is .Some(c) {
+        let own = if photo is .Some(p) { p.image == c.image && n.lie_of(p, m) == n.lie_of(c, m) } else { false }
+        if own { s.solid = false } else { lost.miss(CUTS) }
+    }
+    photo
+}
+/// One without Blender's main shader.
+priv fn Nodes.plain_surface(mut n: Nodes, all: [Layer], sum: Sums, mut s: Stuff, mut lost: Losses) -> Option<Tex> {
+    let (body, mirror, glass) = (sum.much[0], sum.much[1], sum.much[2])
+    if sum.best[2] is .Some(g) && glass >= body + mirror * 0.5 {
+        let (c, p) = n.color(all[g], mut lost)
+        s.color = c
+        s.metallic = 0.0
+        s.glass = 1.0
+        s.roughness = n.amount(all[g], ["Roughness"], 0.0, mut lost)
+        s.ior = n.amount(all[g], ["IOR"], 1.45, mut lost)
+        return p
+    }
+    s.metallic = 0.0
+    s.roughness = 1.0
+    let (b, m) = (sum.best[0], sum.best[1])
+    if b.is_none() && m.is_none() {
+        s.color = [0.0; 3]
+        return .None
+    }
+    if b is .Some(i) && m is .Some(j) {
+        let (c, p) = n.color(all[i], mut lost)
+        s.roughness = n.amount(all[j], ["Roughness"], 0.5, mut lost)
+        let (d, q) = n.color(all[j], mut lost)
+        s.color = c
+        // A little of a mirror on a body, or more at its rim, is what varnish and plastic do.
+        if all[j].rim || mirror < body * 0.35 { return p }
+        let k = mirror / (mirror + body)
+        s.color = mixed(c, d, k)
+        s.metallic = k
+        s.ior = 1.0
+        return if p.is_some() { p } else { q }
+    }
+    // It mirrors nothing at all.
+    if b is .Some(i) {
+        let (c, p) = n.color(all[i], mut lost)
+        s.color = c
+        s.ior = 1.0
+        return p
+    }
+    let j = m?
+    s.metallic = 1.0
+    let r = n.amount(all[j], ["Roughness"], 0.5, mut lost)
+    let (d, q) = n.color(all[j], mut lost)
+    s.color = d
+    s.roughness = r
+    // Mirrors over a mirror: varnish on metal, or something between the two.
+    let mean: f32 = 0.0
+    let of: f32 = 0.0
+    for l in all {
+        if l.name == "ShaderNodeBsdfTransparent" { continue }
+        if l.rim && !all[j].rim {
+            s.coat = 1.0
+            s.coat_roughness = n.amount(l, ["Roughness"], 0.0, mut lost)
+        } else {
+            mean += n.amount(l, ["Roughness"], r, mut lost) * l.much
+            of += l.much
+        }
+    }
+    if of > 0.0 && s.coat == 0.0 { s.roughness = mean / of }
+    q
+}
+priv fn Nodes.amount(mut n: Nodes, l: Layer, names: [str], usual: f32, mut lost: Losses) -> f32 {
+    let .Some(g) = n.get(l.level, l.node, names) else { return usual }
+    if g.vague() { lost.miss(if names[0] == "Roughness" || names[0] == "Metallic" { "pictures and nodes for roughness and the like" } else { "pictures and nodes for glass, varnish and how strong it glows" }) }
+    g.v[0]
+}
+priv fn Nodes.principled(mut n: Nodes, l: Layer, mut s: Stuff, mut lost: Losses) -> Option<Tex> {
+    let (c, photo) = n.color(l, mut lost)
+    s.color = c
+    s.metallic = n.amount(l, ["Metallic"], 0.0, mut lost)
+    s.roughness = n.amount(l, ["Roughness"], 0.5, mut lost)
+    s.ior = n.amount(l, ["IOR"], 1.5, mut lost)
+    s.glass = n.amount(l, ["Transmission Weight", "Transmission"], 0.0, mut lost)
+    s.coat = n.amount(l, ["Coat Weight", "Clearcoat"], 0.0, mut lost)
+    s.coat_roughness = n.amount(l, ["Coat Roughness", "Clearcoat Roughness"], 0.0, mut lost)
+    s.strength = n.amount(l, ["Emission Strength"], 0.0, mut lost)
+    if n.get(l.level, l.node, ["Emission Color", "Emission"]) is .Some(g) {
+        s.glow = g.v
+        if s.strength > 0.0 && g.vague() && (g.v[0] > 0.0 || g.v[1] > 0.0 || g.v[2] > 0.0) { lost.miss(if g.photo.is_some() { "pictures that glow" } else { "patterns that glow" }) }
+    }
+    if input(l.node, ["Alpha"]) is .Some(i) {
+        let g = n.value(l.level, i, DEEP_NODES)
+        if g.vague() { n.partly_clear(l, i, photo, mut s, mut lost) } else {
+            s.alpha = g.v[0]
+            s.solid = photo.is_some()
+        }
+    }
+    if n.has_bump(l) { lost.miss(BUMPY) }
+    n.other_settings(l, mut s, mut lost)
+    photo
+}
+/// How clear it is may hang on how clear its own picture is, and only on that.
+priv fn Nodes.partly_clear(mut n: Nodes, l: Layer, i: At, photo: Option<Tex>, mut s: Stuff, mut lost: Losses) {
+    s.alpha = 1.0
+    let known = false
+    if photo is .Some(p) {
+        let lie = n.lie_of(p, l.node)
+        let (full, fine) = n.with_sample(l.level, i, p.image, lie, [0.8; 3], 1.0)
+        let (half, _) = n.with_sample(l.level, i, p.image, lie, [0.8; 3], 0.5)
+        let (none, _) = n.with_sample(l.level, i, p.image, lie, [0.8; 3], 0.0)
+        let (dark, _) = n.with_sample(l.level, i, p.image, lie, [0.1; 3], 1.0)
+        s.solid = (full - none).abs() < 0.01
+        known = fine && (full - dark).abs() < 0.01 && none.abs() < 0.01 && (half - full * 0.5).abs() < 0.02
+        if known { s.alpha = within(full) }
+    }
+    if !known { lost.miss(CUTS) }
+}
+/// How strong it mirrors, and what there is no place for here.
+priv fn Nodes.other_settings(mut n: Nodes, l: Layer, mut s: Stuff, mut lost: Losses) {
+    // Twice as much is twice what comes straight back, which its index tells.
+    if s.glass <= 0.0 && input(l.node, ["Specular IOR Level"]) is .Some(i) {
+        let g = n.value(l.level, i, DEEP_NODES)
+        if !g.vague() && (g.v[0] - 0.5).abs() > 0.001 { s.ior = mirrors(s.ior, g.v[0] * 2.0) }
+    }
+    let names: [str; 5] = ["Sheen Weight", "Subsurface Weight", "Anisotropic", "Thin Film Thickness", "Specular IOR Level"]
+    let whats: [str; 5] = ["sheen", "light that goes in and comes out beside it (Subsurface)", "brushed metal (Anisotropic)", "thin films", "how strong it mirrors (Specular)"]
+    for k in 0..5u64 {
+        let .Some(i) = input(l.node, [names[k].clone()]) else { continue }
+        let g = n.value(l.level, i, DEEP_NODES)
+        let usual: f32 = if k == 4 { 0.5 } else { 0.0 }
+        if (k < 4 || g.vague() || s.glass > 0.0) && (!g.plain || (g.v[0] - usual).abs() > 0.001) { lost.miss(whats[k]) }
+    }
+    for coat in [false, true] {
+        if coat && s.coat <= 0.0 { continue }
+        let .Some(i) = input(l.node, [if coat { "Coat Tint" } else { "Specular Tint" }]) else { continue }
+        let g = n.value(l.level, i, DEEP_NODES)
+        if !g.plain || (g.v[0] - 1.0).abs() >= 0.01 || (g.v[1] - 1.0).abs() >= 0.01 || (g.v[2] - 1.0).abs() >= 0.01 { lost.miss(if coat { "colours of varnish" } else { "colours of what it mirrors" }) }
+    }
+}

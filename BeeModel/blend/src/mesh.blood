@@ -1,0 +1,228 @@
+/// The meshes in Blender's files.
+namespace bee_blend
+
+/// What a mesh has for each of its points, corners or faces; or one for all.
+struct Marks { data: Vec<u8>, single: bool }
+@derive(Copy, Eq)
+enum Of { Flag, Whole, Pair, Real, Two, Three }
+/// Its number in newer files, and that in 4.2.
+priv fn Of.kinds(o: Of) -> (i64, i64) {
+    match o {
+        .Flag => (0, 50)
+        .Whole => (3, 11)
+        .Pair => (4, 46)
+        .Real => (5, 10)
+        .Two => (6, 49)
+        .Three => (7, 48)
+    }
+}
+/// `name`: "" for the first that fits. `place`: where 4.2 has it.
+fn marks(m: At, name: str, of: Of, place: str, domain: i64) -> Option<Marks> {
+    let (new, old) = of.kinds()
+    for a in attributes(m) {
+        if a.int("data_type") != new || a.int("domain") != domain { continue }
+        let n = a.letters("name")
+        if n != name && (!name.is_empty() || n.starts_with(".")) { continue }
+        let .Some(d) = a.go("data") else { return .None }
+        if d.bytes("data").is_empty() { return .None }
+        return .Some(Marks { data: d.bytes("data").to_vec(), single: a.int("storage_type") == 1 })
+    }
+    let all = layers(m, place)
+    // Of several maps, the one that pictures are made with.
+    let skip: i64 = 0
+    if name.is_empty() { for a in all { if a.int("type") == old {
+        skip = std.num.max(a.int("active_rnd"), 0)
+        break
+    } } }
+    for a in all {
+        if a.int("type") != old || (!name.is_empty() && a.text("name") != name) { continue }
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        return if a.bytes("data").is_empty() { .None } else { .Some(Marks { data: a.bytes("data").to_vec(), single: false }) }
+    }
+    .None
+}
+priv fn attributes(m: At) -> Vec<At> { if m.sub("attribute_storage") is .Some(s) { s.row("dna_attributes", s.count("dna_attributes_num")) } else { [] } }
+priv fn layers(m: At, place: str) -> Vec<At> { if m.sub(place) is .Some(l) { l.row("layers", l.count("totlayer")) } else { [] } }
+
+priv fn Marks.whole(k: Marks, i: u64) -> u32 { u32_at(k.data, (if k.single { 0 } else { i }) * 4) }
+priv fn Marks.real(k: Marks, i: u64) -> f32 { std.f32.from_bits(k.whole(i)) }
+priv fn Marks.flag(k: Marks, i: u64) -> bool {
+    let at = if k.single { 0 } else { i }
+    at < k.data.len() && k.data[at] != 0
+}
+priv fn twos(k: Marks) -> Vec<[f32; 2]> {
+    let out: Vec<[f32; 2]> = Vec.with_capacity(k.data.len() / 8)
+    for i in 0..k.data.len() / 8 {
+        let u = k.real(i * 2)
+        let v = k.real(i * 2 + 1)
+        out.push(if u.is_finite() && v.is_finite() { [u, v] } else { [0.0; 2] })
+    }
+    out
+}
+priv fn threes(k: Marks) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity(k.data.len() / 12)
+    for i in 0..k.data.len() / 12 { out.push([k.real(i * 3), k.real(i * 3 + 1), k.real(i * 3 + 2)]) }
+    out
+}
+priv fn is_whole(p: [f32; 3]) -> bool { p[0].is_finite() && p[1].is_finite() && p[2].is_finite() }
+priv fn numbers(d: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(d.len() / 4)
+    for i in 0..d.len() / 4 { out.push(u32_at(d, i * 4)) }
+    out
+}
+
+/// What its maps for pictures are called.
+priv fn map_names(m: At) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in attributes(m) { if a.int("data_type") == 6 && a.int("domain") == 3 {
+        let n = a.letters("name")
+        if !n.starts_with(".") { out.push(n) }
+    } }
+    for a in layers(m, "ldata") { if a.int("type") == 49 {
+        let n = a.text("name")
+        if !n.starts_with(".") && !out.contains(n) { out.push(n) }
+    } }
+    out
+}
+priv fn main_map(m: At) -> Vec<[f32; 2]> {
+    let n = m.letters("default_uv_map_attribute")
+    if !n.is_empty() && marks(m, n, .Two, "ldata", 3) is .Some(k) { return if k.single { [] } else { twos(k) } }
+    if marks(m, "", .Two, "ldata", 3) is .Some(k) && !k.single { twos(k) } else { [] }
+}
+priv fn other_maps(m: At) -> Vec<Named> {
+    let out: Vec<Named> = []
+    let names = map_names(m)
+    if names.len() < 2 { return out }
+    for i in 0..std.num.min(names.len(), 16) { if marks(m, names[i], .Two, "ldata", 3) is .Some(k) && !k.single { out.push(Named { name: names[i].clone(), uv: twos(k) }) } }
+    out
+}
+priv fn slots_of(m: At, count: u64) -> Vec<u16> {
+    let .Some(k) = marks(m, "material_index", .Whole, "pdata", 2) else { return [] }
+    let n = if k.single { count } else { k.data.len() / 4 }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { out.push(std.num.min(k.whole(i), 65535).to_u16()) }
+    out
+}
+/// Without it, all are smooth.
+priv fn flat_of(m: At, count: u64) -> Vec<bool> {
+    let .Some(k) = marks(m, "sharp_face", .Flag, "pdata", 2) else { return [] }
+    [k.flag(i) for i in 0..(if k.single { count } else { std.num.min(count, k.data.len()) })]
+}
+/// Edges that are cut open for a picture, that are sharp, or that keep some of that when they are subdivided.
+priv fn edges_of(m: At, mut s: Shape) {
+    let .Some(e) = marks(m, ".edge_verts", .Pair, "edata", 1) else { return }
+    let ends = numbers(e.data)
+    let n = s.points.len()
+    // The dot went in 5.
+    let seams = marks(m, ".uv_seam", .Flag, "edata", 1)
+    if seams.is_none() { seams = marks(m, "uv_seam", .Flag, "edata", 1) }
+    if seams is .Some(k) { for i in 0..ends.len() / 2 {
+        let (a, b) = (ends[i * 2], ends[i * 2 + 1])
+        if k.flag(i) && a.to_u64() < n && b.to_u64() < n { s.seams.push([a, b]) }
+    } }
+    let sharp = marks(m, "sharp_edge", .Flag, "edata", 1)
+    let crease = marks(m, "crease_edge", .Real, "edata", 1)
+    if sharp.is_none() && crease.is_none() { return }
+    for i in 0..ends.len() / 2 {
+        let on = if sharp is .Some(k) { k.flag(i) } else { false }
+        let much = if crease is .Some(k) { k.real(i) } else { 0.0 }
+        much = if much > 0.0 { much.min(1.0) } else { 0.0 }
+        let (a, b) = (ends[i * 2], ends[i * 2 + 1])
+        if (on || much > 0.0) && a != b && a.to_u64() < n && b.to_u64() < n { s.marks.push(Mark { ends: [a, b], sharp: on, crease: much }) }
+    }
+}
+
+/// How normals that were set by hand are kept: two small numbers for each corner; or where each point (0), face (2) or corner (3)
+/// looks.
+priv enum Told { Small(Vec<[i32; 2]>), Free(Vec<[f32; 3]>, i64) }
+priv fn small(d: [u8]) -> Told {
+    let out: Vec<[i32; 2]> = Vec.with_capacity(d.len() / 4)
+    for i in 0..d.len() / 4 { out.push([std.bytes.load_i16_le(d, i * 4).to_i32(), std.bytes.load_i16_le(d, i * 4 + 2).to_i32()]) }
+    .Small(out)
+}
+priv fn normals_of(m: At) -> Option<Told> {
+    for a in attributes(m) { if a.int("data_type") == 2 && a.int("domain") == 3 && a.int("storage_type") != 1 && a.letters("name") == "custom_normal" {
+        let .Some(d) = a.go("data") else { return .None }
+        return if d.bytes("data").is_empty() { .None } else { .Some(small(d.bytes("data"))) }
+    } }
+    let domains: [(i64, str); 3] = [(3, "ldata"), (0, "vdata"), (2, "pdata")]
+    for d in domains { if marks(m, "custom_normal", .Three, d.1, d.0) is .Some(k) && !k.single {
+        let all = threes(k)
+        for i in 0..all.len() { if !is_whole(all[i]) { all[i] = [0.0; 3] } }
+        return .Some(.Free(all, d.0))
+    } }
+    for a in layers(m, "ldata") { if a.int("type") == 41 || (a.int("type") != 48 && a.text("name") == "custom_normal") { return if a.bytes("data").is_empty() { .None } else { .Some(small(a.bytes("data"))) } } }
+    .None
+}
+/// Where the corners of a mesh look, if that was set by hand; or empty.
+priv fn looks_of(s: Shape, t: Told) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = match t {
+        .Small(l) => looks(s, l)
+        .Free(l, domain) => {
+            let all: Vec<[f32; 3]> = []
+            if domain == 3 { all = l.clone() } else if domain == 0 { for c in s.corners { all.push(if c.to_u64() < l.len() { l[c.to_u64()] } else { [0.0; 3] }) } }
+            else { for f in 1..s.starts.len() { if f <= l.len() { for _ in s.starts[f - 1]..s.starts[f] { all.push(l[f - 1]) } } } }
+            all
+        }
+    }
+    if out.len() == s.corners.len() { out } else { [] }
+}
+/// How many edges its faces have.
+priv fn edge_count(s: Shape) -> u64 {
+    let all: Vec<u64> = Vec.with_capacity(s.corners.len())
+    for f in 1..s.starts.len() {
+        let from = s.starts[f - 1].to_u64()
+        let to = s.starts[f].to_u64()
+        for i in from..to { all.push(pair(s.corners[i], s.corners[if i + 1 == to { from } else { i + 1 }])) }
+    }
+    all.sort_u64()
+    let n: u64 = 0
+    for i in 0..all.len() { if i == 0 || all[i] != all[i - 1] { n += 1 } }
+    n
+}
+
+fn shape_of(m: At, mut lost: Losses) -> Shape {
+    let s = Shape {}
+    if marks(m, "position", .Three, "vdata", 0) is .Some(k) { s.points = threes(k) }
+    if marks(m, ".corner_vert", .Whole, "ldata", 3) is .Some(k) { s.corners = numbers(k.data) }
+    s.starts = numbers(m.bytes("poly_offset_indices"))
+    if s.starts.is_empty() { s.starts.push(0) }
+    let count = s.starts.len() - 1
+    s.uv = main_map(m)
+    s.others = other_maps(m)
+    s.slots = slots_of(m, count)
+    let flat = flat_of(m, count)
+    let flats: u64 = 0
+    for f in flat { if f { flats += 1 } }
+    s.smooth = flats < count
+    if flats > 0 && flats < count { s.flat = flat }
+    edges_of(m, mut s)
+    if marks(m, "crease_vert", .Real, "vdata", 0).is_some() { lost.miss("creases of single vertices") }
+    let (from, all) = shares(m, s.points.len())
+    s.share_starts = from
+    s.shares = all
+    for p in s.points { if !is_whole(p) {
+        s.points = []
+        s.share_starts = []
+        s.shares = []
+        break
+    } }
+    let harmed = sort_out(mut s)
+    if harmed { lost.miss("damaged faces") }
+    if normals_of(m) is .Some(t) {
+        // What is left of a damaged one can't be told.
+        if harmed { lost.miss("normals of its own") } else {
+            s.looks = looks_of(s, t)
+            // Flat faces have them too.
+            if !s.looks.is_empty() && !s.smooth {
+                s.smooth = true
+                s.flat = Vec.filled(count, true)
+            }
+        }
+    }
+    if !s.corners.is_empty() && edge_count(s) < m.count("totedge") { lost.miss("edges without faces") }
+    s
+}

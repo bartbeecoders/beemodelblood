@@ -1,0 +1,109 @@
+/// Blender's files, from the disk into a scene: where Blender has all of it, and as one step.
+namespace bee_ops
+
+priv fn blend(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    (try std.sys.Fs.read("BeeModel/blend/samples/$name")).ok() ?? []
+}
+priv fn blend_beside(name: str) -> Option<Vec<u8>> needs { std.sys.Fs } { if name == "b.blend" { .Some(blend("scene_53.blend")) } else { .None } }
+/// What it says, or why it isn't there; and what isn't taken over.
+priv fn bring_blend(mut e: Editor, name: str, scale: f32, fresh: bool) -> (str, Vec<str>) needs { std.sys.Fs } {
+    match move read_incoming(.Blend, blend(name), how_for(.Blend, "Usual", scale), "x", blend_beside, never) {
+        .Err(why) => ("no: $why", [])
+        .Ok(got) => match move e.bring(move got, name, fresh) {
+            .Err(why) => ("no: $why", [])
+            .Ok(t) => t
+        }
+    }
+}
+priv fn names_in(e: Editor) -> Vec<str> { [o.name.clone() for o in e.scene.objects if !o.gone] }
+
+test "a file of Blender takes the place of the first scene, and is one step" {
+    provide { std.sys.Host } {
+        let e = new_editor()
+        let was = names_in(e)
+        let (says, lost) = bring_blend(mut e, "scene_53.blend", 1.0, true)
+        assert says.starts_with("Imported 8 objects from scene_53.blend") && lost.len() == 1
+        assert names_in(e) == ["Lamp", "Cam", "Parent", "Child", "Sheet", "Follower", "Hidden", "In"]
+        let s = e.scene.setup.clone()
+        assert s.camera == e.scene.named("Cam") && s.width == 640 && s.height == 480 && s.strength == 2.0 && (s.sky[2] - bee_blend.bent(0.3)).abs() < 1.0e-5
+        let .Some(child) = e.scene.named("Child") else { assert false; return }
+        let o = e.scene.objects[child].clone()
+        assert o.hung.is_some() && o.modifiers.len() == 2 && o.called == ["Red", "Blue"] && e.scene.folder(o.folder) is .Some(k) && e.scene.folders[k].name == "Things"
+        assert e.scene.named("Hidden") is .Some(h) && !e.scene.objects[h].visible && e.scene.objects[h].share == o.share && e.scene.objects[h].mesh == o.mesh
+        // A file of ours has all of it.
+        let f = e.scene.to_file(bee_files.File {}, e.camera)
+        let g = bee_files.read(bee_files.write(f)) catch { _ => { assert false; return } }
+        assert g.things == f.things && g.pictures == f.pictures && g.setup == f.setup && f.pictures.len() == 1
+        let _ = e.run("edit.undo")
+        assert names_in(e) == was && e.scene.setup.camera != s.camera
+        let _ = e.run("edit.redo")
+        assert names_in(e).len() == 8 && e.scene.setup == s
+    }
+}
+test "beside others it keeps to itself" {
+    provide { std.sys.Host } {
+        let e = new_editor()
+        let n = names_in(e).len()
+        let had = e.scene.setup.clone()
+        let one = bring_blend(mut e, "scene_53.blend", 1.0, false)
+        assert one.1.len() == 2 && one.1[1].starts_with("its sky, camera choice") && e.scene.setup == had && names_in(e).len() == n + 8
+        // Again: with other names, and with its own parents.
+        let _ = bring_blend(mut e, "scene_53.blend", 2.0, false)
+        assert e.scene.named("Child.001") is .Some(c) && e.scene.objects[c].hung is .Some(h) && e.scene.objects[h.to].name == "Parent.001"
+        let (a, b) = (at_of(e, "Sheet"), at_of(e, "Sheet.001"))
+        assert (a.x + 3.0).abs() < 1.0e-5 && (b.x + 6.0).abs() < 1.0e-5
+    }
+}
+test "what moves in Blender moves the same" {
+    provide { std.sys.Host } {
+        let rows = std.text.from_utf8_lossy(blend("moving.truth")).trim().split("\n")
+        assert rows.len() == 113
+        for file in ["moving_42.blend", "moving_53.blend"] {
+            let e = new_editor()
+            assert bring_blend(mut e, file, 1.0, true).1.is_empty()
+            assert e.scene.frame() == 17 && e.scene.film.first == 1 && e.scene.film.last == 60 && e.scene.film.rate == 30.0
+            for row in rows.slice(1, rows.len()) {
+                let p = row.split("|")
+                let _ = e.run("time.go to=${(std.num.parse_f32(p[1]) ?? 0.0).to_i32()}")
+                let truth = [std.num.parse_f32(n) ?? 9999.0 for n in p[2].split(" ")]
+                let .Some(i) = e.scene.named(p[0]) else { assert false; return }
+                let is = e.scene.objects[i].place.m
+                for k in 0..16 {
+                    // A place far away is less exact, and a turn too, as it is in degrees here.
+                    if (is[k] - truth[k]).abs() > 2.0e-3 { dbg("$file ${p[0]} at ${p[1]}: $k is ${is[k]}, not ${truth[k]}") }
+                    assert (is[k] - truth[k]).abs() <= 2.0e-3
+                }
+            }
+        }
+    }
+}
+test "what a file has from another, and what can't be read" {
+    provide { std.sys.Host } {
+        let e = new_editor()
+        assert bring_blend(mut e, "links_53.blend", 1.0, true).0.starts_with("Imported 1 object")
+        let was = names_in(e)
+        for bad in [std.bytes.of_str("hello"), std.bytes.of_str("BLENDER-v300REND"), blend("scene_53.blend")[..9000].to_vec()] {
+            assert read_incoming(.Blend, bad.clone(), how_for(.Blend, "Usual", 1.0), "x", blend_beside, never).is_err()
+        }
+        assert names_in(e) == was && Form.of("x.BLEND") == .Some(.Blend)
+    }
+}
+test "things that fall, and joints" {
+    provide { std.sys.Host } {
+        let e = new_editor()
+        let _ = bring_blend(mut e, "falling_53.blend", 1.0, true)
+        assert (e.scene.film.gravity.z + 1.62).abs() < 1.0e-5 && e.scene.named("Box") is .Some(b) && e.scene.objects[b].rigid is .Some(r) && r.falls && r.mass == 5.0
+        let _ = bring_blend(mut e, "holding_53.blend", 1.0, false)
+        assert e.scene.named("Hinge") is .Some(h) && e.scene.objects[h].joint.len() > 5 && e.scene.objects[h].links[0] == e.scene.named("Door")
+    }
+}
+test "how it develops pictures is saved" {
+    provide { std.sys.Host } {
+        let e = new_editor()
+        let _ = bring_blend(mut e, "looking_53.blend", 1.0, true)
+        let t = e.scene.setup.tone.clone()
+        assert t.curves is .Some(c) && t.film == .Filmic && t.gamma == 1.25 && bee_scene.curves_of(c.values()) == t.curves
+        let again = bee_scene.Scene.of(bee_files.read(bee_files.write(e.scene.to_file(bee_files.File {}, e.camera))) catch { _ => { assert false; return } })
+        assert again.setup.tone == t
+    }
+}

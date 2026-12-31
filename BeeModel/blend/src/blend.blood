@@ -1,0 +1,354 @@
+/// Blender's own files (.blend), from 4.1 on: what is in a scene, as things that BeeModel can take over. What it can't is told.
+namespace bee_blend
+
+const MOST_OPEN: u64 = 8_000_000_000
+priv const TOO_OLD: str = "it is from Blender 4.0 or older: save it again with a newer one"
+priv const NOT_BLEND: str = "it isn't a Blender file"
+priv fn begins(d: [u8], with: [u8]) -> bool { d.len() >= with.len() && d[0..with.len()] == with }
+priv fn is_named_blend(d: [u8]) -> bool { d.len() >= 7 && std.text.from_utf8_lossy(d[0..7]) == "BLENDER" }
+priv fn is_packed(d: [u8]) -> bool { d.len() > 4 && u32_at(d, 0) == MARK }
+/// Packed files are opened.
+priv fn opened(move data: Vec<u8>) -> Result<Vec<u8>, str> {
+    if begins(data, [0x1f, 0x8b]) { return .Err("it is from Blender 2.9 or older: save it again with a newer one") }
+    let d: Vec<u8> = if is_packed(data) { (match unzstd(data, MOST_OPEN) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }) } else { data }
+    if is_named_blend(d) { .Ok(d) } else { .Err(NOT_BLEND) }
+}
+/// Whether it is a Blender file that is too old to be read: a newer Blender has to save it again.
+pub fn is_old_blend(data: [u8]) -> bool {
+    if begins(data, [0x1f, 0x8b]) { return true }
+    if is_packed(data) { is_old(unzstd_first(data)) } else { is_old(data) }
+}
+/// Newer ones have more before their version.
+priv fn is_old(d: [u8]) -> bool {
+    if d.len() < 12 || !is_named_blend(d) || (d[7] != '-' && d[7] != '_') || (d[8] != 'v' && d[8] != 'V') { return false }
+    let n: u32 = 0
+    for i in 9..12 {
+        if d[i] < '0' || d[i] > '9' { return false }
+        n = n * 10 + (d[i] - '0').to_u32()
+    }
+    n < 401
+}
+/// The other files that one has things from. `path`: where it is itself, as the first file sees it, which is "".
+pub fn blend_needs(data: [u8], path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if opened(data.to_vec()) is .Ok(d) && read_blend_file(d, path) is .Ok(b) {
+        let all: Vec<Blend> = [b]
+        for l in all_of(all, 0, "LI\0\0") {
+            let n = l.beside(l.text("name"))
+            if !n.is_empty() && !out.contains(n) { out.push(n) }
+        }
+    }
+    out
+}
+/// Another file that the first one has things from.
+pub struct Beside { pub path: str, pub data: Vec<u8> }
+/// `files`: what `blend_needs` asked for, of this file and of those, as far as it is there.
+pub fn read_blend(move data: Vec<u8>, move files: Vec<Beside>) -> Result<World, str> {
+    let lost = Losses {}
+    let all: Vec<Blend> = []
+    match opened(data) {
+        .Ok(d) => match read_blend_file(d, "") {
+            .Ok(b) => all.push(b)
+            .Err(e) => return .Err(e)
+        }
+        .Err(e) => return .Err(e)
+    }
+    if all[0].version < 401 { return .Err(TOO_OLD) }
+    for f in move files {
+        let Beside { path, data } = move f
+        if opened(data) is .Ok(d) && read_blend_file(d, path) is .Ok(b) && b.version >= 401 { all.push(b) } else { lost.miss("other files that can't be read") }
+    }
+    world_in(all, lost)
+}
+/// Why nothing of a file is left.
+priv fn nothing_of(l: Losses) -> str {
+    for w in [OTHER_THINGS, NO_FACES, FROM_OTHERS] { for o in l.list { if o.what == w {
+        return if w == OTHER_THINGS { "all that is in it are curves, texts, particles or other things that aren't meshes" } else if w == NO_FACES { "its meshes have no faces" } else { "what is in it comes from other files, that aren't there" }
+    } } }
+    "there is nothing in it that BeeModel can show"
+}
+/// Of several the one that was looked at.
+priv fn scene_in(all: [Blend]) -> Option<At> {
+    let scenes = all_of(all, 0, "SC\0\0")
+    if scenes.is_empty() { return .None }
+    let globs = all_of(all, 0, "GLOB")
+    let now = if globs.is_empty() { 0u64 } else { globs[0].pointer("curscene") }
+    let k: u64 = 0
+    for i in 0..scenes.len() { if scenes[i].old == now { k = i } }
+    at_spot(all, scenes[k].spot())
+}
+priv fn world_in(all: [Blend], move lost: Losses) -> Result<World, str> {
+    let .Some(scene) = scene_in(all) else { return .Err("there is no scene in it") }
+    let r = Reader { nodes: all[0].version >= 500, size: (1.0, 1.0) }
+    r.world.lost = lost
+    if all_of(all, 0, "SC\0\0").len() > 1 { r.miss("other scenes") }
+    if all[0].version > 503 { r.miss("things that only newer versions of Blender know") }
+    r.pace(scene)
+    if !r.collect(scene) { return .Err("it has more than 100000 objects") }
+    r.cutters(all)
+    r.compositor(scene)
+    r.look(scene)
+    if scene.sub("unit") is .Some(u) {
+        let k = u.float("scale_length")
+        if k > 0.0 && (k - 1.0).abs() > 1.0e-4 { r.miss("the scale of its units (1 in Blender is 1 m here: set the scale when importing)") }
+    }
+    r.sky(scene)
+    // In a frame, whatever it is called there.
+    let parts = if scene.go("rigidbody_world") is .Some(w) { w.float("steps_per_second").max(w.float("substeps_per_frame")).max(1.0) * (if r.world.film is .Some(f) { f.rate } else { 24.0 }) } else { 240.0 }
+    r.hang(all, parts)
+    if r.world.things.is_empty() { return .Err(nothing_of(r.world.lost)) }
+    let Reader { world, .. } = move r
+    .Ok(world)
+}
+priv fn frame_of(v: i64) -> i32 { std.num.clamp(v, 0, 1_000_000).to_i32() }
+/// Its frames, the size of its picture, and how things fall.
+priv fn Reader.pace(mut r: Reader, scene: At) {
+    if scene.sub("r") is .Some(s) {
+        let (w, h) = (std.num.max(s.int("xsch"), 1), std.num.max(s.int("ysch"), 1))
+        r.size = (w.to_f32(), h.to_f32())
+        let base = s.float("frs_sec_base")
+        let first = frame_of(s.int("sfra"))
+        r.world.film = .Some(Film { first, last: std.num.max(frame_of(s.int("efra")), first), now: s.float("cfra") + s.float("subframe"), rate: std.num.max(s.int("frs_sec"), 1).to_f32() / (if base > 0.0 { base } else { 1.0 }) })
+        if s.float("framelen") > 0.0 && (s.float("framelen") - 1.0).abs() > 1.0e-4 { r.miss("Time Remapping (all moves at the pace of its keys)") }
+        if (s.float("xasp") - s.float("yasp")).abs() > 0.001 { r.miss("pixels that aren't square") }
+        let k = std.num.clamp(s.int("size"), 1, 1000)
+        r.world.size = .Some((std.num.max(w * k / 100, 1).to_u32(), std.num.max(h * k / 100, 1).to_u32()))
+    }
+    if scene.sub("physics_settings") is .Some(p) {
+        let g = narrow(p.three("gravity"))
+        let fine = g[0].abs() <= 1000.0 && g[1].abs() <= 1000.0 && g[2].abs() <= 1000.0
+        r.world.gravity = .Some(if !p.flag("flag", 1) { [0.0; 3] } else if fine { g } else { [0.0, 0.0, -9.81] })
+    }
+}
+
+/// A collection that is still to be gone through: `group`: the instance that its things come with, `by`: and what moves them then;
+/// `folder`: the one that it becomes. `shown`: none if it isn't in a copy. `hides`: what the objects hide that it is a copy for.
+priv struct Todo { from: At, group: str = "", folder: Option<u64> = .None, by: [f64; 16], shown: Option<bool> = .None, copy: u64 = 0, deep: u64 = 0, hides: i64 = 0 }
+/// `seen`: what is in its pictures; `camera`: the one that they are made with.
+priv struct Gathering { todo: Vec<Todo> = [], copies: u64 = 0, done: Set<(u64, u64, u64)> = Set.new(), seen: Set<(u64, u64)> = Set.new(), camera: (u64, u64) }
+priv fn color_of(tag: i64) -> u8 {
+    // None, red, orange, yellow, green, blue, violet, pink and brown.
+    match tag {
+        0 => 1
+        1 | 7 => 2
+        2 => 3
+        3 => 4
+        4 => 6
+        5 => 7
+        6 => 8
+        _ => 0
+    }
+}
+/// All that is in a scene; `false`: that is too much.
+priv fn Reader.collect(mut r: Reader, scene: At) -> bool {
+    let g = Gathering { camera: (0, 0) }
+    // What is only hidden while working isn't hidden in pictures.
+    let layers = scene.chain("view_layers")
+    if !layers.is_empty() { for b in layers[0].chain("object_bases") { if b.flag("flag", 128) && b.go("object") is .Some(o) { let _ = g.seen.insert(o.me()) } } }
+    if scene.go("master_collection") is .Some(m) { g.todo.push(Todo { from: m, by: ONE }) }
+    if scene.go("camera") is .Some(c) { g.camera = c.me() }
+    let visited: u64 = 0
+    while !g.todo.is_empty() {
+        let .Some(t) = g.todo.try_pop() else { break }
+        visited += 1
+        if t.deep > DEEP || visited > MOST_THINGS {
+            r.miss("collections in collections, too many of them")
+            continue
+        }
+        let inner = r.children(t)
+        for c in t.from.chain("gobject") {
+            if r.world.things.len() >= MOST_THINGS { return false }
+            if c.go("ob") is .Some(o) && r.gather(mut g, t, o) is .Some(n) { inner.push(n) }
+        }
+        r.about("")
+        for i in 0..inner.len() { if inner.try_pop() is .Some(n) { g.todo.push(n) } }
+    }
+    true
+}
+priv fn Reader.children(mut r: Reader, t: Todo) -> Vec<Todo> {
+    let out: Vec<Todo> = []
+    for l in t.from.chain("children") {
+        let .Some(c) = l.go("collection") else { continue }
+        if c.is_elsewhere() {
+            r.miss(FROM_OTHERS)
+            continue
+        }
+        // What an instance brings is a group; a collection is a folder.
+        let folder = t.folder
+        if t.shown.is_none() && r.world.folders.len() < 5000 {
+            folder = .Some(r.world.folders.len())
+            r.world.folders.push(Folder { name: c.name(), color: if c.has("color_tag") { color_of(c.int("color_tag")) } else { 0 }, inside: t.folder })
+        }
+        let shown: Option<bool> = if t.shown is .Some(s) { .Some(s && !c.flag("flag", 8)) } else { .None }
+        out.push(Todo { from: c, group: t.group.clone(), folder, by: t.by, shown, copy: t.copy, deep: t.deep + 1, hides: t.hides })
+    }
+    out
+}
+/// One object of a collection; or the collection that it is a copy of.
+priv fn Reader.gather(mut r: Reader, mut g: Gathering, t: Todo, o: At) -> Option<Todo> {
+    if o.is_elsewhere() {
+        r.miss(FROM_OTHERS)
+        return .None
+    }
+    let hides = hidden(o)
+    // One may be in several collections.
+    if !g.done.insert((t.copy, o.n, o.old)) {
+        if t.shown == .Some(true) && hides & 4 == 0 && r.thing(t.copy, o) is .Some(i) { r.world.things[i].shown = true }
+        return .None
+    }
+    let shown = hides & 4 == 0 && (if t.shown is .Some(s) { s } else { g.seen.contains(o.me()) })
+    r.about(o.name())
+    let type_ = o.int("type")
+    if type_ == 0 && o.flag("transflag", 256) {
+        let c = o.go("dup_group")?
+        if c.is_elsewhere() {
+            r.miss(FROM_OTHERS)
+            return .None
+        }
+        let matrix = times(t.by, place(o, mut r.places, mut r.world.lost))
+        for v in curves(o, mut r.world.lost) { if is_turn(v.path) { r.miss("movement in copies of collections") } }
+        g.copies += 1
+        let shows: Option<bool> = .Some(shown && !c.flag("flag", 8))
+        let to = times(matrix, moved(by(c.three("dupli_ofs"), -1.0)))
+        return .Some(Todo { from: c, group: o.name(), folder: t.folder, by: to, shown: shows, copy: g.copies, deep: t.deep + 1, hides: t.hides | hides })
+    }
+    // What only scatters others isn't in pictures itself, if Blender is told so.
+    let scatters = type_ == 1 && (o.flag("transflag", 0x210) || !o.chain("particlesystem").is_empty())
+    let apart = scatters && o.has("duplicator_visibility_flag") && !o.flag("duplicator_visibility_flag", 2)
+    let me = r.bring(o, t.group, t.folder, t.by, shown && !apart, t.copy)?
+    r.hide_more(me, o, t.hides)
+    if o.me() == g.camera && t.copy == 0 { r.world.camera = .Some(me) }
+    .None
+}
+priv fn Reader.wait_for(mut r: Reader, thing: u64, change: u64, to: Option<u64>, what: str) {
+    r.world.things[thing].changes[change].thing = to
+    if to.is_none() {
+        r.world.things[thing].changes[change].on = false
+        r.world.things[thing].changes[change].drawn = false
+        r.about(r.world.things[thing].name.clone())
+        r.miss(what)
+    }
+    r.about("")
+}
+/// What others are cut with: in the same copy, or else as it lies to them in the scene, and not seen.
+priv fn Reader.cutters(mut r: Reader, all: [Blend]) {
+    let twins: Map<(u64, u64, u64), u64> = Map.new()
+    let next: u64 = 0
+    while next < r.waits.len() {
+        let w = r.waits[next].clone()
+        next += 1
+        let .Some(o) = at_spot(all, w.other) else { continue }
+        let there = r.thing(w.copy, o)
+        let kind = o.int("type")
+        let possible = r.world.things.len() < MOST_THINGS && !o.is_elsewhere()
+        if kind == 25 {
+            if there.is_none() && possible {
+                r.about(o.name())
+                there = r.bring(o, "", .None, w.by, false, w.copy)
+            }
+            r.wait_for(w.thing, w.change, there, "skeletons that can't be brought in")
+            continue
+        }
+        // In the folder of what it cuts.
+        let folder = r.world.things[w.thing].folder
+        let seen = if there is .Some(i) { r.world.things[i].shown } else { false }
+        // One that is only drawn as lines while working is meant to cut.
+        let lines = o.int("dt") == 1 || o.int("dt") == 2
+        if seen && lines {
+            r.about(o.name())
+            r.miss("that Blender's pictures show what others are cut with, too")
+            r.about("")
+        }
+        // One that is seen itself stays that: a hidden twin cuts.
+        let twin = seen && !lines
+        let to = if twin { twins.lookup((w.copy, o.n, o.old)) } else { there }
+        if to.is_none() && twin {
+            to = r.bring(o, "", folder, w.by, false, w.copy)
+            if to is .Some(i) {
+                r.world.things[i].name = "${r.world.things[i].name} cutter"
+                twins.insert((w.copy, o.n, o.old), i)
+            }
+        } else if to.is_none() && possible && kind == 1 {
+            r.about(o.name())
+            to = r.bring(o, "", folder, w.by, false, w.copy)
+        }
+        r.wait_for(w.thing, w.change, to, "booleans with something that can't be brought in")
+    }
+}
+/// What is done to a picture after it was made.
+priv fn Reader.compositor(mut r: Reader, scene: At) {
+    let .Some(s) = scene.sub("r") else { return }
+    if !s.flag("scemode", 0x40) { return }
+    let tree = scene.go("compositing_node_group")
+    if tree.is_none() && scene.int("use_nodes") != 0 { tree = scene.go("nodetree") }
+    let .Some(t) = tree else { return }
+    for n in t.chain("nodes") { match n.text("idname") {
+        "CompositorNodeRLayers" | "CompositorNodeComposite" | "NodeGroupOutput" | "NodeGroupInput" | "CompositorNodeViewer" | "CompositorNodeSplitViewer" | "CompositorNodeOutputFile" | "CompositorNodeDenoise" | "NodeReroute" | "NodeFrame" => {}
+        _ => r.miss("what its compositor does to pictures")
+    } }
+}
+priv const LOOKS: [str; 9] = ["Very High Contrast", "High Contrast", "Medium High Contrast", "Medium Contrast", "Medium Low Contrast", "Low Contrast", "Very Low Contrast", "Punchy", "Greyscale"]
+/// How its light becomes a picture.
+priv fn Reader.look(mut r: Reader, scene: At) {
+    let .Some(s) = scene.sub("view_settings") else { return }
+    let kind = s.text("view_transform")
+    let film = "AgX"
+    match kind {
+        "Standard" | "Filmic" | "Khronos PBR Neutral" | "AgX" => film = kind.clone()
+        "Raw" => {
+            r.miss("that its pictures show light unbent (Raw: it is nearly so here, by gamma)")
+            film = "Standard"
+        }
+        _ => r.miss("its way to show light (it is AgX here)")
+    }
+    // Before the name there may be whose look it is.
+    let said = s.text("look")
+    if (try std.text.find(said, " - ")) is .Ok(k) { said = said[k + 3..].clone() }
+    let look = ""
+    if !said.is_empty() && said != "None" && said != "Base Contrast" {
+        if film == "AgX" || film == "Filmic" { for l in LOOKS { if l == said { look = l.clone() } } }
+        if look.is_empty() { r.miss("the look of its pictures") }
+    }
+    if s.flag("flag", 4) { r.miss("the white balance of its pictures") }
+    let bends: Option<Bends> = .None
+    if s.flag("flag", 1) && s.go("curve_mapping") is .Some(m) {
+        bends = bends_of(m)
+        if m.int("tone") != 0 { r.miss("curves of its pictures that keep the hue as film does (they are as usual here)") }
+    }
+    let more: f32 = if setting(scene, "film_exposure") is .Some(e) && e > 0.0 && e.is_finite() { e.log2() } else { 0.0 }
+    r.world.look = .Some(Shows { exposure: s.float("exposure") + more, film, look, gamma: if kind == "Raw" { s.float("gamma") / 2.2 } else { s.float("gamma") }, bends })
+}
+/// The light from all around.
+priv fn Reader.sky(mut r: Reader, scene: At) {
+    r.world.sky = .Some([0.0; 3])
+    let .Some(w) = scene.go("world") else { return }
+    r.world.sky = .Some([w.float("horr"), w.float("horg"), w.float("horb")])
+    let .Some(found) = nodes_of(w) else { return }
+    let n = found
+    if n.has_volume("ShaderNodeOutputWorld", w) { r.miss("fog and other volumes") }
+    let .Some((b, at, more)) = n.last("ShaderNodeOutputWorld", w) else {
+        // Without a shader it is black.
+        r.world.sky = .Some([0.0; 3])
+        return
+    }
+    if more { r.miss("skies made of several parts, or that the camera sees in another way (only the one that gives light)") }
+    if n.get(at, b, ["Strength"]) is .Some(s) {
+        r.world.strength = if s.vague() { 1.0 } else { s.v[0] }
+        if s.vague() { r.miss("how strong nodes make the sky") }
+    }
+    let .Some(i) = input(b, ["Color"]) else { return }
+    let .Some(c) = n.get(at, b, ["Color"]) else { return }
+    r.world.sky = .Some(c.v)
+    if !c.vague() { return }
+    let .Some(p) = n.picture(at, i.old, "ShaderNodeTexEnvironment", w) else {
+        r.miss("sky that nodes work out")
+        return
+    }
+    r.world.around = r.photo(p, true)
+    r.world.turn = n.about(p, mut r.world.lost)
+    // Only stronger or weaker is as good as that.
+    if c.rough || (c.v[0] - c.v[1]).abs() > 0.001 || (c.v[1] - c.v[2]).abs() > 0.001 { r.miss("what nodes do to the picture of the sky") } else { r.world.strength = r.world.strength * c.v[1] * 2.0 }
+}
