@@ -202,7 +202,7 @@ makes one there.
 
 Make a film…, in the menu Render or beside the picture, makes a picture of each frame of the timeline, or of the shots of a film, with all that falls and moves. By how its name ends it becomes
 an MP4, WebM, GIF or MKV, for which `ffmpeg` has to be installed, or with `.png` a folder of numbered pictures. Stop keeps what there is, and such a folder goes on
-where it was stopped. In a script that is `run render.film path=~/x.mp4 start=1 end=50`, and `render.start device=GPU` or `CPU` says who makes a picture.
+where it was stopped, as does a film of shots. In a script that is `run render.film path=~/x.mp4 start=1 end=50`, and `render.start device=GPU` or `CPU` says who makes a picture.
 
 `BeeModel/render` follows the rays on the processor, and `BeeModel/view` has the graphics card do it.
 `./run.sh rendering` makes the same pictures here and in beemodelrt and compares them, which needs `rustc` and a checkout of beemodelrt beside
@@ -301,7 +301,13 @@ Their blocks can be dragged, made shorter and removed with X; loudness and fadin
 ### A film of it
 
 Render, Make a film… renders the shots in their order; its choice "Of" takes all frames of the scene instead. In a script that is `run render.film path=~/x.mp4`, with
-`of=Scene` for the frames. `./run.sh filming` tests all this.
+`of=Scene` for the frames.
+
+The shots go one after another, and the render page lists them under Shots. Each one is kept in a folder beside the film, `film.parts` for `film.mp4`, and at the end they are put together with the sound. Made again, only
+the shots that look otherwise than before are made anew, which BeeModel sees by itself. It works the same after a stop, or when the computer was turned off: finished frames stay. "Shots that look as before", or `fresh=true`, makes all of them again. The folder can be
+deleted at any time; the film doesn't need it. GIF films, numbered pictures and films of some frames (`start=`, `end=`) are made in one go, as before.
+
+Claude can have the film made as well, in the assistant or from outside: a line at the bottom of the window says what is asked, and nothing starts before you press Make film. `./run.sh filming` tests all this.
 
 ## Bones
 
@@ -427,7 +433,7 @@ The same menu lets other AI programs of yours into the window: to look, to edit,
 command for Claude Code" gives the line that connects it. Any other program that knows MCP can start `build/beemodel --mcp`.
 
 What an AI makes itself it can change at once. What it would change or delete of anything else is a proposal: the views show it, and below them you accept or
-reject it. All that it does is one step to undo for each piece of work. It writes over no file that it didn't write itself, but for the one of the scene.
+reject it. It asks each time before it has a film made. All that it does is one step to undo for each piece of work. It writes over no file that it didn't write itself, but for the one of the scene.
 
 The packages are `BeeUi/mcp` (the protocol), `BeeUi/link` (the socket, and the program in the background), `BeeModel/ops` (`agent.blood`, `tools.blood`: what an AI may do) and
 `ai.blood` and `assistant.blood` in `BeeModel/app`. `./run.sh ai` tests them.

@@ -2,6 +2,28 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.16.0] - 2026-12-31
+
+The whole film. The shots are made one after another and put together as one video with its sound, and only what changed is made again.
+
+### Making it
+
+- Render, Make a film… goes shot by shot for MP4, MOV, MKV and WebM. The render page lists the shots: which are done, how far this one is, and which wait.
+- Each shot is kept in a folder beside the film, such as `film.parts`. When the film is made again, shots that look as before are taken from there. That goes by what is in the picture, not by a list of changes, so undo, saving and opening again make no difference.
+- A new sound, voice or piece of music needs no new pictures, unless mouths move with it.
+- A film that was stopped, or cut off by a crash, goes on with the frame where it was.
+- A film that was there already stays as it is until the new one is whole.
+- "Shots that look as before" in the form makes all of them again.
+
+### The assistant
+
+- The assistant, and other AI programs of yours, can have the film made. It asks each time: a line at the bottom says how many shots, how long, how large and where to, with Make film and No. Nothing starts before you say yes.
+- It can wait for the film, tell how far it is, and stop it.
+
+### Mended
+
+- A film made by a script of the window (`--do`) ended after ten minutes, with only the frames that were ready by then. It is now made to its end.
+
 ## [0.15.0] - 2026-12-31
 
 Voices and sound. `./run.sh voices` opens the film about the cookie with its lines spoken, somebody who tells how it begins, and music: Shift+Space plays it.
