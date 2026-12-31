@@ -18,12 +18,14 @@
 #   ./run.sh editing            test selecting, moving, edit mode and undo in BeeModel, without a window (tools/test_editing.sh)
 #   ./run.sh areas              test dividing the window, several views, and the Outliner, without a window (tools/test_areas.sh)
 #   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
+#   ./run.sh uv                 test unwrapping and the UV editor in BeeModel, without a window (tools/test_uv.sh)
 #   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh importing          test importing OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
 #   ./run.sh exchange           compare what is read in OBJ, STL and STEP files with what beemodelrt reads (tools/test_exchange.sh)
+#   ./run.sh unwrapping         compare how meshes are laid flat with what beemodelrt does (tools/test_unwrapping.sh)
 #   ./run.sh rendering [quick]  test making pictures in BeeModel, and compare them with beemodelrt's (tools/test_rendering.sh)
 #   ./run.sh physics            compare how things fall with beemodelrt, frame by frame (tools/test_physics.sh)
 set -euo pipefail
@@ -75,6 +77,7 @@ case "$what" in
     editing) build_model; tools/test_editing.sh ;;
     areas) build_model; tools/test_areas.sh ;;
     timeline) build_model; tools/test_timeline.sh ;;
+    uv) build_model; tools/test_uv.sh ;;
     materials) build_model; tools/test_materials.sh ;;
     importing) build_model; tools/test_importing.sh ;;
     together) build_model; tools/test_together.sh ;;
@@ -82,6 +85,7 @@ case "$what" in
     modifiers) exec tools/test_modifiers.sh "$@" ;;
     exchange) exec tools/test_exchange.sh "$@" ;;
     rendering) build_model; tools/test_rendering.sh "$@" ;;
+    unwrapping) exec tools/test_unwrapping.sh "$@" ;;
     physics) exec tools/test_physics.sh "$@" ;;
     *) echo "run.sh: what is $what? See the top of this file." >&2; exit 2 ;;
 esac
