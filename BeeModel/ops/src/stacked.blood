@@ -1,0 +1,168 @@
+/// The commands for an object's modifiers.
+namespace bee_ops
+
+/// What commands call the values of each kind, and where those are.
+const STACK_VALUES: [(str, u64, u64); 24] = [
+    ("x", bee_scene.MIRROR, 0), ("y", bee_scene.MIRROR, 1), ("z", bee_scene.MIRROR, 2), ("merge", bee_scene.MIRROR, 3),
+    ("count", bee_scene.ARRAY, 0), ("relative", bee_scene.ARRAY, 1), ("offset", bee_scene.ARRAY, 4), ("merge", bee_scene.ARRAY, 7),
+    ("thickness", bee_scene.SOLIDIFY, 0), ("side", bee_scene.SOLIDIFY, 1), ("even", bee_scene.SOLIDIFY, 2),
+    ("levels", bee_scene.SUBDIVISION, 0), ("simple", bee_scene.SUBDIVISION, 1), ("creases", bee_scene.SUBDIVISION, 2),
+    ("width", bee_scene.BEVEL, 0), ("segments", bee_scene.BEVEL, 1), ("angle", bee_scene.BEVEL, 2),
+    ("round", bee_scene.BOOLEAN, 1), ("slant", bee_scene.BOOLEAN, 2), ("ratio", bee_scene.DECIMATE, 0),
+    ("size", bee_scene.REMESH, 0), ("sharp", bee_scene.REMESH, 1), ("soft", bee_scene.SKELETON, 0), ("angle", bee_scene.BY_ANGLE, 0),
+]
+const WAYS_TO_CUT: [str; 3] = ["Difference", "Union", "Intersect"]
+const TOO_MANY: str = "it has as many modifiers as there can be"
+const BY_PHYSICS: str = "physics.cloth, physics.soft, particles.add, liquid.add and their other commands are for what physics does"
+
+/// Gives a modifier what is said of it, or says what is wrong with that.
+priv fn give_values(mut m: bee_scene.Modifier, g: bee_commands.Given) -> Result<(), str> {
+    let its: Vec<(str, u64)> = [(v.0.clone(), v.2) for v in STACK_VALUES if v.1 == m.kind]
+    for v in STACK_VALUES {
+        if (g.number(v.0).is_some() || g.flag(v.0).is_some() || g.vector(v.0).is_some()) && its.find_index({ n => n.0 == v.0 }).is_none() {
+            let has = if m.kind == bee_scene.BOOLEAN { "how, object, " } else { "" }
+            return .Err("a ${m.name()} modifier has no ${v.0}: it takes $has${std.text.join([n.0.clone() for n in its], ", ")}")
+        }
+    }
+    if g.text("how") is .Some(h) {
+        if m.kind != bee_scene.BOOLEAN { return .Err("only a Boolean modifier takes how") }
+        m.values[0] = (WAYS_TO_CUT.find_index({ n => n == h }) ?? 0).to_f32()
+    }
+    for n in its { if g.vector(n.0) is .Some(v) { for k in 0..3 { m.values[n.1 + k] = v[k] } } }
+    if with_values(mut m, g, its) is .Err(why) { return .Err(why.clone()) }
+    if g.flag("on") is .Some(v) { m.on = v }
+    .Ok(())
+}
+/// The other object that is given, if this one can need it.
+priv fn give_other(s: bee_scene.Scene, i: u64, mut m: bee_scene.Modifier, g: bee_commands.Given) -> Result<(), str> {
+    let .Some(name) = g.text("object") else { return .Ok(()) }
+    if m.kind == bee_scene.SKELETON { return .Err("bone.bind says which bones bend it") }
+    if m.kind != bee_scene.BOOLEAN { return .Err("a ${m.name()} modifier takes no other object here") }
+    let o = match shape_named(s, name) { .Ok(o) => o, .Err(why) => return .Err(why.clone()) }
+    if s.needs(o, i) { return .Err("$name can't be it: it is the object itself, or needs it") }
+    m.object = .Some(o)
+    .Ok(())
+}
+/// Which one of a stack is meant, from 0.
+priv fn which_of(g: bee_commands.Given, name: str, n: u64) -> Result<u64, str> {
+    if n == 0 { return .Err("$name has no modifiers") }
+    let .Some(v) = g.number("index") else { return .Ok(n - 1) }
+    if v >= 1.0 && v <= n.to_f32() && v.floor() == v { .Ok(v.to_u64() - 1) } else { .Err("$name has $n modifier${if n == 1 { "" } else { "s" }}") }
+}
+priv fn put_stack(mut s: bee_scene.Scene, i: u64, move l: Vec<bee_scene.Modifier>) {
+    s.touch_shape(i)
+    s.objects[i].modifiers = l
+}
+priv fn stack_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Result<str, str> {
+    if id == "object.boolean" { return cut_with_others(mut s, g) }
+    if id == "modifier.copy" { return copy_stack(mut s) }
+    let ids = match shapes_for(s, g, "have modifiers") { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    if id == "modifier.apply" { return apply_stacks(mut s, ids) }
+    for i in ids {
+        let l = s.objects[i].modifiers.clone()
+        let name = s.objects[i].name.clone()
+        if id == "modifier.add" {
+            let kind = g.text("kind") ?? ""
+            let .Some(k) = bee_scene.KINDS.find_index({ n => n == kind }) else { return .Err("there is no such modifier") }
+            let m = bee_scene.Modifier.new(k)
+            if give_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
+            if give_other(s, i, mut m, g) is .Err(why) { return .Err(why.clone()) }
+            if !s.modify(i, m) { return .Err("$name: $TOO_MANY") }
+            continue
+        }
+        let k = match which_of(g, name, l.len()) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) }
+        match id {
+            "modifier.set" => {
+                let m = l[k]
+                if m.is_bending() || m.is_spray() { return .Err(BY_PHYSICS) }
+                if give_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
+                if give_other(s, i, mut m, g) is .Err(why) { return .Err(why.clone()) }
+                l[k] = m
+            }
+            "modifier.remove" => { let _ = l.try_remove(k) }
+            "modifier.place" => {
+                let to = g.number("to") ?? 1.0
+                if !(to >= 1.0 && to <= l.len().to_f32() && to.floor() == to) { return .Err("$name has ${l.len()} modifier${if l.len() == 1 { "" } else { "s" }}") }
+                let m = l[k]
+                let _ = l.try_remove(k)
+                let rest = l.slice(to.to_u64() - 1, l.len())
+                l.truncate(to.to_u64() - 1)
+                l.push(m)
+                l.append_copy(rest)
+            }
+            _ => return .Err("no command \"$id\"")
+        }
+        put_stack(mut s, i, move l)
+    }
+    s.settle(true)
+    // Why one did nothing is said at once.
+    let out: Vec<str> = []
+    if id != "modifier.remove" { for i in ids { for k in 0..s.objects[i].said.len() {
+        if out.len() < 5 && s.objects[i].said[k] is .Some(why) { out.push(if why.starts_with(bee_scene.SHARP) { "${s.objects[i].name}: $why" } else { "${s.objects[i].name}: its modifier ${k + 1} does nothing: $why" }) }
+    } } }
+    .Ok(std.text.join(out, ". "))
+}
+/// The active object with each other that is selected.
+priv fn cut_with_others(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let how = "select the others first, and then the object that is changed"
+    let .Some(a) = s.active else { return .Err(how) }
+    if !s.is_there(a) || !s.objects[a].selected { return .Err(how) }
+    if s.objects[a].what != .Mesh { return .Err("${s.objects[a].name} has no shape to cut") }
+    let others = [i for i in s.selected() if i != a && s.objects[i].what == .Mesh]
+    if others.is_empty() { return .Err(how) }
+    let m = bee_scene.Modifier.new(bee_scene.BOOLEAN)
+    if give_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
+    for o in others {
+        if s.needs(o, a) { return .Err("${s.objects[o].name} is itself made with ${s.objects[a].name}") }
+        m.object = .Some(o)
+        if !s.modify(a, m) { return .Err(TOO_MANY) }
+    }
+    for w in s.objects[a].said { if w is .Some(why) { return .Ok(if why.starts_with(bee_scene.SHARP) { "Done, but $why" } else { "It does nothing: $why" }) } }
+    .Ok("Hide the others to see it: ${if others.len() == 1 { "it still needs that one" } else { "it still needs them" }}")
+}
+/// From the active object to the others that are selected.
+priv fn copy_stack(mut s: bee_scene.Scene) -> Result<str, str> {
+    let .Some(from) = s.active else { return .Err("nothing is active") }
+    if !s.is_there(from) { return .Err("nothing is active") }
+    let ids = [i for i in s.selected() if i != from && s.objects[i].what == .Mesh]
+    if ids.is_empty() { return .Err("select the objects that get them too, and last the one that has them") }
+    let l = s.objects[from].modifiers.clone()
+    for i in ids {
+        let own = l.clone()
+        for k in 0..own.len() {
+            if own[k].object is .Some(o) && s.needs(o, i) { return .Err("${s.objects[i].name} is needed by these modifiers itself") }
+            // Bones hold each where it is.
+            if own[k].kind == bee_scene.SKELETON && own[k].object is .Some(o) { own[k].held = s.held_from(i, o) }
+        }
+        put_stack(mut s, i, move own)
+    }
+    s.settle(true)
+    .Ok("Copied to ${many(ids.len())}")
+}
+/// What they do becomes part of the mesh.
+priv fn apply_stacks(mut s: bee_scene.Scene, all: [u64]) -> Result<str, str> {
+    let ids = [i for i in all if !s.objects[i].modifiers.is_empty()]
+    if ids.is_empty() { return .Err("it has no modifiers") }
+    s.settle(true)
+    for i in ids {
+        let name = s.objects[i].name.clone()
+        if s.objects[i].bender().is_some() || s.objects[i].sprayer().is_some() { return .Err("$name: what physics makes becomes a mesh with physics.keep, as it is at a frame") }
+        for k in 0..s.objects[i].said.len() { if s.objects[i].said[k] is .Some(why) { return .Err("$name: its modifier ${k + 1}: $why") } }
+    }
+    for i in ids { if s.apply_all(i) is .Err(why) { return .Err("${s.objects[i].name}: $why") } }
+    .Ok("${many(ids.len())} ${if ids.len() == 1 { "has" } else { "have" }} what the modifiers did in the mesh now")
+}
+/// A modifier with its values, as a command takes them.
+priv fn stack_told(s: bee_scene.Scene, m: bee_scene.Modifier) -> str {
+    let out = m.name()
+    if m.kind == bee_scene.BOOLEAN { out.push(" how=${WAYS_TO_CUT[std.num.min(m.values[0].to_u64(), 2)]}") }
+    let l = bee_scene.params(m.kind)
+    for v in STACK_VALUES {
+        if v.1 != m.kind { continue }
+        let .Some(k) = l.find_index({ p => p.at == v.2 }) else { continue }
+        out.push(" ${v.0}=${match l[k].sort { .Flag => if m.values[v.2] >= 0.5 { "true" } else { "false" }, .Vector => "${in_short(m.values[v.2])},${in_short(m.values[v.2 + 1])},${in_short(m.values[v.2 + 2])}", _ => in_short(m.values[v.2]) }}")
+    }
+    if m.object is .Some(o) && s.is_there(o) { out.push(" object=${bee_commands.quoted(s.objects[o].name)}") }
+    if !m.on { out.push(" on=false") }
+    out
+}

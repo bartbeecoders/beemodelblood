@@ -1,0 +1,484 @@
+/// What an AI does: several commands as one step, whole or not at all, on objects by their names. What it made itself it may change
+/// at once. Anything else is a proposal, until the user has seen it and agrees. All of it is tried on a copy of the scene, which takes
+/// the place of the scene if it goes well.
+namespace bee_ops
+
+/// What came of it, or would. `said`: what each command had to say. `joined`: it went on with the step before it. `proposed`: nothing
+/// is done yet: `Editor.proposal` has it, for the user to decide on.
+pub struct Done { pub said: Vec<str>, pub added: Vec<u64>, pub changed: Vec<u64>, pub removed: Vec<str>, pub joined: bool = false, pub proposed: bool = false }
+fn Done.is_nothing(d: Done) -> bool { d.added.is_empty() && d.changed.is_empty() && d.removed.is_empty() }
+
+/// What the AI would do to things that aren't its own.
+pub struct Proposal {
+    /// As the undo history would have it.
+    pub step: str
+    /// The scene as it would be, with what would be new or different in it selected.
+    pub scene: bee_scene.Scene
+    pub done: Done
+    /// Differs from any that was shown before it.
+    pub number: u64
+    priv orders: Vec<bee_mcp.Order>
+    /// What was selected, and how it was seen, when the AI asked: its commands may be about that. And which frame was shown then.
+    priv selected: Vec<u64>
+    priv active: Option<u64>
+    priv eye: Eye
+    priv frame: i32
+    /// The state of the document that it was tried on.
+    priv on: u64
+}
+/// What the user said to it. `Fell`: it doesn't fit any more, and why.
+@derive(Eq, Show)
+pub enum Verdict { Accepted, Rejected, Fell(str) }
+
+/// As something was when the AI had made or changed it, with a mark of its mesh.
+priv struct Own { object: bee_scene.Object, mark: u64 }
+/// What the AI did, so that it takes back nothing of the user's.
+pub struct Agent {
+    priv step: str = ""
+    /// The states that its steps ended in, the last hundred; and whether that step changed the user's things, which only the user can
+    /// take back.
+    priv mine: Vec<(u64, bool)> = []
+    /// When it looked or did something last.
+    priv seen: Option<u64> = .None
+    /// What it made, as it left that: once the user changes one, it isn't the AI's any more.
+    priv made: Map<u64, Own>
+    priv proposal: Option<Proposal> = .None
+    priv verdict: Option<(str, Verdict)> = .None
+    priv numbers: u64 = 0
+}
+fn Agent.new() -> Agent { Agent { made: Map.new() } }
+fn Agent.owns(a: Agent, s: bee_scene.Scene, i: u64) -> bool {
+    let .Some(o) = a.made.get_view(i) else { return false }
+    s.is_there(i) && bee_scene.is_like_moving(o.object, s.objects[i], s.frame()) && s.meshes[s.objects[i].mesh].mark() == o.mark
+}
+fn Agent.keeps(mut a: Agent, s: bee_scene.Scene, i: u64) { if s.is_there(i) { a.made.insert(i, Own { object: s.objects[i].clone(), mark: s.meshes[s.objects[i].mesh].mark() }) } }
+/// Another document is open: nothing in it is the AI's.
+priv fn elsewhere(mut a: Agent) {
+    a.step = ""
+    a.mine.clear()
+    a.made.clear()
+    if std.mem.take(mut a.proposal) is .Some(p) { a.verdict = .Some((p.step.clone(), .Fell("the user has another scene open now"))) }
+}
+/// Groups with something in them that isn't its own: to put more in those changes them.
+priv fn groups_of_others(a: Agent, s: bee_scene.Scene) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in 0..s.objects.len() { if s.is_there(i) && !s.objects[i].group.is_empty() && !out.contains(s.objects[i].group) && !a.owns(s, i) { let _ = out.insert(s.objects[i].group.clone()) } }
+    out
+}
+
+/// Not for an AI: what follows the pointer, goes through the history, works in edit mode, or is a tool in the user's hand.
+const NOT_FOR_AGENTS: [str; 23] = ["mesh.", "edit.", "transform.", "tool.", "time.play", "time.go", "time.step", "time.next", "time.previous", "time.first", "time.last", "key.auto", "key.all_objects", "paint.brush", "paint.swap", "paint.pick", "paint.single", "weight.brush", "weight.bone", "weight.pick", "sculpt.brush", "camera.here", "scene.list"]
+priv fn is_for_agents(c: bee_commands.Command) -> bool { NOT_FOR_AGENTS.find_index({ n => c.id.starts_with(n) }).is_none() && !c.id.ends_with("_move") && c.id != "bone.grow_turn" && c.id != "uv.squares" && c.id != "material.put" && c.id != "material.faces" }
+/// Those that an AI may give. It looks with tools of its own.
+pub fn for_agents() -> Vec<bee_commands.Command> { [c.clone() for c in COMMANDS if is_for_agents(c)] }
+
+/// The corners of the box around what an object shows, along the scene's axes.
+pub fn box_around(s: bee_scene.Scene, i: u64) -> (bee_scene.Vec3, bee_scene.Vec3) {
+    let m = s.stands_at(i)
+    let low = m.point(bee_scene.Vec3.zero())
+    let high = low
+    let first = true
+    if s.objects[i].what == .Mesh { for p in s.meshes[s.objects[i].shown].places() {
+        let p = m.point(p)
+        low = if first { p } else { bee_scene.Vec3.new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)) }
+        high = if first { p } else { bee_scene.Vec3.new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)) }
+        first = false
+    } }
+    (low, high)
+}
+/// What is different, and which of that `after` had no more or had changed.
+priv fn compare(before: bee_scene.Scene, after: bee_scene.Scene, said: Vec<str>) -> (Done, Vec<u64>) {
+    let done = Done { said: said.clone(), added: [], changed: [], removed: [] }
+    let touched: Vec<u64> = []
+    for i in 0..after.objects.len() {
+        let was = i < before.objects.len() && before.is_there(i)
+        let there = after.is_there(i)
+        if there && !was { done.added.push(i) }
+        if !there && was {
+            done.removed.push(before.objects[i].name.clone())
+            touched.push(i)
+        }
+        if there && was && (!bee_scene.is_like(before.objects[i], after.objects[i]) || (after.objects[i].hung.is_some() && after.stands_at(i) != before.stands_at(i))) {
+            done.changed.push(i)
+            touched.push(i)
+        }
+    }
+    (done, touched)
+}
+/// Not what turns the text around it, or can't be seen.
+pub fn can_show(u: u32) -> bool { u >= 32 && !(u >= 0x7f && u < 0xa0) && !(u >= 0x200b && u <= 0x200f) && !(u >= 0x202a && u <= 0x202e) && !(u >= 0x2060 && u <= 0x206f) && u != 0xfeff }
+/// On one line, without what can't be seen, and no longer than so many letters.
+pub fn on_a_line(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    let gap = false
+    for c in text.chars() {
+        let u: u32 = c
+        if u == 32 || (u >= 9 && u <= 13) || u == 0x85 || u == 0xa0 || (u >= 0x2000 && u <= 0x200a) || u == 0x2028 || u == 0x2029 || u == 0x3000 {
+            gap = n > 0
+            continue
+        }
+        if !can_show(u) { continue }
+        if n + (if gap { 1u64 } else { 0u64 }) >= most { break }
+        if gap {
+            out.push(" ")
+            n += 1
+        }
+        gap = false
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// The assistant of this window (`true`) and programs from outside each have their own things, steps and answers. Of both together one
+/// proposal waits at most.
+pub fn Editor.as_agent(mut e: Editor, own: bool) {
+    if e.own == own { return }
+    e.own = own
+    let n = std.num.max(e.agent.numbers, e.other.numbers)
+    let now = std.mem.replace(mut e.agent, Agent.new())
+    e.agent = std.mem.replace(mut e.other, move now)
+    e.agent.numbers = n
+}
+/// To the one that proposes something.
+priv fn face(mut e: Editor) { if e.agent.proposal.is_none() && e.other.proposal.is_some() {
+    let to = !e.own
+    e.as_agent(to)
+} }
+/// The user changed something since the AI was here last. Selecting doesn't count.
+pub fn Editor.changed_since(e: Editor) -> bool { if e.agent.seen is .Some(s) { s != e.history.state() } else { false } }
+/// The AI knows how it is now.
+pub fn Editor.agent_saw(mut e: Editor) { e.agent.seen = .Some(e.history.state()) }
+/// The user is in the middle of something.
+priv fn is_held(e: Editor) -> bool { e.transform.is_some() || e.strokes() || e.cutting.is_some() }
+
+/// All of the orders, as one step to undo. With the same `step` as the last time, and nothing in between, it goes on with that one. What
+/// an order selects is for the orders after it; then the user's selection is back. If it would change or delete what isn't the AI's own,
+/// it becomes a proposal, whole; and so does what comes under the same name while that waits.
+pub fn Editor.act(mut e: Editor, name: str, orders: [bee_mcp.Order]) -> Result<Done, str> {
+    if is_held(e) { return .Err("the user is moving something") }
+    let step = on_a_line(name, 80)
+    step = if step.is_empty() { "AI" } else { "AI: $step" }
+    e.end_open("Edit")
+    e.refresh_proposal()
+    let all: Vec<bee_mcp.Order> = []
+    let selected = e.scene.selected()
+    let active = e.scene.active
+    let eye = e.eye_now()
+    let skip: u64 = 0
+    let waits = false
+    if e.agent.proposal is .Some(p) {
+        if p.step != step { return .Err("Your proposal is still waiting for the user's answer. Wait for that, take the proposal back with undo, or go on with it under the same \"step\". Nothing was changed.") }
+        all = p.orders.clone()
+        selected = p.selected.clone()
+        active = p.active
+        eye = p.eye
+        skip = all.len()
+        waits = true
+    }
+    for o in orders { all.push(o.clone()) }
+    if all.len() > 20_000 { return .Err("that is too much for one proposal") }
+    match move attempt(e, all, selected, active, eye, skip) {
+        .Err(why) => .Err(why)
+        .Ok(t) => {
+            let Tried { scene, history, said, eye: seen } = move t
+            let (done, touched) = compare(e.scene, scene, said[std.num.min(skip, said.len())..].to_vec())
+            let others = groups_of_others(e.agent, e.scene)
+            let asks = waits || touched.any({ i => !e.agent.owns(e.scene, i) })
+            // Something else goes in a group or a folder that has things of the user's.
+            for i in done.added.view_of() { if others.contains(scene.objects[i].group) { asks = true } }
+            for i in done.changed.view_of() { if others.contains(scene.objects[i].group) && scene.objects[i].group != e.scene.objects[i].group { asks = true } }
+            for f in e.scene.folders {
+                let same = if scene.folder(f.id) is .Some(k) { scene.folders[k] == f } else { false }
+                if !same && e.scene.in_folder(f.id).any({ i => !e.agent.owns(e.scene, i) }) { asks = true }
+            }
+            if asks {
+                if e.other.proposal.is_some() { return .Err("This would change what isn't yours, so the user has to agree; but the user is asked about another program's proposal now. Nothing was changed. Try again later.") }
+                done.proposed = true
+                propose(mut e, step, all, selected, active, eye, move scene, done)
+            } else {
+                done.joined = keep_tried(mut e, step, done, move scene, move history, false)
+                e.see_as(seen)
+            }
+            e.agent_saw()
+            .Ok(done)
+        }
+    }
+}
+/// How the view that is worked in looks at it.
+fn Editor.eye_now(e: Editor) -> Eye { Eye { id: e.view, camera: e.camera, shading: e.shading, inside: e.inside, before: e.before } }
+struct Tried { scene: bee_scene.Scene, history: bee_scene.History, said: Vec<str>, eye: Eye }
+/// Runs them on a copy. If one fails there is none. The first `skip` came in an earlier call.
+priv fn attempt(e: Editor, orders: [bee_mcp.Order], selected: [u64], active: Option<u64>, eye: Eye, skip: u64) -> Result<Tried, str> {
+    let was = e.scene.selected()
+    let had = e.scene.active
+    let edits = e.scene.editing
+    let t = Editor.new(e.scene.clone())
+    t.history = bee_scene.History.trial()
+    t.see_as(eye)
+    t.w = e.w
+    t.h = e.h
+    t.auto = e.auto
+    t.most = e.most
+    t.scene.plays = false
+    if edits.is_some() { t.scene.set_editing(.None) }
+    if was != selected || had != active {
+        t.scene.select_only([i for i in selected if t.scene.is_there(i)])
+        t.scene.set_active(active)
+    }
+    let said: Vec<str> = []
+    for n in 0..orders.len() {
+        match one_order(mut t, orders[n]) {
+            .Ok(s) => said.push(s.clone())
+            .Err(why) => return .Err("Command ${std.num.max((n + 1).saturating_sub(skip), 1)}, ${bee_commands.parted(orders[n].text).0}: ${on_a_line(why, 2000)}. Nothing was changed, by the commands before it neither.")
+        }
+    }
+    t.end_open("Edit")
+    // What the user selected is so again.
+    let left = [i for i in was if t.scene.is_there(i) && t.scene.objects[i].visible]
+    if t.scene.selected() != left || t.scene.active != had {
+        t.scene.select_only(left)
+        t.scene.set_active(if had is .Some(a) && t.scene.is_there(a) { had } else { .None })
+    }
+    if edits is .Some(i) && t.scene.is_there(i) && t.scene.objects[i].visible && t.scene.objects[i].what == .Mesh { t.scene.set_editing(edits) }
+    t.end_open("Edit")
+    t.scene.plays = e.scene.plays
+    let seen = t.eye_now()
+    let Editor { scene, history, .. } = move t
+    .Ok(Tried { scene, history, said, eye: seen })
+}
+priv fn one_order(mut t: Editor, o: bee_mcp.Order) -> Result<str, str> {
+    let id = bee_commands.parted(o.text).0
+    let .Some(k) = COMMANDS.find_index({ c => c.id == id }) else { return .Err("there is no such command") }
+    if !is_for_agents(COMMANDS[k]) { return .Err("only the user can do that") }
+    if o.on is .Some(names) {
+        let ids = match named_all(t.scene, names) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+        if ids.is_empty() { return .Err("\"on\" has no names") }
+        if t.scene.selected() != ids { t.scene.select_only(ids) }
+        t.scene.set_active(.Some(ids[ids.len() - 1]))
+    }
+    t.run(o.text)
+}
+/// The copy is the scene from now on, and how it came to be is a step of the AI's. `true` if it went on with the one before it.
+priv fn keep_tried(mut e: Editor, step: str, done: Done, move scene: bee_scene.Scene, move history: bee_scene.History, users: bool) -> bool {
+    let last = e.history.state()
+    let clicks = e.history.clicks()
+    let own = [i for i in done.changed if e.agent.owns(e.scene, i)]
+    let one = history.as_one(scene, step)
+    if one.is_none() { return false }
+    let selects = done.is_nothing()
+    e.scene = scene
+    e.history.push(move one)
+    if selects && e.history.state() == last { return false }
+    for i in own { e.agent.keeps(e.scene, i) }
+    for i in done.added { e.agent.keeps(e.scene, i) }
+    let n = e.agent.mine.len()
+    let joined = e.agent.step == step && n > 0 && e.agent.mine[n - 1].0 == last
+    let theirs = users || (joined && e.agent.mine[n - 1].1)
+    // With what the user selected in between, or else undo would stop halfway.
+    if joined {
+        for _ in 0..clicks + 1 { e.history.join() }
+        let _ = e.agent.mine.try_pop()
+    }
+    e.history.sweep(mut e.scene)
+    is_mine(mut e, step, theirs)
+    joined
+}
+priv fn is_mine(mut e: Editor, step: str, users: bool) {
+    e.agent.mine.push((e.history.state(), users))
+    if e.agent.mine.len() > 100 { let _ = try e.agent.mine.remove(0) }
+    e.agent.step = step.clone()
+}
+/// What was just brought from a file, and is selected, was brought for the AI.
+pub fn Editor.agent_brought(mut e: Editor) {
+    for i in e.scene.selected() { e.agent.keeps(e.scene, i) }
+    is_mine(mut e, "", false)
+    e.agent_saw()
+}
+
+// ---- proposals
+/// The AI isn't let in any more: the next one owns nothing, and what this one proposed is gone.
+pub fn Editor.agent_leaves(mut e: Editor) {
+    let n = e.agent.numbers
+    e.agent = Agent.new()
+    e.agent.numbers = n
+}
+/// The proposal that waits is the assistant's (`true`), or that of a program from outside.
+pub fn Editor.proposes(e: Editor, own: bool) -> bool { if e.own == own { e.agent.proposal.is_some() } else { e.other.proposal.is_some() } }
+/// It may only look now.
+pub fn Editor.agent_looks(mut e: Editor) { if std.mem.take(mut e.agent.proposal) is .Some(p) { e.agent.verdict = .Some((p.step.clone(), .Fell("the user lets you only look now"))) } }
+/// The user stopped it: what it asks goes with that.
+pub fn Editor.agent_stops(mut e: Editor) { if std.mem.take(mut e.agent.proposal).is_some() { e.agent.verdict = .None } }
+/// The step that waits for the user, what it would do, and its number.
+pub fn Editor.proposal(e: Editor) -> Option<view Proposal> { if e.agent.proposal is .Some(p) { .Some(p) } else if e.other.proposal is .Some(p) { .Some(p) } else { .None } }
+/// This one's, and not another program's.
+pub fn Editor.has_proposal(e: Editor) -> bool { e.agent.proposal.is_some() }
+/// What is proposed is shown at this frame too, for about so many nanoseconds of work.
+pub fn Editor.proposal_at(mut e: Editor, frame: i32, most: u64) {
+    if e.agent.proposal is .Some(_) { show_proposed_at(mut e.agent, frame, most) } else if e.other.proposal is .Some(_) { show_proposed_at(mut e.other, frame, most) }
+}
+priv fn show_proposed_at(mut a: Agent, frame: i32, most: u64) {
+    let .Some(p) = std.mem.take(mut a.proposal) else { return }
+    if p.scene.frame() != frame || p.scene.is_behind() { let _ = p.scene.show_frame(frame, most) }
+    a.proposal = .Some(move p)
+}
+priv fn propose(mut e: Editor, step: str, orders: [bee_mcp.Order], selected: [u64], active: Option<u64>, eye: Eye, move scene: bee_scene.Scene, done: Done) {
+    let marked = [i for i in done.added if scene.objects[i].visible]
+    for i in done.changed { if scene.objects[i].visible { marked.push(i) } }
+    scene.set_editing(.None)
+    scene.select_only(marked)
+    let _ = scene.commit("")
+    e.agent.numbers += 1
+    e.agent.verdict = .None
+    e.agent.proposal = .Some(Proposal { step: step.clone(), scene, done: done.clone(), number: e.agent.numbers, orders: orders.to_vec(), selected: selected.to_vec(), active, eye, frame: e.scene.frame(), on: e.history.state() })
+}
+/// If the user changed the document since, what the proposal would do is worked out anew: what is accepted is what was shown. Call it
+/// before it is.
+pub fn Editor.refresh_proposal(mut e: Editor) {
+    let was = e.own
+    face(mut e)
+    propose_anew(mut e)
+    e.as_agent(was)
+}
+priv fn propose_anew(mut e: Editor) {
+    if is_held(e) || e.scene.is_open() { return }
+    let now = e.history.state()
+    let .Some(p) = std.mem.take(mut e.agent.proposal) else { return }
+    if p.on == now {
+        e.agent.proposal = .Some(move p)
+        return
+    }
+    let Proposal { step, orders, selected, active, eye, frame, .. } = move p
+    // At the frame that it was about.
+    let shown = e.scene.frame()
+    if shown != frame { let _ = e.scene.show_frame(frame, std.u64.MAX) }
+    let why: Option<str> = match move attempt(e, orders, selected, active, eye, 0) {
+        .Err(w) => .Some(w)
+        .Ok(t) => {
+            let Tried { scene, said, .. } = move t
+            let done = compare(e.scene, scene, said).0
+            done.proposed = true
+            if done.is_nothing() { .Some("nothing is left to change") } else {
+                propose(mut e, step, orders, selected, active, eye, move scene, done)
+                .None
+            }
+        }
+    }
+    if shown != frame { let _ = e.scene.show_frame(shown, std.u64.MAX) }
+    if why is .Some(w) { fell(mut e, step, w) }
+}
+priv fn fell(mut e: Editor, step: str, why: str) {
+    e.say("What the AI proposed doesn't fit any more: $why", true)
+    e.agent.verdict = .Some((step.clone(), .Fell(why.clone())))
+}
+/// Moves the view to what it is about; to what would be gone, if that is all.
+pub fn Editor.show_proposal(mut e: Editor) -> Result<str, str> {
+    face(mut e)
+    let ball: Option<(bee_scene.Vec3, f32)> = .None
+    if e.agent.proposal is .Some(p) {
+        let ids = [i for i in p.done.added if p.scene.objects[i].visible]
+        for i in p.done.changed { if p.scene.objects[i].visible { ids.push(i) } }
+        if ids.is_empty() {
+            let gone = [i for i in 0..e.scene.objects.len() if e.scene.is_there(i) && (!p.scene.is_there(i) || p.done.changed.contains(i))]
+            if gone.is_empty() { return .Err("there is nothing to see of it") }
+            ball = .Some(e.scene.ball(.Some(gone)))
+        } else { ball = .Some(p.scene.ball(.Some(ids))) }
+    }
+    let .Some(b) = ball else { return .Err("there is no proposal") }
+    e.leave()
+    e.camera.frame(b.0, b.1, e.w / e.h.max(1.0))
+    .Ok("")
+}
+/// It becomes a step like the AI's others.
+pub fn Editor.accept(mut e: Editor) -> Result<str, str> {
+    if is_held(e) { return .Err("finish or cancel the move first") }
+    e.end_open("Edit")
+    face(mut e)
+    propose_anew(mut e)
+    let .Some(p) = std.mem.take(mut e.agent.proposal) else { return .Err("there is no proposal") }
+    let Proposal { step, orders, selected, active, eye, frame, .. } = move p
+    let shown = e.scene.frame()
+    if shown != frame { let _ = e.scene.show_frame(frame, std.u64.MAX) }
+    let why: Option<str> = match move attempt(e, orders, selected, active, eye, 0) {
+        .Err(w) => .Some(w)
+        .Ok(t) => {
+            let Tried { scene, history, said, .. } = move t
+            let done = compare(e.scene, scene, said).0
+            let _ = keep_tried(mut e, step, done, move scene, move history, true)
+            .None
+        }
+    }
+    if shown != frame { let _ = e.scene.show_frame(shown, std.u64.MAX) }
+    if why is .Some(w) {
+        fell(mut e, step, w)
+        return .Err(w.clone())
+    }
+    e.agent_saw()
+    e.agent.verdict = .Some((step.clone(), .Accepted))
+    .Ok("Accepted: $step")
+}
+pub fn Editor.reject(mut e: Editor) -> Result<str, str> {
+    face(mut e)
+    let .Some(p) = std.mem.take(mut e.agent.proposal) else { return .Err("there is no proposal") }
+    e.agent.verdict = .Some((p.step.clone(), .Rejected))
+    .Ok("Rejected: ${p.step}")
+}
+/// What came of the last one, once: then the AI knows.
+pub fn Editor.verdict(mut e: Editor) -> Option<(str, Verdict)> { std.mem.take(mut e.agent.verdict) }
+
+/// Takes back its own last step, and what the user selected since. A proposal goes first.
+pub fn Editor.agent_undo(mut e: Editor) -> Result<str, str> {
+    if std.mem.take(mut e.agent.proposal).is_some() { return .Ok("Took the proposal back. Nothing was changed.") }
+    if is_held(e) { return .Err("the user is moving something") }
+    e.end_open("Edit")
+    // What the user undid isn't the last of its steps any more.
+    while !e.agent.mine.is_empty() && !e.history.has(e.agent.mine[e.agent.mine.len() - 1].0) {
+        let _ = e.agent.mine.try_pop()
+        e.agent.step = ""
+    }
+    let n = e.agent.mine.len()
+    if n == 0 { return .Err("there is nothing of yours to take back") }
+    if e.agent.mine[n - 1].0 != e.history.state() { return .Err("the last change isn't yours but the user's, so only the user can take it back") }
+    if e.agent.mine[n - 1].1 { return .Err("that step changed things of the user's, who accepted it: only the user can take it back") }
+    let _ = e.agent.mine.try_pop()
+    e.agent.step = ""
+    let own = [i for i in 0..e.scene.objects.len() if e.agent.owns(e.scene, i)]
+    let edits = e.scene.editing
+    for _ in 0..e.history.clicks() { let _ = e.history.undo(mut e.scene) }
+    let told = e.history.undo(mut e.scene) ?? "nothing"
+    // They are its own as they were before that step too.
+    for i in own { e.agent.keeps(e.scene, i) }
+    // A user in edit mode stays there.
+    if edits is .Some(i) && e.scene.editing != edits && e.scene.is_there(i) && e.scene.objects[i].visible {
+        e.scene.select_only([i])
+        e.scene.set_editing(edits)
+        let _ = e.keep("Select")
+    }
+    e.agent_saw()
+    .Ok("Took back: $told")
+}
+/// The objects with these names, and all that is in groups or folders with these names.
+pub fn named_all(s: bee_scene.Scene, names: [str]) -> Result<Vec<u64>, str> {
+    let all: Map<str, u64> = Map.new()
+    let i = s.objects.len()
+    // The first of a name counts.
+    while i > 0 {
+        i -= 1
+        if s.is_there(i) { all.insert(s.objects[i].name.clone(), i) }
+    }
+    let out: Vec<u64> = []
+    for n in names {
+        if all.lookup(n) is .Some(i) {
+            out.push(i)
+            continue
+        }
+        let m = [i for i in 0..s.objects.len() if !n.is_empty() && s.is_there(i) && s.objects[i].group == n]
+        if m.is_empty() && s.folder_named(n) is .Some(f) { m = s.in_folder(f) }
+        if m.is_empty() { return .Err("no object, group or folder \"${on_a_line(n, 60)}\" with something in it") }
+        for i in m { out.push(i) }
+    }
+    out.sort()
+    out.dedup()
+    .Ok(out)
+}
