@@ -282,10 +282,21 @@ its words in Properties, and the mouth follows how they are written; what stands
 With lines in the script, Say all the lines on the script page does it for every shot; in a script of the window that is `run shot.speak all=true`. After a line is changed, do it again: it takes the place of what was said in that shot.
 
 Follow a voice takes a WAV file, plain PCM as any program for sound writes, and the mouth opens as the voice gets louder. With the words given as well it goes through their sounds in that time. Rhubarb Lip Sync finds the mouth shapes in a
-recording more exactly; its TSV or JSON file can be chosen in the same place: `run file.voice path=hello.wav who=Mika start=48 words="Hello"`. The sound isn't played, and isn't in films yet.
+recording more exactly; its TSV or JSON file can be chosen in the same place: `run file.voice path=hello.wav who=Mika start=48 words="Hello"`. It is heard with the film, too.
 
 What holds a face together is its Expression, an object on the head with twelve values. Select it, or a part of the face, for the sliders in Properties, or say `run face.set who=Mika mood=Happy` or `open=0.5 smile=1`, and `key=true` for a
 key at this frame. While an action has the face, the sliders say how it looks between the actions. `run face.give` puts a face on a character without a moving one, or with `on=Ball` on anything. `./run.sh talking` tests all this.
+
+### Voices and sound
+
+`./run.sh voices` opens the same film to be heard: Shift+Space plays it. Its lines are spoken already. To have others spoken, `./run.sh get-voices` fetches Sherpa-ONNX and the voices of Kokoro 1.0 once (both Apache 2.0; 0.4 GB, or 0.2 GB
+with `small`) into `~/.local/share/beemodel-blood/voices`. They work on the processor, without a network, and need a few seconds for each line.
+
+Say all the lines on the script page then speaks them, or `run voice.speak all=true`: with the voice of whom says it, and with a longer shot where there isn't enough time. In Properties, Film, are the voices of the characters and the
+narrator, with their pitch, pace and loudness: `run voice.set who=Otto name=George pitch=-2`, and `voice.list` tells all forty. Speak anew is for lines that were spoken before that.
+
+The + at Sounds in the Actions, and at Music in the Film, takes a file: `run file.sound path=door.wav start=48`, or `track=Film` for music, which goes on over the cuts. WAV files need nothing else, and MP3, OGG, FLAC and M4A need ffmpeg.
+Their blocks can be dragged, made shorter and removed with X; loudness and fading are in Properties. It is heard through PulseAudio or PipeWire, or else ALSA. `./run.sh sounding` tests all this.
 
 ### A film of it
 

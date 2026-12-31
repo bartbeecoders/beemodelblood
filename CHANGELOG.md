@@ -2,6 +2,31 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.15.0] - 2026-12-31
+
+Voices and sound. `./run.sh voices` opens the film about the cookie with its lines spoken, somebody who tells how it begins, and music: Shift+Space plays it.
+
+### Voices
+
+- The lines of the script are spoken aloud, each character with a voice of its own, and the mouths follow. Forty voices: American and British English, French, Spanish, Italian, Brazilian Portuguese and Hindi. There is no Dutch one yet.
+- They are made on your own computer by Kokoro, a free model that films may use, also those that earn money. `./run.sh get-voices` fetches it once, about 0.4 GB. Nothing that is said goes to anybody else.
+- Properties has for everybody in the film who speaks for them, how high, how fast and how loud, and a button to listen. The narrator has a voice too.
+- A shot that is too short for what is said in it gets longer by itself. Only lines that changed are spoken anew.
+- The assistant chooses the voices and has the lines spoken.
+
+### Sounds and music
+
+- Sounds of a scene are blocks above the characters in the Actions, and music is a block below the shots in the Film: drag them, drag their ends, and see the sound in them. WAV files are read as they are, and MP3, OGG, FLAC and M4A by ffmpeg.
+- How loud, how it comes in and fades out, and where in the sound it begins are in Properties. A sound that is shorter than its block begins again.
+- Sounds are kept in the `.bee` file.
+
+### Hearing it
+
+- Playing the scene or the film plays its sound, in time with the picture. The loudspeaker beside the play button turns it off, and Volume here in Properties says how loud it is.
+- Films have their sound: MP4, MOV and MKV as AAC with 48,000 samples a second, as YouTube asks for, and WebM as Opus. Numbered pictures get a WAV file beside them, and a name that ends with .wav makes the sound alone.
+
+Earlier versions of BeeModel show such a file without its sounds, and say that it has more than they know.
+
 ## [0.14.0] - 2026-12-31
 
 Talking faces. `./run.sh faces` opens a little film in which three characters talk about a cookie: Shift+Space plays it.

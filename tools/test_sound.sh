@@ -35,6 +35,9 @@ ffmpeg -v error -f lavfi -i "sine=220:duration=3" "$HOME/hum.mp3"
 said="$(do_it voices "${size[@]}" --do "wait 1; dump; run sound.list; run voice.list; run render.film path=$HOME/all.wav")"
 has 'place "Sound A tune" 1 510'; has 'sound="Pling" track=Scene start=379'; has 'who="Otto" name=George'
 [[ "$(probe stream=codec_name,sample_rate,channels,duration "$HOME/all.wav")" == "pcm_s16le,48000,2,21.250000 " ]] || fail "the sound isn't as long as the film: $said"
+do_it voices "${size[@]}" --do "wait 1; key ctrl+s; type $HOME/kept; key Enter; wait 1" >/dev/null
+do_it "$HOME/kept.bee" --do "wait 1; run render.film path=$HOME/kept.wav" >/dev/null
+cmp "$HOME/all.wav" "$HOME/kept.wav" || fail "its file doesn't sound the same"
 echo "ok: a film whose lines are spoken, and its sound alone"
 
 # From files, by dragging and by the menu; and what came of it is taken back.
