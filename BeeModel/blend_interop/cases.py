@@ -1,6 +1,6 @@
 # For tools/test_blender.sh:
 #   cases.py harm IN OUT N       copies of the unpacked Blender files in IN, damaged in N ways each
-#   cases.py exports A B         whether two folders of files for other programs are the same, but for rounding
+#   cases.py exports A B [MOST]  whether two folders of files for other programs are the same, but for rounding and MOST in a hundred
 #   cases.py compare A B MOST    whether two dumps say the same, but for MOST in a hundred files: words exactly, numbers to a
 #                                hundred thousandth
 import array
@@ -190,7 +190,8 @@ def exports(a, b, more):
 
 if __name__ == "__main__":
     if sys.argv[1] == "exports":
-        sys.exit(1 if exports(sys.argv[2], sys.argv[3], 12) else 0)
+        most = float(sys.argv[4]) if len(sys.argv) > 4 else 0
+        sys.exit(1 if len(exports(sys.argv[2], sys.argv[3], 12)) > most * 0.01 * len(os.listdir(sys.argv[2])) else 0)
     if sys.argv[1] == "harm":
         harm(sys.argv[2], sys.argv[3], int(sys.argv[4]))
     else:

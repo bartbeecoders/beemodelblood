@@ -17,6 +17,7 @@ pub const BEVEL: u64 = 4
 pub const BOOLEAN: u64 = 5
 pub const DECIMATE: u64 = 6
 pub const REMESH: u64 = 7
+pub const SKELETON: u64 = 8
 pub const BY_ANGLE: u64 = 9
 /// What physics does: see `fold.blood`, `spray.blood` and `liquid.blood`.
 pub const CLOTH: u64 = 10
@@ -26,7 +27,7 @@ pub const LIQUID: u64 = 13
 /// All kinds that a file can have, in the order of their numbers there.
 pub const KINDS: [str; 14] = ["Mirror", "Array", "Solidify", "Subdivision", "Bevel", "Boolean", "Decimate", "Remesh", "Skeleton", "Smooth by angle", "Cloth", "Soft body", "Particles", "Liquid"]
 /// Those that this version can do.
-pub const READY: [u64; 13] = [MIRROR, ARRAY, SOLIDIFY, SUBDIVISION, BEVEL, BOOLEAN, DECIMATE, REMESH, BY_ANGLE, CLOTH, SOFT, PARTICLES, LIQUID]
+pub const READY: [u64; 14] = [MIRROR, ARRAY, SOLIDIFY, SUBDIVISION, BEVEL, BOOLEAN, DECIMATE, REMESH, SKELETON, BY_ANGLE, CLOTH, SOFT, PARTICLES, LIQUID]
 /// Places for values.
 pub const ROOM: u64 = 20
 /// A stack isn't longer than this.
@@ -44,6 +45,9 @@ pub struct Modifier {
     pub values: [f32; 20]
     /// The other object that it needs: its place among the objects.
     pub object: Option<u64> = .None
+    /// Of a Skeleton: from the space of its top bone to that of the mesh, as it was when they were bound. Where the mesh is since then
+    /// makes no difference.
+    pub held: Option<Mat4> = .None
 }
 /// Another object, for a modifier that needs one. `to`: from its space to that of the object that has the modifier. `off`:
 /// how far off that may be along each axis, by rounding. `slots`: which slot of that object each of its own becomes; empty: the same.
@@ -67,6 +71,7 @@ pub fn about(kind: u64) -> str {
         BOOLEAN => "Takes another object away from it, joins it, or leaves what they share. Both should be closed."
         DECIMATE => "Leaves fewer faces for about the same shape. They become triangles, and sharp edges and creases go."
         REMESH => "Makes a new surface of even squares around it, closed and in one piece. Sharp edges and creases go."
+        SKELETON => "Bends it with bones: select it, then a bone, and choose Bind to bones."
         BY_ANGLE => "Makes edges sharp where the surface bends much, on an object that is shaded smooth."
         CLOTH => "It hangs, falls and folds as cloth when the film plays, over all that takes part in physics. The other object holds what is in it or touches it."
         SOFT => "It gives way and comes back to its shape when the film plays, as rubber or jelly. The other object holds what is in it or touches it."
@@ -83,6 +88,7 @@ pub fn params(kind: u64) -> Vec<Param> {
             flag("Across Y", 1, false, "mirrors from front to back"),
             flag("Across Z", 2, false, "mirrors from top to bottom"),
             number("Merge within", 3, 0.0, 10.0, 0.001, 0.001, "vertices this close to the middle become one with their mirror image, in metres; 0: none do"),
+            one_of("Bones there", BONES_THERE, ["Name or place", "Name", "The same"], 0.0, "which bones bend the other half, if a Skeleton comes after this: Arm.R for Arm.L, or else the one that lies there; only by its name; or the same ones"),
         ]
         ARRAY => [
             whole("Count", 0, 1.0, 1000.0, 2.0, "how many there are, with the first"),
@@ -112,6 +118,7 @@ pub fn params(kind: u64) -> Vec<Param> {
             number("Size", 0, 0.0001, 1000.0, 0.1, 0.002, "of the squares, in metres, before the object's own scale"),
             flag("Sharp", 1, true, "keeps edges and corners"),
         ]
+        SKELETON => [flag("Keep joints full", 0, true, "between two bones it turns half as far, so an elbow keeps its width")]
         BY_ANGLE => [number("Angle", 0, 0.0, 180.0, 30.0, 0.5, "edges that bend more than this are sharp, in degrees")]
         CLOTH => [
             number("Mass", 0, 0.001, 1000.0, 0.3, 0.01, "in kilograms for each square metre: silk 0.1, cotton 0.2, denim 0.5, leather 1"),
@@ -169,6 +176,8 @@ const HELD_ABOUT: str = "which of its points stay, or go along with the keys of 
 priv fn one_of(label: str, at: u64, names: Vec<str>, usual: f32, about: str) -> Param { Param { label: label.clone(), sort: .OneOf, at, low: 0.0, high: names.len().to_f32() - 1.0, usual: [usual, 0.0, 0.0], step: 1.0, about: about.clone(), names: names.clone() } }
 /// The places of values that are asked for by name.
 const HELD_CLOTH: u64 = 7
+/// Of a Mirror: which bones have what it makes.
+const BONES_THERE: u64 = 4
 const HELD_SOFT: u64 = 6
 const THICK_CLOTH: u64 = 5
 const THICK_SOFT: u64 = 4
@@ -190,7 +199,7 @@ priv fn is_ready(kind: u64) -> bool {
     false
 }
 /// Whether a kind needs another object.
-pub fn needs_object(kind: u64) -> bool { kind == BOOLEAN || takes_object(kind) }
+pub fn needs_object(kind: u64) -> bool { kind == BOOLEAN || kind == SKELETON || takes_object(kind) }
 /// Whether it can have one, but does without too.
 pub fn takes_object(kind: u64) -> bool { kind == CLOTH || kind == SOFT || kind == PARTICLES || kind == LIQUID }
 pub fn Modifier.new(kind: u64) -> Modifier {
@@ -204,9 +213,19 @@ pub fn Modifier.from_file(f: bee_files.Modifier) -> Option<Modifier> {
     if !is_ready(kind) { return .None }
     let m = Modifier.new(kind)
     m.on = f.on
-    for i in 0..std.num.min(f.values.len(), ROOM) { if f.values[i].is_finite() { m.values[i] = f.values[i] } }
+    // How a Skeleton is held isn't among them.
+    for i in 0..std.num.min(f.values.len(), if kind == SKELETON { 1 } else { ROOM }) { if f.values[i].is_finite() { m.values[i] = f.values[i] } }
     m.bound()
+    if kind == SKELETON { m.held = held_from_file(f.values) }
     .Some(m)
+}
+/// Behind its values, how it is held: three rows of four.
+priv fn held_from_file(v: [f32]) -> Option<Mat4> {
+    if v.len() != 13 { return .None }
+    let r: [f32; 12] = [0.0; 12]
+    for i in 0..12 { r[i] = v[i + 1] }
+    let m = Mat4.of_rows(r)
+    if is_firm(m) { .Some(m) } else { .None }
 }
 /// For a file. `was`: what the file had of it, whose values that this version doesn't know stay. `object`: the thing
 /// that it needs.
@@ -221,6 +240,10 @@ pub fn Modifier.to_file(m: Modifier, object: Option<u32>, was: Option<bee_files.
         if w.drawn != w.on { drawn = w.drawn }
     }
     for i in 0..std.num.max(std.num.min(values.len(), ROOM), count) { if i < values.len() { values[i] = m.values[i] } else { values.push(m.values[i]) } }
+    if m.kind == SKELETON {
+        values.truncate(count)
+        if m.held is .Some(h) { for x in h.to_rows() { values.push(x) } }
+    }
     bee_files.Modifier { kind: m.kind.to_u32(), on: m.on, drawn, values, object }
 }
 /// Its values as they can be.
@@ -256,14 +279,16 @@ priv fn Modifier.grows(m: Modifier, n: u64) -> u64 {
     n.saturating_mul(times)
 }
 /// `other`: what the object that it needs shows, if that can be used.
-pub fn Modifier.run(m: Modifier, on: Mesh, other: Option<Other>) -> Result<Mesh, str> {
+pub fn Modifier.run(m: Modifier, on: Mesh, other: Option<Other>) -> Result<Mesh, str> { run_before(m, on, other, false) }
+/// `bent`: a Skeleton comes after it.
+priv fn run_before(m: Modifier, on: Mesh, other: Option<Other>, bent: bool) -> Result<Mesh, str> {
     if on.count() == 0 { return .Ok(on.clone()) }
     if m.grows(on.corners.len()) > MOST { return .Err("the result would be too large") }
     let v = m.values
     let had: Result<Mesh, str> = match m.kind {
         MIRROR => {
             let r = on.clone()
-            for i in 0..3 { if holds_at(m, i) { r = mirror(r, i, v[3]) } }
+            for i in 0..3 { if holds_at(m, i) { r = mirror(r, i, v[3], if bent && v[BONES_THERE] < 1.5 { over_axis(i) } else { 0 }) } }
             .Ok(r)
         }
         ARRAY => .Ok(array(on, v[0].to_u64(), three_at(m, 1), three_at(m, 4), v[7]))
@@ -288,6 +313,7 @@ pub fn Modifier.run(m: Modifier, on: Mesh, other: Option<Other>) -> Result<Mesh,
             // Those that say nothing of marks leave them where they were.
             if r.marks.is_empty() && !on.marks.is_empty() && m.kind != BOOLEAN && m.kind != DECIMATE && m.kind != REMESH { set_marks(mut r, carried(on, r)) }
             if m.kind != BOOLEAN && m.kind != DECIMATE && m.kind != REMESH { sew_as(mut r, on) }
+            pull_as(mut r, on)
             .Ok(r)
         }
     }
@@ -295,8 +321,12 @@ pub fn Modifier.run(m: Modifier, on: Mesh, other: Option<Other>) -> Result<Mesh,
 /// What physics has made of an object by the frame that is shown: how its first shape is bent, or what came out of it.
 struct Worked { fold: Option<(Mesh, Vec<Vec3>)> = .None, cloud: Option<Cloud> = .None }
 /// One after another. Beside the result, why each one did nothing, if so. `others`: one for each modifier.
-pub fn run_stack(l: [Modifier], others: [Option<Other>], on: Mesh) -> (Mesh, Vec<Option<str>>) { run_with(l, others, on, Worked {}) }
-priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked) -> (Mesh, Vec<Option<str>>) {
+pub fn run_stack(l: [Modifier], others: [Option<Other>], on: Mesh) -> (Mesh, Vec<Option<str>>) {
+    let none: Vec<Option<Flesh>> = []
+    run_with(l, others, on, Worked {}, [], mut none)
+}
+/// `rigs`: of each Skeleton its bones, or why there are none. `fleshes`: what was worked out of each of those before, and is now.
+priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked, rigs: [Option<Result<Rig, str>>], mut fleshes: Vec<Option<Flesh>>) -> (Mesh, Vec<Option<str>>) {
     let now = on.clone()
     let said: Vec<Option<str>> = []
     let bent = false
@@ -329,7 +359,20 @@ priv fn run_with(l: [Modifier], others: [Option<Other>], on: Mesh, w: Worked) ->
             sprayed = true
             continue
         }
-        match m.run(now, others[i]) {
+        if m.kind == SKELETON {
+            while fleshes.len() <= i { fleshes.push(.None) }
+            if i < rigs.len() && rigs[i] is .Some(r) { match r {
+                .Ok(r) => {
+                    now = bent_by_rig(now, r, holds_at(m, 0), mut fleshes[i])
+                    said.push(.None)
+                }
+                .Err(why) => said.push(.Some(why.clone()))
+            } } else { said.push(.Some(LOOSE)) }
+            continue
+        }
+        let boned = false
+        for k in i + 1..l.len() { if l[k].kind == SKELETON { boned = true } }
+        match run_before(m, now, others[i], boned) {
             .Ok(r) => {
                 now = move r
                 said.push(if m.kind == BOOLEAN && m.values[1] > 0.0 { .Some("${SHARP}this version can't round them yet") } else { .None })

@@ -80,9 +80,9 @@ G, R and S work on what is selected. E extrudes, I insets, Ctrl+B bevels and Ctr
 cuts and a second click ends the slide. F fills, J connects, Shift+D duplicates, P separates, X and M have menus to delete, dissolve and merge. The Mesh menu, which is
 under the right button too, has the rest: sharp edges, creases, flat and smooth faces, and which way faces look.
 
-Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand. Bone
-weights that came with a file stay when points move; an edit that makes other faces drops them, and says so. Seams and places in a picture go on over
-new faces, and through the modifiers; only Decimate and Remesh make a mesh without them, as in beemodelrt.
+Objects that share a mesh change together, and modifiers follow at once. Not yet: the knife, proportional editing, and normals set by hand.
+The weights of bones, seams and places in a picture go on over new faces, and through the modifiers; only Decimate and Remesh make a mesh without
+seams and places, as in beemodelrt.
 
 ## Materials
 
@@ -143,8 +143,8 @@ meshes flat here and in beemodelrt and compares them; like the next one, it need
 ## Modifiers
 
 What an object goes through before it is shown; its own mesh stays as it is. `BeeModel/scene/src/modify.blood` has the table
-of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Boolean, Decimate, Remesh and Smooth by angle, and
-Cloth, Soft body, Particles and Liquid, which Physics below is about. Not yet: Skeleton; a file that has it says so at the bottom of the view. Select an object, and
+of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Boolean, Decimate, Remesh and Smooth by angle, Skeleton,
+which Bones below is about, and Cloth, Soft body, Particles and Liquid, which Physics below is about. Select an object, and
 Modifiers in Properties has them. File, Save keeps what was changed.
 
 Boolean cuts an object with another one, joins the two, or leaves what they share: choose the other one under it, and hide
@@ -176,7 +176,22 @@ copies and X deletes. T says how it goes on to the next key (it jumps, goes even
 and after the last, such as the same again. The right button has a menu of all that. Ctrl+Tab shows the same keys as curves, whose handles can be dragged while the
 view follows. What has keys pushes what falls. `./run.sh timeline` tests it.
 
-Not yet: films as files, and keys of bones, which stay in the file.
+Not yet: films as files.
+
+## Bones
+
+Bones bend a mesh. `./run.sh bones` opens a figure that walks and waves, and a worm: Space plays them. `./run.sh rig` opens skeletons that Blender made.
+
+Add, Bone puts one in the scene, and E grows another one from its end, which hangs on it and turns with the pointer. Bones that hang on each other are a
+skeleton. Put them in a shape, select that and a bone, and choose Bind to bones, in the Object menu or in Properties: which bone moves what comes by itself,
+by the way through the shape. From then on R on a bone bends the shape, and I puts a key for it. Back to rest, or Alt+R and Alt+G, put bones back to where they were when
+the shape was bound to them. To move bones to a better place in it, do that and bind again. Skeleton, in Modifiers, has whether joints stay full or get thinner.
+Mirror gives the other half to the bones of the other side: `Arm.R` for `Arm.L`, or the one that lies there.
+
+In scripts: `run bone.add name=Low from=0,0,0 to=0,0,2`, `run bone.grow name=High`, `run bone.bind name=Bar to=Low`, `run bone.rest`. `./run.sh boning` tests all
+this, and `./run.sh blending` bends random shapes with random skeletons here and in beemodelrt and compares them.
+
+Not yet: painting with the brush how much each bone moves. Weights that came with a file are used as they are; "Work weights out again" forgets them.
 
 ## Physics
 
@@ -239,7 +254,8 @@ Blender files (.blend) of Blender 4.1 to 5.3 bring a whole scene: meshes, materi
 the sky and the settings of pictures, collections as folders, copies, modifiers, keys, and things that fall or are joined. What such a
 file has from other files comes too, if those lie where it says. An older file has to be saved again with a newer Blender. In a scene that
 has something already the sky, the film and the settings stay as they are. `./run.sh FILE.blend` opens one, and `./run.sh blender` a
-sample: F12 makes a picture of it, as Blender does. Not yet: bones that bend a mesh, normals set by hand, a photograph all around, and
+sample: F12 makes a picture of it, as Blender does. Bones come with their weights and
+movement, and bend here as they do there. Not yet: normals set by hand, a photograph all around, and
 modifiers that aren't here.
 
 GLB and glTF files (.glb, .gltf) bring a whole scene too: meshes, materials, pictures, lights, cameras, and what moves, with a key for each

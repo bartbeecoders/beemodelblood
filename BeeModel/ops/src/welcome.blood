@@ -292,8 +292,11 @@ priv fn Host.solid_as(mut h: Host, i: u64, n: u64, s: bee_blend.Shape, slant: Op
     let key = "$n $slotted"
     for l in lies { key = "$key ${h.lie_number(l)}" }
     let mesh: Option<u64> = .None
+    // One that other bones bend is another one.
+    let bends = h.w.things[i].pullers.clone()
+    if bends.any({ b => b.is_some() }) { for b in bends { key.push(if b.is_some() { "+" } else { "-" }) } }
     if slant.is_none() && h.known.contains(key) { mesh = h.known.lookup(key) ?? .None } else {
-        if mesh_of(s, slant, lies, slotted && !s.slots.is_empty()) is .Some(m) {
+        if mesh_of(s, slant, lies, slotted && !s.slots.is_empty(), h.pulls_of(s, bends)) is .Some(m) {
             mesh = .Some(h.s.meshes.len())
             h.s.meshes.push(m)
         }
@@ -307,6 +310,38 @@ priv fn Host.solid_as(mut h: Host, i: u64, n: u64, s: bee_blend.Shape, slant: Op
     o.called = [if t is .Some(k) && k < h.called.len() { h.called[k].clone() } else { "" } for t in worn]
     o.smooth = s.smooth
     .Some(o)
+}
+/// How much each bone has of each point: the four that have most. Empty if none has any.
+priv fn Host.pulls_of(mut h: Host, s: bee_blend.Shape, bends: [Option<u64>]) -> Vec<[bee_files.Pull; 4]> {
+    let out: Vec<[bee_files.Pull; 4]> = []
+    if s.share_starts.len() != s.points.len() + 1 || !bends.any({ b => b.is_some() }) { return out }
+    let less = false
+    for i in 0..s.points.len() {
+        let l: Vec<(u32, f32)> = []
+        for k in s.share_starts[i].to_u64()..std.num.min(s.share_starts[i + 1].to_u64(), s.shares.len()) {
+            let a = s.shares[k]
+            let g = a.0.to_u64()
+            if g < bee_scene.PULLERS && g < bends.len() && bends[g].is_some() { l.push(a) }
+        }
+        l.sort_by({ (a: (u32, f32), b: (u32, f32)) -> Ordering => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } })
+        let sum: f32 = 0.0
+        let kept: f32 = 0.0
+        for k in 0..l.len() {
+            sum += l[k].1
+            if k < 4 { kept += l[k].1 }
+        }
+        if kept < sum * 0.95 { less = true }
+        let p = bee_scene.STILL
+        // As little as that doesn't count in Blender either.
+        if sum > 1.0e-4 { for k in 0..std.num.min(l.len(), 4) { p[k] = bee_files.Pull { bone: l[k].0, share: l[k].1 / kept } } }
+        out.push(p)
+    }
+    for k in bee_scene.PULLERS..bends.len() { if bends[k].is_some() {
+        h.w.lost.miss("groups of vertices beyond the 4000th")
+        break
+    } }
+    if less { h.w.lost.miss("more than four bones on a point (those that move it most stay)") }
+    out
 }
 priv fn Host.lie_number(mut h: Host, l: bee_blend.Lie) -> u64 {
     if h.lies.find_index({ o => o == l }) is .Some(k) { return k }
@@ -411,21 +446,22 @@ priv fn Host.tracks_of(mut h: Host, i: u64) -> Vec<bee_scene.Track> {
 }
 
 /// Where a value of a modifier is, by the name that it has there.
-priv const PLACES: [(str, str, u64, u64); 21] = [
+priv const PLACES: [(str, str, u64, u64); 23] = [
     ("Mirror", "x", 0, 1), ("Mirror", "y", 1, 1), ("Mirror", "z", 2, 1), ("Mirror", "merge", 3, 1), ("Array", "count", 0, 1), ("Array", "relative", 1, 3), ("Array", "offset", 4, 3),
     ("Array", "merge", 7, 1), ("Solidify", "thickness", 0, 1), ("Solidify", "side", 1, 1), ("Solidify", "even", 2, 1), ("Subdivision", "levels", 0, 1), ("Subdivision", "simple", 1, 1),
     ("Subdivision", "creases", 2, 1), ("Bevel", "width", 0, 1), ("Bevel", "segments", 1, 1), ("Bevel", "angle", 2, 1), ("Boolean", "how", 0, 1), ("Decimate", "ratio", 0, 1), ("Remesh", "size", 0, 1),
-    ("Remesh", "sharp", 1, 1),
+    ("Remesh", "sharp", 1, 1), ("Skeleton", "soft", 0, 1), ("Mirror", "sides", 4, 1),
 ]
 priv fn Host.modify(mut h: Host) {
     for i in 0..h.w.things.len() {
         let .Some(me) = h.at[i] else { continue }
         h.w.lost.about(h.w.things[i].name)
         let all = std.mem.take(mut h.w.things[i].changes)
+        let changed = !all.is_empty()
         for c in all {
             let kind = bee_scene.KINDS.find_index({ n => n == c.name }) ?? bee_scene.KINDS.len()
             if bee_scene.READY.find_index({ k => k == kind }).is_none() {
-                h.w.lost.miss(if c.name == "Skeleton" { "how bones bend a mesh (this version can't yet: it is as it was made)" } else { "${c.name} modifiers (this version doesn't have them yet)" })
+                h.w.lost.miss("${c.name} modifiers (this version doesn't have them yet)")
                 continue
             }
             let m = bee_scene.Modifier.new(kind)
@@ -434,12 +470,20 @@ priv fn Host.modify(mut h: Host) {
             for v in c.values { value_in(mut m, c.name, v) }
             if h.slants[i] is .Some(k) {
                 // Along a slanted thing's own axes a step isn't what it was: it is given as it is.
-                if kind == bee_scene.ARRAY { step_along(mut m, k, h.size(i)) } else if kind != bee_scene.BOOLEAN { h.w.lost.miss("how modifiers work on what is slanted") }
+                if kind == bee_scene.ARRAY { step_along(mut m, k, h.size(i)) } else if kind != bee_scene.BOOLEAN && kind != bee_scene.SKELETON { h.w.lost.miss("how modifiers work on what is slanted") }
             }
             m.object = if c.thing is .Some(t) && t < h.at.len() { h.at[t] } else { .None }
             m.bound()
+            // Where its bones are, seen from the mesh, as all is when the file was saved.
+            if kind == bee_scene.SKELETON {
+                if m.object is .Some(b) { m.held = h.s.held_from(me, b) }
+                if m.on && m.held.is_none() { h.w.lost.miss("how bones bend what is flat") }
+            }
             if h.s.objects[me].modifiers.len() < bee_scene.STACK { h.s.objects[me].modifiers.push(m) } else { h.w.lost.miss("modifiers beyond the 32nd") }
         }
+        let pullers: Vec<Option<u64>> = []
+        for p in h.w.things[i].pullers { if pullers.len() < bee_scene.PULLERS { pullers.push(if p is .Some(t) && t < h.at.len() { h.at[t] } else { .None }) } }
+        if changed && pullers.any({ p => p.is_some() }) { h.s.objects[me].pullers = pullers }
     }
 }
 priv fn value_in(mut m: bee_scene.Modifier, kind: str, v: (str, [f32; 3])) {

@@ -1,0 +1,337 @@
+/// How much each bone pulls on each point of a mesh, as it came in from a file. A mesh without that is bent by what is worked out:
+/// see `skin.blood`. A mesh only knows numbers, as with the slots for materials: the object says which of its bones each number
+/// is, `Object.pullers`, so copies of a skeleton can share a mesh.
+namespace bee_scene
+
+/// With a number: a mirror made the point, so it goes with the bone on the other side; one bit for each axis.
+priv const OVER: u32 = 7u32 << 29
+priv fn over_axis(axis: u64) -> u32 { 1u32 << (29 + axis).to_u32() }
+/// On which sides that is, from 0 to 7.
+priv fn side_in(slot: u32) -> u64 { (slot >> 29).to_u64() }
+/// Bones of one mesh have numbers below this.
+pub const PULLERS: u64 = 4000
+
+/// It has them for each point.
+priv fn has_pulls(m: Mesh) -> bool { !m.pulls.is_empty() && m.pulls.len() == m.points.len() }
+/// With these, if there is one for each point and they can be; or without.
+priv fn set_pulls(mut m: Mesh, move p: Vec<[bee_files.Pull; 4]>) {
+    let sound = p.len() == m.points.len()
+    if sound { for four in p { for l in four { if !(l.share >= 0.0 && l.share <= 1.001) { sound = false } } } }
+    m.pulls = if sound { move p } else { [] }
+}
+/// How much each bone has of each of its points, as it was given; or empty.
+pub fn Mesh.pulled(m: Mesh) -> Vec<[bee_files.Pull; 4]> { if has_pulls(m) { m.pulls.clone() } else { [] } }
+pub fn Mesh.with_pulls(m: Mesh, p: Vec<[bee_files.Pull; 4]>) -> Mesh {
+    let out = m.clone()
+    set_pulls(mut out, p.clone())
+    out
+}
+
+/// What several points have, each as much as it counts. What they add up to stays, also if there are more than four.
+priv struct Mix { all: Vec<bee_files.Pull> = [] }
+priv fn add_to(mut m: Mix, p: [bee_files.Pull; 4], k: f32) {
+    for l in p {
+        let w = l.share * k
+        if !(w > 0.0) { continue }
+        let at = m.all.len()
+        for i in 0..m.all.len() { if at == m.all.len() && m.all[i].bone == l.bone { at = i } }
+        if at < m.all.len() { m.all[at].share += w } else { m.all.push(bee_files.Pull { bone: l.bone, share: w }) }
+    }
+}
+priv fn mixed_pull(m: Mix) -> [bee_files.Pull; 4] {
+    let sum: f32 = 0.0
+    let out = STILL
+    for l in m.all { sum += l.share }
+    for l in m.all { take_share(mut out, l.bone, l.share) }
+    let left: f32 = 0.0
+    for l in out { left += l.share }
+    if m.all.len() > 4 && left > 0.0 { for i in 0..4 { out[i].share *= sum / left } }
+    out
+}
+
+/// Triangles in boxes, to find the one that is nearest to a place.
+priv struct Woods { triangles: Vec<[u32; 3]>, boxes: Vec<Crate> }
+/// `first`: of the two that it is divided over, or 0.
+@derive(Copy)
+priv struct Crate { low: Vec3, high: Vec3, from: u64, to: u64, first: u64 }
+priv fn crate_of(points: [Vec3], l: [[u32; 3]], from: u64, to: u64) -> Crate {
+    let a = points[l[from][0].to_u64()]
+    let b = a
+    for i in from..to { for k in l[i] {
+        let q = points[k.to_u64()]
+        a = Vec3.new(a.x.min(q.x), a.y.min(q.y), a.z.min(q.z))
+        b = Vec3.new(b.x.max(q.x), b.y.max(q.y), b.z.max(q.z))
+    } }
+    Crate { low: a, high: b, from, to, first: 0 }
+}
+priv fn woods_of(m: Mesh) -> Woods {
+    let l: Vec<[u32; 3]> = []
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        let c = face(m, f)
+        let _ = m.cut(f, mut cut)
+        for t in cut { l.push([c[t[0].to_u64()], c[t[1].to_u64()], c[t[2].to_u64()]]) }
+    }
+    if l.is_empty() { return Woods { triangles: l, boxes: [] } }
+    let boxes: Vec<Crate> = [crate_of(m.points, l, 0, l.len())]
+    let i: u64 = 0
+    while i < boxes.len() {
+        let b = boxes[i]
+        if b.to - b.from > 6 {
+            let long = b.high.minus(b.low)
+            let axis: u64 = if long.x >= long.y && long.x >= long.z { 0 } else if long.y >= long.z { 1 } else { 2 }
+            let some: Vec<(f32, [u32; 3])> = [(m.points[t[0].to_u64()].get(axis) + m.points[t[1].to_u64()].get(axis) + m.points[t[2].to_u64()].get(axis), t) for t in l[b.from..b.to]]
+            some.sort_by({ (x: (f32, [u32; 3]), y: (f32, [u32; 3])) -> Ordering => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } })
+            for k in 0..some.len() { l[b.from + k] = some[k].1 }
+            let half = b.from + (b.to - b.from) / 2
+            boxes[i].first = boxes.len()
+            boxes.push(crate_of(m.points, l, b.from, half))
+            boxes.push(crate_of(m.points, l, half, b.to))
+        }
+        i += 1
+    }
+    Woods { triangles: l, boxes }
+}
+priv fn far_to_crate(b: Crate, p: Vec3) -> f32 {
+    let d: f32 = 0.0
+    for i in 0..3 {
+        let g = (b.low.get(i) - p.get(i)).max(p.get(i) - b.high.get(i)).max(0.0)
+        d += g * g
+    }
+    d
+}
+/// The place on a triangle that is nearest to the origin.
+priv fn nearest_to_middle(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let n = b.minus(a).cross(c.minus(a))
+    // Above its inside: straight down.
+    if n.dot(n) > 0.0 && a.cross(b).dot(n) >= 0.0 && b.cross(c).dot(n) >= 0.0 && c.cross(a).dot(n) >= 0.0 { return n.times(a.dot(n) / n.dot(n)) }
+    let best = nearest_on_side(a, b)
+    for p in [nearest_on_side(b, c), nearest_on_side(c, a)] { if p.dot(p) < best.dot(best) { best = p } }
+    best
+}
+priv fn nearest_on_side(a: Vec3, b: Vec3) -> Vec3 {
+    let d = b.minus(a)
+    a.plus(d.times((-a.dot(d) / d.dot(d).max(1.0e-30)).max(0.0).min(1.0)))
+}
+/// The nearest triangle, and how much of each of its corners is in the place on it.
+priv fn nearest_in(w: Woods, points: [Vec3], p: Vec3) -> Option<([u32; 3], [f32; 3])> {
+    if w.boxes.is_empty() { return .None }
+    let best = w.triangles[0]
+    let q = Vec3.zero()
+    let least = std.f32.INFINITY
+    let todo: Vec<(f32, u64)> = [(far_to_crate(w.boxes[0], p), 0)]
+    while todo.try_pop() is .Some(t) {
+        if t.0 >= least { continue }
+        let b = w.boxes[t.1]
+        if b.first > 0 {
+            let x = (far_to_crate(w.boxes[b.first], p), b.first)
+            let y = (far_to_crate(w.boxes[b.first + 1], p), b.first + 1)
+            // The nearer one first.
+            if x.0 < y.0 {
+                todo.push(y)
+                todo.push(x)
+            } else {
+                todo.push(x)
+                todo.push(y)
+            }
+            continue
+        }
+        for i in b.from..b.to {
+            let c = w.triangles[i]
+            let r = nearest_to_middle(points[c[0].to_u64()].minus(p), points[c[1].to_u64()].minus(p), points[c[2].to_u64()].minus(p))
+            if r.dot(r) < least {
+                least = r.dot(r)
+                best = c
+                q = r
+            }
+        }
+    }
+    let at: [Vec3; 3] = [points[best[0].to_u64()].minus(p), points[best[1].to_u64()].minus(p), points[best[2].to_u64()].minus(p)]
+    let n = at[1].minus(at[0]).cross(at[2].minus(at[0]))
+    let whole = n.dot(n)
+    // A triangle that is a line: its nearest corner.
+    if !(whole > 0.0) {
+        let k: u64 = 0
+        for i in 1..3 { if at[i].minus(q).length() < at[k].minus(q).length() { k = i } }
+        let s: [f32; 3] = [0.0; 3]
+        s[k] = 1.0
+        return .Some((best, s))
+    }
+    let s: [f32; 3] = [part_of_it(at[1], at[2], q, n, whole), part_of_it(at[2], at[0], q, n, whole), part_of_it(at[0], at[1], q, n, whole)]
+    let sum = s[0] + s[1] + s[2]
+    .Some((best, [s[0] / sum, s[1] / sum, s[2] / sum]))
+}
+priv fn part_of_it(u: Vec3, v: Vec3, q: Vec3, n: Vec3, whole: f32) -> f32 { (u.minus(q).cross(v.minus(q)).dot(n) / whole).max(0.0) }
+
+/// Each point goes with one of `old`, or with that one's mirror image. `from`: which one, before they got the numbers `to`; or
+/// empty, if they kept theirs.
+priv fn pull_from(mut m: Mesh, old: Mesh, from: [(u32, u32)], to: [u32]) {
+    if !has_pulls(old) { return }
+    let new: Vec<[bee_files.Pull; 4]> = Vec.filled(m.points.len(), old.pulls[0])
+    for i in 0..from.len() {
+        let k = if to.is_empty() { i.to_u32() } else { to[i] }
+        if k == NIL || k.to_u64() >= new.len() { continue }
+        let p = old.pulls[from[i].0.to_u64()]
+        for z in 0..4 { p[z].bone ^= from[i].1 }
+        new[k.to_u64()] = p
+    }
+    set_pulls(mut m, move new)
+}
+/// The points of `old` first, then one in the middle of each edge, then one in that of each face.
+priv fn pull_between(mut m: Mesh, old: Mesh, edges: [[u32; 2]]) {
+    if !has_pulls(old) { return }
+    let new = old.pulls.clone()
+    for e in edges {
+        let x = Mix {}
+        for p in e { add_to(mut x, old.pulls[p.to_u64()], 0.5) }
+        new.push(mixed_pull(x))
+    }
+    for f in 0..old.count() {
+        let c = face(old, f)
+        let x = Mix {}
+        for p in c { add_to(mut x, old.pulls[p.to_u64()], 1.0 / c.len().to_f32()) }
+        new.push(mixed_pull(x))
+    }
+    set_pulls(mut m, move new)
+}
+priv fn bits_in(p: Vec3) -> (u32, u32, u32) { (if p.x == 0.0 { 0 } else { p.x.to_bits() }, if p.y == 0.0 { 0 } else { p.y.to_bits() }, if p.z == 0.0 { 0 } else { p.z.to_bits() }) }
+/// As `old` has it at the nearest place on it, if it has nothing yet. A point that is where one was stays as that was.
+priv fn pull_as(mut m: Mesh, old: Mesh) {
+    if has_pulls(m) { return }
+    m.pulls = []
+    if !has_pulls(old) { return }
+    let n = old.points.len()
+    // Where several lie in one place, as of two parts that touch, they stay in the same order.
+    let at: Map<(u32, u32, u32), (u32, u32)> = Map.new()
+    let next: Vec<u32> = Vec.filled(n, NIL)
+    let woods: Option<Woods> = .None
+    let mapped = false
+    let new: Vec<[bee_files.Pull; 4]> = Vec.with_capacity(m.points.len())
+    for i in 0..m.points.len() {
+        let p = m.points[i]
+        if i < n && old.points[i] == p {
+            new.push(old.pulls[i])
+            continue
+        }
+        if !mapped {
+            mapped = true
+            for k in 0..n {
+                let key = bits_in(old.points[k])
+                if at.lookup(key) is .Some(e) {
+                    next[e.1.to_u64()] = k.to_u32()
+                    at.insert(key, (e.0, k.to_u32()))
+                } else { at.insert(key, (k.to_u32(), k.to_u32())) }
+            }
+        }
+        let key = bits_in(p)
+        if at.lookup(key) is .Some(e) {
+            if next[e.0.to_u64()] != NIL { at.insert(key, (next[e.0.to_u64()], e.1)) }
+            new.push(old.pulls[e.0.to_u64()])
+            continue
+        }
+        if woods.is_none() { woods = .Some(woods_of(old)) }
+        let x = Mix {}
+        if woods is .Some(w) && nearest_in(w, old.points, p) is .Some(t) { for k in 0..3 { add_to(mut x, old.pulls[t.0[k].to_u64()], t.1[k]) } }
+        new.push(mixed_pull(x))
+    }
+    set_pulls(mut m, move new)
+}
+
+priv fn is_gap(b: u8) -> bool { b == 46 || b == 95 || b == 45 || b == 32 }
+/// The name of what is on the other side: `.L` and `.R`, `_l`, `Left` and the like. A number behind it stays.
+pub fn other_side(name: str) -> Option<str> {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) >= 48 && name.byte(end - 1) <= 57 { end -= 1 }
+    end = if end > 1 && end < name.len() && name.byte(end - 1) == 46 { end - 1 } else { name.len() }
+    let tail = name[end..].clone()
+    for t in [("L", "R"), ("R", "L"), ("l", "r"), ("r", "l")] {
+        if end > 2 && is_gap(name.byte(end - 2)) && name[..end].ends_with(t.0) { return .Some("${name[..end - 1]}${t.1}$tail") }
+    }
+    for t in [("L", "R"), ("R", "L"), ("l", "r"), ("r", "l")] {
+        if end > 2 && is_gap(name.byte(1)) && name.starts_with(t.0) { return .Some("${t.1}${name[1..]}") }
+    }
+    for t in [("Left", "Right"), ("Right", "Left"), ("left", "right"), ("right", "left"), ("LEFT", "RIGHT"), ("RIGHT", "LEFT")] {
+        let body = name[..end]
+        if body.starts_with(t.0) { return .Some("${t.1}${body[t.0.len()..]}$tail") }
+        if body.ends_with(t.0) { return .Some("${body[..end - t.0.len()]}${t.1}$tail") }
+    }
+    .None
+}
+/// The bone that is on the other side of an axis of the mesh from each. Of X it goes by its name, and else by where it is.
+priv fn over_there(names: [str], r: Rig, axis: u64) -> Vec<u32> {
+    let at: Map<str, u32> = Map.new()
+    for i in 0..names.len() { at.insert(names[i].clone(), i.to_u32()) }
+    let ends: Vec<(Vec3, Vec3)> = [(r.to.point(l.rest.point(Vec3.zero())), r.to.point(l.rest.point(Vec3.new(0.0, l.long, 0.0)))) for l in r.limbs]
+    let out: Vec<u32> = []
+    for i in 0..r.limbs.len() {
+        if axis == 0 && other_side(names[i]) is .Some(n) && at.lookup(n) is .Some(k) {
+            out.push(k)
+            continue
+        }
+        let a = ends[i].0.with(axis, -ends[i].0.get(axis))
+        let b = ends[i].1.with(axis, -ends[i].1.get(axis))
+        let best = NIL
+        let least = std.f32.INFINITY
+        for k in 0..ends.len() {
+            let d = ends[k].0.minus(a).length() + ends[k].1.minus(b).length()
+            if d < least {
+                least = d
+                best = k.to_u32()
+            }
+        }
+        out.push(if least <= a.minus(b).length() * 0.1 { best } else { NIL })
+    }
+    out
+}
+/// The same for all sides: of each bone the one that a point goes with that was mirrored across X (1), Y (2) and Z (4).
+priv fn over_all(names: [str], r: Rig) -> Vec<[u32; 8]> {
+    let each: Vec<Vec<u32>> = [over_there(names, r, a) for a in 0..3]
+    let out: Vec<[u32; 8]> = []
+    for i in 0..r.limbs.len() {
+        let l: [u32; 8] = [i.to_u32(); 8]
+        for s in 0u64..8 { for a in 0u64..3 { if (s >> a) & 1 != 0 && each[a][l[s].to_u64()] != NIL { l[s] = each[a][l[s].to_u64()] } } }
+        out.push(l)
+    }
+    out
+}
+/// The same by names alone: across one axis or all three it is the one on the other side, across two it is itself. `has`: those that
+/// may be it.
+priv fn over_names(names: [str], has: [bool]) -> Vec<[u32; 8]> {
+    let at: Map<str, u32> = Map.new()
+    for i in 0..names.len() { if has[i] { at.insert(names[i].clone(), i.to_u32()) } }
+    let out: Vec<[u32; 8]> = []
+    for i in 0..names.len() {
+        let to = i.to_u32()
+        if other_side(names[i]) is .Some(n) && at.lookup(n) is .Some(k) { to = k }
+        let l: [u32; 8] = [i.to_u32(); 8]
+        for s in [1u64, 2, 4, 7] { l[s] = to }
+        out.push(l)
+    }
+    out
+}
+
+/// Its first Skeleton that works, and the bones.
+priv fn rigged(s: Scene, i: u64) -> Result<Rig, str> {
+    for m in s.objects[i].modifiers { if m.on && m.kind == SKELETON { return rig_of(s, s.objects[i], m, .None) } }
+    .Err("it isn't bound to bones: select it, then a bone, and choose Bind to bones")
+}
+/// The bones that bend it, those before each first.
+pub fn Scene.benders(s: Scene, i: u64) -> Result<Vec<u64>, str> { match rigged(s, i) { .Ok(r) => .Ok(r.who.clone()), .Err(why) => .Err(why.clone()) } }
+/// Which bone moves what came from a file.
+pub fn Scene.is_pulled(s: Scene, i: u64) -> bool { if rigged(s, i) is .Ok(r) { has_pulls(s.meshes[s.objects[i].mesh]) && knows(r) } else { false } }
+/// It is worked out again, for all that have this mesh. `false`: nothing came with it.
+pub fn Scene.forget_pulls(mut s: Scene, i: u64) -> bool {
+    if s.meshes[s.objects[i].mesh].pulls.is_empty() { return false }
+    put_same(mut s, i, s.meshes[s.objects[i].mesh].with_pulls([]))
+    for k in s.sharing(i) {
+        s.touch_shape(k)
+        s.objects[k].pullers = []
+    }
+    true
+}
+/// Bones that bend it, but have nothing of it and can't get anything by themselves, because what it came with is from before they
+/// were there.
+pub fn Scene.idle_bones(s: Scene, i: u64) -> Vec<u64> {
+    if !s.is_pulled(i) { return [] }
+    if rigged(s, i) is .Ok(r) { [b for b in r.who if !s.objects[i].pullers.contains(.Some(b))] } else { [] }
+}

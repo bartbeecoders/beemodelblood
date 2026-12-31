@@ -81,8 +81,10 @@ pub struct Object {
     pub joint: Vec<f32> = []
     /// How it blows or pulls: see `field.blood`.
     pub field: Option<Field> = .None
-    /// Other objects that its thing in the file names: the two of a joint, then the bones that pull it.
+    /// The two that a joint holds, if it is one.
     pub links: Vec<Option<u64>> = []
+    /// Which bone each number in its mesh is that says how much one pulls: see `pull.blood`.
+    pub pullers: Vec<Option<u64>> = []
     /// One for each slot, and at least one.
     pub looks: Vec<Look>
     /// What its materials are called: one for each slot, or empty. "" is one that it shares with nothing: see `paint.blood`.
@@ -151,6 +153,9 @@ pub struct Scene {
     priv moved: Vec<u64> = []
     priv remade: Vec<u64> = []
     priv late: Vec<u64> = []
+    /// Of what bones bend: how those were then, and how much each has of each point, one for each modifier. Never saved.
+    priv rigs: Map<u64, Vec<Option<Result<Rig, str>>>> = Map.new()
+    priv fleshes: Map<u64, Vec<Option<Flesh>>> = Map.new()
     /// How pictures of it are made: see `set_up`. And how that was before the open transaction, if it changed it.
     pub setup: Setup = Setup {}
     priv setup_was: Option<Setup> = .None
@@ -189,6 +194,7 @@ priv fn bring_along(mut s: Scene, moved: [u64], remade: [u64], all: bool) {
         // What it is cut with is elsewhere beside it.
         for m in s.objects[k].modifiers { if shape_from(m) is .Some(o) && o < n && (went[k] || went[o]) { due[k] = true } }
     }
+    bend_along(mut s, went, mut due)
     let more = true
     while more {
         more = false
@@ -204,11 +210,27 @@ priv fn bring_along(mut s: Scene, moved: [u64], remade: [u64], all: bool) {
     }
     work_out_all(mut s, due)
 }
+/// Those that a skeleton bends whose bones aren't, beside each other, as they were when that was worked out last. To move or turn
+/// the whole of it changes nothing.
+priv fn bend_along(mut s: Scene, went: [bool], mut due: Vec<bool>) {
+    let any = false
+    for k in 0..went.len() { if (went[k] || due[k]) && (s.objects[k].is_bone() || s.objects[k].gone) { any = true } }
+    if !any { return }
+    for k in 0..went.len() {
+        if due[k] || s.objects[k].gone || !s.objects[k].modifiers.any({ m => m.on && m.kind == SKELETON }) { continue }
+        let now = rigs_of(s, k, .None)
+        if s.rigs.get_view(k) is .Some(was) && was == now { continue }
+        due[k] = true
+    }
+}
 priv fn is_slow(s: Scene, due: [bool]) -> bool {
     let sum: u64 = 0
     for k in 0..due.len() {
         if !due[k] { continue }
-        sum += s.meshes[s.objects[k].mesh].corners.len() + s.meshes[s.objects[k].shown].corners.len()
+        let own = s.meshes[s.objects[k].mesh].corners.len()
+        sum += own + s.meshes[s.objects[k].shown].corners.len()
+        // Until it is known what each bone has of it, that takes about as long as twenty others.
+        if s.objects[k].modifiers.any({ m => m.on && m.kind == SKELETON }) && !s.fleshes.contains(k) { sum += own * 20 }
         for m in s.objects[k].modifiers { if m.on && m.object is .Some(o) && o < due.len() { sum += s.meshes[s.objects[o].shown].corners.len() } }
     }
     sum > SWIFT
@@ -317,6 +339,10 @@ priv fn work_out(mut s: Scene, i: u64, waits: [bool]) {
             s.free.push(had)
         }
     }
+    if !any || s.objects[i].gone || s.objects[i].what != .Mesh || !s.objects[i].modifiers.any({ m => m.on && m.kind == SKELETON }) {
+        let _ = s.rigs.remove(i)
+        let _ = s.fleshes.remove(i)
+    }
     if !any || s.objects[i].gone || s.objects[i].what != .Mesh { return }
     // Copies with the same modifiers share one; but another object is elsewhere beside each.
     if alone { for k in 0..s.objects.len() {
@@ -327,7 +353,13 @@ priv fn work_out(mut s: Scene, i: u64, waits: [bool]) {
     } }
     let others: Vec<Option<Other>> = []
     for m in s.objects[i].modifiers { others.push(other_of(s, i, m)) }
-    let (made, said) = run_with(s.objects[i].modifiers, others, s.meshes[s.objects[i].mesh], worked_of(s, i))
+    let rigs = rigs_of(s, i, .None)
+    let fleshes = s.fleshes.remove(i) ?? []
+    let (made, said) = run_with(s.objects[i].modifiers, others, s.meshes[s.objects[i].mesh], worked_of(s, i), rigs, mut fleshes)
+    if rigs.any({ r => r.is_some() }) {
+        s.rigs.insert(i, move rigs)
+        s.fleshes.insert(i, move fleshes)
+    }
     s.objects[i].said = said
     if s.free.try_pop() is .Some(k) {
         s.meshes[k] = move made
@@ -405,7 +437,7 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
     let none = s.meshes.len()
     s.meshes.push(Mesh.empty())
     s.kept = s.meshes.len()
-    for i in 0..f.shapes.len() { if !f.shapes[i].leans.is_empty() || !f.shapes[i].pulls.is_empty() { let _ = s.rich.insert(i) } }
+    for i in 0..f.shapes.len() { if !f.shapes[i].leans.is_empty() { let _ = s.rich.insert(i) } }
     load_pictures(mut s, f)
     load_nets(mut s, f)
     let pictures = pictures_in(s)
@@ -431,7 +463,7 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
         s.objects.push(Object {
             name: t.name.clone(), what: if t.lamp.is_some() { .Other } else { .Mesh }, origin: .Some(i), lamp: t.lamp.clone(), mesh, share: mesh, shown: mesh,
             at: Vec3.of(t.at), turn: Vec3.of(t.turn), scale: Vec3.of(t.scale), hung: if t.parent is .Some(p) { .Some(Hung { to: p.thing.to_u64(), fix: Mat4.of_rows(p.fix) }) } else { .None },
-            selected: t.selected, locked: t.locked, visible: t.visible, smooth: t.smooth, folder: if s.folder(t.folder).is_some() { t.folder } else { 0 }, group, modifiers, rigid: Rigid.of(t.rigid), joint: if t.joint is .Some(j) { j.values.clone() } else { [] }, field: Field.of(t.field), links: links_of(t), looks, called, place: Mat4.identity(),
+            selected: t.selected, locked: t.locked, visible: t.visible, smooth: t.smooth, folder: if s.folder(t.folder).is_some() { t.folder } else { 0 }, group, modifiers, rigid: Rigid.of(t.rigid), joint: if t.joint is .Some(j) { j.values.clone() } else { [] }, field: Field.of(t.field), links: links_of(t), pullers: [if l is .Some(k) { .Some(k.to_u64()) } else { .None } for l in t.pullers], looks, called, place: Mat4.identity(),
             absent: t.absent, unseen: t.unseen, shadowless: t.shadowless, kept_from: t.kept_from.to_u32(),
         })
     }
@@ -473,7 +505,6 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
 priv fn links_of(t: bee_files.Thing) -> Vec<Option<u64>> {
     let out: Vec<Option<u64>> = []
     if t.joint is .Some(j) { for l in [j.holds, j.held] { out.push(if l is .Some(k) { .Some(k.to_u64()) } else { .None }) } }
-    for l in t.pullers { out.push(if l is .Some(k) { .Some(k.to_u64()) } else { .None }) }
     out
 }
 priv fn tell(mut s: Scene, n: u64, what: str) { if n > 0 { s.missing.push("$n $what") } }
