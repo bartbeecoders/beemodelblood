@@ -77,6 +77,25 @@ wtype -M ctrl -s 100 -k q -s 100 -m ctrl
 soon gone
 wait $app_pid || fail "BeeModel ended with an error"
 echo "ok: an object is moved in the window, and undone"
+# An AI comes in once the menu lets it, and changes the scene at once, though nobody touches the window; Accept is clicked; and the assistant answers.
+export BEEMODEL_CLAUDE="$PWD/tools/fake_claude.py" FAKE_LOG="$run/log"
+"$model" --layout "$run/ai_layout" --preferences "$run/ai_preferences" & app_pid=$!
+soon there; sleep 2
+build/pointer 1400 900  move 452 14 down up wait 300 move 520 131 down up wait 300 move 300 500 wait 200
+printf 'change {"step":"Box","commands":[{"do":"object.add","kind":"Cube","name":"Box","at":[-2,3,1]}]}\npicture {"wide":320}\nchange {"step":"Less","commands":[{"do":"object.delete","on":["Torus"]}]}\nproposal\n' >"$run/asked"
+(cd "$run" && timeout 60 python3 -I "$OLDPWD/tools/ai_client.py" "$model" <asked >got) & ai_pid=$!
+sleep 4; grim build/ai_window.png
+build/pointer 1400 900  move 1149 784 down up wait 300
+wait $ai_pid || fail "the AI stopped"
+grep -q '"picture": \[320, 240\]' "$run/got" || fail "no picture: $(cat "$run/got")"; grep -q "accepted your proposal" "$run/got" || fail "Accept did nothing: $(cat "$run/got")"
+build/pointer 1400 900  move 452 14 down up wait 300 move 520 39 down up wait 3500 & pointer_pid=$!
+sleep 1.5; wtype -s 100 "Hello there" -s 100 -k Return; wait $pointer_pid; grim build/assistant_window.png
+grep -q 'heard "Hello there' "$FAKE_LOG" || fail "the assistant heard nothing"
+kill $app_pid; soon gone; wait $app_pid 2>/dev/null || true
+ended() { ! pgrep -f "assistant-$app_pid.sock"; }
+soon ended
+rm -rf "$XDG_STATE_HOME"
+echo "ok: an AI works in the window, and the assistant answers"
 # Saved from the window, where other threads work with the disk.
 "$model" --layout "$run/model_layout" --preferences "$run/model_preferences" & app_pid=$!
 soon there; sleep 2

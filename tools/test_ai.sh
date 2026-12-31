@@ -176,7 +176,8 @@ P
     [[ "$(grep -c '^started' "$FAKE_LOG")" == 3 && "$(grep '^started' "$FAKE_LOG" | tail -1)" != *'"--resume"'* ]] || fail "how often it was started: $(cat "$FAKE_LOG")"
     [[ "$(stat -c %a .local/state/beemodel-blood/prompts)" == 600 && "$(cat .local/state/beemodel-blood/prompts)" == $'"And this?"\n"Hello there"' ]] || fail "what was asked isn't kept: $(cat .local/state/beemodel-blood/prompts)"
     [[ -z "$(find "$XDG_RUNTIME_DIR" -name 'assistant-*')" ]] || fail "its socket stays"
-    ! pgrep -f "$HOME/run" >/dev/null || fail "it still runs"
+    sock="$(grep -o 'assistant-[0-9]*' "$FAKE_LOG" | head -1)"; [[ -n "$sock" ]] || fail "it has no socket"
+    ! pgrep -f "$sock.sock" >/dev/null || fail "it still runs"
     echo "ok: a talk, with what is selected and a picture, goes on with another model, and begins anew"
 
     # What was sent before, in another window; and what is kept of the choices.
