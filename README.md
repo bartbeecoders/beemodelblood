@@ -2,7 +2,7 @@
 
 [BeeModel](https://github.com/bartbeecoders/beemodelrt), a 3D modeller, rebuilt in [Blood](https://blood-lang.org/).
 So far: a 3D view that shows the models of a .bee file, where objects and their meshes are selected, moved and changed with undo, and an app of widgets in a window on Linux (Wayland, Vulkan 1.3), with text, menus, number fields and areas that
-split and join. The interface library (`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) depends on neither the window nor
+split and join. [CHANGELOG.md](CHANGELOG.md) has the versions, and what each one brought. The interface library (`BeeUi/ui`, with `BeeUi/text` and `BeeUi/calc`) depends on neither the window nor
 any C; `BeeUi/shell` runs an app on it, in a window or from a script.
 
 [Docs/plan.html](Docs/plan.html) is the plan: what is built, what is still to port, and what is new, such as opening Rhino files.
@@ -28,9 +28,13 @@ One Blood package per folder, in the places and with the names that beemodelrt h
     BeeUi/<part>             the interface library; packages are named bee_<part>
     BeeUi/examples/<name>    small programs on it
     BeeModel/<part>          the modeller
+    BeeModelHome             the website, https://beemodel.hideterms.com, and how to deploy it: see its README.md
 
 `workspace.blood` finds them by itself. In a package: `package.blood`, and `src/` with the tests beside the code in
 `*_tests.blood`.
+
+The version is in `BeeModel/app/src/version.blood` and nowhere else in the code. `beemodel --version` and the File menu show it, and an AI is told it.
+A new one also gets an entry at the top of `CHANGELOG.md`, which the website shows.
 
 ## The 3D view
 
