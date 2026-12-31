@@ -3,6 +3,7 @@
 #
 #   ./run.sh                    BeeModel, in a window, with a few shapes
 #   ./run.sh FILE.bee           the same with a file; a .3dm, .blend, .glb, .gltf, .obj, .stl or .step file is imported
+#   ./run.sh actions            three friends who walk, wave, sit, jump and dance, all by ready actions: Space plays it
 #   ./run.sh film               a small film of a bee: four shots, two sets, two characters; Shift+Space plays it
 #   ./run.sh script             the same film with its script beside the view: change it, or let the assistant write one from an idea
 #   ./run.sh characters         the characters of the library, all with the same bones and the same movements: Space plays it
@@ -43,6 +44,7 @@
 #   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
 #   ./run.sh filming            test shots, the Film and films made of shots, without a window (tools/test_film.sh)
 #   ./run.sh casting            test the library of characters, without a window (tools/test_characters.sh)
+#   ./run.sh acting             test ready actions and their blocks in time, without a window (tools/test_actions.sh)
 #   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
 #   ./run.sh boning             test bones in BeeModel, without a window (tools/test_bones.sh)
 #   ./run.sh uv                 test unwrapping and the UV editor in BeeModel, without a window (tools/test_uv.sh)
@@ -104,7 +106,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | characters | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | characters | actions | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -119,6 +121,7 @@ case "$what" in
     timeline) build_model; tools/test_timeline.sh ;;
     filming) build_model; tools/test_film.sh ;;
     casting) build_model; tools/test_characters.sh ;;
+    acting) build_model; tools/test_actions.sh ;;
     bending) build_model; tools/test_bending.sh ;;
     boning) build_model; tools/test_bones.sh ;;
     uv) build_model; tools/test_uv.sh ;;

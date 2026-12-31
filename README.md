@@ -259,6 +259,21 @@ own, select its shapes and click Put bones in what is selected: its bones are gu
 `run character.add like=Miso name=Tom height=1.2 top=0.1,0.3,0.8`, `run character.list`, `run character.bones name=Tom`, `run character.save`, which takes its keys along with `moves=true`, and `run view.bones`, which hides the
 bones or shows them. `./run.sh casting` tests all this.
 
+### Actions
+
+`./run.sh actions` opens three friends who meet at a bench, and all that they do is made of ready actions: Space plays it. View, With the actions shows the Actions below any scene. Each character
+has a line for what all of its body does, as Walk, Sit or Dance, and two for what its arms and head do meanwhile, as Wave, Point or Nod.
+
+The + at a name, or the right button at a frame, adds an action from there on. If something is selected the action is about that: Walk goes to it, Sit sits on it, Look looks at it. Drag a block to another time and its end
+to another length; it holds on to the blocks beside it. A click shows its values in Properties, on the page Film: what it is about, how long it lasts, how they are turned in the end, which hand, how much of it, and how
+many seconds it takes to blend in and out. X removes it.
+
+Whoever goes to something goes where it is at the end of that action, also when it is moved later on. Move the Root of a character by hand, and its last way ends there. The bones have ordinary keys for all this, which are
+made anew whenever an action changes; so keys that you put within an action are lost then, and those outside of it stay. Action, Turn all that … does into keys ends that, to change the keys by hand.
+
+In a script of the window, and for the assistant, that is `run action.add who=Mika act=Walk to=Bench`, with `start`, `end` or `seconds`, `at=x,y,z` in place of `to`, `facing`, `side`, `much` and `blend`; `run action.set who=Mika id=2 …`,
+`run action.remove`, `run action.home who=Mika at=0,1,0` for where the first one begins, `run action.keys` and `run action.list`. `./run.sh acting` tests all this.
+
 ### A film of it
 
 Render, Make a film… renders the shots in their order; its choice "Of" takes all frames of the scene instead. In a script that is `run render.film path=~/x.mp4`, with

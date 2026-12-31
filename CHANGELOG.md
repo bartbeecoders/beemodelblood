@@ -2,6 +2,25 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.13.0] - 2026-12-31
+
+Ready actions. `./run.sh actions` opens a scene with three friends who do everything by them.
+
+### Actions
+
+- Nineteen actions for every character with the standard bones. All of the body: stand, walk, run, sneak, turn, jump, sit, dance and bow. Arms and head, meanwhile: wave, point, nod, shake, look, clap, cheer, shrug, talk and think.
+- The Actions, a new editor below the view (View, With the actions): each action is a block in time. Drag it to another time, drag its end to make it longer, and click it for its values in Properties. Each blends into the next one, for as long as you say.
+- Say where to by name: somebody walks to a character or a thing and stops before it, sits on it, points or looks at it. When that is moved, they go where it is then. A place in numbers works too.
+- Feet stay where they are put. Small characters take quick steps, and a walk takes as long as the way needs.
+- Move a character by hand, and its way ends there, or begins there if it hasn't gone anywhere yet.
+- The assistant says who does what, when and where to, and is told where they are then. It asks first before it changes what you had them do.
+- Turn into keys makes ordinary keys of the bones of it all, to change by hand. Files have those keys in any case, so a GLB file and earlier versions of BeeModel show the same movement.
+
+### Characters
+
+- Trousers don't stay on the ground any more when a foot leaves it.
+- Each character that comes from the library has a colour of its own in the lists.
+
 ## [0.12.0] - 2026-12-31
 
 A library of characters. `./run.sh characters` opens a scene with all eight of them, moving.
