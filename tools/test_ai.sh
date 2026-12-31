@@ -177,6 +177,12 @@ film {\"do\":\"stop\"}" --do "$small; run app.ai may=Edit; run app.ai_wait count
     bad 1 "whole path"; bad 2 "has to end with .mp4"; bad 3 "No film of yours"; good 4 "The user agreed, and the film is being made to $HOME/its.mp4"; good 5 "The film is ready: $HOME/its.mp4 with 10 frames"; good 6 "doesn't want the film"; bad 7 "No film of yours"
     has 'label "AI asks to make the film: 2 shots, 0:00.4, 64 × 36, to ~/its.mp4"'; has 'in place of the file ~/its.mp4"'; has 'fact "One" done'
     [[ -s its.mp4 ]] || fail "no film: $(ls)"
+    # The folder for YouTube, asked for in the same way.
+    both 'film {"do":"start","youtube":true,"path":"~/up.mp4"}
+film {"do":"start","youtube":true,"path":"~/up"}
+film {"do":"wait"}' --do "$small; run app.ai may=Edit; run app.ai_wait count=2 proposal=true; dump; try app.ai_accept; run app.ai_wait count=3"
+    bad 1 "is a folder"; good 2 "The user agreed"; good 3 "up"; has "in the folder ~/up, for YouTube"
+    [[ -s up/film.mp4 && -s up/thumbnail.jpg && -s up/checklist.txt ]] || fail "no folder: $(ls . up)"
     # Who may only look can't ask, and the question goes when that is taken back.
     both "$start" --do "$small; run app.ai may=Look; run app.ai_wait count=1"; bad 1 "The user lets you look"
     both "$start" --do "$small; run app.ai may=Edit; run app.ai_wait count=1 proposal=true; run app.ai may=Look; dump; try app.ai_accept; run app.ai_wait"; bad 1 "No film of yours"; hasnt "asks to make the film"

@@ -6,6 +6,7 @@
 #   ./run.sh actions            three friends who walk, wave, sit, jump and dance, all by ready actions: Space plays it
 #   ./run.sh faces            a little film of three who talk, with moving mouths, moods and blinking: Shift+Space plays it
 #   ./run.sh voices             the same film to be heard: spoken lines, somebody who tells it, and music; Shift+Space plays it
+#   ./run.sh youtube            the same film, with Properties at the folder for YouTube: Make the folder makes it, with all that goes with it
 #   ./run.sh get-voices [small] fetch the program and the voices that speak new lines, 0.4 GB, into your home (tools/voices.sh)
 #   ./run.sh film               a small film of a bee: four shots, two sets, two characters; Shift+Space plays it
 #   ./run.sh script             the same film with its script beside the view: change it, or let the assistant write one from an idea
@@ -50,6 +51,7 @@
 #   ./run.sh acting             test ready actions and their blocks in time, without a window (tools/test_actions.sh)
 #   ./run.sh talking            test faces, spoken lines and voices, without a window (tools/test_faces.sh)
 #   ./run.sh sounding           test voices, sounds and films with sound, without a window (tools/test_sound.sh)
+#   ./run.sh publishing         test where things come from, credits and the folder for YouTube, without a window (tools/test_youtube.sh)
 #   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
 #   ./run.sh boning             test bones in BeeModel, without a window (tools/test_bones.sh)
 #   ./run.sh uv                 test unwrapping and the UV editor in BeeModel, without a window (tools/test_uv.sh)
@@ -113,7 +115,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | characters | actions | faces | voices | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | cloth | soft | wind | rain | water | float | characters | actions | faces | voices | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -129,6 +131,7 @@ case "$what" in
     filming) build_model; tools/test_film.sh ;;
     casting) build_model; tools/test_characters.sh ;;
     sounding) build_model; tools/test_sound.sh ;;
+    publishing) build_model; tools/test_youtube.sh ;;
     talking) build_model; tools/test_faces.sh ;;
     acting) build_model; tools/test_actions.sh ;;
     bending) build_model; tools/test_bending.sh ;;

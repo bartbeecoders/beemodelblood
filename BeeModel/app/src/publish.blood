@@ -1,0 +1,205 @@
+/// All that goes to YouTube, in one folder: the film, a picture of it, subtitles, its title, what is told of it, and whose work is in it. It is made
+/// on the thread that makes pictures; nothing is sent anywhere. And the part of Properties for that, with where things come from.
+namespace beemodel
+
+/// What the panel keeps: the folder that was typed; one that has something in it already, which another press replaces; and which source is open. `comes`: the panel is
+/// to go to this part.
+struct Publishing { folder: str = "", there: str = "", open: str = "", comes: bool = false }
+/// What the thread gets besides the film. `texts`: files, by their names; `gone`: names of ours that this film has nothing for. `thumb`: which of its frames
+/// stands for it, from 0 on. `warns`: how many things there are to look at.
+struct Pack { folder: str, video: str, texts: Vec<(str, str)>, gone: Vec<str>, thumb: i64, rate: f32, wide: u32, warns: u64 }
+priv const THUMB: str = "thumbnail.jpg"
+priv const SUBS: str = "subtitles.srt"
+
+/// A name for a file on any computer, of the title.
+priv fn file_title(title: str) -> str {
+    let out = ""
+    for c in bee_ops.on_a_line(title, 80).chars() { if c != '/' && c != 92 && c != ':' && c != '*' && c != '?' && c != '"' && c != '<' && c != '>' && c != '|' { out.push_char(c) } }
+    out = out.trim().clone()
+    while out.starts_with(".") { out = out[1..].clone() }
+    if out.is_empty() { "film" } else { out }
+}
+priv fn scene_stem(m: Model) -> str { if m.files.path is .Some(p) { if p.ends_with(".bee") { p[..p.len() - 4].clone() } else { p.clone() } } else { "" } }
+/// Where the folder goes if nobody says: beside the scene, or at home.
+fn usual_folder(m: Model) -> str {
+    let stem = scene_stem(m)
+    if !stem.is_empty() { return "$stem for YouTube" }
+    if m.home.is_empty() { "" } else { "${m.home}/${file_title(m.doc.ed.scene.movie.title)} for YouTube" }
+}
+/// As people write it.
+priv fn homely(m: Model, path: str) -> str { if m.home.len() > 1 && path.starts_with("${m.home}/") { "~${path[m.home.len()..]}" } else { path.clone() } }
+/// Properties, Film, with the part for YouTube in sight.
+fn show_publishing(mut m: Model) {
+    show_film_tab(mut m)
+    m.publish.comes = true
+}
+/// `render.package`.
+fn start_package(mut m: Model, path: str, again: bool, fresh: bool, behind: bool, device: Option<bool>) -> Result<str, str> {
+    let s: view bee_scene.Scene = m.doc.ed.scene
+    if s.movie.shots.is_empty() { return .Err("there are no shots yet: shot.add makes one") }
+    if !m.render.has_ffmpeg { return .Err(NO_VIDEO) }
+    let folder = if path.trim().is_empty() { usual_folder(m) } else { from_home(m, path) }
+    while folder.len() > 1 && folder.ends_with("/") { folder = folder[..folder.len() - 1].clone() }
+    if folder.is_empty() || folder == "/" { return .Err("say to which folder") }
+    let video = "${file_title(s.movie.title)}.mp4"
+    let subs = bee_ops.subtitles(s)
+    let credits = bee_ops.sources_told(s)
+    let texts: Vec<(str, str)> = [("title.txt", "${bee_ops.title_for(s)}\n"), ("description.txt", "${bee_ops.description_for(s)}\n"), ("credits.txt", "$credits\n"), ("checklist.txt", bee_ops.checklist(s, video, !subs.is_empty()))]
+    let gone: Vec<str> = []
+    if subs.is_empty() { gone.push(SUBS.clone()) } else { texts.push((SUBS.clone(), subs)) }
+    // The shots are shared with the film beside the scene, if there is one.
+    let stem = scene_stem(m)
+    let parts = "${if !stem.is_empty() && (try std.path.parent(stem)).ok() == (try std.path.parent(folder)).ok() { stem } else { folder.clone() }}.parts"
+    let pack = Pack { folder: folder.clone(), video, texts, gone, thumb: bee_ops.thumb_frame(s), rate: s.film.rate, wide: s.setup.width, warns: bee_ops.publish_warnings(s).len() }
+    m.publish.folder = homely(m, folder)
+    m.publish.there = ""
+    start_film_with(mut m, "$parts/film.mp4", .Some(true), .None, .None, again, fresh, behind, device, parts, .Some(pack))
+}
+priv const NO_VIDEO: str = "a video needs the program ffmpeg, which isn't on this computer: install it, and start BeeModel again"
+
+// ---- on the thread
+/// What is in the way of it. Files of others may be there, if one says that ours may be written over.
+fn hinders_pack(p: Pack, again: bool) -> Option<str> needs { std.sys.Fs } {
+    let above = (try std.path.parent(p.folder)).ok() ?? "/"
+    if kind_of(above) != .Some(.Dir) { return .Some("there is no folder $above") }
+    let there = kind_of(p.folder)
+    if there.is_none() { return .None }
+    if there != .Some(.Dir) { return .Some("${p.folder} is no folder") }
+    let .Ok(all) = try std.sys.Fs.list(p.folder) else { return .Some("${p.folder} can't be read") }
+    if all.is_empty() || again { .None } else { .Some("${p.folder}$IS_FULL") }
+}
+const IS_FULL: str = " is there already, with something in it: replace=true writes over what goes there"
+/// The film is done, at `film`: all goes into the folder. Gives what to say.
+fn fill_folder(p: Pack, film: str, programs: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(program) = find_ffmpeg(programs) else { return .Err(NO_FFMPEG) }
+    let picture = "$film.jpg"
+    defer { let _ = try std.sys.Fs.remove(picture) }
+    if take_still(program, film, picture, p) is .Some(why) { return .Err(why.clone()) }
+    if kind_of(p.folder).is_none() && (try std.sys.Fs.create_dir(p.folder)).is_err() { return .Err("${p.folder} can't be made") }
+    for t in p.texts { if (try std.sys.Fs.write("${p.folder}/${t.0}", std.bytes.of_str(t.1))).is_err() { return .Err("${p.folder}/${t.0} can't be written") } }
+    // From an earlier time: it would be of another film.
+    for n in p.gone { if kind_of("${p.folder}/$n") == .Some(.File) { let _ = try std.sys.Fs.remove("${p.folder}/$n") } }
+    for f in [(picture.clone(), THUMB.clone()), (film.clone(), p.video.clone())] { if (try std.sys.Fs.rename(f.0, "${p.folder}/${f.1}")).is_err() { return .Err("${p.folder}/${f.1} can't be written") } }
+    let more = if p.warns == 0 { "" } else if p.warns == 1 { ". One thing to look at first: checklist.txt" } else { ". ${p.warns} things to look at first: checklist.txt" }
+    .Ok("The film is ready for YouTube, in ${p.folder}$more")
+}
+/// A picture of the film, at least as wide as YouTube wants it.
+priv fn take_still(program: str, film: str, to: str, p: Pack) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let c = quiet_ffmpeg(program)
+    let at = ((p.thumb.to_f64() - 0.5) / p.rate.to_f64()).max(0.0)
+    let size = if p.wide < 1280 { "1280:-2:flags=lanczos:" } else { "" }
+    for a in ["-ss", "$at", "-i", "file:$film", "-frames:v", "1", "-an", "-vf", "scale=${size}in_color_matrix=bt709:out_color_matrix=bt601:out_range=full,format=yuvj420p", "-q:v", "2", "-update", "1", "-f", "image2", "file:$to"] { std.sys.arg(mut c, a) }
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }) { .Ok(k) => k, .Err(_) => return .Some("ffmpeg can't start") }
+    if how_it_ended(move child) is .Some(y) { return .Some(y.clone()) }
+    if kind_of(to) == .Some(.File) { .None } else { .Some("the film has no picture for the thumbnail") }
+}
+
+// ---- in Properties
+/// Where the things in the film come from: a line for each, and what is said of the one that is open.
+fn sources_section(mut m: Model, mut u: bee_ui.Ui) {
+    if !u.section("Where things come from") { return }
+    let all = bee_ops.origins(m.doc.ed.scene)
+    if all.is_empty() { u.explain("Nothing in the film comes from elsewhere. Models, pictures and sounds from files show here, so that you can say who made them and what they may be used for.") }
+    let order = ""
+    for o in all {
+        let key = "${o.kind} ${o.id} ${o.name}"
+        let opens = m.publish.open == key
+        let r = u.row(22.0)
+        let c = match o.judged.verdict { .Free | .Credit => if o.warns().is_some() { WARM } else { FINE }, .Care | .Unknown => WARM, .No => BAD }
+        if u.line_in(r, r, "Source ${o.name}##${o.kind} ${o.id}", opens).clicked { m.publish.open = if opens { "" } else { key } }
+        u.tip(o.warns() ?? "${bee_ops.kind_word(o.kind)}. A click shows what is known of it")
+        u.draw.rect(bee_ui.Rect.new(r.x + 5.0, r.y + r.h * 0.5 - 4.0, 8.0, 8.0), 4.0, c)
+        let status = o.status()
+        let wide = (u.text_width(status) + 6.0).min(r.w * 0.5)
+        u.text_fit(bee_ui.Rect.new(r.x + 19.0, r.y, (r.w - 25.0 - wide).max(0.0), r.h), if o.kind == bee_ops.VOICES { "Voices: ${o.name}" } else { o.name.clone() }, u.theme.text)
+        u.text_fit(bee_ui.Rect.new(r.x + r.w - wide, r.y, wide, r.h), status, u.theme.dim)
+        if opens { order = source_values(mut u, o) }
+    }
+    if u.button("Say where what is selected comes from") { order = "source.set licence=\"\"" }
+    u.tip("For a model that isn't in the list, such as one that came in with an older version of BeeModel")
+    if !order.is_empty() { let _ = m.run(u, order) }
+}
+priv const FINE: bee_ui.Color = bee_ui.Color.hex(0x5fb37a)
+priv const WARM: bee_ui.Color = bee_ui.Color.hex(0xe0a53c)
+priv const BAD: bee_ui.Color = bee_ui.Color.hex(0xd9534f)
+/// Gives what to do.
+priv fn source_values(mut u: bee_ui.Ui, o: bee_ops.Origin) -> str {
+    let a = o.about.clone()
+    if o.kind == bee_ops.VOICES {
+        u.fact("Program", a.title)
+        u.fact("By", a.by)
+        u.fact("Licence", a.licence)
+        u.explain("Its voices may be used in films, also to earn money. The credits name it.")
+        return ""
+    }
+    let base = if o.id != 0 && a.with == 0 && o.about.kind == o.kind { "source.set id=${o.id}" } else { "source.set of=${bee_ops.kind_word(o.kind)} name=${bee_commands.quoted(o.name)}" }
+    let order = ""
+    u.about(9_000_000 + o.id.to_u64() * 8 + o.kind.to_u64())
+    if o.also > 0 { u.explain("With ${o.also} ${if o.also == 1 { "picture" } else { "pictures" }} that came along with it.") }
+    if u.named_chooser("Licence", if o.judged.name.is_empty() { "Not known" } else { o.judged.name.clone() }) {
+        for l in bee_ops.LICENCES { if u.item_if("${l.0}: ${l.1}##licence", "", true, l.0 == a.licence) { order = "$base licence=${bee_commands.quoted(l.0)}" } }
+        u.end_menu()
+    }
+    u.tip("What it may be used for. It is on the page where you got it")
+    let licence = a.licence.clone()
+    if u.field_in(u.named("In words"), "Licence in words", mut licence, "As its page says it, or its address", false) { order = "$base licence=${bee_commands.quoted(licence)}" }
+    let (by, title, from) = (a.by.clone(), a.title.clone(), a.from.clone())
+    if u.field_in(u.named("Made by"), "Made by", mut by, "Name", false) { order = "$base by=${bee_commands.quoted(by)}" }
+    if u.field_in(u.named("Called"), "Called", mut title, "What they call it", false) { order = "$base title=${bee_commands.quoted(title)}" }
+    if u.field_in(u.named("Page"), "Page", mut from, "https://…", false) { order = "$base from=${bee_commands.quoted(from)}" }
+    let ai = a.ai
+    if u.checkbox("Made by an AI", mut ai) { order = "$base ai=$ai" }
+    u.tip("YouTube wants to be told of music that an AI made")
+    if o.warns() is .Some(w) { u.explain("$w.") }
+    u.about(0)
+    order
+}
+/// What goes to YouTube besides the film, and the folder for it.
+fn youtube_section(mut m: Model, mut u: bee_ui.Ui) {
+    if !m.publish.comes { return youtube_values(mut m, mut u) }
+    let from = u.row(0.0)
+    youtube_values(mut m, mut u)
+    let to = u.row(0.0)
+    u.bring_into_view(bee_ui.Rect.new(from.x, from.y, from.w, to.y - from.y))
+    m.publish.comes = false
+    u.again = true
+}
+priv fn youtube_values(mut m: Model, mut u: bee_ui.Ui) {
+    if !u.section("For YouTube") { return }
+    if m.doc.ed.scene.movie.shots.is_empty() {
+        u.explain("A film with shots gets a folder with all that YouTube asks for: the video, a thumbnail, subtitles, the title, the description and the credits. You upload it yourself.")
+        return
+    }
+    let order = ""
+    let blurb = m.doc.ed.scene.movie.blurb.clone()
+    if u.passage("Description", mut blurb, "What the film is about, for those who see it on YouTube", 3) { order = "film.set description=${bee_commands.quoted(blurb)}" }
+    u.tip("The credits come below it by themselves")
+    let n = bee_ops.thumb_frame(m.doc.ed.scene)
+    if m.doc.ed.scene.film_frame(n) is .Some(at) { u.fact("Thumbnail", "${m.doc.ed.scene.movie.shots[at.0].name}, frame ${at.1}") }
+    u.split(2)
+    if u.button("Take this frame") { order = "film.thumbnail" }
+    u.tip("The frame of the shot that you look at now stands for the film")
+    if u.button("Usual frame") { order = "film.thumbnail none=true" }
+    u.tip("The middle of the longest shot")
+    let warns = bee_ops.publish_warnings(m.doc.ed.scene)
+    if warns.is_empty() { u.explain("All that BeeModel knows of may be published.") } else {
+        u.explain(if warns.len() == 1 { "To look at first:" } else { "${warns.len()} things to look at first:" })
+        for w in warns[..std.num.min(warns.len(), 6)] { u.explain("• $w") }
+        if warns.len() > 6 { u.explain("• and ${warns.len() - 6} more, which will be in checklist.txt") }
+    }
+    if m.publish.folder.is_empty() { m.publish.folder = homely(m, usual_folder(m)) }
+    let folder = m.publish.folder.clone()
+    if u.field_in(u.named("Folder"), "Folder for YouTube", mut folder, "", false) {
+        m.publish.folder = folder
+        m.publish.there = ""
+    }
+    folder_button(mut m, mut u)
+    if !order.is_empty() { let _ = m.run(u, order) }
+}
+/// The button that makes it, which may have to be pressed again.
+fn folder_button(mut m: Model, mut u: bee_ui.Ui) {
+    let again = !m.publish.there.is_empty() && m.publish.there == m.publish.folder
+    if again { u.told("${name_of(m.publish.folder)} is there already, with something in it. What isn't of this film stays.") }
+    if u.button(if again { "Write over it" } else { "Make the folder" }) { let _ = m.run(u, "render.package path=${bee_commands.quoted(m.publish.folder)} replace=$again") }
+    u.tip("The video, a thumbnail, subtitles, the title, the description, the credits and a list of what to look at. Nothing is uploaded: you do that yourself")
+}

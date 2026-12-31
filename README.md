@@ -309,6 +309,17 @@ deleted at any time; the film doesn't need it. GIF films, numbered pictures and 
 
 Claude can have the film made as well, in the assistant or from outside: a line at the bottom of the window says what is asked, and nothing starts before you press Make film. `./run.sh filming` tests all this.
 
+### Ready for YouTube
+
+`./run.sh youtube` opens the film about the cookie with these two parts of Properties, Film, in sight.
+
+Where things come from lists the models, pictures, sounds and voices in the film, with their licences. What a file says of itself is filled in: GLB files, also those of Sketchfab, the tags of music, and the author in a Blender file.
+A click opens the others, to choose a licence and say who made it. Orange is something to look at, as no licence, or one that isn't for films that earn money, and red may not be published. In a script that is
+`run source.set of=Sound name=tune.mp3 by="Ann" licence="CC BY 4.0"`, `source.list` and `film.credits`. BeeModel only knows what files and you tell it; it is no legal advice.
+
+For YouTube makes the folder: Make the folder there, Folder for YouTube… in the menu Render, or `run render.package path=~/upload`. In it are the film, `thumbnail.jpg`, `subtitles.srt`, `title.txt`, `description.txt` with the credits
+below it, `credits.txt`, and `checklist.txt` with what to look at first and what YouTube will ask. Take this frame makes the frame that you look at the thumbnail. Uploading is up to you. `./run.sh publishing` tests all this.
+
 ## Bones
 
 Bones bend a mesh. `./run.sh bones` opens a figure that walks and waves, and a worm: Space plays them. `./run.sh rig` opens skeletons that Blender made.

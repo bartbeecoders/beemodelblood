@@ -1,0 +1,218 @@
+/// Where the things in a film come from: the list of them, what is said of one by commands, and the names that belong under the film.
+namespace bee_ops
+
+/// One line of the list. `kind`: as a source has it, or `VOICES`. `id`: that of its source, or 0 if nothing was said of it yet. `about`: what is said, with nothing
+/// in it then. `also`: how many pictures came along with it.
+pub struct Origin { pub kind: u32, pub name: str, pub id: u32 = 0, pub about: bee_files.Source, pub judged: Judged, pub also: u64 = 0 }
+pub const VOICES: u32 = 3
+priv const KINDS_OF: [str; 4] = ["Model", "Picture", "Sound", "Voices"]
+pub fn kind_word(kind: u32) -> str { KINDS_OF[std.num.min(kind.to_u64(), 3)].clone() }
+/// The program that makes the voices.
+priv const KOKORO: (str, str, str, str) = ("Kokoro 1.0", "hexgrad", "https://huggingface.co/hexgrad/Kokoro-82M", "Apache 2.0")
+
+priv fn origin_of(s: bee_scene.Scene, kind: u32, name: str, k: Option<u64>) -> Origin {
+    if k is .Some(i) {
+        let o = s.movie.sources[i].clone()
+        return Origin { kind, name: name.clone(), id: o.id, judged: judged(o.licence), about: o }
+    }
+    Origin { kind, name: name.clone(), about: bee_files.Source { id: 0, kind, name: name.clone() }, judged: judged("") }
+}
+/// All that the film has and that wasn't made in it, as far as BeeModel knows of it: models, pictures, sounds and voices.
+pub fn origins(s: bee_scene.Scene) -> Vec<Origin> {
+    let out: Vec<Origin> = []
+    // What came along with another one is told of with that.
+    let main: Map<u32, u64> = Map.new()
+    for o in s.objects { if !o.gone && o.source != 0 && !main.contains(o.source) { main.insert(o.source, 0) } }
+    let pictures: Vec<(str, Option<u64>)> = []
+    let seen: Set<str> = Set.new()
+    for p in s.pictures_used() {
+        let name = s.pictures[p].name.clone()
+        if name == SQUARES || !seen.insert(name.clone()) { continue }
+        let k = s.source_of(bee_scene.OF_PICTURE, name)
+        if k is .Some(i) {
+            let with = s.movie.sources[i].with
+            if s.source_at(with).is_some() {
+                main.insert(with, (main.lookup(with) ?? 0) + 1)
+                continue
+            }
+        }
+        pictures.push((name, k))
+    }
+    for i in 0..s.movie.sources.len() {
+        let o: view bee_files.Source = s.movie.sources[i]
+        if o.kind == bee_scene.OF_MODEL && main.lookup(o.id) is .Some(n) { out.push(Origin { also: n, ..origin_of(s, bee_scene.OF_MODEL, o.name, .Some(i)) }) }
+    }
+    for p in pictures { out.push(origin_of(s, bee_scene.OF_PICTURE, p.0, p.1)) }
+    let used = s.sounds_used()
+    let who: Vec<str> = []
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        if s.sounds[i].made.is_empty() { out.push(origin_of(s, bee_scene.OF_SOUND, s.sounds[i].name, s.source_of(bee_scene.OF_SOUND, s.sounds[i].name))) } else {
+            let l = s.sounds[i].made.split(", ")
+            let name = if l.len() > 1 && bee_scene.speaker_named(l[1]).is_some() { l[1].clone() } else { "" }
+            if !who.contains(name) { who.push(name) }
+        }
+    }
+    if !who.is_empty() {
+        let l = [n.clone() for n in who if !n.is_empty()]
+        let about = bee_files.Source { id: 0, title: KOKORO.0.clone(), by: KOKORO.1.clone(), from: KOKORO.2.clone(), licence: KOKORO.3.clone(), ai: true }
+        out.push(Origin { kind: VOICES, name: if l.is_empty() { "Kokoro" } else { std.text.join(l, ", ") }, judged: judged(about.licence), about })
+    }
+    out
+}
+/// What still has to be looked at before the film is published; `None` if that is nothing.
+pub fn Origin.warns(o: Origin) -> Option<str> {
+    let what = "${kind_word(o.kind)} \"${shorter(o.name, 60)}\""
+    match o.judged.verdict {
+        .Free => .None
+        .Credit => if o.about.by.trim().is_empty() { .Some("$what: ${o.judged.name} asks for the name of who made it, and that isn't known") } else { .None }
+        .Unknown => .Some("$what: ${o.judged.why}")
+        _ => .Some("$what: ${o.judged.why}${if o.judged.verdict == .Care && o.about.by.trim().is_empty() && o.judged.name.starts_with("CC ") { "; it also asks for the name of who made it" } else { "" }}")
+    }
+}
+/// In one or two words, for the list.
+pub fn Origin.status(o: Origin) -> str {
+    match o.judged.verdict {
+        .Free => if o.about.licence == bee_scene.MADE_HERE || o.about.licence == bee_scene.COMES_ALONG { "Yours to use" } else { o.judged.name.clone() }
+        .Credit => if o.about.by.trim().is_empty() { "By whom?" } else { "Named in the credits" }
+        .Care => "Look at the licence"
+        .No => "Don't publish"
+        .Unknown => "Not known yet"
+    }
+}
+pub fn source_warnings(s: bee_scene.Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in origins(s) { if o.warns() is .Some(w) { out.push(w.clone()) } }
+    out
+}
+/// What it is called, by whom, where it is, and its licence, as far as that is known.
+priv fn credit_line(o: Origin) -> str {
+    let a: view bee_files.Source = o.about
+    let title = if a.title.trim().is_empty() { stem(o.name) } else { a.title.clone() }
+    let out = if o.kind == VOICES { "Voices: $title" } else { "\"$title\"" }
+    if !a.by.is_empty() { out.push(" by ${a.by}") }
+    if !a.from.is_empty() { out.push(" (${a.from})") }
+    if !o.judged.name.is_empty() { out.push(", ${o.judged.name}") }
+    if !o.judged.link.is_empty() { out.push(" (${o.judged.link})") }
+    out
+}
+/// Without the end of a file's name.
+priv fn stem(name: str) -> str { if (try name.rfind(".")).ok() is .Some(i) && i > 0 && name.len() - i <= 6 { name[..i].clone() } else { name.clone() } }
+/// The lines that belong under the film: whoever has to be named, and those others whose name is known. "" if there are none.
+pub fn credits(s: bee_scene.Scene) -> str {
+    let out: Vec<str> = []
+    let changed = false
+    for o in origins(s) {
+        if o.about.by.trim().is_empty() || o.judged.verdict == .Unknown || o.judged.verdict == .No || o.about.licence.lower() == "my own work" { continue }
+        let l = credit_line(o)
+        if !out.contains(l) { out.push(l) }
+        if o.judged.name.starts_with("CC BY") { changed = true }
+    }
+    // Creative Commons wants that to be said.
+    if changed { out.push("Some of this was changed for the film.") }
+    std.text.join(out, "\n")
+}
+/// All of it, for the user: what is where from, and what is still to be looked at.
+pub fn sources_told(s: bee_scene.Scene) -> str {
+    let all = origins(s)
+    if all.is_empty() { return "Nothing in the film comes from elsewhere, as far as BeeModel knows." }
+    let out: Vec<str> = []
+    for o in all {
+        let a: view bee_files.Source = o.about
+        let l = "${kind_word(o.kind)}: ${o.name}"
+        if o.also > 0 { l.push(", with ${o.also} ${if o.also == 1 { "picture" } else { "pictures" }}") }
+        for p in [("Title", a.title.clone()), ("By", a.by.clone()), ("From", a.from.clone()), ("Licence", if o.judged.name.is_empty() { "not known" } else { o.judged.name.clone() })] { if !p.1.is_empty() && !(p.0 == "Title" && p.1 == o.name) { l.push("\n    ${p.0}: ${p.1}") } }
+        if a.ai { l.push("\n    Made by an AI") }
+        if o.warns() is .Some(w) { l.push("\n    To look at: $w") }
+        out.push(l)
+    }
+    std.text.join(out, "\n")
+}
+
+// ---- by commands
+/// As arguments of source.set.
+priv fn origin_told(o: Origin) -> str {
+    let a: view bee_files.Source = o.about
+    let l = "of=${kind_word(o.kind)}${if o.id != 0 { " id=${o.id}" } else { "" }} name=${bee_commands.quoted(o.name)}"
+    for p in [("title", a.title.clone()), ("by", a.by.clone()), ("from", a.from.clone()), ("licence", a.licence.clone())] { if !p.1.is_empty() { l.push(" ${p.0}=${bee_commands.quoted(p.1)}") } }
+    if a.ai { l.push(" ai=true") }
+    if o.warns() is .Some(w) { "$l  To look at: $w" } else { l }
+}
+priv fn source_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    if id == "source.list" {
+        let all = origins(e.scene)
+        return .Ok(if all.is_empty() { "nothing in the film comes from elsewhere, as far as BeeModel knows" } else { std.text.join([origin_told(o) for o in all], "\n") })
+    }
+    let made = false
+    let k: Option<u64> = .None
+    let kind: u32 = match g.text("of") { .Some("Picture") => bee_scene.OF_PICTURE, .Some("Sound") => bee_scene.OF_SOUND, _ => bee_scene.OF_MODEL }
+    let name = (g.text("name") ?? "").trim().clone()
+    let ids: Vec<u64> = []
+    if g.number("id") is .Some(n) {
+        k = e.scene.source_at(n.max(0.0).round().to_u32())
+        if k.is_none() { return .Err("there is no source with that id: source.list has them") }
+    } else if kind == bee_scene.OF_MODEL {
+        k = e.scene.movie.sources.find_index({ o => o.kind == kind && o.name == name })
+        if k.is_none() {
+            ids = [i for i in e.scene.selected() if e.scene.objects[i].what == .Mesh]
+            if ids.is_empty() { return .Err(if name.is_empty() { "select the model that it is about first, or give the id of one in source.list" } else { "no model comes from \"$name\": source.list has them; or select the model" }) }
+            if e.scene.source_at(e.scene.objects[ids[0]].source) is .Some(i) && name.is_empty() { k = .Some(i) }
+        }
+    } else {
+        if name.is_empty() { return .Err("which one? Give its name, as source.list has it") }
+        let there = if kind == bee_scene.OF_SOUND { e.scene.sound_named(name) is .Some(i) && e.scene.sounds[i].made.is_empty() } else { e.scene.pictures_used().any({ p => e.scene.pictures[p].name == name }) }
+        if !there { return .Err("the film has no ${kind_word(kind).lower()} \"$name\": source.list has them") }
+        k = e.scene.source_of(kind, name)
+    }
+    let to = if k is .Some(i) { e.scene.movie.sources[i].clone() } else {
+        made = true
+        bee_files.Source { id: 0, kind, name: if name.is_empty() { e.scene.objects[ids[0]].name.clone() } else { name } }
+    }
+    for n in ["title", "by", "from", "licence"] { if g.text(n) is .Some(t) {
+        if t.len() > bee_scene.SOURCE_TELLS { return .Err("the $n is too long") }
+        let l = on_a_line(t, bee_scene.SOURCE_TELLS)
+        // Something is said of it itself now.
+        match n { "title" => { to.title = l }, "by" => { to.by = l }, "from" => { to.from = l }, _ => { to.licence = l } }
+        to.with = 0
+    } }
+    if g.flag("ai") is .Some(b) { to.ai = b }
+    let new = e.scene.put_source(to)
+    if new == 0 { return .Err("so many sources can't be kept") }
+    if made && kind == bee_scene.OF_MODEL { e.scene.come_from(ids, new) }
+    for o in origins(e.scene) { if o.id == new { return .Ok(if o.warns() is .Some(w) { w.clone() } else if o.judged.verdict == .Credit { "It may be used, and its maker is named in the credits" } else { "It may be used" }) } }
+    .Ok("")
+}
+
+// ---- what comes from a file
+/// These came out of that file: they have it as their source from now on, and so have their pictures. `told`: what the file says of itself.
+priv fn note_import(mut s: bee_scene.Scene, what: str, told: bee_files.Source) {
+    let ids = [i for i in s.selected() if s.objects[i].what == .Mesh && s.objects[i].source == 0]
+    let pictures = [s.pictures[p].name.clone() for p in s.pictures_on(ids) if s.source_of(bee_scene.OF_PICTURE, s.pictures[p].name).is_none()]
+    if ids.is_empty() { return }
+    let from = s.put_source(bee_files.Source { id: 0, kind: bee_scene.OF_MODEL, name: what.clone(), ..told.clone() })
+    if from == 0 { return }
+    s.come_from(ids, from)
+    for n in pictures { let _ = s.put_source(bee_files.Source { id: 0, kind: bee_scene.OF_PICTURE, name: n.clone(), with: from }) }
+}
+/// What a file says of itself, as (what, words): of music, or a GLB of Sketchfab. A copyright names somebody, if nothing else does.
+pub fn told_of_file(all: [(str, str)]) -> bee_files.Source {
+    let o = bee_files.Source { id: 0 }
+    let right = ""
+    for p in all {
+        let v = on_a_line(p.1, bee_scene.SOURCE_TELLS)
+        match p.0.lower() {
+            "title" => { o.title = v }
+            "artist" | "author" | "by" => { o.by = v }
+            "source" | "url" | "purl" | "from" => { if v.starts_with("http") { o.from = v } }
+            "license" | "licence" => { o.licence = v }
+            "copyright" => { right = v }
+            _ => {}
+        }
+    }
+    if o.by.is_empty() { o.by = right }
+    // Sketchfab writes the address behind the name, in brackets: "CC-BY-4.0 (http://...)".
+    if (try o.licence.find(" (http")).ok() is .Some(i) { o.licence = o.licence[..i].clone() }
+    let j = judged(o.licence)
+    if j.verdict != .Unknown && !j.link.is_empty() { o.licence = j.name }
+    o
+}

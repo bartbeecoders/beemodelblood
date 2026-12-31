@@ -2,6 +2,28 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.17.0] - 2026-12-31
+
+Ready for YouTube. BeeModel knows where the things in a film come from, and puts all that an upload needs in one folder. `./run.sh youtube` opens the film about the cookie with that in sight. Uploading stays with you.
+
+### Where things come from
+
+- Properties, Film, has Where things come from: each model, picture, sound and voice in the film, with who made it, its page and its licence. A dot says how it stands: green is fine, orange is to be looked at, red may not be published.
+- Files that say it themselves fill it in: GLB files, also as Sketchfab gives them, the tags of music, and the author in Blender files. The ready characters, the sample music and the voices of Kokoro are known already.
+- For the rest a click opens it, and Licence has the usual ones to choose from. BeeModel knows what Creative Commons licences ask for, and warns of those that forbid earning money or changes. It is a help, and no legal advice.
+- `film.credits` prints the credits, `source.list` all that is known, and `source.set` changes it.
+
+### The folder
+
+- For YouTube, below it, and Render, Folder for YouTube… make the film and a folder with it, a thumbnail, subtitles, the title, the description with the credits below it, the credits alone, and `checklist.txt`: what to look at first, and what YouTube will ask.
+- Any frame can be the thumbnail: Take this frame. Without that it is the middle of the longest shot.
+- The folder is written over only when you say so, and other files in it stay. Shots that look as before aren't made again.
+- The assistant can ask for the folder instead of only the film.
+
+### Mended
+
+- Two different pictures of the same name, such as two called `wood.png`, are kept apart now.
+
 ## [0.16.0] - 2026-12-31
 
 The whole film. The shots are made one after another and put together as one video with its sound, and only what changed is made again.
