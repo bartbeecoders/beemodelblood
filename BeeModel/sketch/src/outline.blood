@@ -1,0 +1,343 @@
+/// The outlines of a sketch, and the parts of the plane that they go around.
+namespace bee_sketch
+
+/// A part of the plane: around it counterclockwise, and around each of its holes clockwise.
+@derive(Eq)
+pub struct Region { pub outer: Vec<Side>, pub holes: Vec<Vec<Side>> }
+/// All of its outlines, the outer one first.
+pub fn Region.count(r: Region) -> u64 { r.holes.len() + 1 }
+pub fn Region.ring(r: Region, i: u64) -> [Side] { if i == 0 { r.outer } else { r.holes[i - 1] } }
+
+/// In so many parts a circle is nearly itself.
+const ROUND: u32 = 256
+/// A trait in an outline, and whether that goes along it backwards.
+@derive(Copy)
+priv struct Step { t: u64, back: bool = false }
+
+priv fn why(text: str) -> SketchWhy { SketchWhy { text: text.clone() } }
+/// Where a line or an arc goes from and to, by the numbers of points. A circle has no ends.
+priv fn from_to(d: Draft) -> Option<(u64, u64)> {
+    match d {
+        .Line { from, to } => .Some((from.to_u64(), to.to_u64()))
+        .Arc { from, to, .. } => .Some((from.to_u64(), to.to_u64()))
+        .Circle { .. } => .None
+    }
+}
+/// Its closed outlines, each a row of traits.
+priv fn loops(s: Sketch) -> Vec<Vec<Step>> fails { SketchWhy } {
+    let at: Vec<Vec<u64>> = Vec.filled(s.points.len(), [])
+    let out: Vec<Vec<Step>> = []
+    for t in 0..s.traits.len() {
+        if s.traits[t].guide { continue }
+        if from_to(s.traits[t].draft) is .Some(e) {
+            at[e.0].push(t)
+            at[e.1].push(t)
+        } else { out.push([Step { t }]) }
+    }
+    let open: u64 = 0
+    for l in at {
+        if l.len() > 2 { fail why("more than two lines meet in one point: make those that aren't part of the outline guides") }
+        if l.len() == 1 { open += 1 }
+    }
+    if open > 0 { fail why("the outline is open at $open place${if open == 1 { "" } else { "s" }}") }
+    let had: Vec<bool> = Vec.filled(s.traits.len(), false)
+    for i in 0..s.traits.len() {
+        if had[i] || s.traits[i].guide { continue }
+        let .Some(e) = from_to(s.traits[i].draft) else { continue }
+        let first = e.0
+        let now = e.1
+        let row: Vec<Step> = [Step { t: i }]
+        had[i] = true
+        while now != first {
+            let next = NOWHERE
+            for t in at[now] { if next == NOWHERE && !had[t] { next = t } }
+            if next == NOWHERE { fail why("the outline isn't closed") }
+            had[next] = true
+            let .Some(f) = from_to(s.traits[next].draft) else { fail why("the outline isn't closed") }
+            row.push(Step { t: next, back: f.0 != now })
+            now = if f.0 == now { f.1 } else { f.0 }
+        }
+        out.push(move row)
+    }
+    if out.is_empty() { fail why("there is no closed outline yet") }
+    out
+}
+priv fn side_at(s: Sketch, p: Step) -> Side {
+    let side: Side = match s.traits[p.t].draft {
+        .Line { from, to } => .Line { from: s.at(from), to: s.at(to) }
+        .Circle { middle, radius } => {
+            let c = s.at(middle)
+            let q: [f64; 2] = [c[0] + radius, c[1]]
+            .Arc { middle: c, radius, from: q, to: q, left: true }
+        }
+        .Arc { middle, from, to } => .Arc { middle: s.at(middle), radius: s.size(p.t.to_u32()), from: s.at(from), to: s.at(to), left: true }
+    }
+    if p.back { side.back() } else { side }
+}
+priv fn sharp_sides(s: Sketch, l: [Step]) -> Vec<Side> { [side_at(s, p) for p in l] }
+/// The point that a side of an outline begins at.
+priv fn begins_at(s: Sketch, p: Step) -> Option<u32> { if from_to(s.traits[p.t].draft) is .Some(e) { .Some((if p.back { e.1 } else { e.0 }).to_u32()) } else { .None } }
+/// An outline with its corners as they are to be, and which of its sides are those.
+priv fn outline(s: Sketch, l: [Step]) -> (Vec<Side>, Vec<bool>) fails { SketchWhy } {
+    let cuts: Vec<Cut> = []
+    let of: Vec<u32> = []
+    for side in 0..l.len() {
+        let .Some(p) = begins_at(s, l[side]) else { continue }
+        if s.rules.find_index({ r => r.law.is_edge() && r.a == p }) is .Some(i) {
+            cuts.push(Cut { side, size: s.rules[i].value, flat: s.rules[i].law == .Chamfer })
+            of.push(p)
+        }
+    }
+    match rounded(sharp_sides(s, l), cuts) {
+        .Ok(v) => (v.0.clone(), v.1.clone())
+        .Err(k) => {
+            let p = s.at(of[k])
+            fail why("there is no room for the ${if cuts[k].flat { "cut" } else { "rounded" }} corner at ${std.text.fmt_f64_fixed_ties_even(p[0], 4)}, ${std.text.fmt_f64_fixed_ties_even(p[1], 4)} (point ${of[k] + 1}): make it smaller")
+        }
+    }
+}
+/// The arcs and lines that its corners have become, for showing them.
+pub fn Sketch.edges(s: Sketch) -> Vec<Side> {
+    let out: Vec<Side> = []
+    let all = loops(s) ?? []
+    for l in all { if (try outline(s, l)) is .Ok(o) { for i in 0..o.0.len() { if o.1[i] { out.push(o.0[i]) } } } }
+    out
+}
+/// Two sides of an outline meet at this point, and not smoothly.
+pub fn Sketch.is_corner(s: Sketch, p: u32) -> bool {
+    match try loops(s) {
+        .Ok(all) => {
+            for l in all { for i in 0..l.len() { if begins_at(s, l[i]) == .Some(p) { return !smooth(side_at(s, l[(i + l.len() - 1) % l.len()]), side_at(s, l[i])) } } }
+            false
+        }
+        // It is open there still.
+        .Err(_) => true
+    }
+}
+/// The same outline the other way around.
+priv fn turned_around(l: [Side]) -> Vec<Side> { [l[l.len() - 1 - i].back() for i in 0..l.len()] }
+/// How far around an arc goes. A whole circle begins where it ends.
+priv fn sweep(middle: [f64; 2], from: [f64; 2], to: [f64; 2], left: bool) -> f64 {
+    if from == to { return std.f64.TAU }
+    let a = less(from, middle)
+    let b = less(to, middle)
+    let x = a[1].atan2(a[0])
+    let y = b[1].atan2(b[0])
+    full(if left { y - x } else { x - y })
+}
+/// In how many straight parts a side is made.
+priv fn parts_of(s: Side, steps: u32) -> u64 {
+    match s {
+        .Line { .. } => 1
+        .Arc { middle, from, to, left, .. } => std.num.max((steps.to_f64() * sweep(middle, from, to, left) / std.f64.TAU - 1.0e-9).ceil().to_u64(), if from == to { 3 } else { 2 })
+    }
+}
+priv fn counts_of(l: [Side], steps: u32) -> Vec<u64> { [parts_of(s, steps) for s in l] }
+/// An outline in straight parts: the places where each begins.
+pub fn ring(l: [Side], steps: u32) -> Vec<[f64; 2]> { ring_of(l, counts_of(l, steps)) }
+/// The same with so many parts for each side.
+priv fn ring_of(l: [Side], counts: [u64]) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for i in 0..l.len() {
+        match l[i] {
+            .Line { from, .. } => out.push(from)
+            .Arc { middle, radius, from, to, left } => {
+                let a = less(from, middle)
+                let start = a[1].atan2(a[0])
+                let far = sweep(middle, from, to, left)
+                out.push(from)
+                for k in 1..counts[i] {
+                    let (sin, cos) = (start + far * k.to_f64() / counts[i].to_f64() * (if left { 1.0 } else { -1.0 })).sin_cos()
+                    out.push(if radius > 0.0 { [middle[0] + radius * cos, middle[1] + radius * sin] } else { from })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A straight part of an outline, in the box that it has.
+@derive(Copy)
+priv struct Part { x0: f64, x1: f64, y0: f64, y1: f64, ring: u32, k: u32 }
+/// From left to right, so that each is only compared with those that are beside it.
+priv fn from_left(mut l: Vec<Part>) { l.sort_by({ (a: Part, b: Part) -> Ordering => by_number(a.x0, b.x0) }) }
+/// Whether any two parts of these outlines cross or touch, but for those that follow each other.
+priv fn crosses(all: [Vec<[f64; 2]>]) -> bool {
+    let parts: Vec<Part> = []
+    for i in 0..all.len() { for k in 0..all[i].len() {
+        let a = all[i][k]
+        let b = all[i][(k + 1) % all[i].len()]
+        parts.push(Part { x0: a[0].min(b[0]), x1: a[0].max(b[0]), y0: a[1].min(b[1]), y1: a[1].max(b[1]), ring: i.to_u32(), k: k.to_u32() })
+    } }
+    from_left(mut parts)
+    for n in 0..parts.len() {
+        let p = parts[n]
+        for m in n + 1..parts.len() {
+            let q = parts[m]
+            if q.x0 > p.x1 { break }
+            if q.y0 > p.y1 || q.y1 < p.y0 { continue }
+            let r: view Vec<[f64; 2]> = all[p.ring.to_u64()]
+            let s: view Vec<[f64; 2]> = all[q.ring.to_u64()]
+            let k = p.k.to_u64()
+            let l = q.k.to_u64()
+            if p.ring == q.ring && ((k + 1) % r.len() == l || (l + 1) % r.len() == k) { continue }
+            if cross(r[k], r[(k + 1) % r.len()], s[l], s[(l + 1) % s.len()]) { return true }
+        }
+    }
+    false
+}
+/// Twice what a ring goes around: less than none if it is clockwise.
+priv fn double_area(r: [[f64; 2]]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..r.len() { sum += turn(r[i], r[(i + 1) % r.len()]) }
+    sum
+}
+/// The parts of the plane that its outlines go around: one in another is a hole, and one in that is a part again.
+pub fn Sketch.regions(s: Sketch) -> Vec<Region> fails { SketchWhy } {
+    // As it will be made, and as nearly round as it is in a STEP file.
+    let steps = s.body.steps
+    let all = loops(s)?
+    let sides: Vec<Vec<Side>> = []
+    let rings: Vec<Vec<[f64; 2]>> = []
+    for l in all {
+        let o = outline(s, l)?.0
+        if double_area(ring(o, steps)) < 0.0 { o = turned_around(o) }
+        rings.push(ring(o, steps))
+        sides.push(move o)
+    }
+    if crosses(rings) { fail why("lines of the outline cross or touch") }
+    if steps < ROUND && s.traits.any({ t => !t.guide && !t.draft.is_line() }) {
+        let finer: Vec<Vec<[f64; 2]>> = [ring(l, ROUND) for l in sides]
+        if crosses(finer) { fail why("lines of the outline cross or touch") }
+    }
+    let n = sides.len()
+    // A corner that is cut off past a hole would let it out, or take in what was beside it.
+    if s.rules.any({ r => r.law.is_edge() }) {
+        let sharp: Vec<Vec<[f64; 2]>> = [ring(sharp_sides(s, l), steps) for l in all]
+        // Of each a place that is still on it.
+        for i in 0..n { for j in 0..n { if i != j && inside(sharp[i][0], sharp[j]) != inside(rings[i][0], rings[j]) { fail why("a corner is rounded or cut off past another outline: make it smaller") } } }
+    }
+    let deep: Vec<u64> = []
+    for i in 0..n {
+        let d: u64 = 0
+        for j in 0..n { if i != j && inside(rings[i][0], rings[j]) { d += 1 } }
+        deep.push(d)
+    }
+    let out: Vec<Region> = []
+    for i in 0..n {
+        if deep[i] % 2 == 1 { continue }
+        let holes: Vec<Vec<Side>> = [turned_around(sides[j]) for j in 0..n if deep[j] == deep[i] + 1 && inside(rings[j][0], rings[i])]
+        out.push(Region { outer: sides[i].clone(), holes })
+    }
+    out
+}
+
+/// How far the edges below and above are rounded: only a solid with a depth has those.
+pub fn Sketch.rims(s: Sketch) -> (f64, f64) { if s.body.make == .Extrude { (s.body.bottom, s.body.top) } else { (0.0, 0.0) } }
+/// From where to where it goes up.
+pub fn Sketch.span(s: Sketch) -> (f64, f64) {
+    let d = s.body.depth
+    if s.body.both { (-d.abs() * 0.5, d.abs() * 0.5) } else { (d.min(0.0), d.max(0.0)) }
+}
+/// A part of the plane as it is where the edge of its solid is rounded by so much inward.
+pub fn Sketch.within(s: Sketch, r: Region, d: f64) -> Option<Region> {
+    let .Some(outer) = inset(r.outer, d) else { return .None }
+    let out = Region { outer: outer.clone(), holes: [] }
+    for h in r.holes {
+        if !s.body.holes {
+            out.holes.push(h.clone())
+            continue
+        }
+        let .Some(l) = inset(h, d) else { return .None }
+        out.holes.push(l.clone())
+    }
+    .Some(out)
+}
+/// Without corners that follow each other at one place.
+priv fn thinned(l: [Side], steps: u32) -> Vec<[f64; 2]> {
+    let r = ring(l, steps)
+    r.dedup()
+    while r.len() > 1 && r[0] == r[r.len() - 1] { let _ = r.try_pop() }
+    r
+}
+/// The same for the face that is left at the end, if there is room for it: nothing crosses or grows past something else.
+priv fn shrunk(s: Sketch, r: Region, d: f64, steps: u32) -> Option<Region> {
+    let .Some(n) = s.within(r, d) else { return .None }
+    let all: Vec<Vec<[f64; 2]>> = [thinned(n.ring(i), steps) for i in 0..n.count()]
+    for l in all { if l.len() < 3 { return .None } }
+    if crosses(all) || sides_meet(n) { return .None }
+    // One that has grown past another touches it nowhere either.
+    for i in 1..all.len() {
+        if !inside(all[i][0], all[0]) { return .None }
+        for j in 1..all.len() { if i != j && inside(all[i][0], all[j]) { return .None } }
+    }
+    .Some(n.clone())
+}
+/// Between straight parts there may be room that the true circles don't have.
+priv fn sides_meet(n: Region) -> bool {
+    let sides: Vec<Part> = []
+    for i in 0..n.count() { for k in 0..n.ring(i).len() {
+        let own = (i.to_u32(), k.to_u32())
+        sides.push(match n.ring(i)[k] {
+            .Line { from: p, to: q } => Part { x0: p[0].min(q[0]), x1: p[0].max(q[0]), y0: p[1].min(q[1]), y1: p[1].max(q[1]), ring: own.0, k: own.1 }
+            .Arc { middle: c, radius: r, .. } => Part { x0: c[0] - r, x1: c[0] + r, y0: c[1] - r, y1: c[1] + r, ring: own.0, k: own.1 }
+        })
+    } }
+    from_left(mut sides)
+    for x in 0..sides.len() {
+        let p = sides[x]
+        for y in x + 1..sides.len() {
+            let q = sides[y]
+            if q.x0 > p.x1 { break }
+            let l = n.ring(p.ring.to_u64()).len()
+            // Those that follow each other meet anyway, also over one that has come to a place.
+            let far = if p.ring == q.ring { (p.k.to_u64() + l - q.k.to_u64()) % l } else { 0 }
+            let next = p.ring == q.ring && (far <= 2 || far + 2 >= l)
+            if q.y0 <= p.y1 && q.y1 >= p.y0 && !next && touch(n.ring(p.ring.to_u64())[p.k.to_u64()], n.ring(q.ring.to_u64())[q.k.to_u64()]) { return true }
+        }
+    }
+    false
+}
+/// How far its edge can be rounded, below `d`: a number of three digits, for which there is room; or 0.
+priv fn room(s: Sketch, r: Region, d: f64) -> f64 {
+    let a: f64 = 0.0
+    let b = d
+    for _ in 0..16 {
+        let m = (a + b) * 0.5
+        if shrunk(s, r, m, std.num.min(s.body.steps, 64)).is_some() { a = m } else { b = m }
+    }
+    if !(a > 0.0) { return 0.0 }
+    let k = 10.0f64.pow(2.0 - a.log10().floor())
+    let v = (a * k * (1.0 + 1.0e-4)).floor()
+    // What is said has to be true. It isn't always so that less fits if more does.
+    for i in 0..24 {
+        if v < 1.0 { break }
+        if shrunk(s, r, v / k, s.body.steps).is_some() { return v / k }
+        v = if i < 3 { v - 1.0 } else { (v * 0.8).floor() }
+    }
+    0.0
+}
+/// A number of a few digits as one writes it.
+pub fn plain(v: f64) -> str {
+    let t = std.text.fmt_f64_fixed_ties_even(v, 12)
+    while t.ends_with("0") { t = t[..t.len() - 1].clone() }
+    if t.ends_with(".") { t[..t.len() - 1].clone() } else { t }
+}
+pub fn Sketch.rim(s: Sketch, r: Region, d: f64) -> Region fails { SketchWhy } {
+    if shrunk(s, r, d, s.body.steps) is .Some(n) { return n.clone() }
+    let v = room(s, r, d)
+    fail why(if v > 0.0 { "the edge above or below is rounded by ${std.text.fmt_f64_fixed_ties_even(d, 4)}, and there is room for ${plain(v)} at most: the narrowest place and the smallest rounded corner decide that" } else { "there is no room to round the edge above or below" })
+}
+/// Above and below as far as there is room, but no further than they are.
+pub fn Sketch.eased(s: Sketch) -> Option<Body> {
+    let b = s.body
+    let .Ok(all) = try s.regions() else { return .None }
+    for r in all {
+        if b.top > 0.0 && shrunk(s, r, b.top, b.steps).is_none() { b.top = room(s, r, b.top) }
+        if b.bottom > 0.0 && shrunk(s, r, b.bottom, b.steps).is_none() { b.bottom = room(s, r, b.bottom) }
+    }
+    let (low, high) = s.span()
+    let deep = (high - low) * 0.999
+    if b.top + b.bottom > deep { if b.top >= b.bottom { b.top = (deep - b.bottom).max(0.0) } else { b.bottom = (deep - b.top).max(0.0) } }
+    .Some(b)
+}
