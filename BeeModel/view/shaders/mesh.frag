@@ -5,9 +5,16 @@
 #define NET(i) nets[i]
 #define NET_SMALL
 #include "net.glsl"
+#ifdef INK
+#include "oct.glsl"
+#endif
 layout(location=0) in vec3 n; layout(location=1) flat in vec3 color; layout(location=2) flat in uint mirror; layout(location=3) in vec3 at; layout(location=4) flat in vec4 surface; layout(location=5) in vec3 own; layout(location=6) flat in vec4 cover;
 layout(location=7) in vec2 mapped; layout(location=8) flat in uint which;
+#ifdef INK
+layout(location=0) out uvec2 o; // what is there, and how it lies: for ink.frag
+#else
 layout(location=0) out vec4 o;
+#endif
 layout(constant_id=0) const bool only_holes = false; // it is only for how far everything is
 layout(constant_id=1) const bool all_detail = false; // every layer of noise, however little of the screen it gets
 // A studio: a bright ceiling, a dark floor, and three lamps, which are softer in what is rough.
@@ -51,6 +58,16 @@ vec3 material(vec3 m, vec3 view, bool behind) {
         base = f.color; metal = f.metallic; rough = f.roughness;
     }
     base = covered(base);
+    const uint glow = floatBitsToUint(surface.z);
+    const vec3 shines = vec3(glow & 1023u, glow >> 10 & 1023u, glow >> 20 & 1023u) * 0.003, toon = toon_of(floatBitsToUint(objects[which].wear.y));
+    if (toon.x > 0.0) {
+        // Drawn, not lit: its colour in flat steps, as step_of in render/src/toon.blood has them.
+        const float part = 0.3 * (0.5 + 0.5 * m.z) + max(dot(m, normalize(vec3(-0.55, -0.6, 0.75))), 0.0) + 0.29 * max(dot(m, normalize(vec3(0.85, -0.15, 0.35))), 0.0) + 0.23 * max(dot(m, normalize(vec3(0.1, 0.9, 0.5))), 0.0);
+        // A step's edge is as soft as a pixel is wide.
+        const float along = pow(clamp(part, 0.0, 1.0), 0.6666667) * toon.x, next = round(along);
+        const float k = min(next - 1.0 + clamp((along - next) / max(fwidth(along), 1e-6) + 0.5, 0.0, 1.0), toon.x - 1.0);
+        return pow(clamp(base * (toon.y + (1.0 - toon.y) * max(k, 0.0) / (toon.x - 1.0)) + shines, 0.0, 1.0), vec3(1.0 / 2.2));
+    }
     rough = clamp(rough, 0.02, 1.0);
     float facing = max(dot(m, view), 1e-3);
     vec3 light = mix(vec3(0.17, 0.165, 0.16), vec3(0.46, 0.48, 0.52), 0.5 + 0.5 * m.z)
@@ -66,12 +83,20 @@ vec3 material(vec3 m, vec3 view, bool behind) {
     float clear = surface.w * (1.0 - metal);
     if (clear > 0.0) body = mix(body, studio(normalize(refract(-view, m, 0.75) - 0.2 * m), max(rough, 0.25)) * sqrt(base), clear * 0.85);
     vec3 c = body + studio(reflect(-view, m), rough) * spec;
-    uint glow = floatBitsToUint(surface.z);
-    c += vec3(glow & 1023u, glow >> 10 & 1023u, glow >> 20 & 1023u) * 0.003;
+    c += shines;
     // What is brighter than the screen can show goes to white slowly.
     c = mix(c, 1.0 - 0.36 / (c + 0.2), step(0.4, c));
     return pow(max(c, 0.0), vec3(1.0 / 2.2));
 }
+#ifdef INK
+uint leant(vec3 d) { return packSnorm4x8(vec4(oct(d), 0, 0)) & 0xffffu; }
+void main() {
+    covered(vec3(1));
+    vec3 m = normalize(n), f = cross(dFdx(at), dFdy(at));
+    if (gl_FrontFacing == (mirror == 1u)) m = -m;
+    o = uvec2(which + 1u, leant(m) | leant(dot(f, f) > 0.0 ? normalize(f) : m) << 16);
+}
+#else
 void main() {
     if (only_holes) { covered(vec3(1)); o = vec4(0); return; }
     vec3 m = normalize(n);
@@ -92,3 +117,4 @@ void main() {
     float sky = 0.5 + 0.5 * m.z;
     o = vec4(color * (0.22 + 0.62 * key + 0.16 * fill + 0.16 * sky), 1);
 }
+#endif

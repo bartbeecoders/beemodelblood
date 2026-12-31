@@ -2,6 +2,29 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.18.0] - 2026-12-31
+
+The cartoon look. Things can be drawn instead of lit: their colours in a few flat steps, with lines of ink around them. `./run.sh cartoon` opens the film about the cookie like that.
+
+### Colours and lines
+
+- Properties, Material, has Cartoon: Cartoon look gives three steps and a line. Steps goes from 2 to 6, Darkest step says how deep the shadows are, and Ink line and Ink colour are for the line. Each material has its own, and Like this for all gives everything the same.
+- Render, Cartoon look for all turns the whole scene into a cartoon and back. Colours stay what they are.
+- Lines go around things, where one thing touches another, and along sharp bends. They are finer on small things, such as eyes, and on what is far away.
+- The shadows of things fall as flat patches with a sharp edge, and lamps still give their colour.
+
+### Where it shows
+
+- The 3D view shows it in Material and Rendered, and pictures and films have it. The graphics card and the processor draw the same.
+- What is drawn has no grain, so it needs few samples: 12 to 16 are enough for smooth edges.
+- `.bee` files keep it. Earlier versions open such a file and leave it out, and so do GLB, OBJ and STL files.
+- `material.cartoon` does it by a command, for what is selected or with `all=true`, and `object.set` has `steps`, `darkest`, `ink` and `ink_color`. The assistant knows them too.
+
+### Good to know
+
+- What is drawn throws back no reflections, and glass that is drawn isn't clear. Mirrors and glass that aren't drawn show drawn things in flat colours, but without their lines.
+- The sun in a photograph all around makes no sharp shadows on drawn things; a Sun light does.
+
 ## [0.17.0] - 2026-12-31
 
 Ready for YouTube. BeeModel knows where the things in a film come from, and puts all that an upload needs in one folder. `./run.sh youtube` opens the film about the cookie with that in sight. Uploading stays with you.

@@ -21,7 +21,7 @@
 #define VIEWS 32u
 #define STEP 256u // from one camera to the next: no GPU asks for more
 #define CHUNK 64u // objects that are looked at together, as in cull.comp
-#define BINDINGS 10u
+#define BINDINGS 11u
 
 typedef struct { uint32_t at, size; } Range;
 typedef struct { BeeBuf b, map; Range *free; uint32_t n, room; } Page; // `map`: half as large, made if a mesh needs it; `free` in order, never two that touch
@@ -52,7 +52,9 @@ static BeeImg color, depth, flat_depth, mask, mask_depth; static int iw, ih;
 static VkDescriptorSetLayout dsl; static VkDescriptorPool pool; static VkDescriptorSet dset[FRAMES]; static VkPipelineLayout layout;
 static bool rays; // meshes are followed by rays too
 static bool worn; // something has nodes
-static VkPipeline depth_pipe, seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, edit_pipe[2][3]; // tints, lines and dots; the first without depth
+static bool inky; // something has lines of ink
+static BeeImg there; // what is where, for those: made when they are first needed
+static VkPipeline depth_pipe, seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, there_pipe, ink_pipe, edit_pipe[2][3]; // tints, lines and dots; the first without depth
 
 static void *grown(void *p, uint32_t *room, uint32_t want, size_t each) {
     if (want <= *room) return p;
@@ -186,6 +188,8 @@ int32_t bee_view_scene(const float *o, size_t on, const uint32_t *r, size_t rn, 
     if (on) memcpy(a, o, on * 4);
     if (rn) { memcpy(b, r, rn * 4); memcpy(e, s, sn * 4); }
     free(object); free(run); free(ball); free(net); object = a; run = b; ball = e; net = d; net_n = (uint32_t)wn; object_n = n; run_n = (uint32_t)(rn / 4); version++;
+    inky = false;
+    for (uint32_t i = 0; i < n && !inky; i++) inky = ((const uint32_t *)object)[(size_t)i * OBJECT + 25] >> 16 != 0;
     worn = false;
     for (uint32_t i = 0; i < n && !worn; i++) worn = ((const uint32_t *)object)[(size_t)i * OBJECT + 24] != 0;
     return 1;
@@ -250,19 +254,22 @@ static bool room(BeeBuf *b, size_t size, VkBufferUsageFlags use) {
     bee_buf_free(b);
     return bee_buf_new(b, size + size / 2 + 256, use, false);
 }
-static VkDescriptorType kind_of(uint32_t binding) { return binding == 0 || binding >= 5 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : binding == 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; }
+static VkDescriptorType kind_of(uint32_t binding) { return binding == 0 || (binding >= 5 && binding < 10) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : binding == 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; }
 static bool drawn(int k, const Run *r, bool wired, bool filled) { return mesh[r->mesh].used && (k == WIRE ? wired && mesh[r->mesh].lines : k == EDGED ? filled && (r->selected & 2) && mesh[r->mesh].lines : filled && !(r->selected & 2) && (k == SOLID || r->selected)); }
 static bool prepare(int w, int h, unsigned f) {
     for (uint32_t i = 0; i < old_n;) if (bee_frames() - old[i].frame >= FRAMES) { range_free(old[i].page, old[i].at, old[i].size); old[i] = old[--old_n]; } else i++;
     if (iw != w || ih != h) { // the device is idle when the window's size changes
         BeeImg *all[] = {&color, &depth, &flat_depth, &mask, &mask_depth};
         for (int i = 0; i < 5; i++) bee_img_free(all[i]);
+        bee_img_free(&there);
         iw = ih = 0;
         const VkImageUsageFlags d = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, s = VK_IMAGE_USAGE_SAMPLED_BIT;
         if (!bee_img_new(&color, w, h, BEE_FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, SAMPLES) || !bee_img_new(&depth, w, h, DEPTH, d, SAMPLES) || !bee_img_new(&flat_depth, w, h, DEPTH, d | s, VK_SAMPLE_COUNT_1_BIT) ||
             !bee_img_new(&mask, w, h, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | s, VK_SAMPLE_COUNT_1_BIT) || !bee_img_new(&mask_depth, w, h, DEPTH, d | s, VK_SAMPLE_COUNT_1_BIT)) return false;
         iw = w; ih = h;
     }
+    // Without room for them there are no lines.
+    if (inky && !there.v && !bee_img_new(&there, w, h, VK_FORMAT_R32G32_UINT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_SAMPLE_COUNT_1_BIT)) bee_img_free(&there);
     bool wired = false, filled = false;
     for (uint32_t i = 0; i < views; i++) if (camera[i][43] < 0.5f) wired = true; else filled = true;
     static bool had_wired, had_filled;
@@ -317,10 +324,10 @@ static bool prepare(int w, int h, unsigned f) {
         frame[f].version = version;
     }
     VkDescriptorBufferInfo b[BINDINGS] = {{frame[f].objects.b, 0, VK_WHOLE_SIZE}, {frame[f].camera.b, 0, sizeof camera[0]}, {}, {}, {}, {frame[f].edit.b, 0, (VkDeviceSize)edit.n * 4 + 16 < limits.maxStorageBufferRange ? (VkDeviceSize)edit.n * 4 + 16 : (VkDeviceSize)edit.n * 4}, {frame[f].chunks.b, 0, VK_WHOLE_SIZE}, {frame[f].cmds.b, 0, VK_WHOLE_SIZE}, {frame[f].seen.b, 0, VK_WHOLE_SIZE}, {frame[f].nets.b, 0, VK_WHOLE_SIZE}};
-    VkDescriptorImageInfo im[3] = {{0, mask.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, mask_depth.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, flat_depth.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkDescriptorImageInfo im[4] = {{0, mask.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, mask_depth.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, flat_depth.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {0, there.v ? there.v : mask.v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet ws[BINDINGS];
     for (uint32_t i = 0; i < BINDINGS; i++) ws[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset[f], .dstBinding = i, .descriptorCount = 1,
-        .descriptorType = kind_of(i), .pBufferInfo = i < 2 || i > 4 ? &b[i] : 0, .pImageInfo = i < 2 || i > 4 ? 0 : &im[i - 2]};
+        .descriptorType = kind_of(i), .pBufferInfo = i < 2 || (i > 4 && i < 10) ? &b[i] : 0, .pImageInfo = i == 10 ? &im[3] : i < 2 || i > 4 ? 0 : &im[i - 2]};
     vkUpdateDescriptorSets(dev, BINDINGS, ws, 0, 0);
     return true;
 }
@@ -408,11 +415,13 @@ static void record(VkCommandBuffer c, VkImageView target, const float clear[4], 
     ka.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT; ka.resolveImageView = target; ka.resolveImageLayout = cl;
     za.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT; za.resolveImageView = flat_depth.v; za.resolveImageLayout = dl;
     vkCmdBeginRendering(c, &(VkRenderingInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = all, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ka, .pDepthAttachment = &za});
+    bool inks[VIEWS] = {}, any = false; // the views that show materials and have no lines yet
     for (uint32_t i = 0, traced = 0; i < views; i++) {
         look(c, f, i);
         const bool wire = camera[i][43] < 0.5f, light = camera[i][43] > 2.5f && bee_trace_draw(c, traced++, &camera[i][32]);
         // Over it only what is drawn on top, for which it has to be known how far everything is.
         if (light) look(c, f, i);
+        inks[i] = inky && there.v && !wire && !light && camera[i][43] > 1.5f && chunks_of(SOLID); any = any || inks[i];
         // Nodes are much work for each place: first how far everything is, and then only what is seen.
         const bool twice = worn && !wire && !light && camera[i][43] > 1.5f;
         if (twice) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_pipe); objects(c, f, i, SOLID); }
@@ -425,6 +434,26 @@ static void record(VkCommandBuffer c, VkImageView target, const float clear[4], 
         edited(c, edit.through || wire);
     }
     vkCmdEndRendering(c);
+    // `target` was written by the resolve above, and by the lines.
+    const VkDependencyInfo again = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &(VkMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = cs, .srcAccessMask = cw, .dstStageMask = cs, .dstAccessMask = cw}};
+    VkRenderingAttachmentInfo ta = attach(target, false, true); ta.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    const VkRenderingInfo over = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = all, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ta};
+    if (any) {
+        bee_barrier(c, there.i, ca, none, cl, cs | fs, cw, cs, cw);
+        bee_barrier(c, mask_depth.i, da, none, dl, ds | fs, dw, ds, dw);
+        VkRenderingAttachmentInfo ia = attach(there.v, false, true), iz = attach(mask_depth.v, true, true);
+        vkCmdBeginRendering(c, &(VkRenderingInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = all, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ia, .pDepthAttachment = &iz});
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, there_pipe);
+        for (uint32_t i = 0; i < views; i++) if (inks[i]) { look(c, f, i); objects(c, f, i, SOLID); }
+        vkCmdEndRendering(c);
+        bee_barrier(c, there.i, ca, cl, rl, cs, cw, fs, sr);
+        bee_barrier(c, mask_depth.i, da, dl, rl, ds, dw, fs, sr);
+        vkCmdPipelineBarrier2(c, &again);
+        vkCmdBeginRendering(c, &over);
+        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, ink_pipe);
+        for (uint32_t i = 0; i < views; i++) if (inks[i]) { look(c, f, i); vkCmdDraw(c, 3, 1, 0, 0); }
+        vkCmdEndRendering(c);
+    }
     if (!chunks_of(OUTLINED) || !views) return;
 
     bee_barrier(c, mask.i, ca, none, cl, cs | fs, cw, cs, cw);
@@ -437,10 +466,8 @@ static void record(VkCommandBuffer c, VkImageView target, const float clear[4], 
     bee_barrier(c, mask.i, ca, cl, rl, cs, cw, fs, sr);
     bee_barrier(c, mask_depth.i, da, dl, rl, ds, dw, fs, sr);
     bee_barrier(c, flat_depth.i, da, dl, rl, ds | cs, dw | cw, fs, sr);
-    // `target` was written by the resolve above.
-    vkCmdPipelineBarrier2(c, &(VkDependencyInfo){.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &(VkMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = cs, .srcAccessMask = cw, .dstStageMask = cs, .dstAccessMask = cw}});
-    VkRenderingAttachmentInfo ta = attach(target, false, true); ta.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    vkCmdBeginRendering(c, &(VkRenderingInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = all, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ta});
+    vkCmdPipelineBarrier2(c, &again);
+    vkCmdBeginRendering(c, &over);
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, outline_pipe);
     for (uint32_t i = 0; i < views; i++) if (camera[i][43] >= 0.5f) { look(c, f, i); vkCmdDraw(c, 3, 1, 0, 0); }
     vkCmdEndRendering(c);
@@ -448,9 +475,10 @@ static void record(VkCommandBuffer c, VkImageView target, const float clear[4], 
 static void close_(void) {
     BeeImg *all[] = {&color, &depth, &flat_depth, &mask, &mask_depth};
     for (int i = 0; i < 5; i++) bee_img_free(all[i]);
+    bee_img_free(&there); inky = false;
     for (uint32_t i = 0; i < pages; i++) { bee_buf_free(&page[i].b); bee_buf_free(&page[i].map); free(page[i].free); }
     for (int i = 0; i < FRAMES; i++) { bee_buf_free(&frame[i].objects); bee_buf_free(&frame[i].nets); bee_buf_free(&frame[i].cmds); bee_buf_free(&frame[i].chunks); bee_buf_free(&frame[i].seen); bee_buf_free(&frame[i].camera); bee_buf_free(&frame[i].patches); bee_buf_free(&frame[i].edit); }
-    VkPipeline p[] = {seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, depth_pipe};
+    VkPipeline p[] = {seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, depth_pipe, there_pipe, ink_pipe};
     for (size_t i = 0; i < sizeof p / sizeof p[0]; i++) vkDestroyPipeline(dev, p[i], 0);
     for (int i = 0; i < 6; i++) vkDestroyPipeline(dev, edit_pipe[i / 3][i % 3], 0);
     bee_trace_close();
@@ -460,7 +488,7 @@ static void close_(void) {
     ball = 0; copy = 0; dirty = 0; copy_n = copy_room = dirty_n = dirty_room = 0; version++;
     mesh = 0; old = 0; patch = 0; patch_data = 0; object = 0; run = 0; pages = meshes = 0; open_ = false;
     old_n = old_room = patch_n = patch_room = object_n = run_n = views = 0; patch_size = patch_data_room = 0; iw = ih = 0;
-    depth_pipe = seen_pipe = mesh_pipe = grid_pipe = mask_pipe = outline_pipe = wire_pipe = cull_pipe = 0; layout = 0; pool = 0; dsl = 0;
+    depth_pipe = seen_pipe = mesh_pipe = grid_pipe = mask_pipe = outline_pipe = wire_pipe = cull_pipe = there_pipe = ink_pipe = 0; layout = 0; pool = 0; dsl = 0;
     free(edit.words); memset(&edit, 0, sizeof edit); memset(edit_pipe, 0, sizeof edit_pipe);
     memset(frame, 0, sizeof frame);
 }
@@ -470,6 +498,10 @@ static const uint32_t mesh_vs[] = {
 #include "view/mesh.vert.inc"
 }, mesh_fs[] = {
 #include "view/mesh.frag.inc"
+}, there_fs[] = {
+#include "view/there.frag.inc"
+}, ink_fs[] = {
+#include "view/ink.frag.inc"
 }, mask_vs[] = {
 #include "view/mask.vert.inc"
 }, mask_fs[] = {
@@ -550,7 +582,7 @@ int32_t bee_view_open(void) {
     if (!g->features.multiDrawIndirect || !g->features.drawIndirectFirstInstance) return 0;
     VkDescriptorSetLayoutBinding b[BINDINGS];
     for (uint32_t i = 0; i < BINDINGS; i++) b[i] = (VkDescriptorSetLayoutBinding){i, kind_of(i), 1, i == 7 ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0};
-    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FRAMES * 6}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, FRAMES}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, FRAMES * 3}};
+    VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FRAMES * 6}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, FRAMES}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, FRAMES * 4}};
     bool ok = bee_pictures_open(g) && bee_ok(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = BINDINGS, .pBindings = b}, 0, &dsl), "the view's layout") &&
         bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = (VkDescriptorSetLayout[]){dsl, bee_pictures_layout()}, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)}}, 0, &layout), "the view's layout") &&
         bee_ok(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = FRAMES, .poolSizeCount = 3, .pPoolSizes = sizes}, 0, &pool), "the view's descriptors");
@@ -561,6 +593,8 @@ int32_t bee_view_open(void) {
         pipeline(&seen_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, false, false, false, false}) &&
         pipeline(&grid_pipe, grid_vs, sizeof grid_vs, grid_fs, sizeof grid_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false, false}) &&
         pipeline(&mask_pipe, mask_vs, sizeof mask_vs, mask_fs, sizeof mask_fs, (Kind){VK_FORMAT_R32_UINT, one, true, true, true, false, false, false}) &&
+        pipeline(&there_pipe, mesh_vs, sizeof mesh_vs, there_fs, sizeof there_fs, (Kind){VK_FORMAT_R32G32_UINT, one, true, true, true, false, false, false}) &&
+        pipeline(&ink_pipe, full_vs, sizeof full_vs, ink_fs, sizeof ink_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false, false}) &&
         pipeline(&outline_pipe, full_vs, sizeof full_vs, outline_fs, sizeof outline_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false, false}) &&
         pipeline(&wire_pipe, wire_vs, sizeof wire_vs, edit_fs, sizeof edit_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, true}) && culling();
     for (int seen = 0; ok && seen < 2; seen++) {

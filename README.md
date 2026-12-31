@@ -309,6 +309,16 @@ deleted at any time; the film doesn't need it. GIF films, numbered pictures and 
 
 Claude can have the film made as well, in the assistant or from outside: a line at the bottom of the window says what is asked, and nothing starts before you press Make film. `./run.sh filming` tests all this.
 
+### The cartoon look
+
+`./run.sh cartoon` opens the film about the cookie, drawn: flat colours in three steps, and lines of ink. Shift+Space plays it, F12 makes a picture.
+
+It belongs to a material. Properties, Material, Cartoon has Cartoon look, which gives three steps and a line; Steps, Darkest step, Ink line and Ink colour change that, and Like this for all gives all materials the same.
+Render, Cartoon look for all does that for a whole scene, and takes it away again. A line is as many pixels broad as Ink line says in a picture of 1080 lines, and at most a twelfth of the thing that it is on, so that eyes and what is
+far away don't turn black. The 3D view shows it in Material and Rendered. With Film on Standard in the settings of pictures, colours come out as they were chosen.
+
+In a script that is `run material.cartoon all=true steps=3 darkest=0.35 ink=4`, `run material.cartoon all=true off=true`, or for one thing `run object.set name=Cup steps=2 ink=6 ink_color=0.2,0,0`. `./run.sh drawing` tests all this.
+
 ### Ready for YouTube
 
 `./run.sh youtube` opens the film about the cookie with these two parts of Properties, Film, in sight.
