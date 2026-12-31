@@ -244,6 +244,23 @@ Each line belongs to a shot, and to a character or the narrator; how it is said 
 it as long as they take. The characters and sets of a script are empty folders at first, "still to be made". In a script of the window that is `run script.write`,
 `run script.ask text="…"`, and `run film.script` prints it.
 
+### Characters
+
+`./run.sh characters` opens a scene with all characters of the library, who move alike: Space plays it. View, With the characters shows the library beside any scene, and so does
+Add, Character…. There are eight to begin with. Click one, give it a name, a height and colours, and Add to the film puts it on the floor, beside whoever is there. Who is "still to be made" in a script can
+be chosen from the library too, with the button at their name on the script page or on the page Film of Properties.
+
+Every character is a folder of the Outliner with the same seventeen bones: Root, Hip, Chest, Neck and Head, and Arm, Forearm, Hand, Thigh, Shin and Foot with `.L` or `.R`, each behind
+the name, as in `Mika Arm.L`. In rest it stands with its arms to the sides and looks along -Y, so the same turn of the same bone looks alike on all of them.
+
+Save, below the pictures, keeps the character that is selected, with its bones and materials, for other films. Each is a `.bee` file in `~/.local/share/beemodel-blood/characters`,
+or in the folder that `BEE_CHARACTERS` names; those files can be opened, copied and given away. Take out of the library moves one to the folder `taken out` there. For a figure of your
+own, select its shapes and click Put bones in what is selected: its bones are guessed from its size, and can be moved after that. In a script of the window that is
+`run character.add like=Miso name=Tom height=1.2 top=0.1,0.3,0.8`, `run character.list`, `run character.bones name=Tom`, `run character.save`, which takes its keys along with `moves=true`, and `run view.bones`, which hides the
+bones or shows them. `./run.sh casting` tests all this.
+
+### A film of it
+
 Render, Make a film… renders the shots in their order; its choice "Of" takes all frames of the scene instead. In a script that is `run render.film path=~/x.mp4`, with
 `of=Scene` for the frames. `./run.sh filming` tests all this.
 

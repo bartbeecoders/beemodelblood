@@ -1,0 +1,110 @@
+namespace bee_ops
+
+priv fn stage() -> Editor { Editor.new(bee_scene.Scene.of(bee_files.File {})) }
+priv fn spot(e: Editor, name: str) -> bee_scene.Vec3 { if e.scene.named(name) is .Some(i) { e.scene.objects[i].place.point(bee_scene.Vec3.zero()) } else { bee_scene.Vec3.new(-999.0, 0.0, 0.0) } }
+
+test "a character is added in one step, with a name, a place and colours" {
+    let e = stage()
+    assert e.run("character.add like=mika name=Ada at=1,2,0 facing=90 height=2 top=0.1,0.2,0.9") is .Ok(t) && t.contains("Ada is in the film now, 2 m tall")
+    assert e.history.done.len() == 1 && spot(e, "Ada Root").minus(bee_scene.Vec3.new(1.0, 2.0, 0.0)).length() < 1.0e-4
+    let i = e.scene.named("Ada Top") ?? 0
+    assert e.scene.objects[i].looks[0].color == [0.1, 0.2, 0.9] && e.scene.objects[i].called[0] == "Ada Top"
+    assert e.scene.roles(bee_scene.SOMEBODY).len() == 1
+    // Others stand beside it, and not in it.
+    assert e.run("character.add like=Nib").is_ok() && e.run("character.add like=Nib").is_ok()
+    assert spot(e, "Nib 2 Root").minus(spot(e, "Nib Root")).length() > 1.0
+    for _ in 0..3 { assert e.run("edit.undo").is_ok() }
+    assert e.scene.visible().is_empty() && e.scene.movie.roles.is_empty() && e.scene.folders.is_empty()
+    assert e.run("edit.redo").is_ok() && e.scene.missing_bones(e.scene.folder_named("Ada") ?? 0).is_empty()
+}
+
+test "what can't be is said" {
+    let e = stage()
+    for t in [("character.add like=Nobody", "There are Mika, Nora"), ("character.add like=Pip height=-1", "tall"), ("character.save", "select somebody first"), ("character.save name=Pip", "no folder is called Pip"), ("character.forget name=Pip", "comes with BeeModel"), ("character.forget name=Bob", "no character Bob"), ("character.bones", "select the shapes")] {
+        let r = e.run(t.0)
+        dbg("${t.0}: ${if r is .Err(why) { why } else { "it went" }}")
+        assert r is .Err(why) && why.contains(t.1)
+    }
+    assert e.history.done.is_empty() && e.scene.visible().is_empty()
+    assert e.run("character.add like=Pip").is_ok() && e.run("character.save as=a/b") is .Err(why) && why.contains("a file can have")
+}
+
+test "somebody is kept in the library, and comes into another film" {
+    let e = stage()
+    assert e.run("character.add like=Pip name=Zoe at=4,0,0 facing=30").is_ok()
+    assert e.run("film.cast name=Zoe about=\"loves rain\"").is_ok()
+    assert e.run("material.set name=\"Zoe Skin\" color=0.1,0.9,0.1").is_ok() || e.run("select.object name=\"Zoe Body\"").is_ok()
+    assert e.run("character.save name=Zoe") is .Ok(t) && t == "Zoe is in the library"
+    assert e.shelf.news.len() == 1 && e.shelf.names()[0] == "Zoe" && e.shelf.about("zoe") == "loves rain"
+    // Not over it without a word.
+    assert e.run("character.save name=Zoe").is_err() && e.run("character.save name=Zoe replace=true").is_ok() && e.shelf.own.len() == 1
+    // As a program does it that reads the file again.
+    let other = stage()
+    let .Some(k) = Kept.of("Zoe", e.shelf.own[0].data.clone()) else { assert false; return }
+    other.shelf.put(move k)
+    assert other.run("character.add like=Zoe at=0,1,0") is .Ok(t) && t.contains("0.8 m tall")
+    let f = other.scene.folder_named("Zoe") ?? 0
+    assert other.scene.told_of(f) == "loves rain" && other.scene.missing_bones(f).is_empty() && spot(other, "Zoe Root").minus(bee_scene.Vec3.new(0.0, 1.0, 0.0)).length() < 1.0e-4
+    // With the arms down, as those that come with BeeModel.
+    assert spot(other, "Zoe Hand.L").z < spot(other, "Zoe Arm.L").z - 0.03
+    assert other.run("character.forget name=Zoe").is_ok() && other.shelf.own.is_empty() && other.shelf.news[0].data.is_none() && other.scene.folder_named("Zoe").is_some()
+    // Under another name everything in it is called so.
+    assert e.run("character.save name=Zoe as=Max").is_ok() && e.run("character.add like=Max").is_ok() && e.scene.named("Max Head").is_some()
+}
+
+test "a saved one keeps its keys only if that is asked" {
+    let e = stage()
+    assert e.run("character.add like=Nib").is_ok()
+    for o in ["key.insert name=\"Nib Head\" what=Rotation frame=1", "select.object name=\"Nib Head\"", "object.rotate axis=0,0,1 degrees=40", "key.insert name=\"Nib Head\" what=Rotation frame=20"] { assert e.run(o).is_ok() }
+    assert e.run("character.save name=Nib as=Still").is_ok() && e.run("character.save name=Nib as=Busy moves=true").is_ok()
+    assert e.run("character.add like=Still").is_ok() && e.run("character.add like=Busy").is_ok()
+    assert e.scene.objects[e.scene.named("Still Head") ?? 0].motion.is_empty() && !e.scene.objects[e.scene.named("Busy Head") ?? 0].motion.is_empty()
+}
+
+priv fn height_of(s: bee_scene.Scene, who: str, part: str) -> f32 { s.objects[s.named("$who $part") ?? 0].place.point(bee_scene.Vec3.zero()).z }
+test "the same movement fits every character" {
+    let s = bee_scene.Scene.of(paraded_file())
+    assert s.roles(bee_scene.SOMEBODY).len() == bee_scene.CAST.len()
+    for frame in [1i32, 7, 13, 49, 57, 84] {
+        let _ = s.show_frame(frame, std.u64.MAX)
+        for r in bee_scene.CAST {
+            let (left, right) = (height_of(s, r.0, "Foot.L") / r.2, height_of(s, r.0, "Foot.R") / r.2)
+            dbg("${r.0} at $frame: feet at $left and $right")
+            assert left > 0.0 && right > 0.0 && left < 0.16 && right < 0.16
+            // It waves with a hand that is higher than the shoulder, and walks with both below.
+            assert (height_of(s, r.0, "Hand.R") > height_of(s, r.0, "Arm.R")) == (frame == 49 || frame == 57)
+        }
+    }
+    for i in 0..s.objects.len() { for w in s.objects[i].said { assert w.is_none() } }
+}
+
+test "an AI takes characters, and keeps none" {
+    let e = stage()
+    let .Ok(d) = e.act("Cast", [ask_for("", "character.list"), ask_for("", "character.add like=Fern at=1,0,0")]) else { assert false; return }
+    dbg("${d.proposed} ${d.said[0]}")
+    assert !d.proposed && d.said[0].contains("\"Fern\": a quick white rabbit") && e.scene.named("Fern Head").is_some()
+    assert e.act("Keep", one("", "character.save name=Fern")).is_err() && e.act("Forget", one("", "character.forget name=Fern")).is_err() && e.shelf.own.is_empty()
+    // It moves what it brought at once.
+    assert does(mut e, "Turn", [bee_mcp.Order { on: .Some(["Fern Head"]), text: "object.rotate axis=0,0,1 degrees=20" }])
+    // And knows those of the user.
+    assert e.run("character.save name=Fern as=Holly").is_ok() && does(mut e, "Cast", one("", "character.add like=Holly at=-1,0,0")) && e.scene.named("Holly Head").is_some()
+}
+
+test "a figure of one's own gets the standard bones" {
+    let e = stage()
+    put(mut e, "Sphere", "Mo head", "0,0,1.6", "0,0,0", "0.5,0.5,0.6", "0.8,0.5,0.3", "")
+    put(mut e, "Sphere", "Mo body", "0,0,1.0", "0,0,0", "0.5,0.4,0.8", "0.2,0.5,0.3", "")
+    put(mut e, "Cylinder", "Mo arms", "0,0,1.25", "0,90,0", "0.16,0.16,1.6", "0.8,0.5,0.3", "")
+    for x in ["0.14", "-0.14"] { put(mut e, "Cylinder", "Mo leg", "$x,0,0.35", "0,0,0", "0.18,0.18,0.7", "0.2,0.2,0.3", "") }
+    assert e.run("select.all").is_ok()
+    let r = e.run("character.bones name=Mo head=0.3 arms=1.25 legs=0.14 hips=0.68")
+    assert r.is_ok()
+    let f = e.scene.folder_named("Mo") ?? 0
+    assert e.scene.missing_bones(f).is_empty() && e.scene.in_folder(f).len() == 22 && e.scene.role_of(f).is_some()
+    assert e.run("character.bones name=Mo") is .Err(why) && why.contains("has bones already")
+    assert e.run("character.save name=Mo") is .Ok(t) && t == "Mo is in the library"
+    assert e.run("character.add like=Mo at=3,0,0").is_ok()
+    // The arms are down.
+    assert spot(e, "Mo 2 Hand.L").z < 0.95
+    assert e.run("edit.undo").is_ok() && e.run("edit.undo").is_ok() && e.scene.named("Mo Root").is_none()
+}

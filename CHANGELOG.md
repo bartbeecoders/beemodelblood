@@ -2,6 +2,20 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.12.0] - 2026-12-31
+
+A library of characters. `./run.sh characters` opens a scene with all eight of them, moving.
+
+### Characters
+
+- The library, a new editor: Mika, Nora, Otto, Oslo the bear, Miso the cat, Fern the rabbit, Nib the robot and Pip the chick, each with a picture. Give one a name, a height and colours of your own, and add it to the film.
+- They all have the same seventeen bones with the same names, such as Hip, Arm.L and Foot.R, so a movement made for one fits all.
+- Save a character of your film with its bones and materials, and use it in another one. Each is an ordinary `.bee` file in a folder of your own. What you take out of the library goes to a folder beside it, and isn't deleted.
+- Put bones in what is selected gives a figure that you made yourself the same bones.
+- Who is still to be made can be chosen from the library: from the script page, and from the page Film in Properties. They get the name and the place that the film has for them.
+- The assistant knows the library, adds characters from it, and can give them colours.
+- A button in the head of a 3D view hides the bones.
+
 ## [0.11.0] - 2026-12-31
 
 From an idea to a script. `./run.sh script` opens the page with the small film in it.
