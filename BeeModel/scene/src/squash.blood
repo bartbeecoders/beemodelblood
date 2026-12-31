@@ -1,0 +1,99 @@
+/// Squash and stretch of characters, as drawn cartoons have it: whoever jumps gets long in the air and flat where they land, and stays as large as
+/// before by getting thinner or broader. It is in the size of their Root, which gets keys for it as the bones do for the rest.
+namespace bee_scene
+
+/// The most that there can be of it; 1 is the usual.
+pub const SQUASHES: f32 = 2.0
+
+/// How many times as high somebody is in a jump. `u`: how much of the way through the air is behind them; `down`: how much they crouch.
+fn jumped(much: f32, u: f32, down: f32) -> f32 {
+    if much <= 0.0 { return 1.0 }
+    let e: f32 = 0.0
+    if u <= 1.0 {
+        // The faster, the longer.
+        let fast = if u <= 0.0 { 1.0f32 } else { (1.0 - 2.0 * u).abs().pow(1.5) }
+        e = 0.3 * fast * smooth((u + 0.1) / 0.14) * smooth((1.0 - u) / 0.04)
+        if u < 0.0 { e -= 0.26 * down }
+    } else {
+        // Flat at once, and then a little too long, and a little too flat.
+        let t = u - 1.0
+        e = -0.55 * smooth(t / 0.1) * (-5.0 * t).exp() * ((t - 0.1).max(0.0) * 1.9 * 2.0 * std.f32.PI).cos() * smooth((1.66 - u) / 0.15)
+    }
+    (e * much).max(-0.95).min(0.65).exp()
+}
+/// How high a jump is at `u`, from 0 to 1: the more of it, the longer it hangs at its top.
+fn hangs(u: f32, much: f32) -> f32 { if much <= 0.0 { 4.0 * u * (1.0 - u) } else { 1.0 - (1.0 - 2.0 * u).abs().pow(2.0 + 0.8 * much) } }
+/// The same after `x` of `all` steps: long over the foot that stands, or in the air, and flat between.
+fn paced(a: bee_files.Act, x: f32, all: f32) -> f32 {
+    if a.squash <= 0.0 { return 1.0 }
+    let (most, from) = match a.kind { RUN => (0.17f32, 0.32f32), SNEAK => (0.06f32, 0.0f32), _ => (0.075f32, 0.0f32) }
+    (-(((x - from) * 2.0 * std.f32.PI).cos()) * most * a.squash * smooth(x) * smooth(all - x)).exp()
+}
+/// So many seconds after somebody began to sit down: the seat stops them.
+fn seated_down(a: bee_files.Act, t: f32) -> f32 {
+    let on = t - 0.5
+    if a.squash <= 0.0 || on <= 0.0 { return 1.0 }
+    (-0.3 * a.squash * smooth(on / 0.12) * (-5.0 * on).exp() * ((on - 0.12).max(0.0) * 2.6 * 2.0 * std.f32.PI).cos()).exp()
+}
+/// How high it is, seen from Root, what stays where it is: the ground, the feet in the air, or the seat.
+fn Build.pivot(b: Build, f: Figure) -> f32 {
+    if f.stretch == 1.0 { return 0.0 }
+    let feet = b.seen(f, f.feet[0]).z.min(b.seen(f, f.feet[1]).z) - b.ankle
+    mix_of(feet, b.joint(HIP).z + f.lift.z - b.tall * 0.068, f.seated)
+}
+/// The feet go so that they are where they were after it.
+fn Build.footed(b: Build, f: Figure, from: f32) -> Figure {
+    let out = f
+    if f.stretch == 1.0 { return out }
+    let wide = f.stretch.sqrt()
+    for side in 0..2u64 {
+        let p = b.seen(f, f.feet[side])
+        let q = at3(p.x * wide, p.y * wide, mix_of(p.z, from + (p.z - from) / f.stretch, f.seated))
+        out.feet[side] = f.at.plus(about_z(q.times(b.k), f.yaw))
+    }
+    out
+}
+
+// ---- how large they are without it
+/// The size of a character's Root when nothing squashes it.
+fn Scene.size_of(s: Scene, folder: u32, root: u64) -> Vec3 {
+    if s.player_of(folder) is .Some(k) && s.movie.players[k].size is .Some(v) { return Vec3.of(v) }
+    let out = s.objects[root].scale
+    // Keys that were left of it begin with that.
+    for t in s.objects[root].motion.tracks { if t.prop >= 6 && t.prop < 9 { out = out.with((t.prop - 6).to_u64(), t.keys[0].value) } }
+    out
+}
+/// Before they are squashed for the first time their size is kept, and after the last time they get it back. `true`: something was given back.
+fn keep_size(mut s: Scene, folder: u32, squashed: bool) -> bool {
+    let .Some(k) = s.player_of(folder) else { return false }
+    let .Some(root) = s.root_of(folder) else { return false }
+    if s.movie.players[k].size.is_some() == squashed { return false }
+    let v = s.size_of(folder, root)
+    s.touch_movie()
+    if squashed {
+        s.movie.players[k].size = .Some([v.x, v.y, v.z])
+        return false
+    }
+    s.movie.players[k].size = .None
+    let m = s.objects[root].motion.clone()
+    m.keep({ (p: u32, _q: Key) -> bool => p < 6 || p >= 9 })
+    let _ = s.set_motion(root, move m)
+    s.put_own(root, Stand { scale: v, ..s.objects[root].own() })
+    true
+}
+/// Somebody who is squashed was made larger or smaller by hand.
+fn grown(mut s: Scene, k: u64, was: Vec3, now: Vec3) -> bool {
+    let .Some(v) = s.movie.players[k].size else { return false }
+    let new = v
+    let any = false
+    for i in 0..3u64 {
+        let by = now.get(i) / was.get(i)
+        if !by.is_finite() || (by - 1.0).abs() < 1.0e-4 { continue }
+        new[i] = v[i] * by
+        any = true
+    }
+    if !any || new.any({ x => !(x.abs() > 1.0e-6 && x.abs() <= LIMIT) }) { return false }
+    s.touch_movie()
+    s.movie.players[k].size = .Some(new)
+    true
+}

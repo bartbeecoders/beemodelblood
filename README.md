@@ -286,6 +286,15 @@ Feet need nothing: whoever walks or stands is on what is below, up to steps half
 
 In a script that is `run action.add who=Mika act=Hold to=Cup start=166 end=335 onto=Table`, `run action.add who=Mika act=Drink start=210`, or `run action.add who=Otto act=Glance to=Mika`. What is held gets ordinary keys while it is in a hand. `./run.sh reaching` tests all this.
 
+### Squash, stretch and timing
+
+`./run.sh squash` shows two who jump, run and dance, and two balls: the blue ones move as usual, and the red ones as in a drawn cartoon. Space plays it, with a new drawing at every second frame.
+
+Properties, Film, Cartoon movement has both for all of the film. Drawing says for how many frames each drawing stays; a shot can have its own. Squash and stretch turns that on for all that jumps, walks, runs, sneaks, sits, dances, falls or moves by keys. Each action and each
+thing has its own Squash besides: 0 is none, 1 usual, and 2 wild. Of characters it becomes ordinary keys of the size of their bone Root; things keep their size, and are only shown otherwise. When nothing plays, every frame is shown as it is, and not the drawing that would stay there.
+
+In a script that is `run film.motion squash=1 every=2`, `run action.set who=Mika id=2 squash=1.5`, `run object.set name=Ball squash=1`, or `run shot.set name=One every=1`. `./run.sh squashing` tests all this.
+
 ### Faces
 
 `./run.sh faces` opens a little film in which three characters talk. In the Actions each character has two more lines, for its face: moods, blinking and winking, and what it says. The + at a name adds them. Say has

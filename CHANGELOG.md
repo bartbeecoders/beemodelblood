@@ -2,6 +2,33 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.20.0] - 2026-12-31
+
+Squash, stretch and timing. Whoever jumps gets long in the air and flat where they land, balls bounce like rubber, and the film has a new drawing only at every second frame, as drawn cartoons do. `./run.sh squash` shows it beside the same without it.
+
+### Squash and stretch
+
+- The actions Jump, Walk, Run, Sneak, Sit and Dance have a value Squash: 0 is none, 1 is usual, and 2 is wild. The body stays as large as it was: it gets thinner when it gets longer. With it a jump also begins with a deeper crouch and hangs longer at its top.
+- Things that fall by physics or move by keys have it too, among their values in Properties. They are flat where they hit something and long where they are fast, by themselves; the way they fall stays the same.
+- Properties, Film, Cartoon movement turns it on or off for all that moves.
+
+### Timing
+
+- Drawing, at the same place, says for how many frames each drawing stays: one, two, three or four. A shot can have its own.
+- Cameras still move at every frame, and each shot begins with a new drawing.
+- It shows while it plays and in films. When it stands still, you see each frame as it is, so keys go where you see them.
+- A film in which the camera stands still is made about twice as fast on every second frame, since each picture is made once.
+
+### By commands
+
+- `film.motion` sets both for all of the film, `action.add` and `action.set` have `squash`, as has `object.set`, and `shot.add` and `shot.set` have `every`. The assistant knows them.
+- `.bee` files keep it all. Earlier versions open them: characters are squashed there too, as those are ordinary keys, but things aren't, and every frame has a new drawing.
+
+### Good to know
+
+- Turning it on for all is for what moves then. An action that you add later begins without it.
+- Cloth, soft bodies and shapes that bones bend aren't squashed as things.
+
 ## [0.19.0] - 2026-12-31
 
 Hands and feet that reach. Characters take a cup from the table, drink, and hand it to somebody; their feet stand on steps and hills, and their eyes follow who comes. `./run.sh hands` opens a little story with all of it.

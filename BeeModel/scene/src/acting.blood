@@ -188,6 +188,7 @@ priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
         WALK | RUN | SNEAK | TURN => {
             if m.way.is_empty() { return fig }
             fig = b.goes(m.way, p.ground, m.high, m.step_at(b, p.rate, f), lively(m.gait, much))
+            fig.stretch = paced(m.act, m.step_at(b, p.rate, f), steps_in(m.way))
             if m.act.kind == SNEAK {
                 // The hands before the chest, as if to feel the way.
                 let e = smooth(u * 6.0) * smooth((1.0 - u) * 6.0)
@@ -202,11 +203,13 @@ priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
             let gone = f - m.act.start.to_f32() - m.walks_for(b, p.rate)
             let w = smooth(gone / (p.rate * 0.7).min((lasts(m.act) - m.walks_for(b, p.rate)).max(1.0)))
             sits(b, mut fig, m.seat ?? at3(0.0, 0.0, b.tall * 0.07), w, t)
+            fig.stretch = seated_down(m.act, gone / p.rate)
         }
         DANCE => {
             let beat = t * 2.0
             let s = swings(beat * 0.5)
             let up = 0.5 - 0.5 * rounds(beat)
+            fig.stretch = (m.act.squash * 0.13 * (2.0 * up - 1.0)).exp()
             fig.lift = at3(0.1 * leg * s, 0.0, -leg * (0.035 + 0.06 * (1.0 - up))).times(much)
             fig.hip = at3(2.0, 9.0 * s, 14.0 * swings(beat * 0.25)).times(much)
             fig.chest = at3(-2.0, -8.0 * s, -20.0 * swings(beat * 0.25)).times(much)
@@ -246,8 +249,9 @@ priv fn jumps(p: Part, k: u64, f: f32, mut fig: Figure) {
     let high = (0.55 * leg * m.act.much).max(far * 0.16)
     // Down before it, and again where it lands.
     let down = if u < 0.0 { smooth((u + 0.71) / 0.5) * smooth(-u / 0.16) } else if u > 1.0 { smooth((u - 1.0) / 0.26) * smooth((1.66 - u) / 0.45) } else { 0.0 }
-    let air = if u > 0.0 && u < 1.0 { 4.0 * u * (1.0 - u) } else { 0.0 }
-    fig.lift.z = air * high - down * 0.3 * leg
+    let air = if u > 0.0 && u < 1.0 { hangs(u, m.act.squash) } else { 0.0 }
+    fig.lift.z = air * high - down * (0.3 + 0.08 * m.act.squash) * leg
+    fig.stretch = jumped(m.act.squash, u, down)
     fig.lift.y = down * 0.1 * leg
     fig.hip.x = 24.0 * down
     fig.chest.x = 10.0 * down - 8.0 * air
@@ -591,6 +595,7 @@ priv fn keys_for(s: Scene, p: bee_files.Player) -> Result<Vec<(u64, u32, Vec<Key
     let n = part.moves.len()
     // Of Root where it is and how it is turned, of the hips both in all ways, and of the others how they are turned.
     let which: Vec<(u64, u32)> = [(0, 0), (0, 1), (0, 2), (0, 5)]
+    if p.acts.any({ a => a.squash > 0.0 }) { for k in 6..9u32 { which.push((0, k)) } }
     for k in 0..6u32 { which.push((HIP, k)) }
     for l in 2..17u64 { for k in 3..6u32 { which.push((l, k)) } }
     let keys: Vec<Vec<Key>> = [[] for _ in which]
@@ -611,10 +616,10 @@ priv fn keys_for(s: Scene, p: bee_files.Player) -> Result<Vec<(u64, u32, Vec<Key
             for k in 0..which.len() {
                 let o = last[which[k].0]
                 let at = (which[k].1 % 3).to_u64()
-                all[k].push(if which[k].1 < 3 { o.at.get(at) } else { o.turn.get(at) })
+                all[k].push(if which[k].1 < 3 { o.at.get(at) } else if which[k].1 < 6 { o.turn.get(at) } else { o.scale.get(at) })
             }
         }
-        for k in 0..which.len() { keys[k].append_copy(thinned(span.0, all[k], if which[k].1 >= 3 { 0.12 } else if which[k].0 == 0 { 3.0e-4 * b.tall * b.k } else { 3.0e-4 * b.tall })) }
+        for k in 0..which.len() { keys[k].append_copy(thinned(span.0, all[k], if which[k].1 >= 6 { 1.5e-3 * b.k } else if which[k].1 >= 3 { 0.12 } else if which[k].0 == 0 { 3.0e-4 * b.tall * b.k } else { 3.0e-4 * b.tall })) }
     }
     .Ok([(b.limbs[which[k].0].i, which[k].1, keys[k].clone()) for k in 0..which.len()])
 }
@@ -678,6 +683,7 @@ priv fn body_out(mut s: Scene, folder: u32, p: bee_files.Player, before: [(i32, 
     let spans = before.to_vec()
     let any = false
     let now = of_body(p.acts)
+    if keep_size(mut s, folder, now.any({ a => a.squash > 0.0 })) { any = true }
     if now.is_empty() && spans.is_empty() { return any }
     if now.is_empty() {
         let .Ok(b) = s.build_of(folder) else { return any }
@@ -696,7 +702,8 @@ priv fn body_out(mut s: Scene, folder: u32, p: bee_files.Player, before: [(i32, 
         while k < keys.len() && keys[k].0 == i {
             let t = Track { prop: keys[k].1 }
             if m.of(t.prop) is .Some(j) { t = m.tracks[j].clone() }
-            t.keys.retain({ q => !in_spans(spans, q.at) })
+            // How large somebody is says nobody else then.
+            t.keys.retain({ q => t.prop < 6 && !in_spans(spans, q.at) })
             for q in keys[k].2 { t.keys.push(q) }
             put_in_order(mut t)
             m.tracks.retain({ o => o.prop != t.prop })
@@ -784,8 +791,9 @@ priv fn moved_along(mut s: Scene, folder: u32, root: u64) -> bool {
     let was = own_at(s.objects[root], s.now)
     let by = now.at.minus(was.at)
     let turned = turn_between(was.turn.z, now.turn.z)
-    if by.length() < 1.0e-5 && turned.abs() < 1.0e-3 { return false }
     let .Some(k) = s.player_of(folder) else { return false }
+    let sized = grown(mut s, k, was.scale, now.scale)
+    if by.length() < 1.0e-5 && turned.abs() < 1.0e-3 { return sized }
     let last: Option<u32> = .None
     for a in s.acts_of(folder) { if a.start < s.now && travels(a.kind) { last = .Some(a.id) } }
     s.touch_movie()
