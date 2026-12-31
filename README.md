@@ -36,8 +36,8 @@ One Blood package per folder, in the places and with the names that beemodelrt h
 
 `BeeModel/scene` has the meshes, places and cameras, `BeeModel/view` gives them to the GPU, and `BeeModel/app` is the window.
 The C and the shaders in `BeeModel/view` are beemodelrt's, unchanged. Drag with the middle button to turn, with Shift to pan and with
-Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines. Not yet: nodes on materials, sketches,
-and animation by keys.
+Ctrl to zoom; the wheel zooms too. Without a middle button, Alt and a drag with the left one turns. It shows meshes with their colours and materials. Lights and cameras are lines.
+Not yet: sketches.
 
 `./run.sh crates` opens a sample with pictures on its materials, which is an OBJ file with its pictures in `BeeModel/exchange/samples`.
 
@@ -96,7 +96,21 @@ An object can have several materials, each in a slot. In edit mode, select faces
 A Boolean gives the faces that it cuts the slot with the same material as the other object, or else the one with the same number.
 
 In scripts: `run object.set color=1,0,0 roughness=0.2`, `run material.assign name=Oak`, `run file.texture path=wood.png`, and `run material.list`, which prints them.
-`BeeModel/scene/src/paint.blood` has how they are shared. `./run.sh materials` tests all this. Not yet: nodes, which stay in the file, and painting on a mesh.
+`BeeModel/scene/src/paint.blood` has how they are shared. `./run.sh materials` tests all this. Not yet: painting on a mesh.
+
+## Materials made of nodes
+
+`./run.sh nodes` opens nine things whose materials are nets of nodes: bricks, wood, marble, rust and more, with the node editor below the view. For any
+other scene, View, With the node editor shows it. Select an object and click one of the nets that are ready, or "Use nodes" for an empty one.
+Nodes under Material in Properties does the same.
+
+Drag from a dot to another one to link them, or into the empty to choose a new node there. Drag a number to change it. Shift+A adds a node, Shift+D copies the
+chosen ones, X deletes them and Home shows all. The view follows while you drag, in Material and in Rendered, and F12's pictures show the same.
+All of it can be undone, and is kept in the file as beemodelrt keeps it, so the two open each other's.
+
+In scripts: `run node.use name=Bricks`, `run node.add kind=Noise to=0`, `run node.set`, `run node.link`, `run node.list`. `BeeModel/scene/src/nodes.blood` has the nodes,
+and `tape.blood` how a net is run for each place of a surface. `./run.sh weaving` tests all this, and compares 4,000 random nets with what beemodelrt makes of
+them, which needs `rustc` and a checkout of beemodelrt; `./run.sh weaving quick` leaves that out.
 
 ## Unwrapping, and the UV editor
 
@@ -131,8 +145,7 @@ you watch; Escape or F12 goes back to the model, and F11 shows the last one agai
 how many rays each point gets, taking noise out, brightness, colours and the light all around: they belong to the scene, so undo and Save cover
 them. Save there writes a PNG. `./run.sh render` starts with a scene that has lights, glass and metal.
 
-`BeeModel/render` follows the rays, on all cores and without the graphics card. Not yet: a photograph as the light all around, nodes on
-materials, and films. A light or a camera can't be added here yet, but one that came with a file is used.
+`BeeModel/render` follows the rays, on all cores and without the graphics card. Not yet: a photograph as the light all around, and films. A light or a camera can't be added here yet, but one that came with a file is used.
 `./run.sh rendering` makes the same pictures here and in beemodelrt and compares them, which needs `rustc` and a checkout of beemodelrt beside
 this one; `./run.sh rendering quick` tests the rest.
 
