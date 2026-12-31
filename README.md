@@ -96,7 +96,22 @@ An object can have several materials, each in a slot. In edit mode, select faces
 A Boolean gives the faces that it cuts the slot with the same material as the other object, or else the one with the same number.
 
 In scripts: `run object.set color=1,0,0 roughness=0.2`, `run material.assign name=Oak`, `run file.texture path=wood.png`, and `run material.list`, which prints them.
-`BeeModel/scene/src/paint.blood` has how they are shared. `./run.sh materials` tests all this. Not yet: painting on a mesh.
+`BeeModel/scene/src/paint.blood` has how they are shared. `./run.sh materials` tests all this.
+
+## Painting
+
+`./run.sh paint` opens a few things to paint on, with the brush in your hand and the UV editor beside the view. Everywhere else Shift+T takes the brush, or
+the last tool at the left of the view. Drag on something in a view, or on its picture in the UV editor. What has no picture yet is laid flat and gets one in
+its own colour. Ctrl paints with the other colour, and Shift softens. F and Shift+F change the size and the strength with the pointer, S takes the colour
+under it, X swaps the two colours, and 1, 2 and 3 are Draw, Soften and Fill. The right button drops a stroke, or opens a menu; the middle one, or Alt and the
+left one, turns the view. All of it is in Properties, Brush, too.
+
+A stroke is one step to undo. The picture is kept in the scene's file, as a PNG. Several things can share one picture; "Make single" gives what is selected
+its own. A very large brush on a picture of 4096 by 4096 lags behind the pointer.
+
+In scripts: `run paint.brush color=1,0,0 radius=20`, `run paint.fill`, and `press left; move 500 400; release left`. `./run.sh painting` tests all this, and
+compares strokes with beemodelrt's. The code is in `BeeModel/scene/src` (`brush`, `deep`, `stroke`, `repaint`), `BeeModel/ops/src/brush.blood` and
+`BeeModel/app/src/painter.blood`.
 
 ## Materials made of nodes
 
