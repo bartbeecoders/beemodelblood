@@ -1,0 +1,158 @@
+/// Cloth and soft bodies by commands, and keeping what physics has made of something.
+namespace bee_ops
+
+/// What a command calls the values of a modifier, and where those are.
+const CLOTH_VALUES: [(str, u64); 7] = [("mass", 0), ("stretch", 1), ("stiffness", 2), ("air", 3), ("friction", 4), ("thickness", 5), ("collide", 6)]
+const SOFT_VALUES: [(str, u64); 6] = [("mass", 0), ("firm", 1), ("damping", 2), ("friction", 3), ("thickness", 4), ("cells", 5)]
+/// Puts in what is given, or says why it can't be.
+priv fn with_values(mut m: bee_scene.Modifier, g: bee_commands.Given, names: [(str, u64)]) -> Result<(), str> {
+    let l = bee_scene.params(m.kind)
+    for n in names {
+        let v = g.number(n.0)
+        if g.flag(n.0) is .Some(on) { v = .Some(if on { 1.0 } else { 0.0 }) }
+        let .Some(v) = v else { continue }
+        let .Some(k) = l.find_index({ p => p.at == n.1 }) else { continue }
+        if !(v >= l[k].low && v <= l[k].high) { return .Err("${n.0} should be from ${in_short(l[k].low)} to ${in_short(l[k].high)}") }
+        m.values[n.1] = if l[k].sort == .Whole { v.round() } else { v }
+    }
+    .Ok(())
+}
+/// Without the noughts at its end.
+priv fn in_short(v: f32) -> str {
+    let t = plain(v, 0.0, 4)
+    while t.contains(".") && (t.ends_with("0") || t.ends_with(".")) {
+        let end = t.ends_with(".")
+        t = t[..t.len() - 1].clone()
+        if end { break }
+    }
+    t
+}
+/// The shapes that a command is about: that one, or what is selected. `what`: what only shapes can do.
+priv fn shapes_for(s: bee_scene.Scene, g: bee_commands.Given, what: str) -> Result<Vec<u64>, str> {
+    let ids = s.selected()
+    if g.text("name") is .Some(name) {
+        let .Some(i) = s.named(name) else { return .Err("no object \"$name\"") }
+        ids = [i]
+    }
+    if ids.is_empty() { return .Err("nothing is selected") }
+    ids.retain({ i => s.objects[i].what == .Mesh })
+    if ids.is_empty() { .Err("only shapes can $what: select one") } else { .Ok(ids) }
+}
+priv fn has_passive(s: bee_scene.Scene) -> bool { !s.rigids().is_empty() }
+/// Cloth with fewer faces than this is cut until it has as many, or it couldn't fold; and what is soft.
+const FACES_CLOTH: u64 = 1500
+const FACES_SOFT: u64 = 400
+/// Gives each the modifier with these values, or changes the one that it has.
+priv fn bend(mut s: bee_scene.Scene, ids: [u64], cloth: bool, g: bee_commands.Given) -> Result<str, str> {
+    let kind = if cloth { bee_scene.CLOTH } else { bee_scene.SOFT }
+    let by: Option<u64> = .None
+    if g.text("by") is .Some(n) && !n.is_empty() {
+        match shape_named(s, n) { .Ok(i) => { by = .Some(i) }, .Err(why) => return .Err(why.clone()) }
+    }
+    let finer: u64 = 0
+    // It is about how they lie at the first frame.
+    s.hold_still()
+    for i in ids {
+        let l = s.objects[i].modifiers.clone()
+        // One of the other kind makes room for it.
+        let had = l.find_index({ m => m.is_bending() })
+        let m = bee_scene.Modifier.new(kind)
+        if had is .Some(k) && l[k].kind == kind { m = l[k] }
+        if with_values(mut m, g, if cloth { CLOTH_VALUES[..] } else { SOFT_VALUES[..] }) is .Err(why) { return .Err(why.clone()) }
+        if g.text("hold") is .Some(h) { m.values[if cloth { 7 } else { 6 }] = (bee_scene.HOLDS.find_index({ n => n == h }) ?? 0).to_f32() }
+        if g.text("by").is_some() {
+            if by is .Some(o) {
+                if s.needs(o, i) { return .Err("it can't hold itself, or be held by what needs it") }
+                if s.bends(o) { return .Err("${s.objects[o].name} is cloth or soft itself: it can't hold anything") }
+            }
+            m.object = by
+        }
+        m.on = true
+        let cut: Option<bee_scene.Modifier> = .None
+        if had.is_none() && g.flag("cut") != .Some(false) {
+            let (c, n) = cut_finer(s, i, cloth, m)
+            cut = c
+            finer = std.num.max(finer, n)
+        }
+        if l.len() + (if had.is_none() { 1u64 } else { 0u64 }) + (if cut.is_some() { 1u64 } else { 0u64 }) > bee_scene.STACK { return .Err("${s.objects[i].name} has as many modifiers as there can be") }
+        // It is one or the other.
+        s.set_rigid(i, .None)
+        s.touch(i)
+        if cut.is_some() { s.objects[i].smooth = true }
+        if had is .Some(k) { l[k] = m } else {
+            let edge = l.find_index({ m => m.kind == bee_scene.BY_ANGLE })
+            let end: Vec<bee_scene.Modifier> = []
+            if edge == .Some(l.len().saturating_sub(1)) && !l.is_empty() { end = l.slice(l.len() - 1, l.len()) }
+            l = l.slice(0, l.len() - end.len())
+            if cut is .Some(c) { l.push(c) }
+            l.push(m)
+            // What is soft keeps the edges that it has, and is round where it is dented.
+            if cut.is_some() && !cloth && edge.is_none() && l.len() < bee_scene.STACK { end = [bee_scene.Modifier.new(bee_scene.BY_ANGLE)] }
+            l.append_copy(end)
+        }
+        s.set_modifiers(i, l)
+    }
+    .Ok(bent_told(mut s, ids, cloth, finer))
+}
+/// What cuts something that has too few faces to fold, and how many it has then.
+priv fn cut_finer(s: bee_scene.Scene, i: u64, cloth: bool, m: bee_scene.Modifier) -> (Option<bee_scene.Modifier>, u64) {
+    // With all that its modifiers make.
+    let (has, all, wide) = s.first_faces(i)
+    let need = if cloth { FACES_CLOTH } else { FACES_SOFT }
+    if has == 0 || has >= need { return (.None, 0) }
+    // Each face is cut into as many as it has corners, and those into four. Finer than it is thick would be of no use.
+    let thick = m.values[if cloth { 5 } else { 4 }]
+    let levels: f32 = 1.0
+    while all < need && levels < 6.0 && (all < 64 || wide * 0.5 > thick) {
+        levels += 1.0
+        all *= 4
+        wide *= 0.5
+    }
+    let c = bee_scene.Modifier.new(bee_scene.SUBDIVISION)
+    c.values[0] = levels
+    c.values[1] = 1.0
+    (.Some(c), all)
+}
+priv fn bent_told(mut s: bee_scene.Scene, ids: [u64], cloth: bool, finer: u64) -> str {
+    let out: Vec<str> = ["${many(ids.len())} ${if ids.len() == 1 { "is" } else { "are" }} ${if cloth { "cloth" } else { "soft" }} when it plays"]
+    if finer > 0 { out.push("It is cut into $finer faces first, by a Subdivision modifier: more levels give ${if cloth { "finer folds" } else { "rounder dents" }}") }
+    let held = false
+    for i in ids {
+        let .Some(k) = s.objects[i].bender() else { continue }
+        let m = s.objects[i].modifiers[k]
+        let (own, other) = s.held_points(i)
+        let name = s.objects[i].name.clone()
+        if own + other > 0 { held = true }
+        if m.object is .Some(o) && other == 0 { out.push("${s.objects[o].name} holds nothing of $name: at the first frame it touches none of its points") }
+        if m.values[if cloth { 7 } else { 6 }] > 0.0 && own == 0 { out.push("$name has no such points to hold it at") }
+        if own + other > 0 && ids.len() == 1 { out.push("${own + other} of its points are held") }
+        if s.objects[i].modifiers.find_index({ m => m.on && m.is_spray() }).is_some() { out.push("$name sprays and pours nothing any more: cloth and soft things can't") }
+    }
+    if !held && !has_passive(s) { out.push("Nothing is there to fall on yet: make a floor passive with physics.add") }
+    std.text.join(out, ". ")
+}
+/// The shape that they have at this frame becomes their own.
+priv fn keep_these(mut s: bee_scene.Scene, all: [u64]) -> Result<str, str> {
+    let ids = [i for i in all if s.bends(i) || s.sprays(i)]
+    if ids.is_empty() { return .Err("it is neither cloth, soft nor liquid, and sprays nothing") }
+    if s.is_behind() { let _ = s.catch_up(std.u64.MAX) }
+    let wet = [i for i in ids if s.objects[i].liquid().is_some()]
+    // What is part of a liquid that is kept as well goes with that: its surface is there.
+    let with: Vec<u64> = []
+    for i in wet { if s.sea_of(i) is .Ok(o) && o != i && wet.contains(o) { with.push(i) } }
+    for i in ids { if !with.contains(i) && s.keep_shape(i) is .Err(why) { return .Err("${s.objects[i].name}: $why") } }
+    for i in with { s.set_modifiers(i, [m for m in s.objects[i].modifiers if !m.is_liquid()]) }
+    // What pours into one that is kept goes on by itself.
+    for i in 0..s.objects.len() {
+        if !s.is_there(i) || ids.contains(i) { continue }
+        let l = s.objects[i].modifiers.clone()
+        let any = false
+        for k in 0..l.len() { if l[k].is_liquid() && l[k].object is .Some(o) && wet.contains(o) {
+            l[k].object = .None
+            any = true
+        } }
+        if any { s.set_modifiers(i, l) }
+    }
+    let n = ids.len() - with.len()
+    .Ok("${many(n)} ${if n == 1 { "keeps" } else { "keep" }} this shape now, and no physics bends ${if n == 1 { "it" } else { "them" }} any more")
+}

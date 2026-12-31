@@ -1,0 +1,345 @@
+/// Particles and liquid by commands.
+namespace bee_ops
+
+pub const SPRAYS: [str; 5] = ["Rain", "Snow", "Sparks", "Leaves", "Fountain"]
+/// What a command calls the values of the modifier, and where those are.
+const GRAIN_VALUES: [(str, u64); 15] = [
+    ("count", 0), ("start", 1), ("end", 2), ("life", 3), ("speed", 4), ("spread", 5), ("size", 6), ("vary", 7), ("weight", 8), ("air", 9), ("bounce", 11), ("spin", 12), ("trail", 13), ("keep", 15), ("seed", 16),
+]
+const LIQUID_VALUES: [(str, u64); 7] = [("fine", 1), ("thick", 2), ("start", 3), ("end", 4), ("speed", 5), ("keep", 7), ("seed", 8)]
+/// The material of this object that comes out of it, among its slots from 1 on; 0: the first.
+const GRAIN_SLOT: u64 = 14
+const LIQUID_SLOT: u64 = 6
+
+/// So many a second, and so many seconds before the film begins.
+priv fn fit_film(mut m: bee_scene.Modifier, film: bee_scene.Span, each: f32, before: f32) {
+    let rate = film.rate.max(1.0)
+    let first = (film.first.to_f32() - before * rate).round()
+    m.values[1] = first
+    m.values[2] = film.last.to_f32()
+    m.values[0] = (each * (film.last.to_f32() - first) / rate).round().max(1.0).min(20000.0)
+}
+/// As one of them usually is, for as long as the film is. `wide`: from how large a square, in metres.
+priv fn usual_spray(film: bee_scene.Span, kind: str, wide: f32) -> bee_scene.Modifier {
+    let m = bee_scene.Modifier.new(bee_scene.PARTICLES)
+    let area = (wide * wide / 100.0).max(0.01).min(20.0)
+    let l: Vec<(u64, f32)> = match kind {
+        "Rain" => {
+            fit_film(mut m, film, 1500.0 * area, 1.5)
+            [(3, 6.0), (4, -8.0), (5, 0.0), (6, 0.012), (7, 0.3), (9, 1.0), (10, 2.0), (13, 0.03), (15, 0.0)]
+        }
+        "Snow" => {
+            fit_film(mut m, film, 120.0 * area, 6.0)
+            [(3, 0.0), (4, -0.5), (5, 1.0), (6, 0.07), (7, 0.7), (9, 9.0), (10, 1.0), (15, 0.0)]
+        }
+        "Leaves" => {
+            fit_film(mut m, film, 12.0 * area.max(0.2), 0.0)
+            [(3, 0.0), (4, -0.5), (5, 1.0), (6, 0.18), (7, 0.4), (9, 6.0), (10, 0.0), (11, 0.0), (12, 0.4), (15, 0.0)]
+        }
+        "Fountain" => {
+            fit_film(mut m, film, 350.0, 0.0)
+            [(3, 2.5), (4, 7.0), (5, 0.12), (6, 0.05), (7, 0.3), (9, 0.1), (10, 0.0), (11, 0.15), (13, 0.02), (15, 0.0)]
+        }
+        "Sparks" => {
+            fit_film(mut m, film, 200.0, 0.0)
+            [(3, 1.2), (4, 5.0), (5, 0.6), (6, 0.025), (7, 0.6), (9, 0.4), (10, 0.0), (11, 0.4), (13, 0.03), (15, 0.0)]
+        }
+        _ => {
+            fit_film(mut m, film, 200.0, 0.0)
+            []
+        }
+    }
+    for v in l { m.values[v.0] = v.1 }
+    m
+}
+/// What each is made of.
+priv fn spray_look(kind: str) -> bee_scene.Look {
+    match kind {
+        "Rain" => bee_scene.Look { color: [0.62, 0.74, 0.88], roughness: 0.1 }
+        "Snow" => bee_scene.Look { color: [0.95, 0.97, 1.0], roughness: 0.9 }
+        "Leaves" => bee_scene.Look { color: [0.78, 0.36, 0.08], roughness: 0.7 }
+        "Fountain" => bee_scene.Look { color: [0.45, 0.68, 0.92], roughness: 0.1 }
+        _ => bee_scene.Look { color: [1.0, 0.55, 0.15], glow: [1.0, 0.45, 0.1], strength: 12.0 }
+    }
+}
+/// Who says only when the first one comes moves the last one along, if that has to be. `at`: where the first frame is.
+priv fn in_order(mut m: bee_scene.Modifier, g: bee_commands.Given, at: u64, long: f32) -> Result<(), str> {
+    if g.number("end").is_none() && m.values[at + 1] < m.values[at] { m.values[at + 1] = (m.values[at] + long).min(1.0e6) }
+    if m.values[at + 1] < m.values[at] { .Err("it can't end before it begins: start is ${in_short(m.values[at])} and end ${in_short(m.values[at + 1])}") } else { .Ok(()) }
+}
+priv fn grain_values(mut m: bee_scene.Modifier, g: bee_commands.Given) -> Result<(), str> {
+    let long = m.values[2] - m.values[1]
+    if with_values(mut m, g, GRAIN_VALUES[..]) is .Err(why) { return .Err(why.clone()) }
+    if g.text("hits") is .Some(h) { m.values[10] = (bee_scene.MEETS.find_index({ n => n == h }) ?? 0).to_f32() }
+    in_order(mut m, g, 1, long)
+}
+/// What each looks like: that object, and with which materials.
+priv fn grain_looks(mut s: bee_scene.Scene, g: bee_commands.Given, i: u64, mut m: bee_scene.Modifier) -> Result<(), str> {
+    let like: Option<u64> = .None
+    if g.text("as") is .Some(n) {
+        if n.is_empty() {
+            m.object = .None
+            m.values[GRAIN_SLOT] = 0.0
+        } else {
+            let .Some(o) = s.named(n) else { return .Err("no object \"$n\"") }
+            if s.objects[o].what != .Mesh { return .Err("$n has no shape") }
+            if s.needs(o, i) { return .Err("it can't look like itself, or like what needs it") }
+            m.object = .Some(o)
+            like = .Some(o)
+        }
+    }
+    let colours = g.vector("color").is_some() || g.vector("glow").is_some() || g.number("strength").is_some()
+    if like.is_none() && !colours { return .Ok(()) }
+    let now = m.values[GRAIN_SLOT].to_u64()
+    let new: Vec<bee_scene.Look> = []
+    if like is .Some(o) { new = s.objects[o].looks.clone() }
+    if colours {
+        // As they are now, but for what is said.
+        let was = if new.is_empty() { s.objects[i].looks[std.num.min(now.saturating_sub(1), s.objects[i].looks.len() - 1)] } else { new[0] }
+        match made_of(g, was) { .Ok(l) => { new = [l] }, .Err(why) => return .Err(why.clone()) }
+    }
+    // Alone its own materials are theirs. Else they get one behind those that it has, which is changed the next time.
+    let slots = s.objects[i].looks.len()
+    let alone = !m.shows_itself()
+    let to = if alone { 0u64 } else if now >= 2 && now <= slots { now - 1 } else { slots }
+    if to + new.len() > SLOTS_MOST { return .Err("$SLOTS_MOST materials at most") }
+    for k in 0..new.len() { put_slot(mut s, i, to + k, new[k]) }
+    m.values[GRAIN_SLOT] = if !alone { (to + 1).to_f32() } else if colours { 1.0 } else { 0.0 }
+    .Ok(())
+}
+/// As many as a value of the modifier can say.
+const SLOTS_MOST: u64 = 64
+/// A slot looks like this, one more if it isn't there: with a material of its own.
+priv fn put_slot(mut s: bee_scene.Scene, i: u64, slot: u64, l: bee_scene.Look) { if slot < s.objects[i].looks.len() { s.put_material(i, slot, l, "") } else { s.add_slot(i, l, "") } }
+priv fn grain_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given, target: bee_scene.Vec3) -> Result<str, str> { if id == "particles.add" { add_spray(mut s, g, target) } else { set_spray(mut s, g) } }
+/// Something new that sprays, and isn't seen itself.
+priv fn add_spray(mut s: bee_scene.Scene, g: bee_commands.Given, target: bee_scene.Vec3) -> Result<str, str> {
+    let kind = g.text("kind") ?? "Sparks"
+    let high: f32 = match kind { "Rain" => 8.0, "Snow" => 6.0, "Leaves" => 5.0, _ => 0.0 }
+    let wide = g.number("wide") ?? (match kind { "Rain" | "Snow" => 10.0f32, "Leaves" => 5.0f32, _ => 0.1f32 })
+    if !(wide >= 0.001 && wide <= 1.0e4) { return .Err("wide is from 0.001 to 10000 metres") }
+    let wanted = g.text("name") ?? kind.clone()
+    if !is_name(wanted) { return .Err(NO_NAME) }
+    let m = usual_spray(s.film, kind, wide)
+    if grain_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
+    let one = bee_scene.Vec3.new(1.0, 1.0, 1.0)
+    if kind == "Leaves" && g.text("as").is_none() {
+        let leaf = s.add_source(.Leaf, "Leaf", bee_scene.Vec3.zero(), one, spray_look(kind))
+        s.objects[leaf].visible = false
+        m.object = .Some(leaf)
+    }
+    let at = vector(g, "at") ?? bee_scene.Vec3.new(target.x, target.y, if high > 0.0 { target.z.max(0.0) + high } else { target.z })
+    let i = s.add_source(.Square, wanted.trim(), at, bee_scene.Vec3.new(wide, wide, 1.0), spray_look(kind))
+    // Its balls are round.
+    s.objects[i].smooth = m.object.is_none()
+    if grain_looks(mut s, g, i, mut m) is .Err(why) { return .Err(why.clone()) }
+    s.set_modifiers(i, [m])
+    s.select_only([i])
+    let name = s.objects[i].name.clone()
+    .Ok("$name ${if name.ends_with("s") { "spray" } else { "sprays" }} when it plays${met(s, m)}")
+}
+/// What they hit has to be there.
+priv fn met(s: bee_scene.Scene, m: bee_scene.Modifier) -> str {
+    let out = if m.values[10] < 3.0 && !has_passive(s) { ". Nothing is there to hit yet: make a floor passive with physics.add" } else { "" }
+    if m.object is .Some(o) && s.is_there(o) {
+        let mesh = s.meshes[s.objects[o].shown]
+        let most = bee_scene.GRAINS_MOST / std.num.max(mesh.corner_count(), 1)
+        if m.values[0].to_u64() > most { out.push(". ${s.objects[o].name} has ${mesh.count()} faces: no more than $most of them are seen at a time") }
+    }
+    out
+}
+/// What is selected sprays, or does it otherwise.
+priv fn set_spray(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let ids = match shapes_for(s, g, "spray") { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    for i in ids {
+        if s.objects[i].liquid().is_some() { return .Err("${s.objects[i].name} is liquid: that sprays nothing") }
+        if s.bends(i) { return .Err("${s.objects[i].name} is cloth or soft: that sprays nothing") }
+    }
+    let says = ""
+    for i in ids {
+        let l = s.objects[i].modifiers.clone()
+        let had = l.find_index({ m => m.kind == bee_scene.PARTICLES })
+        let m = usual_spray(s.film, g.text("kind") ?? "", 1.0)
+        if had is .Some(k) {
+            if g.text("kind").is_none() { m = l[k] } else {
+                m.object = l[k].object
+                m.values[GRAIN_SLOT] = l[k].values[GRAIN_SLOT]
+                m.values[15] = l[k].values[15]
+            }
+        } else { m.values[15] = 1.0 }
+        m.on = true
+        if grain_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
+        if grain_looks(mut s, g, i, mut m) is .Err(why) { return .Err(why.clone()) }
+        if !put_modifier(mut s, i, had, m) { return .Err("${s.objects[i].name} has as many modifiers as there can be") }
+        says = met(s, m)
+    }
+    .Ok("${many(ids.len())} ${if ids.len() == 1 { "sprays" } else { "spray" }} when it plays$says")
+}
+/// In place of the one that it had, or at the end.
+priv fn put_modifier(mut s: bee_scene.Scene, i: u64, had: Option<u64>, m: bee_scene.Modifier) -> bool {
+    let l = s.objects[i].modifiers.clone()
+    if had is .Some(k) { l[k] = m } else {
+        if l.len() >= bee_scene.STACK { return false }
+        l.push(m)
+        let n = l.len()
+        if n > 1 && l[n - 2].kind == bee_scene.BY_ANGLE { l.swap(n - 2, n - 1) }
+    }
+    s.set_modifiers(i, l)
+    true
+}
+
+// ---- liquid
+/// How thick it is, its colour, and how much that bends light.
+priv fn stuff(of: str) -> (f32, [f32; 3], f32) { match of { "Oil" => (0.1, [0.95, 0.85, 0.45], 1.47), "Honey" => (10.0, [0.95, 0.62, 0.15], 1.5), _ => (0.0, [0.86, 0.95, 0.98], 1.33) } }
+priv fn wet_look(of: str) -> bee_scene.Look {
+    let (_, color, ior) = stuff(of)
+    bee_scene.Look { color, roughness: 0.02, glass: 1.0, ior }
+}
+priv fn power_of_ten(v: f32) -> f32 {
+    let k: f32 = 1.0
+    while k * 10.0 <= v { k *= 10.0 }
+    while k > v { k *= 0.1 }
+    k
+}
+/// To two figures, and as something can be fine.
+priv fn two_figures(v: f32) -> f32 {
+    let k = power_of_ten(v.max(1.0e-6)) * 0.1
+    ((v / k).round() * k).max(0.001).min(100.0)
+}
+/// The same, but not less.
+priv fn two_figures_up(v: f32) -> f32 {
+    let k = power_of_ten(v.max(1.0e-6)) * 0.1
+    ((v / k * 1.02).ceil() * k).max(0.001)
+}
+/// How fine it is if nothing is said: as the others are, or by how long its sides are in the world.
+priv fn usual_fine(s: bee_scene.Scene, but: Option<u64>, sides: bee_scene.Vec3, pours: bool) -> f32 {
+    let others = std.f32.MAX
+    for i in 0..s.objects.len() { if but != .Some(i) && s.sprays(i) && s.objects[i].liquid() is .Some(k) { others = others.min(s.objects[i].modifiers[k].values[1]) } }
+    if others < std.f32.MAX { return others }
+    let long = sides.x.max(sides.y).max(sides.z)
+    let thin = sides.x.min(sides.y).min(sides.z)
+    let mid = sides.x + sides.y + sides.z - long - thin
+    // A tap needs a few drops across; and what is thin a few through it.
+    two_figures(if pours { mid.max(long * 0.05) / 5.0 } else { (long / 24.0).min(thin.max(long * 0.02) / 3.0) })
+}
+priv fn liquid_values(mut m: bee_scene.Modifier, g: bee_commands.Given) -> Result<(), str> {
+    let long = m.values[4] - m.values[3]
+    if g.text("of") is .Some(of) { m.values[2] = stuff(of).0 }
+    if g.text("how") is .Some(h) { m.values[0] = (bee_scene.FLOWS.find_index({ n => n == h }) ?? 0).to_f32() }
+    if with_values(mut m, g, LIQUID_VALUES[..]) is .Err(why) { return .Err(why.clone()) }
+    in_order(mut m, g, 3, long)
+}
+/// A full one of that volume, so thin: whether its drops are neither too many nor too big for it.
+priv fn drops_fit(m: bee_scene.Modifier, volume: f32, thin: f32) -> Result<(), str> {
+    if m.pours() { return .Ok(()) }
+    let f = m.values[1].max(1.0e-6)
+    let most = bee_scene.DROPS.to_f32()
+    let n = volume.max(0.0) / (f * f * f) * 8.0
+    if n > most { return .Err("that would be more than ${bee_scene.DROPS / 1_000_000} million drops: fine=${in_short(two_figures_up((volume * 8.0 / most).cbrt()))} or more") }
+    if thin > 0.0 && f > thin * 1.5 { return .Err("it is only ${in_short(two_figures(thin))} m thick, and that is less than its drops: fine=${in_short(two_figures(thin / 3.0))} or less") }
+    .Ok(())
+}
+/// Which other liquid it is one with.
+priv fn poured_into(s: bee_scene.Scene, g: bee_commands.Given, i: Option<u64>, mut m: bee_scene.Modifier) -> Result<(), str> {
+    let .Some(n) = g.text("into") else { return .Ok(()) }
+    m.object = .None
+    if n.is_empty() { return .Ok(()) }
+    let .Some(o) = s.named(n) else { return .Err("no object \"$n\"") }
+    if i == .Some(o) { return .Ok(()) }
+    if s.objects[o].liquid().is_none() { return .Err("$n isn't liquid") }
+    let sea = match s.sea_of(o) { .Ok(k) => k, .Err(why) => return .Err("$n: $why") }
+    if i == .Some(sea) { return .Err("$n is part of this one already") }
+    m.object = .Some(sea)
+    .Ok(())
+}
+priv fn to_hold(s: bee_scene.Scene) -> str { if has_passive(s) { "" } else { ". Nothing is there to hold it yet: make a floor, or a bowl, passive with physics.add" } }
+priv fn liquid_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given, target: bee_scene.Vec3) -> Result<str, str> { if id == "liquid.add" { add_liquid(mut s, g, target) } else { set_liquid(mut s, g) } }
+priv fn new_liquid(film: bee_scene.Span, pours: bool, fine: f32) -> bee_scene.Modifier {
+    let m = bee_scene.Modifier.new(bee_scene.LIQUID)
+    m.values[0] = if pours { 1.0 } else { 0.0 }
+    m.values[1] = fine
+    m.values[3] = film.first.to_f32()
+    m.values[4] = film.last.to_f32()
+    m
+}
+/// Something new that is liquid.
+priv fn add_liquid(mut s: bee_scene.Scene, g: bee_commands.Given, target: bee_scene.Vec3) -> Result<str, str> {
+    let tap = g.text("kind") == .Some("Tap")
+    if tap && g.vector("size").is_some() { return .Err("a tap has no size: say how wide it is") }
+    if !tap && has_any(g, ["wide", "start", "end", "speed"]) { return .Err("a block of water has no wide, start, end and speed: those are for a Tap") }
+    let size = vector(g, "size") ?? bee_scene.Vec3.new(1.0, 1.0, 1.0)
+    if tap {
+        let w = g.number("wide") ?? 0.2
+        size = bee_scene.Vec3.new(w, w, 0.0)
+    }
+    for k in 0..(if tap { 1u64 } else { 3u64 }) { if !(size.get(k) >= 0.001 && size.get(k) <= 1.0e4) { return .Err("${if tap { "wide" } else { "size" }} is from 0.001 to 10000 metres") } }
+    let wanted = g.text("name") ?? (if tap { "Tap" } else { "Water" })
+    if !is_name(wanted) { return .Err(NO_NAME) }
+    let m = new_liquid(s.film, tap, usual_fine(s, .None, size, tap))
+    m.values[5] = 1.5
+    if liquid_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
+    if drops_fit(m, size.x * size.y * size.z, size.x.min(size.y).min(size.z)) is .Err(why) { return .Err(why.clone()) }
+    if poured_into(s, g, .None, mut m) is .Err(why) { return .Err(why.clone()) }
+    let look = match made_of(g, wet_look(g.text("of") ?? "")) { .Ok(l) => l, .Err(why) => return .Err(why.clone()) }
+    let at = vector(g, "at") ?? bee_scene.Vec3.new(target.x, target.y, target.z.max(0.0) + (if tap { 1.5 } else { size.z * 0.5 }))
+    let i = s.add_source(if tap { .Round } else { .Block }, wanted.trim(), at, if tap { bee_scene.Vec3.new(size.x, size.x, 1.0) } else { size }, look)
+    s.objects[i].smooth = true
+    s.set_modifiers(i, [m])
+    .Ok("${s.objects[i].name} ${if tap { "pours" } else { "flows" }} when it plays${to_hold(s)}")
+}
+/// What is selected is liquid, or is it otherwise.
+priv fn set_liquid(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let ids = match shapes_for(s, g, "be liquid") { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    for i in ids {
+        if s.bends(i) { return .Err("${s.objects[i].name} is cloth or soft: that can't be liquid too") }
+        if s.objects[i].modifiers.find_index({ m => m.kind == bee_scene.PARTICLES }).is_some() { return .Err("${s.objects[i].name} sprays particles: remove those first") }
+    }
+    // It is about how they lie at the first frame.
+    s.hold_still()
+    let says: Vec<str> = []
+    for i in ids { match one_liquid(mut s, i, g) { .Ok(t) => if !t.is_empty() { says.push(t.clone()) }, .Err(why) => return .Err(why.clone()) } }
+    let first = "${many(ids.len())} ${if ids.len() == 1 { "flows" } else { "flow" }} when it plays${to_hold(s)}"
+    .Ok(if says.is_empty() { first } else { "$first. ${std.text.join(says, ". ")}" })
+}
+priv fn one_liquid(mut s: bee_scene.Scene, i: u64, g: bee_commands.Given) -> Result<str, str> {
+    let name = s.objects[i].name.clone()
+    let had = s.objects[i].modifiers.find_index({ m => m.is_liquid() })
+    let (low, high) = s.around(i)
+    let sides = high.minus(low)
+    let closed = s.is_closed(i)
+    // What is open can't be full.
+    let pours = if g.text("how") is .Some(h) { h == bee_scene.FLOWS[1] } else { !closed }
+    let m = new_liquid(s.film, pours, if had.is_none() { usual_fine(s, .Some(i), sides, pours) } else { 0.1 })
+    m.values[7] = if pours { 1.0 } else { 0.0 }
+    if had is .Some(k) { m = s.objects[i].modifiers[k] }
+    m.on = true
+    if liquid_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
+    if poured_into(s, g, .Some(i), mut m) is .Err(why) { return .Err(why.clone()) }
+    if !m.pours() && !closed && had.is_none() { return .Err("$name has holes, so nothing can be in it: close them, or say how=\"${bee_scene.FLOWS[1]}\"") }
+    if drops_fit(m, s.volume(i), sides.x.min(sides.y).min(sides.z)) is .Err(why) { return .Err("$name: $why") }
+    if had.is_none() || g.vector("color").is_some() || g.text("of").is_some() {
+        let slot = m.values[LIQUID_SLOT].to_u64()
+        let slots = s.objects[i].looks.len()
+        let own = std.num.min(slot.saturating_sub(1), slots - 1)
+        let look = if had.is_some() && g.text("of").is_none() { s.objects[i].looks[own] } else { wet_look(g.text("of") ?? "") }
+        match made_of(g, look) { .Ok(l) => { look = l }, .Err(why) => return .Err(why.clone()) }
+        // If it is seen itself too, the liquid has a material behind its own.
+        if m.shows_itself() && slot < 2 {
+            if slots >= SLOTS_MOST { return .Err("$SLOTS_MOST materials at most") }
+            s.add_slot(i, look, "")
+            m.values[LIQUID_SLOT] = (slots + 1).to_f32()
+        } else {
+            s.put_material(i, own, look, "")
+            if !m.shows_itself() { s.objects[i].smooth = true }
+        }
+    }
+    if !put_modifier(mut s, i, had, m) { return .Err("$name has as many modifiers as there can be") }
+    let says: Vec<str> = []
+    if (g.number("thick").is_some() || g.text("of").is_some()) && m.object is .Some(o) && s.is_there(o) { says.push("It is part of ${s.objects[o].name}, and as thick as that") }
+    // What is full of it is no solid thing any more.
+    if s.objects[i].rigid.is_some() && !m.pours() {
+        s.set_rigid(i, .None)
+        says.push("$name is no solid thing any more")
+    }
+    .Ok(std.text.join(says, ". "))
+}
