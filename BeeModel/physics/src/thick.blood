@@ -1,0 +1,160 @@
+/// Liquid that is thick drags along what is beside it, and sticks to what is solid.
+namespace bee_physics
+
+/// `mu`: in each cell, how much goes over to the next one in this step; less than 0 where there is nothing.
+struct Dragging { net: view Net, flow: view Vec<Flow>, walls: view Walls, around: view Solids, bodies: view Vec<Body>, mu: view Vec<f32>, gravity: V3 }
+/// Of one way: the cells and how fast it goes there after that; and which body it drags, how, where, and by how much of it.
+struct Dragged { cells: Vec<u32> = [], v: Vec<f32> = [], drag: Vec<(u32, V3, V3, f32)> = [] }
+@derive(Copy) priv struct Nearby { c: u32, to: [u32; 6], by: [f32; 6], sum: f32 }
+priv fn Nearby.some(r: Nearby, v: [f32]) -> f32 {
+    let s: f32 = 0.0
+    for i in 0..6 { s += if r.to[i] == ALONE { 0.0 } else { r.by[i] * v[r.to[i].to_u64()] } }
+    s
+}
+/// How thick it is in each cell, by its drops.
+fn Hand.find_thick(mut h: Hand, drops: Vec<Drip>, from: Vec<u32>, of: Vec<f32>, k: f32) {
+    h.floats.clear()
+    for c in h.from * BLOCK..h.to * BLOCK {
+        let l = drops[from[c].to_u64()..from[c + 1].to_u64()]
+        if l.is_empty() {
+            h.floats.push(-1.0)
+            continue
+        }
+        let s: f32 = 0.0
+        for d in l { s += of[d.part.to_u64()] }
+        h.floats.push(s / l.len().to_f32() * k)
+    }
+}
+fn Hand.drag_on(mut h: Hand, d: Dragging) {
+    h.ways.clear()
+    for a in h.from..h.to { h.ways.push(d.along(a)) }
+}
+/// What a cell feels of a wall beside it: `j`: which side of which cell that is; `k`: how much of it.
+@derive(Copy) priv struct Held { n: u64, who: u32, at: V3, k: f32, v: f32 }
+priv fn Dragging.hold(d: Dragging, a: u64, n: u64, j: u64, e: u64, k: f32, at: V3) -> Held {
+    let who = d.walls.who(j, e)
+    let v: f32 = 0.0
+    if who != ALONE {
+        let i = who.to_u64()
+        v = d.around.goes_at(d.bodies, i, at).minus(if d.bodies[i].moves() && d.bodies[i].awake && !d.bodies[i].firm { d.gravity.times(d.around.dt) } else { ZERO }).get(a)
+    }
+    Held { n, who, at, k, v }
+}
+priv fn Dragging.along(d: Dragging, a: u64) -> Dragged {
+    let h = d.around.h
+    let blocks = d.net.all.len()
+    let number: Vec<u32> = Vec.filled(blocks * BLOCK, ALONE)
+    let out = Dragged {}
+    let mine: Vec<f32> = []
+    for b in 0..blocks { for i in 0..BLOCK {
+        let c = b * BLOCK + i
+        if !(d.flow[b].w[a][i] > 0.0) || d.walls.shut(c, a) >= 1.0 { continue }
+        let t = stepped(a, spot_of(i), -1)
+        let j = d.net.at(b, t[0], t[1], t[2])
+        let p = d.mu[c]
+        let q = if j == NO_CELL { -1.0 } else { d.mu[j] }
+        if p < 0.0 && q < 0.0 { continue }
+        number[c] = out.cells.len().to_u32()
+        out.cells.push(c.to_u32())
+        out.v.push(d.flow[b].v[a][i])
+        mine.push(if p < 0.0 { q } else if q < 0.0 { p } else { (p + q) * 0.5 })
+    } }
+    let more = out.v.clone()
+    let touch: Vec<Held> = []
+    let sides: Vec<Nearby> = Vec.with_capacity(more.len())
+    for n in 0..more.len() {
+        let c = out.cells[n].to_u64()
+        let b = c / BLOCK
+        let s = spot_of(c % BLOCK)
+        let o = d.net.all[b]
+        let at = v3((o[0] * 8 + s[0]).to_f32() + 0.5, (o[1] * 8 + s[1]).to_f32() + 0.5, (o[2] * 8 + s[2]).to_f32() + 0.5).minus(on_axis(a, 0.5)).times(h)
+        let r = Nearby { c: c.to_u32(), to: [ALONE; 6], by: [0.0; 6], sum: 1.0 }
+        for e in 0..3 { for by in [-1i32, 1] {
+            let i = e * 2 + (if by > 0 { 1u64 } else { 0 })
+            let t = stepped(e, s, by)
+            let next = d.net.at(b, t[0], t[1], t[2])
+            if next == NO_CELL { continue }
+            let other = number[next]
+            if e == a {
+                if other != ALONE {
+                    r.to[i] = other
+                    r.by[i] = (mine[n] + mine[other.to_u64()]) * 0.5
+                    r.sum += r.by[i]
+                } else if d.walls.shut(next, a) >= 1.0 {
+                    let w = d.hold(a, n, next, a, mine[n], at.plus(on_axis(a, by.to_f32() * h)))
+                    r.sum += w.k
+                    more[n] += w.k * w.v
+                    if w.who != ALONE && d.bodies[w.who.to_u64()].moves() { touch.push(w) }
+                }
+                continue
+            }
+            // Between the two there can be a wall, half as far away.
+            let gate = if by == 1 { t } else { s }
+            let before = stepped(a, gate, -1)
+            let g0 = d.net.at(b, gate[0], gate[1], gate[2])
+            let g1 = d.net.at(b, before[0], before[1], before[2])
+            let s0: f32 = if g0 == NO_CELL { 0.0 } else { d.walls.shut(g0, e) }
+            let s1: f32 = if g1 == NO_CELL { 0.0 } else { d.walls.shut(g1, e) }
+            let shut = (s0 + s1) * 0.5
+            if shut > 0.0 {
+                let w = d.hold(a, n, if s0 > 0.0 { g0 } else { g1 }, e, mine[n] * 2.0 * shut, at.plus(on_axis(e, by.to_f32() * h * 0.5)))
+                r.sum += w.k
+                more[n] += w.k * w.v
+                if w.who != ALONE && d.bodies[w.who.to_u64()].moves() { touch.push(w) }
+            }
+            if other != ALONE && shut < 1.0 {
+                let k = (mine[n] + mine[other.to_u64()]) * 0.5 * (1.0 - shut)
+                r.to[i] = other
+                r.by[i] = k
+                r.sum += k
+            }
+        } }
+        sides.push(r)
+    }
+    let n = sides.len()
+    let r: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { r.push(more[i] - sides[i].sum * out.v[i] + sides[i].some(out.v)) }
+    let z: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { z.push(r[i] / sides[i].sum) }
+    let p = z.clone()
+    let q: Vec<f32> = Vec.filled(n, 0.0)
+    let rho = dot_all(r, z)
+    for _ in 0..300 {
+        if !(most_of(z) > 1.0e-4) { break }
+        for i in 0..n { q[i] = sides[i].sum * p[i] - sides[i].some(p) }
+        let pq = dot_all(p, q)
+        if !(pq > 0.0) { break }
+        let k = (rho / pq).to_f32()
+        for i in 0..n {
+            out.v[i] += k * p[i]
+            r[i] -= k * q[i]
+        }
+        for i in 0..n { z[i] = r[i] / sides[i].sum }
+        let new = dot_all(r, z)
+        let e = (new / rho).to_f32()
+        rho = new
+        for i in 0..n { p[i] = z[i] + e * p[i] }
+    }
+    for t in touch {
+        let f = t.k * WATER * h * h * h
+        out.drag.push((t.who, on_axis(a, (out.v[t.n] - t.v) * f), t.at, f))
+    }
+    out
+}
+/// What that does to what is loose. It never makes a light one faster than itself.
+fn dragged_off(ways: Vec<Dragged>, bodies: Vec<Body>) -> Vec<Push> {
+    let all: Vec<(u32, V3, V3, f32)> = []
+    for w in ways { for d in w.drag {
+        let k = all.len()
+        for i in 0..all.len() { if all[i].0 == d.0 { k = i } }
+        if k == all.len() { all.push((d.0, ZERO, ZERO, 0.0)) }
+        all[k] = (d.0, all[k].1.plus(d.1), all[k].2.plus(d.2.minus(bodies[d.0.to_u64()].x).cross(d.1)), all[k].3 + d.3)
+    } }
+    let out: Vec<Push> = []
+    for o in all {
+        let i = o.0.to_u64()
+        let less = 1.0 / (1.0 + o.3 * bodies[i].light)
+        out.push(Push { body: i, v: o.1.times(bodies[i].light * less), w: bodies[i].now.of(o.2).times(less) })
+    }
+    out
+}

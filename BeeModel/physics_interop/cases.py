@@ -11,7 +11,7 @@ class World:
         self.name, self.frames, self.gravity = name, frames, gravity
         self.things, self.joints, self.shoves, self.carried, self.led = [], [], [], [], []
         self.glued = []
-        self.sheets, self.hangs, self.fields, self.grown, self.sprays = [], [], [], [], []
+        self.sheets, self.hangs, self.fields, self.grown, self.sprays, self.taps = [], [], [], [], [], []
     def add(self, at, form, still=False, mass=1.0, friction=0.5, bounce=0.0, drag=0.04, spin_drag=0.1):
         self.things.append([int(still)] + fs([*at, mass, friction, bounce, drag, spin_drag]) + form)
         return len(self.things) - 1
@@ -40,6 +40,10 @@ class World:
         """`places`: how it lies at the start and after each frame, or once for all of them: its axes, and where it is."""
         places = places if isinstance(places, list) else [places] * (self.frames + 1)
         self.sprays.append([len(tris)] + [w for t in tris for p in t for w in fs(p)] + [count] + fs([first, last, life, speed, spread, size, vary, weight, air]) + [meets] + fs([bounce, spin, round]) + [seed, 0 if own is None else own + 1, int(closed), 0 if on is None else on + 1] + [w for p in places for w in fs(p)])
+    def liquid(self, tris, places, size, pours=None, part=0, thick=0.001, seed=1):
+        """`pours`: from when, to when and how fast; or it is full at the start."""
+        places = places if isinstance(places, list) else [places] * (self.frames + 1)
+        self.taps.append([len(tris)] + [w for t in tris for p in t for w in fs(p)] + [int(pours is not None)] + fs(pours or (0, 0, 0)) + [part] + fs([thick]) + [seed] + fs([size]) + [w for p in places for w in fs(p)])
     def words(self):
         out = [self.frames] + fs(self.gravity)
         for l in (self.things, [g[1] for g in self.glued], self.joints, self.shoves, self.carried, self.led):
@@ -53,6 +57,8 @@ class World:
         for k in self.grown: out += k
         out.append(len(self.sprays))
         for k in self.sprays: out += k
+        out.append(len(self.taps))
+        for k in self.taps: out += k
         return out
 
 WIND, WHIRL, FORCE = range(3)
@@ -385,6 +391,8 @@ def torn(frames):
     return w
 
 PLAIN = (1, 0, 0, 0, 1, 0, 0, 0, 1)
+def v_plus(a, b): return tuple(x + y for x, y in zip(a, b))
+def flat(r): return [(-r, -r, 0), (r, -r, 0), (r, r, 0), (-r, r, 0)], [[0, 1, 2, 3]]
 def tris(p, faces): return [(p[k[0]], p[k[i - 1]], p[k[i]]) for k in faces for i in range(2, len(k))]
 def grains(frames):
     """Rain that began before the start, a fountain on what moves, sparks that bounce, leaves in the wind, snow that lies on what falls."""
@@ -404,7 +412,44 @@ def grains(frames):
     w.shove(w.add((-6, -4, 1.5), ball(0.25), mass=6.0, drag=0.0), (0, 8, 0))
     return w
 
-def worlds(): return [grains(96), cloth(120), jellies(120), windy(120), torn(72), dents(120), heap(500, 120), pen(600, 120), wall(120), dominoes(300, 120), slope(378, 120), bowl(300, 120), pyramid(30, 120), links(120), joints(120), led(120), thin(48), spread(72), broken(120), shards(120)]
+def basin(w, at, x, y, z, t=0.1, **more):
+    """A box without a lid."""
+    def turned(d): return v_plus(at, d)
+    for d, s in (((0, 0, -z), (x, y, t)), ((x, 0, 0), (t, y, z)), ((-x, 0, 0), (t, y, z)), ((0, y, 0), (x, t, z)), ((0, -y, 0), (x, t, z))): w.add(turned(d), block(*s), still=True, **more)
+def pail(r, h, t=0.05, n=12):
+    """Round, open above, and thick: one closed surface."""
+    p = [(q * math.cos(2 * math.pi * i / n), q * math.sin(2 * math.pi * i / n), z) for q, z in ((r, -h), (r, h), (r - t, h), (r - t, -h + t)) for i in range(n)]
+    f = [list(range(n))[::-1], [3 * n + i for i in range(n)]]
+    for k in range(3): f += [[k * n + i, k * n + (i + 1) % n, (k + 1) * n + (i + 1) % n, (k + 1) * n + i] for i in range(n)]
+    c = [i for k in f for m in range(2, len(k)) for i in (k[0], k[m - 1], k[m])]
+    return ground(p, c)
+def water(frames):
+    """A block of water falls apart in a basin with a thin wall in it, onto a hollow in a mesh, with things in it that float or sink."""
+    w = World("water", frames)
+    basin(w, (0, 0, 0.5), 1.2, 0.8, 0.5)
+    w.add((0.3, 0, 0.3), block(0.01, 0.4, 0.25), still=True)
+    w.add((-0.4, 0, 1.6), block(0.15, 0.15, 0.15), mass=5.0)
+    w.add((-0.6, 0.3, 1.9), ball(0.12), mass=20.0)
+    w.add((-0.8, -0.3, 1.9), ball(0.03), mass=0.05)
+    w.add((-0.7, 0.4, 1.9), block(0.04, 0.04, 0.04), mass=1.0)
+    w.liquid(tris(*chest(0.5, 0.6, 0.4)), (*PLAIN, -0.6, 0, 0.55), 0.08)
+    w.liquid(tris(*globe(0.25, 10, 8)), (*PLAIN, 0.8, 0, 1.4), 0.08, part=1)
+    return w
+def taps(frames):
+    """A tap that moves fills a pail that is led, and honey runs over a ball; and wind pushes nothing, but a force does."""
+    w = World("taps", frames)
+    w.add((0, 0, -0.1), block(2, 2, 0.1), still=True)
+    p = w.add((0, 0, 0.35), pail(0.4, 0.3), still=True)
+    w.lead(p, [(0.3 * math.sin(k / 12), 0, 0.35, *quat((0, 1, 0), 0.3 * math.sin(k / 20))) for k in range(1, frames + 1)])
+    w.add((1.2, 0, 0.2), ball(0.2), still=True)
+    w.add((1.2, 0.5, 0.15), block(0.12, 0.12, 0.12), mass=3.0)
+    square = tris(*flat(0.12))
+    w.liquid(square, [(1, 0, 0, 0, -1, 0, 0, 0, -1, 0.2 * math.sin(k / 9), 0, 1.2) for k in range(frames + 1)], 0.07, (0.0, 1.5, 1.5))
+    w.liquid(square, (1, 0, 0, 0, -1, 0, 0, 0, -1, 1.2, 0.1, 0.9), 0.07, (0.2, 2.0, 0.8), part=1, thick=5.0)
+    w.blow([[field(FORCE, at=(0, 2, 0.5), strength=3 * math.sin(k / 10), falls=1, reach=4)] for k in range(frames)])
+    return w
+
+def worlds(): return [water(60), taps(60), grains(96), cloth(120), jellies(120), windy(120), torn(72), dents(120), heap(500, 120), pen(600, 120), wall(120), dominoes(300, 120), slope(378, 120), bowl(300, 120), pyramid(30, 120), links(120), joints(120), led(120), thin(48), spread(72), broken(120), shards(120)]
 def make(to, *only):
     to.mkdir(parents=True, exist_ok=True)
     for w in worlds():

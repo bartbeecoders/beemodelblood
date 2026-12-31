@@ -1,0 +1,866 @@
+/// Liquid: many drops that carry how fast it goes, and a net of cells in which that is made so that nowhere more flows in
+/// than out. The net is only there where drops are. It goes around bodies, also thin ones, and is pushed by them.
+namespace bee_physics
+
+/// Where liquid comes from. Times are in seconds from the start. `faces`: of a closed shape that is full of it, or of a
+/// surface that it flows out of. `pours`: out of the surface, from when to when, and how fast; or the shape is full at the
+/// start. `part`: those with the same number have one surface together. `thick`: in pascal seconds: water 0.001, oil 0.1,
+/// honey 10; the first of a part counts for all of it.
+pub struct Liquid { pub faces: Vec<[V3; 3]>, pub pours: Option<(f32, f32, f32)> = .None, pub part: u64 = 0, pub thick: f32 = 0.001, pub seed: u32 = 0 }
+/// How many drops one got; or why it got none.
+pub struct Filling { pub drops: u64, pub wrong: Option<str> }
+
+/// More drops than this there never are.
+pub const DROPS: u64 = 2_000_000
+// So many cells from where it began, and it is gone.
+const POOL_FAR: f32 = 1000.0
+// So many blocks of cells at most: what lies strewn wider than that loses its loneliest drops.
+const BLOCKS: u64 = 40_000
+// So many cells from the middle of the world at most: further out they can't be told apart.
+const POOL_OUT: f32 = 2.0e6
+// What is less thick than this flows as if it weren't: the drops are too big to show it.
+const THIN: f32 = 0.01
+// How much of its speed a layer without any depth would lose in a second; and how much of it for each cell that it goes.
+const LAYER_DRAG: f32 = 5.0
+const BED: f32 = 0.2
+
+/// `out`: how many should have come out of it by now, less those that did.
+struct Tap { liquid: Liquid, sums: Vec<f32>, from: Stand, to: Stand, out: f64 = 0.0, next: u32 = 0 }
+/// `h`: how large a cell is. `home`: around all that it comes from. `waits`: how long it has to go yet, and `since` when, in
+/// this time. `short`: why there is less of it than there should be. `fast`: how fast it goes; `calm`: how long it lies still.
+struct Pool {
+    h: f32, drops: Vec<Drip> = [], taps: Vec<Tap> = [], home: Bounds = NOTHING, time: f64 = 0.0
+    waits: f32 = 0.0, since: f32 = 0.0, short: Option<str> = .None, fast: f32 = 0.0, calm: f32 = 0.0
+    // What stands still, block by block: that is looked for only once. `still`: how many of the walls are of that.
+    walls: Walls = Walls {}, still: u64 = 0, known: Map<(i32, i32, i32), u32> = Map.new(), stands: Vec<(u64, V3, Quat, u64)> = []
+    // How hard it pressed in the last step: about as hard it does in the next one.
+    press_net: Net = Net {}, press: Vec<f32> = []
+    was: Vec<(V3, Quat)> = []
+    // How it looks, by part; and how often that changed.
+    skins: Vec<Skin> = [], fresh: bool = false, turn: u64 = 0
+}
+
+/// Whether cells of that size can still be told apart there.
+priv fn is_near_enough(p: V3, h: f32) -> bool { most(most(std.f32.abs(p.x), std.f32.abs(p.y)), std.f32.abs(p.z)) / h < POOL_OUT }
+/// Puts together what the hands made, in order.
+priv fn take_flows(mut hands: [Hand], mut out: Vec<Flow>) {
+    out.clear()
+    if hands.len() == 1 {
+        std.mem.swap(mut out, mut hands[0].flows)
+        return
+    }
+    for i in 0..hands.len() { out.append_move(std.mem.take(mut hands[i].flows)) }
+}
+priv fn take_drops(mut hands: [Hand], mut out: Vec<Drip>) {
+    out.clear()
+    if hands.len() == 1 {
+        std.mem.swap(mut out, mut hands[0].drops)
+        return
+    }
+    for i in 0..hands.len() { out.append_move(std.mem.take(mut hands[i].drops)) }
+}
+priv fn take_nums(mut hands: [Hand], mut out: Vec<u32>) {
+    out.clear()
+    for i in 0..hands.len() { out.append_move(std.mem.take(mut hands[i].nums)) }
+}
+priv fn take_floats(mut hands: [Hand], mut out: Vec<f32>) {
+    out.clear()
+    for i in 0..hands.len() { out.append_move(std.mem.take(mut hands[i].floats)) }
+}
+
+/// Places inside a closed shape, one in each cell of that size; and how far each is put aside from there. Or why not.
+priv fn places_in(faces: [[V3; 3]], s: f32, seed: u32, limit: u64, mut out: Vec<(V3, V3)>) -> Option<str> {
+    let many = "it would be too many drops: make them larger"
+    let b = NOTHING
+    for f in faces { b = b.with(f[0]).with(f[1]).with(f[2]) }
+    if !(b.low.x <= b.high.x) { return .Some("it has no faces") }
+    let lx = std.f32.floor(b.low.x / s)
+    let ly = std.f32.floor(b.low.y / s)
+    let wide = std.f32.floor(b.high.x / s) - lx + 1.0
+    let long = std.f32.floor(b.high.y / s) - ly + 1.0
+    if !(wide * long < 16.0e6) || !((b.high.z - b.low.z) / s < 1.0e6) { return .Some(many) }
+    let nx = wide.to_u64()
+    let ny = long.to_u64()
+    let cuts: Vec<(u32, f32, bool)> = []
+    for f in faces {
+        let lo = f[0].least(f[1]).least(f[2])
+        let hi = f[0].most(f[1]).most(f[2])
+        for y in most(std.f32.floor(lo.y / s) - ly - 1.0, 0.0).to_u64()..std.num.min(most(std.f32.floor(hi.y / s) - ly + 1.0, 0.0).to_u64(), ny - 1) + 1 {
+            for x in most(std.f32.floor(lo.x / s) - lx - 1.0, 0.0).to_u64()..std.num.min(most(std.f32.floor(hi.x / s) - lx + 1.0, 0.0).to_u64(), nx - 1) + 1 {
+                if crossed_up(f, off_middle(lx, x, s), off_middle(ly, y, s)) is .Some(z) { cuts.push(((x + y * nx).to_u32(), z.0, z.1)) }
+            }
+        }
+        if cuts.len() > 40_000_000 { return .Some(many) }
+    }
+    cuts.sort_by({ (a: (u32, f32, bool), b: (u32, f32, bool)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { order_of(a.1, b.1) } })
+    let deep: i64 = 0
+    let first = out.len()
+    for i in 1..cuts.len() {
+        if cuts[i].0 != cuts[i - 1].0 {
+            deep = 0
+            continue
+        }
+        deep += if cuts[i - 1].2 { -1 } else { 1 }
+        // An edge between two triangles counts for both.
+        if deep == 0 { continue }
+        let c = cuts[i].0.to_u64()
+        let a = std.f32.ceil(cuts[i - 1].1 / s - 0.5)
+        let n = most(std.f32.ceil(cuts[i].1 / s - 0.5) - a, 0.0).to_u64()
+        if out.len() - first + n > limit { return .Some(many) }
+        for k in 0..n {
+            let id = (out.len() - first).to_u32()
+            out.push((v3(off_middle(lx, c % nx, s), off_middle(ly, c / nx, s), (a + k.to_f32() + 0.5) * s), v3((roll(seed, id, 1) - 0.5) * 0.5 * s, (roll(seed, id, 2) - 0.5) * 0.5 * s, (roll(seed, id, 3) - 0.5) * 0.5 * s)))
+        }
+    }
+    .None
+}
+/// Not quite in the middle of the cells: there the edges of what stands straight often are.
+priv fn off_middle(l: f32, i: u64, s: f32) -> f32 { (l + i.to_f32() + 0.5003) * s }
+
+/// Something liquid, in cells of that size; of several the smallest counts. Its number. It lies as `m` and `at` say.
+pub fn World.pour_from(mut w: World, move l: Liquid, size: f32, m: M3, at: V3) -> u64 {
+    let sum: f32 = 0.0
+    let sums: Vec<f32> = []
+    for f in l.faces {
+        let p = m.of(f[0])
+        sum += m.of(f[1]).minus(p).cross(m.of(f[2]).minus(p)).length() * 0.5
+        sums.push(sum)
+    }
+    let p = std.mem.take(mut w.pool) ?? Pool { h: size }
+    p.h = least(p.h, size)
+    p.taps.push(Tap { liquid: move l, sums, from: Stand { m, at }, to: Stand { m, at } })
+    let n = p.taps.len() - 1
+    w.pool = .Some(p)
+    n
+}
+/// How the one of that number lies at the end of the time that goes by next.
+pub fn World.aim_tap(mut w: World, i: u64, m: M3, at: V3) {
+    let .Some(p) = std.mem.take(mut w.pool) else { return }
+    p.taps[i].to = Stand { m, at }
+    w.pool = .Some(p)
+}
+/// Once all bodies are there: what is full at the start gets its drops, but not where something else is. How many each got.
+pub fn World.fill(mut w: World) -> Vec<Filling> {
+    let out: Vec<Filling> = []
+    let .Some(p) = std.mem.take(mut w.pool) else { return out }
+    p.was = w.stood()
+    let o = w.around(p.h, 1.0, since(w.bodies, p.was))
+    let near: Vec<u32> = []
+    let tiles: Vec<u32> = []
+    for t in 0..p.taps.len() {
+        let faces: Vec<[V3; 3]> = [[p.taps[t].from.point(f[0]), p.taps[t].from.point(f[1]), p.taps[t].from.point(f[2])] for f in p.taps[t].liquid.faces]
+        let of = NOTHING
+        for f in faces { of = of.with(f[0]).with(f[1]).with(f[2]) }
+        if !faces.is_empty() {
+            if !(is_near_enough(of.low, p.h) && is_near_enough(of.high, p.h)) {
+                out.push(Filling { drops: 0, wrong: .Some("it is too far from the middle of the world for drops so small") })
+                continue
+            }
+            p.home = p.home.with(of.low).with(of.high)
+        }
+        if p.taps[t].liquid.pours.is_some() {
+            out.push(Filling { drops: 0, wrong: .None })
+            continue
+        }
+        let places: Vec<(V3, V3)> = []
+        if places_in(faces, p.h * 0.5, p.taps[t].liquid.seed, DROPS - p.drops.len(), mut places) is .Some(wrong) {
+            out.push(Filling { drops: 0, wrong: .Some(wrong) })
+            continue
+        }
+        let had = p.drops.len()
+        for q in places {
+            near.clear()
+            o.tree.near(there(q.0), mut near)
+            let solid = false
+            for k in near { if !solid && o.solids[k.to_u64()].holds(w.bodies, q.0) { solid = true } }
+            if solid { continue }
+            // Not quite in rows, but not through a wall.
+            p.drops.push(o.slid(w.bodies, o.boxes, o.tree, Drip { at: q.0, v: ZERO, c: [ZERO; 3], part: p.taps[t].liquid.part.to_u32() }, q.1, 1.0, p.h * DROP_ROUND, mut near, mut tiles))
+        }
+        let wrong: Option<str> = if places.is_empty() { .Some("it is thinner than its drops: make those smaller") } else if p.drops.len() == had { .Some("it lies wholly inside something solid. What it is in has to be hollow, as a bowl: a Solidify modifier makes it so") } else { .None }
+        out.push(Filling { drops: p.drops.len() - had, wrong })
+    }
+    w.pool = .Some(p)
+    w.reskin({ mut l, s => for i in 0..l.len() { l[i].work(s) } })
+    out
+}
+/// Why there is less of the liquid than there should be, if that is so.
+pub fn World.liquid_short(w: World) -> Option<str> { if w.pool is .Some(p) { p.short } else { .None } }
+/// How many drops there are of that part.
+pub fn World.drops(w: World, part: u64) -> u64 {
+    let n: u64 = 0
+    if w.pool is .Some(p) { for d in p.drops { if d.part.to_u64() == part { n += 1 } } }
+    n
+}
+/// How often the liquid has begun to look otherwise: while that stays the same, so do its skins.
+pub fn World.skin_turn(w: World) -> u64 { if w.pool is .Some(p) { p.turn } else { 0 } }
+/// Its surface, as it is now. Each may be taken once after it changed.
+pub fn World.take_skin(mut w: World, part: u64) -> Skin {
+    let .Some(p) = std.mem.take(mut w.pool) else { return Skin {} }
+    let s = if part < p.skins.len() { std.mem.replace(mut p.skins[part], Skin {}) } else { Skin {} }
+    w.pool = .Some(p)
+    s
+}
+fn World.reskin(mut w: World, crew: (mut [Hand], Stint) -> ()) {
+    let .Some(p) = std.mem.take(mut w.pool) else { return }
+    if !p.fresh {
+        let hands = std.mem.take(mut w.hands)
+        let n: u64 = 0
+        for t in p.taps { n = std.num.max(n, t.liquid.part + 1) }
+        let o = w.around(p.h, 1.0, since(w.bodies, []))
+        p.skins.clear()
+        for k in 0..n { p.skins.push(p.skinned(k.to_u32(), o, w.bodies, mut hands, w.crew, crew)) }
+        p.fresh = true
+        p.turn += 1
+        w.hands = move hands
+    }
+    w.pool = .Some(p)
+}
+/// After each step of the others. It takes longer ones itself, if it doesn't go too fast for that.
+fn World.flow(mut w: World, dt: f32, k: f32, end: f32, crew: (mut [Hand], Stint) -> ()) {
+    let .Some(p) = std.mem.take(mut w.pool) else { return }
+    if p.waits == 0.0 { p.since = k }
+    p.waits += dt
+    let limit = least(2.5 * p.h / most(p.fast + w.gravity.length() * p.waits, 1.0e-6), 1.0 / 40.0)
+    if p.waits + dt > limit || end >= 1.0 - 1.0e-6 {
+        let all = p.waits
+        p.waits = 0.0
+        // What runs through many cells at a time goes in smaller steps, and the others are where they were on the way.
+        let n = std.num.clamp(std.f32.ceil(all / limit).to_u64(), 1, 8)
+        w.stand_firm(p.h)
+        let from = p.was.clone()
+        let to: Vec<(V3, Quat)> = if n > 1 { w.stood() } else { [] }
+        let hands = std.mem.take(mut w.hands)
+        for i in 1..n + 1 {
+            let part = i.to_f32() / n.to_f32()
+            for b in 0..to.len() {
+                if b >= from.len() || (from[b].0.is(to[b].0) && same_turn(from[b].1, to[b].1)) { continue }
+                w.bodies[b].x = if i == n { to[b].0 } else { from[b].0.plus(to[b].0.minus(from[b].0).times(part)) }
+                w.bodies[b].q = if i == n { to[b].1 } else { from[b].1.between(to[b].1, part) }
+            }
+            let l = p.step(w, all / n.to_f32(), p.since + (end - p.since) * ((i - 1).to_f32() / n.to_f32()), p.since + (end - p.since) * part, mut hands, crew)
+            w.buoy(l, all / n.to_f32(), p.h)
+        }
+        w.hands = move hands
+    }
+    w.pool = .Some(p)
+}
+/// What stands on something that stays, and hardly moves, is as firm as that for the liquid. Or else a bucket that isn't
+/// heavy would seem to fall together with its water, and that would press on nothing.
+priv fn World.stand_firm(mut w: World, h: f32) {
+    let hard = w.gravity.length()
+    for i in 0..w.bodies.len() { w.bodies[i].firm = false }
+    if !(hard > 0.0) { return }
+    let slow = 0.3 * std.f32.sqrt(hard * h)
+    let down = w.gravity.times(1.0 / hard)
+    for _ in 0..8 {
+        let more: Vec<u32> = []
+        for c in w.contacts {
+            if !(c.push > 0.0) { continue }
+            if w.stands_on(c.a, c.b, c.n, down, slow) { more.push(c.a) }
+            if w.stands_on(c.b, c.a, c.n.times(-1.0), down, slow) { more.push(c.b) }
+        }
+        if more.is_empty() { break }
+        for i in more { w.bodies[i.to_u64()].firm = true }
+    }
+}
+priv fn World.stands_on(w: World, i: u32, j: u32, n: V3, down: V3, slow: f32) -> bool {
+    let a = w.bodies[i.to_u64()]
+    let b = w.bodies[j.to_u64()]
+    a.moves() && a.awake && !a.firm && !b.is_led() && (!b.moves() || !b.awake || b.firm) && n.dot(down) > 0.5 && a.v.length() + a.w.length() * a.radius < slow
+}
+/// What is loose is pushed; and what rests only wakes if that is another push than it was.
+priv fn World.buoy(mut w: World, l: [Push], dt: f32, h: f32) {
+    let all: Vec<Push> = []
+    for p in l {
+        let k = all.len()
+        for i in 0..all.len() { if all[i].body == p.body { k = i } }
+        if k == all.len() { all.push(p) } else { all[k] = Push { body: p.body, v: all[k].v.plus(p.v), w: all[k].w.plus(p.w) } }
+    }
+    let hard = w.gravity.length()
+    let wake: Vec<u32> = []
+    for p in all { if p.v.is_finite() && p.w.is_finite() && w.bodies[p.body].float_on(p, dt, h, hard) { wake.push(p.body.to_u32()) } }
+    w.rouse(wake)
+}
+/// Whether it wakes up by it.
+priv fn Body.float_on(mut b: Body, p: Push, dt: f32, h: f32, hard: f32) -> bool {
+    if b.awake {
+        b.v = b.v.plus(p.v)
+        b.w = b.w.plus(p.w)
+        b.wet = .None
+        // What only bobs a little tires, as the water does.
+        let k = b.v.length() + b.w.length() * b.radius
+        let slow = 0.15 * std.f32.sqrt(hard * h)
+        if !b.firm && k < slow {
+            let less = 1.0 / (1.0 + 3.0 * dt * (1.0 - k / slow))
+            b.v = b.v.times(less)
+            b.w = b.w.times(less)
+        }
+        return false
+    }
+    let now = p.v.plus(p.w.times(b.radius)).times(1.0 / dt)
+    if b.wet is .Some(was) {
+        if !(now.minus(was).length() > 0.1 * hard + 0.05) { return false }
+        b.wet = .None
+        return true
+    }
+    b.wet = .Some(now)
+    false
+}
+/// The way of the taps for this time is done.
+fn World.flowed(mut w: World) {
+    let .Some(p) = std.mem.take(mut w.pool) else { return }
+    for i in 0..p.taps.len() { p.taps[i].from = p.taps[i].to }
+    w.pool = .Some(p)
+}
+/// What came loose was where the whole had it.
+fn World.flow_shift(mut w: World, s: Shifted) {
+    let .Some(p) = std.mem.take(mut w.pool) else { return }
+    if s.from < p.was.len() && s.to < p.was.len() { p.was[s.to] = (p.was[s.from].0.plus(p.was[s.from].1.matrix().of(s.by)), p.was[s.from].1) }
+    w.pool = .Some(p)
+}
+
+/// Those that come out of the taps in this step.
+priv fn Pool.bear(mut p: Pool, dt: f32, k: f32, end: f32) {
+    let now = p.time.to_f32()
+    let had = p.drops.len()
+    for t in 0..p.taps.len() {
+        let .Some(l) = p.taps[t].liquid.pours else { continue }
+        let (first, last, speed) = l
+        let a = most(now - dt, first)
+        let b = least(now, last)
+        if p.taps[t].sums.is_empty() { continue }
+        let sum = p.taps[t].sums[p.taps[t].sums.len() - 1]
+        if !(sum > 0.0) || !(b > a) || !(speed > 0.0) { continue }
+        let h = p.h.to_f64()
+        let out = p.taps[t].out + sum.to_f64() * speed.to_f64() * (b - a).to_f64() * FILLED.to_f64() / (h * h * h)
+        let s0 = p.taps[t].from.between(p.taps[t].to, k)
+        let s1 = p.taps[t].from.between(p.taps[t].to, end)
+        let turn: f32 = if s1.is_mirrored() { -1.0 } else { 1.0 }
+        let n = std.num.min(out.to_u64(), DROPS - std.num.min(p.drops.len(), DROPS))
+        if n.to_f64() < std.f64.floor(out) { p.short = .Some("it has as many drops as there can be: make them larger, or let less of it out") }
+        p.taps[t].out = out - std.f64.floor(out)
+        let seed = p.taps[t].liquid.seed
+        for i in 0..n {
+            let id = p.taps[t].next
+            p.taps[t].next = id.wrapping_add(1)
+            // Spread evenly over the surface, and over the time.
+            let pick = (i.to_f32() + roll(seed, id, 1)) / n.to_f32() * sum
+            let f = p.taps[t].liquid.faces[first_over(p.taps[t].sums, pick)]
+            let u = roll(seed, id, 2)
+            let v = roll(seed, id, 3)
+            if u + v > 1.0 {
+                u = 1.0 - u
+                v = 1.0 - v
+            }
+            let q = f[0].plus(f[1].minus(f[0]).times(u)).plus(f[2].minus(f[0]).times(v))
+            let w0 = s1.m.of(f[0])
+            let way = s1.m.of(f[1]).minus(w0).cross(s1.m.of(f[2]).minus(w0)).unit().times(turn)
+            let from = s0.point(q)
+            let to = s1.point(q)
+            p.drops.push(Drip { at: to.plus(way.times(speed * (b - a) * roll(seed, id, 4) + 1.0e-4)), v: way.times(speed).plus(to.minus(from).times(1.0 / dt)), c: [ZERO; 3], part: p.taps[t].liquid.part.to_u32() })
+        }
+    }
+    // Where a tap goes is a place that it comes from.
+    for i in had..p.drops.len() { if p.drops[i].at.is_finite() { p.home = p.home.with(p.drops[i].at) } }
+}
+/// Which cell each is in, by the net; made anew if the loneliest have to go.
+priv fn Pool.sort(mut p: Pool, mut hands: Vec<Hand>, many: u64, crew: (mut [Hand], Stint) -> ()) -> (Net, Vec<u32>) {
+    let few: u32 = 1
+    let cells: Vec<[i32; 3]> = []
+    loop {
+        let n = deal(mut hands, p.drops.len(), 1, many)
+        crew(mut hands[0..n], .Cell(p.drops, p.h))
+        cells.clear()
+        for i in 0..n { cells.append_move(std.mem.take(mut hands[i].cells)) }
+        let net = Net.around(cells, 2)
+        if net.all.len() <= BLOCKS || few >= 1 << 20 {
+            let k = deal(mut hands, cells.len(), 4, many)
+            crew(mut hands[0..k], .Find(cells, net))
+            let keys: Vec<u32> = []
+            take_nums(mut hands[0..k], mut keys)
+            return (net, keys)
+        }
+        // Those that are alone in their block go first.
+        p.short = .Some("it lies strewn so wide that its loneliest drops are left out: make them larger, or keep it in something")
+        let count: Vec<u32> = Vec.filled(net.all.len(), 0)
+        let of: Vec<u32> = [net.block([c[0] >> 3, c[1] >> 3, c[2] >> 3]) for c in cells]
+        for b in of { if b != ALONE { count[b.to_u64()] += 1 } }
+        let left: Vec<Drip> = []
+        for i in 0..of.len() { if of[i] != ALONE && count[of[i].to_u64()] > few { left.push(p.drops[i]) } }
+        p.drops = move left
+        few *= 2
+    }
+}
+priv fn Pool.step(mut p: Pool, w: World, dt: f32, k: f32, end: f32, mut hands: Vec<Hand>, crew: (mut [Hand], Stint) -> ()) -> Vec<Push> {
+    p.time += dt.to_f64()
+    let had = p.drops.len()
+    p.bear(dt, k, end)
+    let h = p.h
+    let many = w.crew
+    let old = since(w.bodies, p.was)
+    p.was = w.stood()
+    if p.drops.is_empty() {
+        p.fresh = p.fresh && had == 0
+        return []
+    }
+    // What lies still goes on doing so, until something moves.
+    let stirs = p.drops.len() != had || w.fields.pulls()
+    for o in old { if o.moves { stirs = true } }
+    if stirs { p.calm = 0.0 } else if p.calm > 1.0 { return [] }
+    p.fresh = false
+    let home = p.home.grown(POOL_FAR * h)
+    p.drops.retain({ d => home.meets(there(d.at)) && is_near_enough(d.at, h) && d.v.is_finite() })
+    if w.fields.pulls() { for i in 0..p.drops.len() { p.drops[i].v = p.drops[i].v.plus(w.fields.force(p.drops[i].at, .None).times(dt)) } }
+    if p.drops.is_empty() { return [] }
+
+    // Each in its cell; and those that are near each other also beside each other here.
+    let (net, keys) = p.sort(mut hands, many, crew)
+    if p.drops.is_empty() { return [] }
+    let (order, from) = sorted_in(net, keys)
+    let drops: Vec<Drip> = []
+    let n = deal(mut hands, order.len(), 2, many)
+    crew(mut hands[0..n], .Bring(p.drops, order))
+    take_drops(mut hands[0..n], mut drops)
+    let blocks = net.all.len()
+
+    // What the drops do together at each side of each cell.
+    let flow: Vec<Flow> = []
+    n = deal(mut hands, blocks, 2000, many)
+    crew(mut hands[0..n], .Gather(drops, from, net, h))
+    take_flows(mut hands[0..n], mut flow)
+    let o = w.around(h, dt, move old)
+    p.wall_in(w, net, o, mut hands, crew)
+    let walls = std.mem.take(mut p.walls)
+    // Also where no drop says it, but one belongs.
+    let next: Vec<Flow> = []
+    for _ in 0..2 {
+        n = deal(mut hands, blocks, 2000, many)
+        crew(mut hands[0..n], .Spread(flow, net))
+        take_flows(mut hands[0..n], mut next)
+        std.mem.swap(mut flow, mut next)
+    }
+    // Where something goes through a cell a drop may belong to the one beside it.
+    let count: Vec<u32> = Vec.filled(blocks * BLOCK, 0)
+    n = deal(mut hands, blocks, 400, many)
+    crew(mut hands[0..n], .House(Housing { drops, from, net, walls, around: o, bodies: w.bodies }))
+    for i in 0..n { for c in hands[i].nums { count[c.to_u64()] += 1 } }
+    let push: Vec<Push> = []
+    let thick: f32 = 0.0
+    for t in p.taps { thick = most(thick, t.liquid.thick) }
+    if thick > THIN { push = p.thicken(w, net, drops, from, mut flow, walls, o, mut hands, crew) }
+    // What is thick is held by walls, but its weight still presses: so that comes after.
+    let g = w.gravity.times(dt)
+    for b in 0..blocks { for a in 0..3 { let by = g.get(a); if by != 0.0 { for i in 0..BLOCK { if flow[b].w[a][i] > 0.0 { flow[b].v[a][i] += by } } } } }
+    let apart = p.solve(w, net, count, mut flow, walls, o, thick, mut push, mut hands, crew)
+    p.carry(w, net, count, flow, thick, dt, mut push)
+    for _ in 0..2 {
+        n = deal(mut hands, blocks, 2000, many)
+        crew(mut hands[0..n], .Spread(flow, net))
+        take_flows(mut hands[0..n], mut next)
+        std.mem.swap(mut flow, mut next)
+    }
+    let slows: Vec<f32> = []
+    n = deal(mut hands, blocks, 100, many)
+    crew(mut hands[0..n], .Slow(count, net, walls))
+    take_floats(mut hands[0..n], mut slows)
+
+    // Drops go along with that, around what is there.
+    let boxes: Vec<Bounds> = [s.bounds.grown(o.old[s.body.to_u64()].way(w.bodies[s.body.to_u64()])) for s in o.solids]
+    let tree = Tree.new(boxes)
+    n = deal(mut hands, blocks, drops.len() * 4 / blocks + 1, many)
+    crew(mut hands[0..n], .Move(Moving { drops, from, net, flow, apart, walls, slows, around: o, bodies: w.bodies, boxes, tree, h, dt }))
+    let quick: f32 = 0.0
+    for i in 0..n { quick = most(quick, hands[i].quick) }
+    take_drops(mut hands[0..n], mut p.drops)
+    p.drops.retain({ d => d.at.is_finite() && d.v.is_finite() })
+    // What it takes into the next step.
+    p.walls = move walls
+    p.press_net = move net
+    p.tire(w.gravity.length(), thick, std.f32.sqrt(quick), dt)
+    push
+}
+/// What moves only a little tires, as the drops themselves are too big to.
+priv fn Pool.tire(mut p: Pool, hard: f32, thick: f32, many: f32, dt: f32) {
+    // A sum differs a little by how it is cut: always into as many.
+    let n = p.drops.len()
+    let sum: f64 = 0.0
+    let quick: f32 = 0.0
+    for l in 0..64 {
+        let s: f64 = 0.0
+        for i in l * n / 64..(l + 1) * n / 64 {
+            let v = p.drops[i].v.dot(p.drops[i].v)
+            s += v.to_f64()
+            quick = most(quick, v)
+        }
+        sum += s
+    }
+    let all = std.f32.sqrt((sum / std.num.max(n, 1).to_f64()).to_f32())
+    quick = std.f32.sqrt(quick)
+    // A few that fall alone don't make the steps of all others short: what they hit is found anyway.
+    p.fast = most(many, quick * 0.25)
+    // Slow is: as fast as something is after falling a small part of a cell. What is thick creeps on for long.
+    let slow = std.f32.sqrt(hard * p.h) / (1.0 + least(thick, 0.5) * 20.0)
+    if all < 0.001 + 0.035 * slow && quick < 0.002 + 0.3 * slow { p.calm += dt } else { p.calm = 0.0 }
+    let tired = (if slow > 0.0 { 1.5 * most(1.0 - all / (0.12 * slow), 0.0) } else { 0.0 }) + 4.0 * p.calm
+    if !(tired > 0.0) { return }
+    let k = 1.0 - least(tired * dt, 0.5)
+    for i in 0..n {
+        p.drops[i].v = p.drops[i].v.times(k)
+        for a in 0..3 { p.drops[i].c[a] = p.drops[i].c[a].times(k) }
+    }
+}
+/// What is solid in each block.
+priv fn Pool.wall_in(mut p: Pool, w: World, net: Net, o: Solids, mut hands: Vec<Hand>, crew: (mut [Hand], Stint) -> ()) {
+    let stands: Vec<(u64, V3, Quat, u64)> = []
+    for i in 0..w.bodies.len() { if o.stays[i] && !w.bodies[i].bare { stands.push((i, w.bodies[i].x, w.bodies[i].q, w.bodies[i].parts.len())) } }
+    let same = stands.len() == p.stands.len()
+    for i in 0..stands.len() { if same && !(stands[i].0 == p.stands[i].0 && stands[i].1.is(p.stands[i].1) && same_turn(stands[i].2, p.stands[i].2) && stands[i].3 == p.stands[i].3) { same = false } }
+    if !same {
+        p.stands = move stands
+        p.known = Map.new()
+        p.still = 0
+    }
+    p.walls.list.truncate(p.still)
+    let still: Vec<u32> = []
+    let moving: Vec<u32> = []
+    for i in 0..o.solids.len() { if o.stays[o.solids[i].body.to_u64()] { still.push(i.to_u32()) } else { moving.push(i.to_u32()) } }
+    let boxes: Vec<Bounds> = [o.boxes[i.to_u64()] for i in still]
+    let tree = Tree.new(boxes)
+    p.walls.of.clear()
+    let blocks: Vec<[i32; 3]> = []
+    for b in net.all {
+        let k = p.known.lookup((b[0], b[1], b[2]))
+        if k.is_none() { blocks.push(b) }
+        p.walls.of.push(k ?? ALONE)
+    }
+    if !blocks.is_empty() {
+        let n = deal(mut hands, blocks.len(), 2000, w.crew)
+        crew(mut hands[0..n], .WallIn(Walling { around: o, bodies: w.bodies, still, moving, tree, blocks, moves: false }))
+        let i: u64 = 0
+        for h in 0..n {
+            for f in hands[h].flags {
+                p.known.insert((blocks[i][0], blocks[i][1], blocks[i][2]), if f { p.still.to_u32() } else { ALONE })
+                if f { p.still += 1 }
+                i += 1
+            }
+            p.walls.list.append_move(std.mem.take(mut hands[h].walls))
+        }
+        for b in 0..net.all.len() { if p.walls.of[b] == ALONE { p.walls.of[b] = p.known.lookup((net.all[b][0], net.all[b][1], net.all[b][2])) ?? ALONE } }
+    }
+    if moving.is_empty() { return }
+    blocks.clear()
+    let which: Vec<u64> = []
+    for b in 0..net.all.len() {
+        let of = block_box(net.all[b], p.h)
+        let any = false
+        for k in moving { if o.boxes[k.to_u64()].meets(of) { any = true } }
+        if any {
+            blocks.push(net.all[b])
+            which.push(b)
+        }
+    }
+    let n = deal(mut hands, blocks.len(), 2000, w.crew)
+    crew(mut hands[0..n], .WallIn(Walling { around: o, bodies: w.bodies, still, moving, tree, blocks, moves: true }))
+    let i: u64 = 0
+    let at = p.walls.list.len()
+    for h in 0..n {
+        for f in hands[h].flags {
+            p.walls.of[which[i]] = if f { at.to_u32() } else { ALONE }
+            if f { at += 1 }
+            i += 1
+        }
+        p.walls.list.append_move(std.mem.take(mut hands[h].walls))
+    }
+}
+/// What is smaller than the cells: it floats or sinks, and goes along.
+priv fn Pool.carry(p: Pool, w: World, net: Net, count: Vec<u32>, flow: Vec<Flow>, thick: f32, dt: f32, mut push: Vec<Push>) {
+    let h = p.h
+    let hard = w.gravity.length()
+    let up = if hard > 0.0 { w.gravity.times(-1.0 / hard) } else { ZERO }
+    let home = p.home.grown(POOL_FAR * h)
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].bare || !is_smaller(w.bodies[i], h) || !w.bodies[i].x.is_finite() || !home.meets(there(w.bodies[i].x)) { continue }
+        let x = w.bodies[i].x
+        let low = x.minus(up.times(w.bodies[i].radius * 0.6))
+        let c = wet_cell(net, count, low, h)
+        if c == NO_CELL { continue }
+        // Up to where there is water above it.
+        let top = low
+        for _ in 0..4 {
+            let q = top.plus(up.times(h))
+            if wet_cell(net, count, q, h) == NO_CELL { break }
+            top = q
+        }
+        let t = wet_cell(net, count, top, h)
+        let full = if t == NO_CELL { 1.0 } else { least(flow[t / BLOCK].full[t % BLOCK] / FILLED, 1.0) }
+        let level = middle_at(cell_with(top, h), h).dot(up) + (full - 0.5) * h
+        let volume = if hard > 0.0 { w.bodies[i].sunk(up, level).0 } else { w.bodies[i].sunk(v3(0.0, 0.0, 1.0), FAR).0 }
+        if !(volume > 0.0) { continue }
+        let v = w.bodies[i].v
+        let goes = sampled(flow, net, c / BLOCK, x.times(1.0 / h).minus(block_low(net, c / BLOCK)), v).0
+        let mass = 1.0 / w.bodies[i].light
+        let own = mass + 0.5 * WATER * volume
+        let lift = up.times(hard * dt * (1.0 + (WATER * volume - mass) / own))
+        let by = goes.minus(v)
+        let size = std.f64.cbrt(volume.to_f64()).to_f32()
+        let drag = (0.5 * WATER * size * size * by.length() + 10.0 * thick * size) / own * dt
+        let hold = least(drag * 0.3 + 10.0 * thick * size / own * dt, 1.0e6)
+        push.push(Push { body: i, v: lift.plus(by.times(drag / (1.0 + drag))), w: w.bodies[i].w.times(-hold / (1.0 + hold)) })
+    }
+}
+priv fn wet_cell(net: Net, count: Vec<u32>, p: V3, h: f32) -> u64 {
+    let c = net.find(cell_with(p, h))
+    if c != NO_CELL && count[c] > 0 { c } else { NO_CELL }
+}
+/// What is thick drags along what is beside it, and sticks to what is solid. Gives what it does to what is loose.
+priv fn Pool.thicken(p: Pool, w: World, net: Net, drops: Vec<Drip>, from: Vec<u32>, mut flow: Vec<Flow>, walls: Walls, o: Solids, mut hands: Vec<Hand>, crew: (mut [Hand], Stint) -> ()) -> Vec<Push> {
+    let of: Vec<f32> = []
+    for t in p.taps {
+        while of.len() <= t.liquid.part { of.push(-1.0) }
+        if of[t.liquid.part] < 0.0 { of[t.liquid.part] = most(t.liquid.thick, 0.0) }
+    }
+    for i in 0..of.len() { of[i] = most(of[i], 0.0) }
+    let mu: Vec<f32> = []
+    let n = deal(mut hands, net.all.len(), 300, w.crew)
+    crew(mut hands[0..n], .Thick(drops, from, of, o.dt / (p.h * p.h * WATER)))
+    take_floats(mut hands[0..n], mut mu)
+    n = deal(mut hands, 3, 8000, w.crew)
+    crew(mut hands[0..n], .Drag(Dragging { net, flow, walls, around: o, bodies: w.bodies, mu, gravity: w.gravity }))
+    let ways: Vec<Dragged> = []
+    for i in 0..n { ways.append_move(std.mem.take(mut hands[i].ways)) }
+    for a in 0..3 { for i in 0..ways[a].cells.len() { if ways[a].v[i].is_finite() {
+        let c = ways[a].cells[i].to_u64()
+        flow[c / BLOCK].v[a][c % BLOCK] = ways[a].v[i]
+    } } }
+    dragged_off(ways, w.bodies)
+}
+/// It presses so hard in each cell that as much flows out as in. Gives how those that came too close go apart: that moves
+/// the drops, but they don't go on with it, so that it never makes them livelier.
+priv fn Pool.solve(mut p: Pool, w: World, net: Net, count: Vec<u32>, mut flow: Vec<Flow>, walls: Walls, o: Solids, thick: f32, mut push: Vec<Push>, mut hands: Vec<Hand>, crew: (mut [Hand], Stint) -> ()) -> Vec<Flow> {
+    let blocks = net.all.len()
+    let n = deal(mut hands, blocks, 1000, w.crew)
+    crew(mut hands[0..n], .Wet(count, net))
+    let number: Vec<u32> = Vec.with_capacity(blocks * BLOCK)
+    let all: Vec<u32> = []
+    for i in 0..n { for f in hands[i].flags {
+        number.push(if f { all.len().to_u32() } else { ALONE })
+        if f { all.push((number.len() - 1).to_u32()) }
+    } }
+    let rows: Vec<Cells> = []
+    n = deal(mut hands, all.len(), 60, w.crew)
+    crew(mut hands[0..n], .Rows(Pressing { net, count, flow, walls, number, all, old_net: p.press_net, old: p.press, h: p.h, dt: o.dt }))
+    for i in 0..n { rows.append_move(std.mem.take(mut hands[i].rows)) }
+    let (holds, loose) = Pressing { net, count, flow, walls, number, all, old_net: p.press_net, old: p.press, h: p.h, dt: o.dt }.find_holds(rows, w.bodies)
+    // How soft it is for the liquid: not at all if it stands firmly on something.
+    let ease: Vec<(f32, M3)> = [if w.bodies[i].firm { (0.0f32, FLAT) } else { w.bodies[i].eased() } for i in loose]
+    let b = Balance.new(move rows, move holds, move ease, p.h, o.dt)
+    n = deal(mut hands, 2, if all.len() > 1000 { 8000 } else { 0 }, w.crew)
+    crew(mut hands[0..n], .Balance(b))
+    let answers: Vec<Vec<f32>> = []
+    for i in 0..n { answers.append_move(std.mem.take(mut hands[i].answers)) }
+    Pressing { net, count, flow, walls, number, all, old_net: p.press_net, old: p.press, h: p.h, dt: o.dt }.lifts(answers[0], b, loose, w.bodies, w.gravity, thick, mut push)
+    let new: Vec<Flow> = []
+    let apart: Vec<Flow> = []
+    n = deal(mut hands, blocks, 2000, w.crew)
+    crew(mut hands[0..n], .Push(Pressing { net, count, flow, walls, number, all, old_net: p.press_net, old: p.press, h: p.h, dt: o.dt }, b.rows, answers[0], 1.0))
+    take_flows(mut hands[0..n], mut new)
+    n = deal(mut hands, blocks, 2000, w.crew)
+    crew(mut hands[0..n], .Push(Pressing { net, count, flow, walls, number, all, old_net: p.press_net, old: p.press, h: p.h, dt: o.dt }, b.rows, answers[1], 0.0))
+    take_flows(mut hands[0..n], mut apart)
+    std.mem.swap(mut flow, mut new)
+    let kept: Vec<f32> = Vec.filled(blocks * BLOCK, 0.0)
+    for i in 0..all.len() { kept[all[i].to_u64()] = answers[0][i] }
+    p.press = move kept
+    apart
+}
+struct Housing { drops: view Vec<Drip>, from: view Vec<u32>, net: view Net, walls: view Walls, around: view Solids, bodies: view Vec<Body> }
+/// To which cell each drop belongs.
+fn Hand.house(mut h: Hand, o: Housing) {
+    h.nums.clear()
+    for b in h.from..h.to {
+        let k = o.walls.of[b]
+        for i in 0..BLOCK {
+            let c = b * BLOCK + i
+            let a = o.from[c].to_u64()
+            let z = o.from[c + 1].to_u64()
+            if a == z { continue }
+            if k == ALONE || !o.walls.list[k.to_u64()].cut[i] {
+                for _ in a..z { h.nums.push(c.to_u32()) }
+                continue
+            }
+            let l = o.net.all[b]
+            let s = spot_of(i)
+            let me: [i32; 3] = [l[0] * 8 + s[0], l[1] * 8 + s[1], l[2] * 8 + s[2]]
+            let of = Bounds { low: v3(me[0].to_f32() - 1.0, me[1].to_f32() - 1.0, me[2].to_f32() - 1.0).times(o.around.h), high: v3(me[0].to_f32() + 2.0, me[1].to_f32() + 2.0, me[2].to_f32() + 2.0).times(o.around.h) }
+            h.near.clear()
+            o.around.tree.near(of, mut h.near)
+            h.near.retain({ n => o.around.boxes[n.to_u64()].meets(of) })
+            for n in a..z {
+                let t = o.around.home_of(o.bodies, h.near, o.drops[n].at, me, mut h.spots)
+                let j = o.net.at(b, t[0] - l[0] * 8, t[1] - l[1] * 8, t[2] - l[2] * 8)
+                h.nums.push(if j == NO_CELL { c.to_u32() } else { j.to_u32() })
+            }
+        }
+    }
+}
+/// A thin layer on something solid is held back by that, the more the thinner it is: it stays a puddle.
+fn Hand.find_slow(mut h: Hand, count: Vec<u32>, net: Net, walls: Walls) {
+    h.floats.clear()
+    for b in h.from..h.to {
+        let near = walls.are_near(net, b)
+        for i in 0..BLOCK {
+            let c = b * BLOCK + i
+            if !near || count[c] == 0 {
+                h.floats.push(0.0)
+                continue
+            }
+            let s = spot_of(i)
+            let thin: f32 = 0.0
+            for a in 0..3 {
+                let s0 = stepped(a, s, -1)
+                let s1 = stepped(a, s, 1)
+                let p = net.at(b, s0[0], s0[1], s0[2])
+                let q = net.at(b, s1[0], s1[1], s1[2])
+                let after = q != NO_CELL && walls.shut(q, a) != 0.0
+                let before = walls.shut(c, a) != 0.0
+                if before == after { continue }
+                let j = if before { q } else { p }
+                thin = most(thin, 1.0 - (count[c] + (if j == NO_CELL { 0 } else { count[j] })).to_f32() / FILLED)
+            }
+            h.floats.push(thin * thin)
+        }
+    }
+}
+struct Moving { drops: view Vec<Drip>, from: view Vec<u32>, net: view Net, flow: view Vec<Flow>, apart: view Vec<Flow>, walls: view Walls, slows: view Vec<f32>, around: view Solids, bodies: view Vec<Body>, boxes: view Vec<Bounds>, tree: view Tree, h: f32, dt: f32 }
+fn Hand.move_on(mut h: Hand, o: Moving) {
+    h.drops.clear()
+    h.quick = 0.0
+    let k = 1.0 / o.h
+    for b in h.from..h.to {
+        let low = block_low(o.net, b)
+        // Far from all that is solid nothing has to be looked for.
+        let near = o.walls.are_near(o.net, b)
+        for c in b * BLOCK..(b + 1) * BLOCK {
+            let l = o.drops[o.from[c].to_u64()..o.from[c + 1].to_u64()]
+            if l.is_empty() { continue }
+            if l.len() >= 3 { for d in l { h.quick = most(h.quick, d.v.dot(d.v)) } }
+            for n in l {
+                let d = n
+                let (v, e) = sampled(o.flow, o.net, b, d.at.times(k).minus(low), d.v)
+                let thin = o.slows[c]
+                if thin > 0.0 { v = v.times(1.0 / (1.0 + thin * (LAYER_DRAG + BED * v.length() / o.h) * o.dt)) }
+                d.v = v
+                d.c = [e[0].times(k), e[1].times(k), e[2].times(k)]
+                let half = d.at.plus(v.times(o.dt * 0.5))
+                let way = sampled(o.flow, o.net, b, half.times(k).minus(low), v).0.plus(sampled(o.apart, o.net, b, d.at.times(k).minus(low), ZERO).0)
+                if near { d = o.around.slid(o.bodies, o.boxes, o.tree, d, way, o.dt, o.h * DROP_ROUND, mut h.near, mut h.spots) } else { d.at = d.at.plus(way.times(o.dt)) }
+                h.drops.push(d)
+            }
+        }
+    }
+}
+/// A drop goes its way, and along what is in that.
+priv fn Solids.slid(o: Solids, bodies: Vec<Body>, boxes: Vec<Bounds>, tree: Tree, drop: Drip, go: V3, dt: f32, r: f32, mut near: Vec<u32>, mut tiles: Vec<u32>) -> Drip {
+    let d = drop
+    let p = d.at
+    let left: f32 = 1.0
+    let way = go.times(dt)
+    let last = ZERO
+    for look in 0..5 {
+        let q = p.plus(way.times(left))
+        let mine = NOTHING.with(p).with(q).grown(r * 1.01)
+        near.clear()
+        tree.near(mine, mut near)
+        let best: Option<(Stop, u64)> = .None
+        for k in near {
+            if !boxes[k.to_u64()].meets(mine) { continue }
+            let s = o.solids[k.to_u64()]
+            let i = s.body.to_u64()
+            let j = s.part.to_u64()
+            let (x, m) = o.old[i].at(bodies[i], 1.0 - left)
+            let mid = bodies[i].parts[j].mid
+            if bodies[i].parts[j].stops(m.back(p.minus(x)).minus(mid), s.m.back(q.minus(bodies[i].x)).minus(mid), r, mut tiles) is .Some(t) {
+                let first = if best is .Some(b) { t.t < b.0.t } else { true }
+                if first { best = .Some((t, i)) }
+            }
+        }
+        let .Some(b) = best else {
+            p = q
+            break
+        }
+        let i = b.1
+        left *= 1.0 - b.0.t
+        let (x, m) = o.old[i].at(bodies[i], 1.0 - left)
+        let n = m.of(b.0.n)
+        p = p.plus(q.minus(p).times(b.0.t)).plus(n.times(b.0.back))
+        // As fast as what it hit goes there, in this step.
+        let along = ZERO
+        if o.old[i].moves {
+            let l = m.back(p.minus(x))
+            let (x0, m0) = o.old[i].at(bodies[i], 0.0)
+            along = bodies[i].x.plus(bodies[i].q.matrix().of(l)).minus(x0.plus(m0.of(l)))
+        }
+        let hard = n.dot(way.minus(along))
+        if hard < 0.0 { way = way.minus(n.times(hard)) }
+        let into = n.dot(d.v.minus(along.times(1.0 / dt)))
+        if into < 0.0 { d.v = d.v.minus(n.times(into)) }
+        // In a corner it goes along that, and not into the other side again.
+        if look > 0 && n.dot(last) < 0.9 {
+            let e = n.cross(last)
+            let k = e.dot(e)
+            way = if k > 1.0e-6 && !o.old[i].moves { e.times(e.dot(way) / k) } else { along }
+        }
+        last = n
+    }
+    d.at = p
+    d
+}
+/// The surface around the drops of a part. Not through what is solid.
+priv fn Pool.skinned(p: Pool, part: u32, o: Solids, bodies: Vec<Body>, mut hands: Vec<Hand>, many: u64, crew: (mut [Hand], Stint) -> ()) -> Skin {
+    // Twice as fine as the cells: that is how far apart the drops are.
+    let g = p.h * 0.5
+    let mine: Vec<Drip> = [d for d in p.drops if d.part == part]
+    if mine.is_empty() { return Skin {} }
+    let cells: Vec<[i32; 3]> = [cell_with(d.at, g) for d in mine]
+    let net = Net.around(cells, 4)
+    let n = deal(mut hands, cells.len(), 4, many)
+    crew(mut hands[0..n], .Find(cells, net))
+    let keys: Vec<u32> = []
+    take_nums(mut hands[0..n], mut keys)
+    let (order, from) = sorted_in(net, keys)
+    let drops: Vec<Drip> = [mine[i.to_u64()] for i in order]
+    let blocks = net.all.len()
+    let field: Vec<[f32; 512]> = []
+    n = deal(mut hands, blocks, 4000, many)
+    crew(mut hands[0..n], .Field(drops, from, net, g))
+    for i in 0..n { field.append_move(std.mem.take(mut hands[i].fields)) }
+    for a in 0..3 {
+        n = deal(mut hands, blocks, 1500, many)
+        crew(mut hands[0..n], .Smooth(field, net, a))
+        field.clear()
+        for i in 0..n { field.append_move(std.mem.take(mut hands[i].fields)) }
+    }
+    let number: Vec<u32> = Vec.filled(blocks * BLOCK, ALONE)
+    let points: Vec<V3> = []
+    n = deal(mut hands, blocks, 1500, many)
+    crew(mut hands[0..n], .Points(field, net, g))
+    for i in 0..n {
+        for k in 0..hands[i].nums.len() { number[hands[i].nums[k].to_u64()] = (points.len() + k).to_u32() }
+        points.append_move(std.mem.take(mut hands[i].points))
+    }
+    let faces: Vec<[u32; 4]> = []
+    n = deal(mut hands, blocks, 1500, many)
+    crew(mut hands[0..n], .Faces(field, net, number))
+    for i in 0..n { faces.append_move(std.mem.take(mut hands[i].faces)) }
+    smooth_skin(mut points, faces)
+    n = deal(mut hands, points.len(), 40, many)
+    crew(mut hands[0..n], .End(Ending { drops, from, net, points, around: o, bodies, g }))
+    let ends: Vec<V3> = []
+    let speeds: Vec<V3> = []
+    for i in 0..n {
+        ends.append_move(std.mem.take(mut hands[i].points))
+        speeds.append_move(std.mem.take(mut hands[i].speeds))
+    }
+    Skin { points: ends, speeds, faces }
+}

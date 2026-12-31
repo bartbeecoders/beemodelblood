@@ -1,0 +1,185 @@
+/// How liquid looks from outside: a surface around its drops.
+namespace bee_physics
+
+/// Points, how fast those go, and faces of four corners.
+pub struct Skin { pub points: Vec<V3> = [], pub speeds: Vec<V3> = [], pub faces: Vec<[u32; 4]> = [] }
+const SKIN_WIDE: f32 = 2.4
+const SKIN_THICK: f32 = 0.88
+/// How far each place is from the middle of the drops around it: less than 0 inside.
+fn Hand.find_field(mut h: Hand, drops: Vec<Drip>, from: Vec<u32>, net: Net, g: f32) {
+    h.fields.clear()
+    let wide = SKIN_WIDE
+    for b in h.from..h.to {
+        let sum: [f32; 512] = [0.0; 512]
+        let at: [V3; 512] = [ZERO; 512]
+        let low = block_low(net, b)
+        for z in -3..11i32 { for y in -3..11i32 { for x in -3..11i32 {
+            let c = net.at(b, x, y, z)
+            if c == NO_CELL { continue }
+            for d in drops[from[c].to_u64()..from[c + 1].to_u64()] {
+                let p = d.at.times(1.0 / g).minus(low)
+                for z in first_in(p.z)..last_in(p.z) + 1 { for y in first_in(p.y)..last_in(p.y) + 1 { for x in first_in(p.x)..last_in(p.x) + 1 {
+                    let e = p.minus(v3(x.to_f32(), y.to_f32(), z.to_f32()))
+                    let k = 1.0 - e.dot(e) / (wide * wide)
+                    if k > 0.0 {
+                        let k3 = k * k * k
+                        let i = in_block(x, y, z)
+                        sum[i] += k3
+                        at[i] = at[i].plus(e.times(k3))
+                    }
+                } } }
+            }
+        } } }
+        let f: [f32; 512] = [SKIN_WIDE - SKIN_THICK; 512]
+        for i in 0..BLOCK { if sum[i] > 1.0e-6 { f[i] = at[i].times(1.0 / sum[i]).length() - SKIN_THICK } }
+        h.fields.push(f)
+    }
+}
+@inline priv fn first_in(v: f32) -> i32 { std.num.max(std.f32.ceil(v - SKIN_WIDE).to_i32(), 0) }
+@inline priv fn last_in(v: f32) -> i32 { std.num.min(std.f32.floor(v + SKIN_WIDE).to_i32(), 7) }
+@inline priv fn value_at(f: Vec<[f32; 512]>, net: Net, b: u64, s: [i32; 3]) -> f32 {
+    let i = net.at(b, s[0], s[1], s[2])
+    if i == NO_CELL { SKIN_WIDE - SKIN_THICK } else { f[i / BLOCK][i % BLOCK] }
+}
+/// A little smoother, one way.
+fn Hand.smooth_field(mut h: Hand, field: Vec<[f32; 512]>, net: Net, a: u64) {
+    h.fields.clear()
+    for b in h.from..h.to {
+        let f: [f32; 512] = [0.0; 512]
+        for i in 0..BLOCK {
+            let s = spot_of(i)
+            f[i] = 0.5 * field[b][i] + 0.25 * (value_at(field, net, b, stepped(a, s, -1)) + value_at(field, net, b, stepped(a, s, 1)))
+        }
+        h.fields.push(f)
+    }
+}
+/// A point in each cell that it goes through. `nums`: which cell that is.
+fn Hand.find_points(mut h: Hand, field: Vec<[f32; 512]>, net: Net, g: f32) {
+    h.points.clear()
+    h.nums.clear()
+    for b in h.from..h.to { for i in 0..BLOCK {
+        let s = spot_of(i)
+        let v: [f32; 8] = [0.0; 8]
+        let inside: u64 = 0
+        for n in 0..8 {
+            let k = n.to_i32()
+            v[n] = value_at(field, net, b, [s[0] + (k & 1), s[1] + (k >> 1 & 1), s[2] + (k >> 2 & 1)])
+            if v[n] < 0.0 { inside += 1 }
+        }
+        if inside == 0 || inside == 8 { continue }
+        let sum = ZERO
+        let n: f32 = 0.0
+        for p in 0..8 { for a in 0..3 {
+            let q = p | (1u64 << a.to_u32())
+            if q == p || (v[p] < 0.0) == (v[q] < 0.0) { continue }
+            let t = v[p] / (v[p] - v[q])
+            sum = sum.plus(v3(if a == 0 { t } else { (p & 1).to_f32() }, if a == 1 { t } else { (p >> 1 & 1).to_f32() }, if a == 2 { t } else { (p >> 2 & 1).to_f32() }))
+            n += 1.0
+        } }
+        let o = net.all[b]
+        h.nums.push((b * BLOCK + i).to_u32())
+        h.points.push(v3((o[0] * 8 + s[0]).to_f32(), (o[1] * 8 + s[1]).to_f32(), (o[2] * 8 + s[2]).to_f32()).plus(sum.times(1.0 / n)).times(g))
+    } }
+}
+/// And a face around each edge.
+fn Hand.find_faces(mut h: Hand, field: Vec<[f32; 512]>, net: Net, number: Vec<u32>) {
+    h.faces.clear()
+    for b in h.from..h.to { for i in 0..BLOCK {
+        let s = spot_of(i)
+        let v = field[b][i]
+        for a in 0..3 {
+            let w = value_at(field, net, b, stepped(a, s, 1))
+            if (v < 0.0) == (w < 0.0) { continue }
+            let q: [u32; 4] = [ALONE; 4]
+            for k in 0..4 {
+                let t = stepped((a + 2) % 3, stepped((a + 1) % 3, s, if k == 0 || k == 3 { -1 } else { 0 }), if k < 2 { -1 } else { 0 })
+                let c = net.at(b, t[0], t[1], t[2])
+                if c != NO_CELL { q[k] = number[c] }
+            }
+            if q[0] == ALONE || q[1] == ALONE || q[2] == ALONE || q[3] == ALONE { continue }
+            h.faces.push(if v < 0.0 { q } else { [q[3], q[2], q[1], q[0]] })
+        }
+    } }
+}
+/// Bumps go, but not how much there is of it: once a little in, and then a little out.
+fn smooth_skin(mut all: Vec<V3>, faces: [[u32; 4]]) {
+    let beside: Vec<(V3, f32)> = Vec.filled(all.len(), (ZERO, 0.0))
+    for by in [0.5f32, -0.52, 0.5, -0.52] {
+        for i in 0..beside.len() { beside[i] = (ZERO, 0.0) }
+        for f in faces { for k in 0..4 {
+            let a = f[k].to_u64()
+            let b = f[(k + 1) % 4].to_u64()
+            beside[a] = (beside[a].0.plus(all[b]), beside[a].1 + 1.0)
+            beside[b] = (beside[b].0.plus(all[a]), beside[b].1 + 1.0)
+        } }
+        for i in 0..all.len() { if beside[i].1 > 0.0 { all[i] = all[i].plus(beside[i].0.times(1.0 / beside[i].1).minus(all[i]).times(by)) } }
+    }
+}
+/// `keys`: which drops are in which cell.
+struct Ending { drops: view Vec<Drip>, from: view Vec<u32>, net: view Net, points: view Vec<V3>, around: view Solids, bodies: view Vec<Body>, g: f32 }
+/// As fast as the nearest drop; and it ends where something solid is between the two.
+fn Hand.end_skin(mut h: Hand, o: Ending) {
+    h.points.clear()
+    h.speeds.clear()
+    for i in h.from..h.to {
+        let p = o.points[i]
+        let c = cell_with(p, o.g)
+        let best = NO_CELL
+        let far: f32 = 0.0
+        for z in -2..3i32 { for y in -2..3i32 { for x in -2..3i32 {
+            let k = o.net.find([c[0] + x, c[1] + y, c[2] + z])
+            if k == NO_CELL { continue }
+            for n in o.from[k].to_u64()..o.from[k + 1].to_u64() {
+                let e = o.drops[n].at.minus(p)
+                let d = e.dot(e)
+                if best == NO_CELL || d < far {
+                    best = n
+                    far = d
+                }
+            }
+        } } }
+        if best == NO_CELL {
+            h.points.push(p)
+            h.speeds.push(ZERO)
+            continue
+        }
+        h.speeds.push(o.drops[best].v)
+        h.points.push(o.put_back(p, o.drops[best].at, mut h.near, mut h.spots))
+    }
+}
+/// Straight back onto what it went into: so it lies flat against that.
+priv fn Ending.put_back(o: Ending, point: V3, drop: V3, mut near: Vec<u32>, mut tiles: Vec<u32>) -> V3 {
+    let p = point
+    let tight = o.g * 0.02
+    let mine = NOTHING.with(p).with(drop).grown(tight)
+    near.clear()
+    o.around.tree.near(mine, mut near)
+    for n in near {
+        let k = o.around.solids[n.to_u64()]
+        if !k.bounds.meets(mine) { continue }
+        let i = k.body.to_u64()
+        let j = k.part.to_u64()
+        let from = k.m.back(drop.minus(k.x))
+        let to = k.m.back(p.minus(k.x))
+        let .Some(s) = o.bodies[i].parts[j].stops(from, to, tight, mut tiles) else { continue }
+        let deep = match o.bodies[i].parts[j].kind {
+            .Ball => o.bodies[i].parts[j].r + tight - to.length()
+            .Hull => {
+                let far = -FAR
+                for f in o.bodies[i].parts[j].hull.faces { far = most(far, f.normal.dot(to) - f.far - tight) }
+                -far
+            }
+            .Ground => {
+                let deepest: f32 = 0.0
+                for t in tiles {
+                    let l = o.bodies[i].parts[j].ground.tiles[t.to_u64()]
+                    let d = s.n.dot(to.minus(l.c[0]))
+                    if std.f32.abs(l.normal.dot(s.n)) > 0.999 && s.n.dot(from.minus(l.c[0])) >= 0.0 && d < tight { deepest = most(deepest, tight - d) }
+                }
+                deepest
+            }
+        }
+        p = p.plus(k.m.of(s.n).times(least(most(deep, 0.0), o.g * 3.0)))
+    }
+    p
+}

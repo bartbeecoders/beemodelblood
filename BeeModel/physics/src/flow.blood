@@ -1,0 +1,541 @@
+/// How liquid goes from cell to cell: what the drops say of that, how hard it has to press so that nowhere more flows in
+/// than out, and what that does to what is in it.
+namespace bee_physics
+
+/// So many drops there are in a full cell.
+const FILLED: f32 = 8.0
+/// So many kilograms a cubic metre of it has.
+const WATER: f32 = 1000.0
+/// `c`: how that differs around it: one row for each way.
+@derive(Copy) struct Drip { at: V3, v: V3, c: [V3; 3], part: u32 }
+/// How fast it goes through the low side of each cell, each way; how much that is known by; and how full the cell is.
+struct Flow { v: [[f32; 512]; 3], w: [[f32; 512]; 3], full: [f32; 512] }
+/// Where sides that way have their middle, from the corner of their cell.
+@inline(always) fn side_middle(a: u64) -> V3 { v3(if a == 0 { 0.0 } else { 0.5 }, if a == 1 { 0.0 } else { 0.5 }, if a == 2 { 0.0 } else { 0.5 }) }
+fn block_low(net: Net, b: u64) -> V3 { v3((net.all[b][0] * 8).to_f32(), (net.all[b][1] * 8).to_f32(), (net.all[b][2] * 8).to_f32()) }
+
+/// What the drops in and around a block say of how fast it goes there.
+fn said_by(drops: Vec<Drip>, from: Vec<u32>, net: Net, b: u64, h: f32) -> Flow {
+    let f = Flow { v: [[0.0; 512]; 3], w: [[0.0; 512]; 3], full: [0.0; 512] }
+    let low = block_low(net, b)
+    for z in -1..9i32 { for y in -1..9i32 { for x in -1..9i32 {
+        let c = net.at(b, x, y, z)
+        if c == NO_CELL { continue }
+        for d in drops[from[c].to_u64()..from[c + 1].to_u64()] { f.add(d, d.at.times(1.0 / h).minus(low), h) }
+    } } }
+    for a in 0..3 { for i in 0..BLOCK {
+        if f.w[a][i] > 1.0e-6 { f.v[a][i] /= f.w[a][i] } else {
+            f.w[a][i] = 0.0
+            f.v[a][i] = 0.0
+        }
+    } }
+    f
+}
+@inline(always) priv fn Flow.add(mut f: Flow, d: Drip, p: V3, h: f32) {
+    for a in 0..4 {
+        let q = if a < 3 { p.minus(side_middle(a)) } else { p.minus(v3(0.5, 0.5, 0.5)) }
+        let fx = std.f32.floor(q.x)
+        let fy = std.f32.floor(q.y)
+        let fz = std.f32.floor(q.z)
+        let i: [i32; 3] = [fx.to_i32(), fy.to_i32(), fz.to_i32()]
+        let k: [f32; 3] = [q.x - fx, q.y - fy, q.z - fz]
+        for n in 0..8i32 {
+            let x = i[0] + (n & 1)
+            let y = i[1] + (n >> 1 & 1)
+            let z = i[2] + (n >> 2 & 1)
+            if !in_eight(x, y, z) { continue }
+            let u = (n & 1).to_f32() - k[0]
+            let v = (n >> 1 & 1).to_f32() - k[1]
+            let s = (n >> 2 & 1).to_f32() - k[2]
+            let w = (1.0 - std.f32.abs(u)) * (1.0 - std.f32.abs(v)) * (1.0 - std.f32.abs(s))
+            let c = in_block(x, y, z)
+            if a == 3 {
+                f.full[c] += w
+                continue
+            }
+            f.w[a][c] += w
+            f.v[a][c] += w * (d.v.get(a) + (d.c[a].x * u + d.c[a].y * v + d.c[a].z * s) * h)
+        }
+    }
+}
+/// Where it isn't known how fast it goes: as beside that.
+fn spread_out(flow: Vec<Flow>, net: Net, b: u64) -> Flow {
+    let f = Flow { v: flow[b].v, w: flow[b].w, full: flow[b].full }
+    for a in 0..3 { for i in 0..BLOCK {
+        if flow[b].w[a][i] > 0.0 { continue }
+        let s = spot_of(i)
+        let sum: f32 = 0.0
+        let n: f32 = 0.0
+        // Mostly all around it is in the same block.
+        if s[0] > 0 && s[0] < 7 && s[1] > 0 && s[1] < 7 && s[2] > 0 && s[2] < 7 {
+            for j in [i - 1, i + 1, i - 8, i + 8, i - 64, i + 64] { if flow[b].w[a][j] > 0.0 {
+                sum += flow[b].v[a][j]
+                n += 1.0
+            } }
+        } else { for k in 0..3 { for by in [-1i32, 1] {
+            let t = stepped(k, s, by)
+            let j = net.at(b, t[0], t[1], t[2])
+            if j != NO_CELL && flow[j / BLOCK].w[a][j % BLOCK] > 0.0 {
+                sum += flow[j / BLOCK].v[a][j % BLOCK]
+                n += 1.0
+            }
+        } } }
+        if n > 0.0 {
+            f.v[a][i] = sum / n
+            f.w[a][i] = 1.0
+        }
+    } }
+    f
+}
+/// How fast it goes at a place, seen from a block and in cells, and how that differs around it.
+fn sampled(flow: Vec<Flow>, net: Net, b: u64, p: V3, own: V3) -> (V3, [V3; 3]) {
+    let v: [f32; 3] = [own.x, own.y, own.z]
+    let c: [V3; 3] = [ZERO; 3]
+    if !(p.x > -7.0 && p.y > -7.0 && p.z > -7.0 && p.x < 14.0 && p.y < 14.0 && p.z < 14.0) { return (own, c) }
+    for a in 0..3 {
+        let q = p.minus(side_middle(a))
+        let fx = std.f32.floor(q.x)
+        let fy = std.f32.floor(q.y)
+        let fz = std.f32.floor(q.z)
+        let i: [i32; 3] = [fx.to_i32(), fy.to_i32(), fz.to_i32()]
+        let k = v3(q.x - fx, q.y - fy, q.z - fz)
+        let sum: f32 = 0.0
+        let all: f32 = 0.0
+        let l: [f32; 8] = [0.0; 8]
+        let d: [V3; 8] = [ZERO; 8]
+        for n in 0..8 {
+            let x = (n & 1).to_i32()
+            let y = (n >> 1 & 1).to_i32()
+            let z = (n >> 2 & 1).to_i32()
+            let j = net.at(b, i[0] + x, i[1] + y, i[2] + z)
+            if j == NO_CELL { continue }
+            if !(flow[j / BLOCK].w[a][j % BLOCK] > 0.0) { continue }
+            let wx = if x == 1 { k.x } else { 1.0 - k.x }
+            let wy = if y == 1 { k.y } else { 1.0 - k.y }
+            let wz = if z == 1 { k.z } else { 1.0 - k.z }
+            let one = wx * wy * wz
+            let u = flow[j / BLOCK].v[a][j % BLOCK]
+            sum += one * u
+            all += one
+            l[n] = u
+            d[n] = v3((if x == 1 { 1.0f32 } else { -1.0 }) * wy * wz, wx * (if y == 1 { 1.0f32 } else { -1.0 }) * wz, wx * wy * (if z == 1 { 1.0f32 } else { -1.0 }))
+        }
+        if all > 1.0e-4 {
+            v[a] = sum / all
+            // What isn't known counts as the middle: that tilts nothing.
+            for n in 0..8 { if !d[n].is(ZERO) { c[a] = c[a].plus(d[n].times(l[n] - v[a])) } }
+        }
+    }
+    (v3(v[0], v[1], v[2]), c)
+}
+
+/// What the liquid does to a body: how much faster it goes and spins by that. For one that rests: as if it didn't.
+@derive(Copy) struct Push { body: u64, v: V3, w: V3 }
+/// A side of a cell that a loose body shuts: which row pushes there, on which of those bodies, and what comes of that.
+@derive(Copy) struct Shuts { row: u32, body: u32, way: V3, spin: V3 }
+/// Of each cell with something in it: those before and after it, how open the way there is; how much is open in all; and how
+/// much more flows out than in. `air`: where it ends beside this one, before and after it: how much steeper the pressure
+/// falls there.
+@derive(Copy) struct Cells { low: [u32; 3], high: [u32; 3], to: [f32; 3], sum: f32, more: f32, close: f32, was: f32, air: [f32; 6] }
+/// `number`: of each cell which row it has; and `all`: of each row which cell. `old`: how hard it pressed in the last step.
+struct Pressing { net: view Net, count: view Vec<u32>, flow: view Vec<Flow>, walls: view Walls, number: view Vec<u32>, all: view Vec<u32>, old_net: view Net, old: view Vec<f32>, h: f32, dt: f32 }
+
+/// Those that have a drop. A hole of one cell is none.
+fn Hand.find_wet(mut h: Hand, net: Net, count: Vec<u32>) {
+    h.flags.clear()
+    for b in h.from..h.to { for i in 0..BLOCK {
+        if count[b * BLOCK + i] > 0 {
+            h.flags.push(true)
+            continue
+        }
+        let s = spot_of(i)
+        let n: u32 = 0
+        for a in 0..3 { for by in [-1i32, 1] {
+            let t = stepped(a, s, by)
+            let j = net.at(b, t[0], t[1], t[2])
+            if j != NO_CELL && count[j] > 0 { n += 1 }
+        } }
+        h.flags.push(n >= 5)
+    } }
+}
+/// The surface is where cells are half full: there it presses no more, and not in the middle of the next cell.
+fn Pressing.filled(o: Pressing, i: u64) -> f32 {
+    let b = i / BLOCK
+    let s = spot_of(i % BLOCK)
+    let less: f32 = 1.0
+    if o.walls.of[b] != ALONE || s[0] == 7 || s[1] == 7 || s[2] == 7 { for a in 0..3 {
+        less *= 1.0 - (1.0 - o.walls.open(i, a)) * 0.125
+        let t = stepped(a, s, 1)
+        let j = o.net.at(b, t[0], t[1], t[2])
+        if j != NO_CELL { less *= 1.0 - (1.0 - o.walls.open(j, a)) * 0.125 }
+    } }
+    o.flow[b].full[i % BLOCK] / FILLED / less
+}
+priv fn Pressing.steep(o: Pressing, i: u64, j: u64) -> f32 {
+    let a = o.filled(i)
+    let b = least(if j == NO_CELL { 0.0 } else { o.filled(j) }, 0.5)
+    if a <= 0.5 { 5.0 } else { least(most((a - b) / (a - 0.5), 1.0), 5.0) }
+}
+priv fn Pressing.flows(o: Pressing, j: u64, a: u64, k: f32) -> f32 { k * o.flow[j / BLOCK].v[a][j % BLOCK] + (1.0 - k) * o.walls.speed(j, a) }
+fn Hand.find_rows(mut h: Hand, o: Pressing) {
+    h.rows.clear()
+    for r in h.from..h.to { h.rows.push(o.row(o.all[r].to_u64())) }
+}
+priv fn Pressing.row(o: Pressing, i: u64) -> Cells {
+    let b = i / BLOCK
+    let s = spot_of(i % BLOCK)
+    let r = Cells { low: [ALONE; 3], high: [ALONE; 3], to: [0.0; 3], sum: 0.0, more: 0.0, close: 0.0, was: 0.0, air: [1.0; 6] }
+    let inner = true
+    let less: f32 = 1.0
+    for a in 0..3 {
+        let k = o.walls.open(i, a)
+        r.sum += k
+        r.more -= o.flows(i, a, k)
+        less *= 1.0 - (1.0 - k) * 0.125
+        let t = stepped(a, s, -1)
+        let j = o.net.at(b, t[0], t[1], t[2])
+        if j != NO_CELL && o.number[j] != ALONE { if k > 0.0 { r.low[a] = o.number[j] } } else if k > 0.0 {
+            inner = false
+            r.air[a * 2] = o.steep(i, j)
+            r.sum += k * (r.air[a * 2] - 1.0)
+        }
+        let e = stepped(a, s, 1)
+        let n = o.net.at(b, e[0], e[1], e[2])
+        if n == NO_CELL {
+            r.sum += 1.0
+            inner = false
+            continue
+        }
+        let l = o.walls.open(n, a)
+        r.sum += l
+        r.more += o.flows(n, a, l)
+        less *= 1.0 - (1.0 - l) * 0.125
+        if o.number[n] != ALONE { if l > 0.0 {
+            r.high[a] = o.number[n]
+            r.to[a] = l
+        } } else if l > 0.0 {
+            inner = false
+            r.air[a * 2 + 1] = o.steep(i, n)
+            r.sum += l * (r.air[a * 2 + 1] - 1.0)
+        }
+    }
+    // Where drops have come too close they go apart again, and inside where there are too few they come closer.
+    let w = o.walls.of[b]
+    let by: f32 = 0.0
+    if w != ALONE && (o.walls.list[w.to_u64()].cut[i % BLOCK] || o.walls.list[w.to_u64()].room[i % BLOCK] != 8) {
+        // What something goes through counts those that belong to it, as roughly as that is.
+        let room = std.num.max(o.walls.list[w.to_u64()].room[i % BLOCK], 1).to_f32()
+        let full = o.count[i].to_f32() / room - 1.0
+        by = if full > 0.0 { least(full, 3.0) } else if inner && room >= 4.0 { most(full, -0.5) } else { 0.0 }
+    } else {
+        // Beside a wall there are none on the other side of that.
+        let full = o.flow[b].full[i % BLOCK] / FILLED / less - 1.0
+        by = if full > 0.0 { least(full, 3.0) } else if inner { most(full, -0.5) } else { 0.0 }
+    }
+    r.close = -by * o.h * least(0.2 / o.dt, 16.0)
+    let at = o.net.all[b]
+    let j = o.old_net.find([at[0] * 8 + s[0], at[1] * 8 + s[1], at[2] * 8 + s[2]])
+    r.was = if j == NO_CELL { 0.0 } else { o.old[j] }
+    r
+}
+/// What there is to solve. `ease`: how easily each loose body goes and turns; `near`: about the answer, by going through all
+/// cells once up and once down.
+struct Balance { rows: Vec<Cells>, holds: Vec<Shuts>, ease: Vec<(f32, M3)>, near: Vec<f32>, mass: f32, h: f32, dt: f32 }
+fn dot_all(a: [f32], b: [f32]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..a.len() { s += a[i].to_f64() * b[i].to_f64() }
+    s
+}
+fn most_of(a: [f32]) -> f32 {
+    let m: f32 = 0.0
+    for v in a { m = most(m, std.f32.abs(v)) }
+    m
+}
+fn Balance.pushes(o: Balance, p: Vec<f32>) -> Vec<(V3, V3)> {
+    let l: Vec<(V3, V3)> = Vec.filled(o.ease.len(), (ZERO, ZERO))
+    for k in o.holds {
+        let f = p[k.row.to_u64()] * o.mass
+        let i = k.body.to_u64()
+        l[i] = (l[i].0.plus(k.way.times(f)), l[i].1.plus(k.spin.times(f)))
+    }
+    l
+}
+priv fn Balance.get_near(mut o: Balance) {
+    o.near = Vec.filled(o.rows.len(), 0.0)
+    for i in 0..o.rows.len() {
+        if !(o.rows[i].sum > 0.0) { continue }
+        let sum = o.rows[i].sum * 1.00001 + 1.0e-5
+        let e = sum
+        for a in 0..3 {
+            if o.rows[i].low[a] == ALONE { continue }
+            let j = o.rows[i].low[a].to_u64()
+            let t = o.rows[j].to
+            let p = o.near[j]
+            e -= (t[a] * p) * (t[a] * p) + 0.97 * t[a] * (t[(a + 1) % 3] + t[(a + 2) % 3]) * p * p
+        }
+        if e < 0.25 * sum { e = sum }
+        o.near[i] = 1.0 / std.f32.sqrt(e)
+    }
+}
+priv fn Balance.guess(o: Balance, r: [f32], mut z: [f32]) {
+    let rows = o.rows[..]
+    for i in 0..rows.len() {
+        let t = r[i]
+        for a in 0..3 { if rows[i].low[a] != ALONE {
+            let j = rows[i].low[a].to_u64()
+            t += rows[j].to[a] * o.near[j] * z[j]
+        } }
+        z[i] = t * o.near[i]
+    }
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        let t = z[i]
+        for a in 0..3 { if rows[i].high[a] != ALONE { t += rows[i].to[a] * o.near[i] * z[rows[i].high[a].to_u64()] } }
+        z[i] = t * o.near[i]
+    }
+}
+priv fn Balance.press(o: Balance, p: Vec<f32>, mut out: [f32], gives: bool) {
+    let rows = o.rows[..]
+    for i in 0..rows.len() {
+        let t = (rows[i].sum * 1.00001 + 1.0e-5) * p[i]
+        for a in 0..3 {
+            // The way back to the cells before one is as open as theirs to it.
+            let l = rows[i].low[a]
+            let u = rows[i].high[a]
+            t -= (if l == ALONE { 0.0 } else { rows[l.to_u64()].to[a] * p[l.to_u64()] }) + (if u == ALONE { 0.0 } else { rows[i].to[a] * p[u.to_u64()] })
+        }
+        out[i] = t
+    }
+    if !gives || o.holds.is_empty() { return }
+    let l = o.pushes(p)
+    for i in 0..l.len() { l[i] = (l[i].0.times(o.ease[i].0), o.ease[i].1.of(l[i].1)) }
+    for k in o.holds { out[k.row.to_u64()] += k.way.dot(l[k.body.to_u64()].0) + k.spin.dot(l[k.body.to_u64()].1) }
+}
+/// How hard it presses in each cell; or, `apart`, how those that came too close go apart.
+priv fn Balance.answer(o: Balance, apart: bool) -> Vec<f32> {
+    let n = o.rows.len()
+    let enough = if apart { 3.0e-3 * o.h / o.dt } else { 2.0e-4 * o.h / o.dt }
+    let p: Vec<f32> = [if r.sum > 0.0 && !apart { r.was } else { 0.0 } for r in o.rows]
+    let q: Vec<f32> = Vec.filled(n, 0.0)
+    o.press(p, mut q, !apart)
+    let r: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { r.push(if o.rows[i].sum > 0.0 { -(if apart { o.rows[i].close } else { o.rows[i].more }) - q[i] } else { 0.0 }) }
+    if most_of(r) > enough {
+        let z: Vec<f32> = Vec.filled(n, 0.0)
+        o.guess(r, mut z)
+        let s = z.clone()
+        let rho = dot_all(z, r)
+        for _ in 0..400 {
+            o.press(s, mut q, !apart)
+            let sq = dot_all(s, q)
+            if !(sq > 0.0) { break }
+            let k = (rho / sq).to_f32()
+            for i in 0..n {
+                p[i] += k * s[i]
+                r[i] -= k * q[i]
+            }
+            if most_of(r) <= enough { break }
+            o.guess(r, mut z)
+            let new = dot_all(z, r)
+            let e = (new / rho).to_f32()
+            rho = new
+            for i in 0..n { s[i] = z[i] + e * s[i] }
+        }
+    }
+    for v in p { if !v.is_finite() { return Vec.filled(n, 0.0) } }
+    p
+}
+/// The two have nothing to do with each other.
+fn Hand.balance(mut h: Hand, o: Balance) {
+    h.answers.clear()
+    for i in h.from..h.to { h.answers.push(o.answer(i == 1)) }
+}
+/// That pushes what flows between two cells; and only there it is known how fast it goes.
+fn Hand.push_flow(mut h: Hand, o: Pressing, rows: Vec<Cells>, p: Vec<f32>, from: f32) {
+    h.flows.clear()
+    for b in h.from..h.to {
+        let f = Flow { v: [[0.0; 512]; 3], w: [[0.0; 512]; 3], full: o.flow[b].full }
+        for i in 0..BLOCK {
+            let c = b * BLOCK + i
+            let s = spot_of(i)
+            let me = o.number[c]
+            for a in 0..3 {
+                let t = stepped(a, s, -1)
+                let j = o.net.at(b, t[0], t[1], t[2])
+                let other = if j == NO_CELL { ALONE } else { o.number[j] }
+                if (me == ALONE && other == ALONE) || !(o.walls.open(c, a) > 0.0) { continue }
+                let both = me != ALONE && other != ALONE
+                let mine: f32 = if me == ALONE { 0.0 } else { p[me.to_u64()] * (if both { 1.0 } else { rows[me.to_u64()].air[a * 2] }) }
+                let its: f32 = if other == ALONE { 0.0 } else { p[other.to_u64()] * (if both { 1.0 } else { rows[other.to_u64()].air[a * 2 + 1] }) }
+                f.v[a][i] = o.flow[b].v[a][i] * from - mine + its
+                f.w[a][i] = 1.0
+            }
+        }
+        h.flows.push(f)
+    }
+}
+/// How much of it is under a level, and the middle of that. `up`: which way that is seen.
+fn Body.sunk(b: Body, up: V3, level: f32) -> (f32, V3) {
+    let m = b.q.matrix()
+    let all: f32 = 0.0
+    let at = ZERO
+    for i in 0..b.parts.len() {
+        let x = b.x.plus(m.of(b.parts[i].mid))
+        let volume = match b.parts[i].kind {
+            .Ball => 4.18879 * b.parts[i].r * b.parts[i].r * b.parts[i].r
+            .Hull => b.parts[i].hull.weight().volume
+            .Ground => continue
+        }
+        let l = b.parts[i].box_there(x, m)
+        let size = l.high.minus(l.low).times(1.0 / 6.0)
+        let deep = size.x * std.f32.abs(up.x) + size.y * std.f32.abs(up.y) + size.z * std.f32.abs(up.z)
+        let n: f32 = 0.0
+        let under: f32 = 0.0
+        let mid = ZERO
+        for k in 0..216 {
+            let q = l.low.plus(v3(size.x * ((k % 6).to_f32() + 0.5), size.y * ((k / 6 % 6).to_f32() + 0.5), size.z * ((k / 36).to_f32() + 0.5)))
+            if !b.parts[i].has_inside(m.back(q.minus(x))) { continue }
+            n += 1.0
+            let part = least(most((level - q.dot(up)) / most(deep, 1.0e-9) + 0.5, 0.0), 1.0)
+            under += part
+            mid = mid.plus(q.times(part))
+        }
+        if !(under > 0.0) { continue }
+        let v = volume * under / n
+        all += v
+        at = at.plus(mid.times(v / under))
+    }
+    if all > 0.0 { (all, at.times(1.0 / all)) } else { (0.0, ZERO) }
+}
+/// Up from a cell to where the liquid ends, if nothing is in between: how high that is.
+priv fn Pressing.level(o: Pressing, cell: u64, a: u64, by: i32, up: V3) -> Option<f32> {
+    let c = cell
+    for _ in 0..4000 {
+        let t = stepped(a, spot_of(c % BLOCK), by)
+        let next = o.net.at(c / BLOCK, t[0], t[1], t[2])
+        let gate = if by > 0 { next } else { c }
+        if gate != NO_CELL && o.walls.open(gate, a) < 1.0 { return .None }
+        if next == NO_CELL || o.number[next] == ALONE { return .Some(o.mid(c).dot(up) + (least(most(o.filled(c), 0.0), 1.0) - 0.5) * o.h) }
+        c = next
+    }
+    .None
+}
+priv fn Pressing.mid(o: Pressing, c: u64) -> V3 {
+    let s = spot_of(c % BLOCK)
+    let b = o.net.all[c / BLOCK]
+    middle_at([b[0] * 8 + s[0], b[1] * 8 + s[1], b[2] * 8 + s[2]], o.h)
+}
+/// What is loose gives way at once: as much as the liquid pushes it, that much less it has to flow around it. Gives which
+/// bodies those are too.
+fn Pressing.find_holds(o: Pressing, rows: Vec<Cells>, bodies: Vec<Body>) -> (Vec<Shuts>, Vec<u64>) {
+    let loose: Vec<u64> = []
+    let holds: Vec<Shuts> = []
+    // Whether something moves in a block or beside it.
+    let stirs: Vec<bool> = []
+    for b in 0..o.net.all.len() {
+        let any = false
+        for k in o.net.beside[b] { if k != ALONE { let w = o.walls.of[k.to_u64()]; if w != ALONE && !o.walls.list[w.to_u64()].who.is_empty() { any = true } } }
+        stirs.push(any)
+    }
+    for k in 0..o.all.len() {
+        let c = o.all[k].to_u64()
+        let b = c / BLOCK
+        if !stirs[b] || !(rows[k].sum > 0.0) { continue }
+        let s = spot_of(c % BLOCK)
+        for a in 0..3 { for by in [0i32, 1] {
+            let t = stepped(a, s, by)
+            let j = o.net.at(b, t[0], t[1], t[2])
+            if j == NO_CELL { continue }
+            let who = o.walls.who(j, a)
+            if who == ALONE { continue }
+            let part = 1.0 - o.walls.open(j, a)
+            if part == 0.0 || !bodies[who.to_u64()].moves() { continue }
+            let l = o.net.all[b]
+            let at = v3((l[0] * 8 + t[0]).to_f32() + 0.5, (l[1] * 8 + t[1]).to_f32() + 0.5, (l[2] * 8 + t[2]).to_f32() + 0.5).minus(on_axis(a, 0.5)).times(o.h)
+            let way = on_axis(a, if by == 1 { part } else { -part })
+            let n = loose.len()
+            for i in 0..loose.len() { if loose[i] == who.to_u64() { n = i } }
+            if n == loose.len() { loose.push(who.to_u64()) }
+            holds.push(Shuts { row: k.to_u32(), body: n.to_u32(), way, spin: at.minus(bodies[who.to_u64()].x).cross(way) })
+        } }
+    }
+    (holds, loose)
+}
+/// Cells are rough: what they say of how hard still water pushes a body is put right by how much of it is under water.
+fn Pressing.lifts(o: Pressing, p: Vec<f32>, e: Balance, loose: [u64], bodies: Vec<Body>, gravity: V3, thick: f32, mut push: Vec<Push>) {
+    let hard = gravity.length()
+    let up = if hard > 0.0 { gravity.times(-1.0 / hard) } else { ZERO }
+    let done = e.pushes(p)
+    let ax = std.f32.abs(up.x)
+    let ay = std.f32.abs(up.y)
+    let az = std.f32.abs(up.z)
+    let a: u64 = if ax > most(ay, az) { 0 } else if ay > az { 1 } else { 2 }
+    let by: i32 = if up.get(a) > 0.0 { 1 } else { -1 }
+    let h = o.h
+    let dt = o.dt
+    for k in 0..loose.len() {
+        // What rests isn't moved, but says how hard it is pushed.
+        let i = loose[k]
+        let l = bodies[i].light
+        let m = bodies[i].now
+        let v = done[k].0.times(l)
+        let spin = m.of(done[k].1)
+        let of: Vec<Shuts> = [d for d in e.holds if d.body.to_u64() == k]
+        let tops: Vec<f32> = []
+        let n: u64 = 0
+        while n < of.len() {
+            if o.level(o.all[of[n].row.to_u64()].to_u64(), a, by, up) is .Some(t) { tops.push(t) }
+            n += of.len() / 64 + 1
+        }
+        tops.sort_by({ (a: f32, b: f32) -> Ordering => order_of(a, b) })
+        // Something hollow can have water in it, or air. Only if it stands on the bottom it is told what it is made of.
+        let whole = bodies[i].parts.len() == 1
+        let around = false
+        if !whole && bodies[i].firm {
+            let s: f32 = 0.0
+            for d in of {
+                let r = o.mid(o.all[d.row.to_u64()].to_u64()).minus(bodies[i].x)
+                s += d.way.dot(r.minus(up.times(r.dot(up))))
+            }
+            around = s < 0.0
+        }
+        if hard > 0.0 && !tops.is_empty() && (whole || around) {
+            let top = tops[tops.len() / 2]
+            let (volume, at) = bodies[i].sunk(up, top)
+            let still = ZERO
+            let turn = ZERO
+            for d in of {
+                let q = WATER * hard * most(top - o.mid(o.all[d.row.to_u64()].to_u64()).dot(up), 0.0) * h * h * dt
+                still = still.plus(d.way.times(q))
+                turn = turn.plus(d.spin.times(q))
+            }
+            let lift = up.times(WATER * hard * volume * dt)
+            let more = lift.minus(still)
+            let turns = at.minus(bodies[i].x).cross(lift).minus(turn)
+            if bodies[i].firm || (whole && still.dot(up) < 0.3 * lift.dot(up) && lift.dot(up) * l > hard * dt) {
+                // On the bottom, or so near to it that the cells don't know of water under it. It has to take the water
+                // around it along.
+                let less = 1.0 / (1.0 + 0.5 * WATER * volume * l)
+                let own = up.times(hard * dt)
+                v = own.plus(v.plus(more.times(l)).minus(own).times(less))
+                spin = spin.plus(m.of(turns)).times(less)
+            } else {
+                // What is light can't go faster than the water beside it; and what is thick presses otherwise than still water.
+                let c = std.f64.cbrt(most(volume, 0.0).to_f64()).to_f32()
+                let less = 1.0 / (1.0 + WATER * most(0.5 * volume - 1.0 / (WATER * l), hard * (c * c) * dt * dt) * l) / (1.0 + thick / (0.3 * WATER * h * std.f32.sqrt(hard * h)))
+                v = v.plus(more.times(l * less))
+                spin = spin.plus(m.of(turns).times(less))
+            }
+        }
+        // What it stands on carries the rest: only which way it is pushed matters, or else it is pressed into that.
+        let limit = 10.0 * hard * dt
+        let less = if bodies[i].firm && v.length() > limit { limit / v.length() } else { 1.0 }
+        push.push(Push { body: i, v: v.times(less), w: spin.times(less) })
+    }
+}
+fn Balance.new(move rows: Vec<Cells>, move holds: Vec<Shuts>, move ease: Vec<(f32, M3)>, h: f32, dt: f32) -> Balance {
+    let b = Balance { rows, holds, ease, near: [], mass: WATER * h * h * h, h, dt }
+    b.get_near()
+    b
+}

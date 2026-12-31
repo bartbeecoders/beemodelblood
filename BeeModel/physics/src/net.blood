@@ -1,0 +1,141 @@
+/// The net of cells that liquid is worked out in: blocks of 8 by 8 by 8, and only those that are needed.
+namespace bee_physics
+
+const BLOCK: u64 = 512
+const NO_CELL: u64 = 0xffff_ffff_ffff_ffff
+/// From left to right, front to back, and up. `map`: empty if it is too wide for that: then they are looked for in `all`.
+struct Net { low: [i32; 3] = [0; 3], n: [i32; 3] = [0; 3], map: Vec<u32> = [], all: Vec<[i32; 3]> = [], beside: Vec<[u32; 27]> = [] }
+fn cell_with(p: V3, h: f32) -> [i32; 3] { [std.f32.floor(p.x / h).to_i32(), std.f32.floor(p.y / h).to_i32(), std.f32.floor(p.z / h).to_i32()] }
+@inline(always) fn in_block(x: i32, y: i32, z: i32) -> u64 { ((x & 7) + (y & 7) * 8 + (z & 7) * 64).to_u64() }
+@inline(always) fn in_eight(x: i32, y: i32, z: i32) -> bool { x >= 0 && y >= 0 && z >= 0 && x < 8 && y < 8 && z < 8 }
+/// Which cell of its block it is.
+@inline(always) fn spot_of(i: u64) -> [i32; 3] { [(i & 7).to_i32(), (i >> 3 & 7).to_i32(), (i >> 6 & 7).to_i32()] }
+@inline(always) fn stepped(a: u64, s: [i32; 3], by: i32) -> [i32; 3] {
+    let t = s
+    t[a] += by
+    t
+}
+fn same_cell(a: [i32; 3], b: [i32; 3]) -> bool { a[0] == b[0] && a[1] == b[1] && a[2] == b[2] }
+/// Below first, then in front, then to the left.
+priv fn by_height(a: [i32; 3], b: [i32; 3]) -> Ordering {
+    for k in [2u64, 1, 0] {
+        if a[k] < b[k] { return .Less }
+        if a[k] > b[k] { return .Greater }
+    }
+    .Equal
+}
+/// Solids these cells, and so many cells more to each side.
+fn Net.around(cells: [[i32; 3]], more: i32) -> Net {
+    if cells.is_empty() { return Net {} }
+    let low: [i32; 3] = [std.i32.MAX; 3]
+    let high: [i32; 3] = [std.i32.MIN; 3]
+    for c in cells { for k in 0..3 {
+        low[k] = std.num.min(low[k], c[k])
+        high[k] = std.num.max(high[k], c[k])
+    } }
+    let n: [i32; 3] = [0; 3]
+    for k in 0..3 {
+        low[k] = ((low[k] - more) >> 3) - 1
+        high[k] = ((high[k] + more) >> 3) + 1
+        n[k] = high[k] - low[k] + 1
+    }
+    let room = n[0].to_u64() * n[1].to_u64() * n[2].to_u64()
+    let net = Net { low, n }
+    let last: [i32; 3] = [std.i32.MAX; 3]
+    if room > 30_000_000 {
+        let all: Vec<[i32; 3]> = []
+        for c in cells {
+            if same_cell(c, last) { continue }
+            last = c
+            for k in 0..8 {
+                let b = around_block(c, k, more)
+                if all.is_empty() || !same_cell(all[all.len() - 1], b) { all.push(b) }
+            }
+        }
+        all.sort_by({ (a: [i32; 3], b: [i32; 3]) -> Ordering => by_height(a, b) })
+        for b in all { if net.all.is_empty() || !same_cell(net.all[net.all.len() - 1], b) { net.all.push(b) } }
+        net.meet()
+        return net
+    }
+    net.map = Vec.filled(room, ALONE)
+    let inside: [i32; 3] = [std.i32.MAX; 3]
+    for c in cells {
+        if same_cell(c, last) { continue }
+        last = c
+        // Well inside a block there is only that one.
+        if (c[0] & 7) >= more && (c[0] & 7) + more < 8 && (c[1] & 7) >= more && (c[1] & 7) + more < 8 && (c[2] & 7) >= more && (c[2] & 7) + more < 8 {
+            let b: [i32; 3] = [c[0] >> 3, c[1] >> 3, c[2] >> 3]
+            if !same_cell(b, inside) {
+                inside = b
+                net.map[net.place(b)] = 0
+            }
+            continue
+        }
+        for k in 0..8 { net.map[net.place(around_block(c, k, more))] = 0 }
+    }
+    let i: u64 = 0
+    for z in 0..n[2] { for y in 0..n[1] { for x in 0..n[0] {
+        if net.map[i] == 0 {
+            net.map[i] = net.all.len().to_u32()
+            net.all.push([x + low[0], y + low[1], z + low[2]])
+        }
+        i += 1
+    } } }
+    net.meet()
+    net
+}
+priv fn around_block(c: [i32; 3], k: u64, more: i32) -> [i32; 3] {
+    [(c[0] + (if k & 1 == 0 { -more } else { more })) >> 3, (c[1] + (if k & 2 == 0 { -more } else { more })) >> 3, (c[2] + (if k & 4 == 0 { -more } else { more })) >> 3]
+}
+priv fn Net.place(n: Net, b: [i32; 3]) -> u64 { (b[0] - n.low[0]).to_u64() + ((b[1] - n.low[1]).to_u64() + (b[2] - n.low[2]).to_u64() * n.n[1].to_u64()) * n.n[0].to_u64() }
+/// What is beside each.
+priv fn Net.meet(mut net: Net) {
+    let l: Vec<[u32; 27]> = Vec.with_capacity(net.all.len())
+    for b in net.all {
+        let s: [u32; 27] = [ALONE; 27]
+        for i in 0..27 {
+            let k = i.to_i32()
+            s[i] = net.block([b[0] + k % 3 - 1, b[1] + k / 3 % 3 - 1, b[2] + k / 9 - 1])
+        }
+        l.push(s)
+    }
+    net.beside = move l
+}
+fn Net.block(net: Net, b: [i32; 3]) -> u32 {
+    for k in 0..3 { if b[k] < net.low[k] || b[k] - net.low[k] >= net.n[k] { return ALONE } }
+    if !net.map.is_empty() { return net.map[net.place(b)] }
+    let a: u64 = 0
+    let z = net.all.len()
+    while a < z {
+        let m = (a + z) / 2
+        match by_height(net.all[m], b) {
+            .Equal => return m.to_u32()
+            .Less => a = m + 1
+            .Greater => z = m
+        }
+    }
+    ALONE
+}
+fn Net.find(net: Net, c: [i32; 3]) -> u64 {
+    let b = net.block([c[0] >> 3, c[1] >> 3, c[2] >> 3])
+    if b == ALONE { NO_CELL } else { b.to_u64() * BLOCK + in_block(c[0], c[1], c[2]) }
+}
+/// A cell as seen from a block, up to eight outside of it.
+@inline(always) fn Net.at(net: Net, b: u64, x: i32, y: i32, z: i32) -> u64 {
+    let k = net.beside[b][((x >> 3) + 1 + ((y >> 3) + 1) * 3 + ((z >> 3) + 1) * 9).to_u64()]
+    if k == ALONE { NO_CELL } else { k.to_u64() * BLOCK + in_block(x, y, z) }
+}
+/// Which of them are in which cell: `order[from[c]..from[c + 1]]`. `keys`: of each, its cell, or `ALONE`.
+fn sorted_in(net: Net, keys: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    let from: Vec<u32> = Vec.filled(net.all.len() * BLOCK + 1, 0)
+    for k in keys { if k != ALONE { from[k.to_u64() + 1] += 1 } }
+    for i in 1..from.len() { from[i] += from[i - 1] }
+    let next = from.clone()
+    let order: Vec<u32> = Vec.filled(from[from.len() - 1].to_u64(), 0)
+    for i in 0..keys.len() { if keys[i] != ALONE {
+        let k = keys[i].to_u64()
+        order[next[k].to_u64()] = i.to_u32()
+        next[k] += 1
+    } }
+    (order, from)
+}

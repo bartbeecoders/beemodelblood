@@ -1,6 +1,6 @@
 //! `run DIR [HANDS]`: lets the worlds in DIR fall with beemodelrt's physics, and writes where everything is after each frame.
 //! The same as ../src/main.blood does with the Blood one.
-use bee_physics::{Blow, Cloth, Field, Jelly, Meets, Source, pieces, Form, Ground, Hold, Hull, Joint, Quat, Thing, World, M3, V3};
+use bee_physics::{Blow, Cloth, Field, Jelly, Liquid, Meets, Source, pieces, Form, Ground, Hold, Hull, Joint, Quat, Thing, World, M3, V3};
 struct Words { of: Vec<u32>, at: usize }
 impl Words {
     fn u(&mut self) -> usize { self.at += 1; self.of[self.at - 1] as usize }
@@ -25,6 +25,16 @@ impl Words {
         let on = self.u().checked_sub(1);
         let m = self.m3();
         w.spray(s, on, m, self.v());
+        (0..frames).map(|_| (self.m3(), self.v())).collect()
+    }
+    fn tap(&mut self, w: &mut World, frames: usize) -> Vec<(M3, V3)> {
+        let faces = self.tris();
+        let pours = self.u() == 1;
+        let l = (self.f(), self.f(), self.f());
+        let l = Liquid { faces, pours: if pours { Some(l) } else { None }, part: self.u(), thick: self.f(), seed: self.u() as u32 };
+        let size = self.f();
+        let m = self.m3();
+        w.pour_from(l, size, m, self.v());
         (0..frames).map(|_| (self.m3(), self.v())).collect()
     }
     fn form(&mut self) -> Form {
@@ -71,10 +81,12 @@ fn main() {
         let fields: Vec<Vec<Field>> = if many > 0 { (0..frames).map(|_| (0..many).map(|_| r.field()).collect()).collect() } else { Vec::new() };
         let grown: Vec<(usize, Vec<M3>)> = (0..r.u()).map(|_| (r.u(), (0..frames).map(|_| r.m3()).collect())).collect();
         let sprays: Vec<Vec<(M3, V3)>> = (0..r.u()).map(|_| r.spray(&mut w, frames)).collect();
+        let taps: Vec<Vec<(M3, V3)>> = (0..r.u()).map(|_| r.tap(&mut w, frames)).collect();
         for (i, _, on) in carried.iter() { w.carry(*i); if *on > 0 { w.ride(*i, *on - 1); } }
         let joints: Vec<Option<usize>> = joints.into_iter().map(|j| w.join(j)).collect();
         w.anchor();
         for (i, v, s) in shoves.iter() { w.shove(*i, *v, *s); }
+        let fills: Vec<String> = w.fill().into_iter().map(|f| f.map(|n| n.to_string()).unwrap_or("none".to_string())).collect();
         w.warm_up(&mut || true);
         let (mut out, mut took) = (String::new(), 0.0);
         for k in 0..frames {
@@ -83,11 +95,19 @@ fn main() {
             let to: Vec<(usize, V3, Quat)> = led.iter().map(|l| (l.0, l.1[k].0, l.1[k].1)).collect();
             if many > 0 { w.blow(fields[k].clone()); }
             for (i, l) in sprays.iter().enumerate() { w.aim(i, l[k].0, l[k].1); }
+            for (i, l) in taps.iter().enumerate() { w.aim_tap(i, l[k].0, l[k].1); }
             for (i, l) in grown.iter() { w.grow(*i, l[k]); }
             let t = std::time::Instant::now();
             w.go(1.0 / 24.0, &to);
+            let skins: Vec<_> = (0..taps.len()).map(|i| w.skin(i)).collect();
             took += t.elapsed().as_secs_f64() * 1000.0;
-            let mut l: Vec<String> = Vec::new();
+            let mut l: Vec<String> = fills.clone();
+            for (i, s) in skins.iter().enumerate() {
+                let mut k = 14695981039346656037u64;
+                for p in s.points.iter().chain(s.speeds.iter()) { for x in [p.x, p.y, p.z].iter() { k = (k ^ x.to_bits() as u64).wrapping_mul(1099511628211); } }
+                for f in s.faces.iter() { for i in f.iter() { k = (k ^ *i as u64).wrapping_mul(1099511628211); } }
+                l.push(format!("{} {} {} {}", w.drops(i), s.points.len(), s.faces.len(), k));
+            }
             for i in 0..w.len() { let (p, q) = w.place(i); for f in [p.x, p.y, p.z, q.x, q.y, q.z, q.w].iter() { l.push(f.to_bits().to_string()); } l.push((w.rests(i) as u8).to_string()); }
             for j in joints.iter() { l.push(j.map(|j| w.is_broken(j) as u8 + 1).unwrap_or(0).to_string()); }
             for b in broken.iter() { for i in b.1.iter() { l.push((w.is_loose(*i) as u8).to_string()); } }
