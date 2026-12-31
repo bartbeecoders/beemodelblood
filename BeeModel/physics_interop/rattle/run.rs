@@ -1,6 +1,6 @@
 //! `run DIR [HANDS]`: lets the worlds in DIR fall with beemodelrt's physics, and writes where everything is after each frame.
 //! The same as ../src/main.blood does with the Blood one.
-use bee_physics::{pieces, Form, Ground, Hold, Hull, Joint, Quat, Thing, World, M3, V3};
+use bee_physics::{Blow, Cloth, Field, Jelly, pieces, Form, Ground, Hold, Hull, Joint, Quat, Thing, World, M3, V3};
 struct Words { of: Vec<u32>, at: usize }
 impl Words {
     fn u(&mut self) -> usize { self.at += 1; self.of[self.at - 1] as usize }
@@ -8,6 +8,15 @@ impl Words {
     fn v(&mut self) -> V3 { let (x, y, z) = (self.f(), self.f(), self.f()); V3::new(x, y, z) }
     fn q(&mut self) -> Quat { let (x, y, z, w) = (self.f(), self.f(), self.f(), self.f()); Quat { x, y, z, w } }
     fn points(&mut self) -> Vec<V3> { (0..self.u()).map(|_| self.v()).collect() }
+    fn numbers(&mut self) -> Vec<u32> { (0..self.u()).map(|_| self.u() as u32).collect() }
+    fn m3(&mut self) -> M3 { M3 { x: self.v(), y: self.v(), z: self.v() } }
+    fn sheet(&mut self, w: &mut World) {
+        let cloth = self.u() == 0;
+        let (points, starts, corners) = (self.points(), self.numbers(), self.numbers());
+        if cloth { w.drape(&Cloth { points, starts, corners, mass: self.f(), stretch: self.f(), fold: self.f(), air: self.f(), friction: self.f(), thick: self.f(), meets: self.u() == 1 }).unwrap(); }
+        else { w.jelly(&Jelly { points, starts, corners, axes: self.m3(), mass: self.f(), firm: self.f(), damp: self.f(), friction: self.f(), thick: self.f(), cells: self.u() }).unwrap(); }
+    }
+    fn field(&mut self) -> Field { Field { kind: match self.u() { 0 => Blow::Wind, 1 => Blow::Whirl, _ => Blow::Force }, at: self.v(), way: self.v(), strength: self.f(), gusts: self.f(), grain: self.f(), reach: self.f(), width: self.f(), inward: self.f(), lift: self.f(), falls: self.f(), not: self.u().checked_sub(1) } }
     fn form(&mut self) -> Form {
         match self.u() {
             0 => { let m = self.v(); Form::Ball(m, self.f()) }
@@ -46,6 +55,11 @@ fn main() {
         let shoves: Vec<(usize, V3, V3)> = (0..r.u()).map(|_| (r.u(), r.v(), r.v())).collect();
         let carried: Vec<(usize, usize, usize)> = (0..r.u()).map(|_| (r.u(), r.u(), r.u())).collect();
         let led: Vec<(usize, Vec<(V3, Quat)>)> = (0..r.u()).map(|_| (r.u(), (0..frames).map(|_| (r.v(), r.q())).collect())).collect();
+        for _ in 0..r.u() { r.sheet(&mut w); }
+        for _ in 0..r.u() { let (s, on) = (r.u(), r.u()); let l = r.numbers(); w.hang(s, &l, on); }
+        let many = r.u();
+        let fields: Vec<Vec<Field>> = if many > 0 { (0..frames).map(|_| (0..many).map(|_| r.field()).collect()).collect() } else { Vec::new() };
+        let grown: Vec<(usize, Vec<M3>)> = (0..r.u()).map(|_| (r.u(), (0..frames).map(|_| r.m3()).collect())).collect();
         for (i, _, on) in carried.iter() { w.carry(*i); if *on > 0 { w.ride(*i, *on - 1); } }
         let joints: Vec<Option<usize>> = joints.into_iter().map(|j| w.join(j)).collect();
         w.anchor();
@@ -55,6 +69,8 @@ fn main() {
             for (i, until, _) in carried.iter() { if *until == k { w.free(*i); } }
             for (i, _, when) in broken.iter() { if *when == k + 1 { w.burst(*i); } }
             let to: Vec<(usize, V3, Quat)> = led.iter().map(|l| (l.0, l.1[k].0, l.1[k].1)).collect();
+            if many > 0 { w.blow(fields[k].clone()); }
+            for (i, l) in grown.iter() { w.grow(*i, l[k]); }
             let t = std::time::Instant::now();
             w.go(1.0 / 24.0, &to);
             took += t.elapsed().as_secs_f64() * 1000.0;
@@ -62,6 +78,7 @@ fn main() {
             for i in 0..w.len() { let (p, q) = w.place(i); for f in [p.x, p.y, p.z, q.x, q.y, q.z, q.w].iter() { l.push(f.to_bits().to_string()); } l.push((w.rests(i) as u8).to_string()); }
             for j in joints.iter() { l.push(j.map(|j| w.is_broken(j) as u8 + 1).unwrap_or(0).to_string()); }
             for b in broken.iter() { for i in b.1.iter() { l.push((w.is_loose(*i) as u8).to_string()); } }
+            for i in 0..w.sheets() { for p in w.surface(i) { for f in [p.x, p.y, p.z].iter() { l.push(f.to_bits().to_string()); } } l.push((w.lies_still(i) as u8).to_string()); }
             l.push(w.touching().to_string());
             out += &l.join(" "); out.push('\n');
         }
