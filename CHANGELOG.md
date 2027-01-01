@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.44.0] - 2027-01-01
+## [0.46.0] - 2027-01-01
 
 Landscapes: hills, mountains, dunes, an island in the sea, and a far row of hills for behind a street. `./run.sh land` shows five of them, with somebody in each.
 
@@ -13,6 +13,20 @@ Landscapes: hills, mountains, dunes, an island in the sea, and a far row of hill
 - `terrain.add kind=Hills size=200,200 height=30 seed=4`, `terrain.set lake=12`, `terrain.put name=Tree` to stand something on it, and `terrain.height at=12,-4` for scripts and the assistant.
 - Feet of people and animals stand better on steep ground: they went up to 2 cm into it.
 - Not yet: many trees or much grass at once over a landscape, rivers, and roads that follow it.
+
+## [0.44.0] - 2027-01-01
+
+Trees, bushes and ivy that grow from a few numbers, each one different. `./run.sh trees` shows every kind in the wind, ivy on a wall, and a wood of a hundred trees.
+
+- Seven trees and a palm: oak, birch, willow, cherry, apple, poplar and spruce; two bushes, hazel and rose; a fern for in a wood or a pot; and ivy, which grows on whatever you put it on: a wall, a house, another tree.
+- Each has two looks: round and simple for a cartoon, or with single leaves. Height is in metres, and a seed makes each another one. Leaves says how many it has, down to none as in winter, and its colour can be that of autumn.
+- Add, Tree or bush… grows one. In the Library each has a picture of the very one that you get, its look, and Another one like it. Afterwards Properties, Modifiers changes all of it, with the same button.
+- They sway in the wind of the scene, slowly, each at its own pace. Any frame looks the same however you come to it, so films stay whole when a part of them is rendered again.
+- The forest and the street of the library have such trees now, no two alike. Sets that are in your films already stay as they are.
+- A hundred trees play smoothly, as the 3D view no longer measures every shape again in every frame. That helps all large scenes: with a hundred leafy trees the processor's part of a frame went from 454 ms to less than 1 ms.
+- New among the props: Flower pot, for a fern, a rose or a small palm. What is put on it goes along with it.
+- `tree.add kind=Oak height=6 seed=3`, `tree.set`, `tree.again` and `tree.list` for scripts and the assistant.
+- Not yet: leaves that let light through.
 
 ## [0.43.0] - 2027-01-01
 
