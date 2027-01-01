@@ -7,7 +7,7 @@ enum Order {
     /// `gpu`: who makes it; `None`: the GPU if that is faster.
     Make { id: u64, scene: bee_scene.Scene, eye: bee_scene.Camera, gpu: Option<bool> },
     /// The same light, by another film; with its grain or without. `turn`: the number of this order.
-    Develop { turn: u64, tone: bee_scene.Tone, clean: bool },
+    Develop { turn: u64, tone: bee_scene.Tone, clean: bool, touches: bee_scene.Touches },
     /// `replace`: a file that is there may be written over.
     Save { path: str, replace: bool },
     /// A picture of each frame: see `film.blood`.
@@ -86,18 +86,28 @@ fn Tray.shut(t: Tray) {
 /// More pixels than that on a side aren't shown.
 const WIDEST: u64 = 4096
 /// How the light is made a picture, and what is written in that, by letters from `case`.
-struct How { turn: u64, tone: bee_scene.Tone, clean: bool, items: Vec<bee_letter.Item> = [], case: bee_letter.Case }
-fn How.develop(mut h: How, turn: u64, tone: bee_scene.Tone, clean: bool) {
+/// `touches`: what is put on between the two, and `frame`: which one that is for. `card`: there is no picture under the letters, so those get it too.
+struct How { turn: u64, tone: bee_scene.Tone, clean: bool, items: Vec<bee_letter.Item> = [], case: bee_letter.Case, touches: bee_scene.Touches = bee_scene.Touches {}, frame: i32 = 0, card: bool = false }
+fn How.develop(mut h: How, turn: u64, tone: bee_scene.Tone, clean: bool, touches: bee_scene.Touches) {
+    h.touches = touches
     h.turn = turn
     h.tone = tone.clone()
     h.clean = clean
 }
 /// As it will be seen.
 fn How.picture(mut h: How, e: bee_render.Exposed) -> bee_render.Picture needs { std.tasks.Tasks } { h.lettered(e.develop(h.tone, h.clean)) }
-fn How.lettered(mut h: How, move p: bee_render.Picture) -> bee_render.Picture {
-    if h.items.is_empty() { return p }
-    bee_letter.draw(mut h.case, h.items, p.w.to_u64(), p.h.to_u64()).over(mut p.rgb)
-    p
+fn How.lettered(mut h: How, move p: bee_render.Picture) -> bee_render.Picture needs { std.tasks.Tasks } {
+    let q = if h.touches.does_something() && !h.card { p.touched(h.touches, h.frame) } else { move p }
+    if h.items.is_empty() { return q }
+    let sheet = bee_letter.draw(mut h.case, h.items, q.w.to_u64(), q.h.to_u64())
+    if q.solid.is_empty() { sheet.over(mut q.rgb) } else { sheet.over_clear(mut q.rgb, mut q.solid) }
+    if h.card { q.touched(h.touches, h.frame) } else { q }
+}
+/// What a shot that is made now, or the scene, gets at that frame.
+fn How.dress(mut h: How, scene: bee_scene.Scene, frame: i32) {
+    h.touches = scene.touches()
+    h.frame = frame
+    h.card = if scene.shot_now() is .Some(k) { scene.movie.shots[k].card.is_some() } else { false }
 }
 fn pin(t: Tray, p: Progress) needs { bee_window.Waker } {
     t.board.with { mut b => b.now = p }
@@ -107,7 +117,7 @@ priv fn show(t: Tray, e: bee_render.Exposed, mut h: How) needs { bee_window.Wake
     show_picture(t, h.picture(e), h.turn)
 }
 fn show_picture(t: Tray, whole: bee_render.Picture, turn: u64) needs { bee_window.Waker } {
-    let p = whole.shrunk(WIDEST)
+    let p = whole.shrunk(WIDEST).on_squares()
     t.board.with { mut b =>
         b.picture = .Some(p.clone())
         b.turn = turn
@@ -151,7 +161,8 @@ fn develop_pictures(t: Tray, fonts: [Vec<u8>; 3]) needs { bee_window.Waker, std.
         match move o {
             .Make { id, scene, eye, gpu } => {
                 last = .None
-                how.develop(how.turn, scene.setup.tone, scene.setup.denoise)
+                how.develop(how.turn, scene.setup.tone, scene.setup.denoise, scene.touches())
+                how.dress(scene, scene.frame())
                 how.items = if scene.shot_now() is .Some(k) { bee_ops.written(scene, how.case, k, scene.frame(), scene.setup.width.to_u64(), scene.setup.height.to_u64()) } else { [] }
                 // Nothing of the scene is seen behind a card.
                 if scene.shot_now() is .Some(k) && scene.movie.shots[k].card.is_some() {
@@ -162,7 +173,8 @@ fn develop_pictures(t: Tray, fonts: [Vec<u8>; 3]) needs { bee_window.Waker, std.
             }
             .Film { id, scene, eye, wish, gpu } => {
                 last = .None
-                how.develop(how.turn, scene.setup.tone, scene.setup.denoise)
+                how.develop(how.turn, scene.setup.tone, scene.setup.denoise, scene.touches())
+                how.dress(scene, scene.frame())
                 // So that the marks of its frames tell what they will be.
                 if scene.setup.quick { scene.setup = bee_render.for_drawing(scene.setup) }
                 how.items = []
@@ -172,12 +184,12 @@ fn develop_pictures(t: Tray, fonts: [Vec<u8>; 3]) needs { bee_window.Waker, std.
                 last = .None
                 help_film(t, id, folder, gpu, mut how, mut next, mut last)
             }
-            .Develop { turn, tone, clean } => {
-                how.develop(turn, tone, clean)
+            .Develop { turn, tone, clean, touches } => {
+                how.develop(turn, tone, clean, touches)
                 // Of many at once, as from a drag, only the last counts.
                 while next.is_none() && t.orders.try_recv().ok() is .Some(more) {
                     match move more {
-                        .Develop { turn, tone, clean } => how.develop(turn, tone, clean)
+                        .Develop { turn, tone, clean, touches } => how.develop(turn, tone, clean, touches)
                         other => next = .Some(move other)
                     }
                 }
@@ -213,6 +225,7 @@ priv fn sit(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera
     let now = Progress { id, stage: .Begins, of: scene.setup.samples, reel }
     let setup = scene.setup.clone()
     let film = bee_render.Exposed.empty(setup.width, setup.height)
+    film.clear = setup.clear
     let asked: Option<bee_scene.Scene> = .Some(move scene)
     let nth = t.board.with { mut b =>
         b.sittings += 1
@@ -247,8 +260,8 @@ priv fn sit(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera
                 }
                 return .Err(back)
             }
-            .Develop { turn, tone, clean } => {
-                how.develop(turn, tone, clean)
+            .Develop { turn, tone, clean, touches } => {
+                how.develop(turn, tone, clean, touches)
                 show(t, film, mut how)
             }
             .Save { path, replace } => save(t, film, mut how, path, replace)
@@ -359,8 +372,8 @@ priv fn make(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camer
         if !more { break }
         while next.is_none() && t.orders.try_recv().ok() is .Some(o) {
             match move o {
-                .Develop { turn, tone, clean } => {
-                    how.develop(turn, tone, clean)
+                .Develop { turn, tone, clean, touches } => {
+                    how.develop(turn, tone, clean, touches)
                     seen = began
                 }
                 .Save { path, replace } => tell_saved(t, write_picture(path, m.picture(mut how).to_png(), replace))

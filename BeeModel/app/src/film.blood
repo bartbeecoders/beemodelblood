@@ -24,6 +24,18 @@ fn Kind.picture_words(k: Kind) -> Vec<str> {
     }
     [w.clone() for w in all.split(" ")]
 }
+/// The same where the background is clear, and in which kind of file; `None`: that kind can't have that. `path`: a .mov is for programs that cut films.
+fn Kind.clear_words(k: Kind, path: str) -> Option<Vec<str>> {
+    let all = match k {
+        .Webm => "-vf $EVEN_CLEAR,format=yuva420p -c:v libvpx-vp9 -crf 24 -b:v 0 -row-mt 1 -auto-alt-ref 0 -metadata:s:v:0 alpha_mode=1 -f webm"
+        .Gif => "-vf split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse=alpha_threshold=128 -loop 0 -f gif"
+        .Mp4 if std.text.lower(path).ends_with(".mov") => "-vf $EVEN_CLEAR,format=yuva444p10le -c:v prores_ks -profile:v 4444 -alpha_bits 16 -vendor apl0 -f mov"
+        _ => return .None
+    }
+    .Some([w.clone() for w in all.split(" ")])
+}
+const EVEN_CLEAR: str = "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0,scale=out_color_matrix=bt709:out_range=tv"
+const NOT_CLEAR: str = "this kind of video can't have a clear background: take .webm for the web, .mov for a program that cuts films, or .png for numbered pictures"
 /// And in which kind of file they go.
 fn Kind.file_words(k: Kind) -> Vec<str> {
     let all = match k {
@@ -135,7 +147,7 @@ fn make_film(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camer
             let to = "${folder_of(w.path)}/${name_of(folder_of(w.path))}.wav"
             if (try std.sys.Fs.write(to, d)).is_ok() { .Ok("$t, and what is heard in ${name_of(to)}") } else { .Err("$to can't be written") }
         } else { own }
-    } else if w.whole { make_whole(t, id, move scene, eye, w, gpu, mut how, mut next, mut last) } else { make_video(t, id, move scene, eye, w, gpu, mut how, mut next, mut last) }
+    } else if scene.setup.clear && w.kind.clear_words(w.path).is_none() { .Err(NOT_CLEAR) } else if w.whole && !scene.setup.clear { make_whole(t, id, move scene, eye, w, gpu, mut how, mut next, mut last) } else { make_video(t, id, move scene, eye, w, gpu, mut how, mut next, mut last) }
     let now = t.board.with { mut b =>
         b.saved = .Some(match said { .Ok(s) => .Ok(s.clone()), .Err(why) => .Err("The film wasn't finished: $why") })
         b.now
@@ -194,6 +206,7 @@ priv fn roll(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camer
         }
         if !go_to_frame(mut scene, w, f, stop) { break }
         let size = (scene.setup.width, scene.setup.height)
+        how.dress(scene, f)
         how.items = if scene.shot_now() is .Some(k) { bee_ops.written(scene, how.case, k, scene.frame(), size.0.to_u64(), size.1.to_u64()) } else { [] }
         if scene.shot_now() is .Some(k) && scene.movie.shots[k].card.is_some() {
             let p = how.lettered(blank(size))
@@ -264,17 +277,20 @@ fn how_it_ended(move child: std.sys.IoChild) -> Option<str> needs { std.sys.Proc
 /// `hum`: a file with what is heard, or "".
 priv fn video_with(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, w: Wish, gpu: Option<bool>, mut how: How, mut next: Option<Order>, mut last: Option<bee_render.Exposed>, program: str, part: str, hum: str) -> Result<str, str> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let c = std.sys.command(program)
+    let clear = scene.setup.clear
     let size = "${scene.setup.width}x${scene.setup.height}"
     let rate = "${scene.film.rate}"
-    for a in ["-hide_banner", "-loglevel", "error", "-nostats", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", size, "-framerate", rate, "-i", "pipe:0"] { std.sys.arg(mut c, a) }
+    for a in ["-hide_banner", "-loglevel", "error", "-nostats", "-y", "-f", "rawvideo", "-pix_fmt", if clear { "rgba" } else { "rgb24" }, "-s", size, "-framerate", rate, "-i", "pipe:0"] { std.sys.arg(mut c, a) }
     // A film that was stopped ends with its last picture.
     if hum.is_empty() { std.sys.arg(mut c, "-an") } else { for a in ["-i", "file:$hum", "-map", "0:v", "-map", "1:a", "-shortest"] { std.sys.arg(mut c, a) } }
     if !hum.is_empty() { for a in w.kind.sound_words() { std.sys.arg(mut c, a) } }
-    for a in w.kind.picture_words() { std.sys.arg(mut c, a) }
-    for a in w.kind.file_words() { std.sys.arg(mut c, a) }
+    if clear { for a in w.kind.clear_words(w.path) ?? [] { std.sys.arg(mut c, a) } } else {
+        for a in w.kind.picture_words() { std.sys.arg(mut c, a) }
+        for a in w.kind.file_words() { std.sys.arg(mut c, a) }
+    }
     std.sys.arg(mut c, "file:$part")
     let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }) { .Ok(k) => k, .Err(_) => return .Err("ffmpeg can't start") }
-    let r = roll(t, id, move scene, eye, w, gpu, mut how, mut next, mut last, { (p: bee_render.Picture, _: i32) -> Option<str> => if (try child.write_all(p.rgb)) is .Err(_) { .Some("ffmpeg ended") } else { .None } })
+    let r = roll(t, id, move scene, eye, w, gpu, mut how, mut next, mut last, { (p: bee_render.Picture, _: i32) -> Option<str> => if (try child.write_all(if clear { p.four() } else { p.rgb.clone() })) is .Err(_) { .Some("ffmpeg ended") } else { .None } })
     if r.wrong.is_none() && r.reel.done == 0 {
         child.abort()
         let _ = try std.sys.Fs.remove(part)

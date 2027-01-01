@@ -29,6 +29,8 @@ pub struct Drawing {
     /// What each pixel had in all, and how often, row by row.
     sum: Vec<bee_scene.Vec3>
     had: Vec<u32>
+    /// How much there is of each, of one with a clear background.
+    cover: Vec<Cover> = []
     /// Those that are done, and what was in each pixel the first time.
     calm: Vec<bool> = []
     items: Vec<u32> = []
@@ -38,7 +40,7 @@ pub struct Drawing {
 }
 pub fn Drawing.new(s: bee_scene.Setup) -> Drawing {
     let n = s.width.to_u64() * s.height.to_u64()
-    Drawing { w: s.width.to_u64(), h: s.height.to_u64(), soft: Soft.new(), of: s.samples, gain: s.tone.exposure.exp2(), sum: Vec.filled(n, grey(0.0)), had: Vec.filled(n, 0) }
+    Drawing { w: s.width.to_u64(), h: s.height.to_u64(), soft: Soft.new(), of: s.samples, gain: s.tone.exposure.exp2(), sum: Vec.filled(n, grey(0.0)), had: Vec.filled(n, 0), cover: if s.clear { Vec.filled(n, Cover {}) } else { [] } }
 }
 /// What a scene is set to for it: no more times than are of use.
 pub fn for_drawing(s: bee_scene.Setup) -> bee_scene.Setup { bee_scene.Setup { samples: std.num.min(s.samples, DRAFT), noise: 0.0, denoise: false, bounces: 0, quick: true, ..s.clone() } }
@@ -52,16 +54,18 @@ pub fn Drawing.begin(mut d: Drawing, t: Turn) {
 }
 /// What there is of it.
 pub fn Drawing.film(d: Drawing) -> Exposed {
-    let e = Exposed.empty(d.w.to_u32(), d.h.to_u32())
+    let e = Exposed { clear: !d.cover.is_empty(), ..Exposed.empty(d.w.to_u32(), d.h.to_u32()) }
     if d.done == 0 { return e }
     for i in 0..e.tiles.len() {
         let f = e.frame(i)
         let l: Vec<bee_scene.Vec3> = Vec.with_capacity(f.w * f.h)
+        let much: Vec<Cover> = []
         for r in 0..f.h { for c in 0..f.w {
             let k = (f.y + r) * d.w + f.x + c
             l.push(d.sum[k].times(1.0 / std.num.max(d.had[k], 1).to_f32()))
+            if e.clear { much.push(d.cover[k].times(1.0 / std.num.max(d.had[k], 1).to_f32())) }
         } }
-        e.tiles[i] = Tile { sum: move l, rays: 1 }
+        e.tiles[i] = Tile { sum: move l, rays: 1, cover: move much }
     }
     e
 }
@@ -83,7 +87,7 @@ pub fn Drawing.go_on(mut d: Drawing, s: Stage, stop: Halt) -> bool needs { std.t
         d.beams = .Some(s.beams(p.g, strips, std.num.max(d.w, d.h).to_f32() * (if d.turn.is_some() { 1.0 } else { 1.5 }), hands))
         if s.look.lens > 0.0 {
             d.still = false
-            if d.turn.is_none() { d.of = std.num.max(d.of, times_for(s.look, reach_of(p.g, strips, hands), d.h)) }
+            if d.turn.is_none() { d.of = std.num.max(d.of, times_for(s.look, s.reach_of(p.g, strips, hands), d.h)) }
         }
         if stop.is_over() { return false }
     }
@@ -100,9 +104,11 @@ pub fn Drawing.go_on(mut d: Drawing, s: Stage, stop: Halt) -> bool needs { std.t
                 // All the times before would have been as that one.
                 d.calm[i] = false
                 d.sum[i] = d.sum[i].times(d.done.to_f32() / d.had[i].to_f32())
+                if !d.cover.is_empty() { d.cover[i] = d.cover[i].times(d.done.to_f32() / d.had[i].to_f32()) }
                 d.had[i] = d.done
             }
-            d.sum[i] = d.sum[i].plus(made[j][k])
+            d.sum[i] = d.sum[i].plus(made[j][k].0)
+            if !d.cover.is_empty() { d.cover[i] = d.cover[i].plus(made[j][k].1) }
             d.had[i] += 1
             k += 1
         } }
@@ -186,7 +192,8 @@ priv fn calm_of(d: Drawing, hands: u64) -> Vec<bool> needs { std.tasks.Tasks } {
         let first = (if j > 0 { j * BAND - 1 } else { 0 })
         let end = std.num.min((j + 1) * BAND, d.h)
         let a: Vec<bee_scene.Vec3> = Vec.with_capacity((end + 1 - first) * d.w)
-        for i in first * d.w..std.num.min(end + 1, d.h) * d.w { a.push(eyed(d.sum[i], d.gain)) }
+        // What is there and black isn't what isn't there.
+        for i in first * d.w..std.num.min(end + 1, d.h) * d.w { a.push(eyed(d.sum[i], d.gain).plus(if d.cover.is_empty() { grey(0.0) } else { vec(d.cover[i].solid, 0.0, d.cover[i].shade) })) }
         let out: Vec<bool> = Vec.with_capacity((end - j * BAND) * d.w)
         for y in j * BAND..end { for x in 0..d.w {
             let own = a[(y - first) * d.w + x]
@@ -201,8 +208,8 @@ priv fn calm_of(d: Drawing, hands: u64) -> Vec<bool> needs { std.tasks.Tasks } {
     out
 }
 /// The pixels of some rows that aren't done, one after the other.
-priv fn Stage.draw_rows(s: Stage, d: Drawing, p: Pass, strips: [Strip], beams: [Beam], slices: Slices, margin: u64, j: u64) -> Vec<bee_scene.Vec3> {
-    let out: Vec<bee_scene.Vec3> = []
+priv fn Stage.draw_rows(s: Stage, d: Drawing, p: Pass, strips: [Strip], beams: [Beam], slices: Slices, margin: u64, j: u64) -> Vec<(bee_scene.Vec3, Cover)> {
+    let out: Vec<(bee_scene.Vec3, Cover)> = []
     for y in j * BAND..std.num.min((j + 1) * BAND, d.h) { for x in 0..d.w { if d.wants(y * d.w + x, named(p.g, strips, x + margin, y + margin).0) { out.push(s.draw_at(p, strips, beams, slices, x + margin, y + margin, d.h.to_f32())) } } }
     out
 }
@@ -211,11 +218,13 @@ priv fn Stage.draw_rows(s: Stage, d: Drawing, p: Pass, strips: [Strip], beams: [
     let k = y % BAND * g.stride() + x
     (t.item[k], t.id[k])
 }
-priv fn Stage.draw_at(s: Stage, p: Pass, strips: [Strip], beams: [Beam], slices: Slices, x: u64, y: u64, high: f32) -> bee_scene.Vec3 {
+priv fn Stage.draw_at(s: Stage, p: Pass, strips: [Strip], beams: [Beam], slices: Slices, x: u64, y: u64, high: f32) -> (bee_scene.Vec3, Cover) {
     let (item, id) = named(p.g, strips, x, y)
     if item == NO_TRI {
         let way = p.g.dir(x.to_f32(), y.to_f32()).unit()
-        return s.behind(p, beams, slices, x, y, way, std.f32.INFINITY, p.g.from(x.to_f32(), y.to_f32()), s.beyond(way))
+        let from = p.g.from(x.to_f32(), y.to_f32())
+        if s.clear is .Some(c) { return s.behind(p, beams, slices, x, y, way, std.f32.INFINITY, from, (grey(0.0), Cover { shade: s.shaded_by(c, p, beams, slices, from, way) })) }
+        return s.behind(p, beams, slices, x, y, way, std.f32.INFINITY, from, (s.beyond(way), WHOLE))
     }
     let (met, dir) = s.met(p.g, item, id, x, y)
     let h = s.spot_of(met, dir)
@@ -228,20 +237,37 @@ priv fn Stage.draw_at(s: Stage, p: Pass, strips: [Strip], beams: [Beam], slices:
     // By the sheets a strand would be in the shadow of the next one here and there, in dots: what shades a coat is what is outside of it, and half of its own depth.
     if s.items[h.item].fur { h.round = h.round.plus(h.looks.times(s.items[h.item].reach * 0.5)) }
     let m = s.made_of(h)
-    if m.ink > 0.0 && s.lined(p, strips, h, m, dir, item, id, x, y, high) { return s.behind(p, beams, slices, x, y, dir, gone, eye, m.ink_color) }
+    if m.ink > 0.0 && s.lined(p, strips, h, m, dir, item, id, x, y, high) { return s.behind(p, beams, slices, x, y, dir, gone, eye, (m.ink_color, WHOLE)) }
     if m.edges > 0.0 || m.smudges > 0.0 || m.dirt > 0.0 { m = s.worn_by(p, strips, mut h, m, dir, item, id, x, y, high) }
     let c = if m.steps > 0.0 { s.toon_by(h, m, m.base, { i, _, _ => if beams[i].reaches(slices, h.round, h.flat, deep, h.slack, p.off) { 1.0 } else { 0.0 } }) } else { s.plainly(h, m, dir, { i, _, _ => if beams[i].reaches(slices, h.round, h.flat, deep, h.slack, p.off) { 1.0 } else { 0.0 } }, { i, n => beams[i].behind(slices, h.round, n, deep, h.slack, p.off) }) }
     let all = c.plus(m.glow)
-    if (all.x + all.y + all.z).is_finite() { s.behind(p, beams, slices, x, y, dir, gone, eye, all) } else { grey(0.0) }
+    if (all.x + all.y + all.z).is_finite() { s.behind(p, beams, slices, x, y, dir, gone, eye, (all, WHOLE)) } else { (grey(0.0), WHOLE) }
 }
 /// As it is seen through the fog, if there is any.
-@inline priv fn Stage.behind(s: Stage, p: Pass, beams: [Beam], slices: Slices, x: u64, y: u64, dir: bee_scene.Vec3, far: f32, eye: bee_scene.Vec3, c: bee_scene.Vec3) -> bee_scene.Vec3 {
+@inline priv fn Stage.behind(s: Stage, p: Pass, beams: [Beam], slices: Slices, x: u64, y: u64, dir: bee_scene.Vec3, far: f32, eye: bee_scene.Vec3, c: (bee_scene.Vec3, Cover)) -> (bee_scene.Vec3, Cover) {
     let .Some(m) = s.mist else { return c }
     // Beside each other pixels ask at other places, so that all together have no steps.
     let turn = ((x.to_f32() * 0.06711056 + y.to_f32() * 0.00583715).fract() * 52.982918 + p.turn).fract()
     let deep = p.g.far.dot(dir)
     let (left, own) = s.hazed(m, eye, dir, far, turn, { i, q, t => beams[i].reaches(slices, q, beams[i].z, t * deep, 0.0, p.off) })
-    c.times(left).plus(own)
+    (c.0.times(left).plus(own), Cover { solid: 1.0 - left * (1.0 - c.1.solid), shade: c.1.shade * left })
+}
+const WHOLE: Cover = Cover { solid: 1.0, shade: 0.0 }
+/// How much of the light is kept from the ground that isn't there: as `shaded`, by the sheets. Nothing keeps that of the sky from it.
+priv fn Stage.shaded_by(s: Stage, c: Clear, p: Pass, beams: [Beam], slices: Slices, from: bee_scene.Vec3, dir: bee_scene.Vec3) -> f32 {
+    let .Some(at) = s.ground_at(c, from, dir) else { return 0.0 }
+    let far = at.minus(from).length() * p.g.far.dot(dir)
+    let all = bright(if s.around is .Some(a) { a.0.whole() } else { s.sky }) * PI
+    let dark: f32 = 0.0
+    for i in 0..std.num.min(s.lamps.len(), DRAWN_BY) {
+        if s.lamps[i].around || s.lamps[i].rays & MATT == 0 { continue }
+        let .Some(w) = s.sample_middle(i, at) else { continue }
+        let k = bright(w.light) * w.dir.z * (if w.often > 0.0 { 1.0 / w.often } else { 1.0 })
+        if !(k > 0.0) || !k.is_finite() { continue }
+        all += k
+        if !beams[i].reaches(slices, at, vec(0.0, 0.0, 1.0), far, 1.0e-5, p.off) { dark += k }
+    }
+    if all > 0.0 { dark / all * c.shadow } else { 0.0 }
 }
 /// What is there where nothing is.
 priv fn Stage.beyond(s: Stage, dir: bee_scene.Vec3) -> bee_scene.Vec3 { if s.around is .Some(a) { a.0.light(a.1, dir) } else { s.sky } }

@@ -432,7 +432,7 @@ void add(vec3 l, bool deep) { float m = max(l.x, max(l.y, l.z)); if (isnan(m) ||
 // noise finer than that are left out.
 // `Cone` in stage.rt, which also says how much of that being scattered on the way made: all that counts for noise that
 // bends a surface.
-struct Walk { vec4 aim; vec3 from, dir, left, base, looks; float often, least, away, wide, spread, seen; bool first, open, low; uint rays, bounce; Odds last; } walk;
+struct Walk { vec4 aim; vec3 from, dir, left, base, looks; float often, least, away, wide, spread, seen; bool first, open, low, bare; vec2 cover; uint rays, bounce; Odds last; } walk; // bare: only through glass and holes so far; cover: how much there is, and how much shadow
 // How wide a pixel is, one metre away; or as it is, if the camera is flat. 0 with all detail asked for.
 float pixel_(vec2 size) { return (job.spare.x & 1u) != 0u ? 0.0 : 2.0 * job.right.w / size.x * float(go.step_); }
 // The ray through a place on the picture, from -1 to 1 across and up, and one on the lens.
@@ -454,7 +454,7 @@ void begin(vec2 pixel, vec2 size) {
     vec3 from, dir;
     aimed(walk.aim, from, dir);
     walk.from = from; walk.dir = dir; walk.left = vec3(1); walk.often = 0.0; walk.least = FAR; walk.first = true; walk.open = true; walk.low = false; walk.rays = CAMERA; walk.bounce = 0;
-    walk.base = vec3(1); walk.looks = vec3(0); walk.away = 0.0; walk.seen = 1.0; sum = vec3(0);
+    walk.base = vec3(1); walk.looks = vec3(0); walk.away = 0.0; walk.seen = 1.0; walk.bare = job.clear.x > 0.0; walk.cover = vec2(1, 0); sum = vec3(0);
     const float one_ = pixel_(size);
     walk.wide = job.eye.w > 0.5 ? one_ : 0.0; walk.spread = job.eye.w > 0.5 ? 0.0 : one_;
 }
@@ -682,8 +682,40 @@ vec3 rounded(Spot h, float wide, vec3 dir) {
     if (c < 0.01) n = normalize(n + dir * (c - 0.01));
     return dot(n, h.flat_) > 0.0 ? n : h.looks;
 }
+// ---- clear.blood
+const uint SHADES = 4;
+float shaded(vec3 from, vec3 dir) {
+    const float ground = job.clear.y;
+    if (!(job.clear.x > 1.0) || !(dir.z < -1e-4) || !(from.z > ground)) return 0.0;
+    vec3 p = from + dir * ((ground - from.z) / dir.z);
+    p.z = ground + 1e-5 + (max(abs(p.x), abs(p.y)) + abs(ground)) * 1e-6;
+    Lamps lamp = Lamps(job.lamps);
+    const uint all = job.size.w;
+    float dark = 0.0;
+    for (uint q = 0u; q < SHADES; q++) {
+        float total = 0.0, far = -1.0; vec3 to = vec3(0);
+        const uint start = all > MANY ? min(uint(one() * float(all)), all - 1u) : 0u;
+        for (uint n = 0u; n < min(all, MANY); n++) {
+            const uint i = (start + n) % all;
+            const vec2 u = two(); const float pick = one();
+            Way w;
+            if (((uint(lamp.v[i].cone.w) >> 1) & MATT) == 0u || !lamp_sample(lamp.v[i], p, u, w)) continue;
+            const float k = bright(w.light) * w.dir.z * (w.often > 0.0 ? 1.0 / w.often : 1.0);
+            if (!(k > 0.0) || isinf(k)) continue;
+            total += k;
+            if (pick * total < k) { to = w.dir; far = w.far; }
+        }
+        if (job.flags.x == 0u) {
+            const vec2 u = two(); const float pick = one(), k = bright(job.plain.xyz) * PI;
+            total += k;
+            if (k > 0.0 && pick * total < k) { const float r = sqrt(u.x), t = u.y * 6.2831853; to = vec3(r * cos(t), r * sin(t), sqrt(max(1.0 - u.x, 0.0))); far = FAR; }
+        }
+        if (far >= 0.0) dark += 1.0 - passes(p, to, far * 0.9999);
+    }
+    return dark * (job.clear.x - 1.0) / float(SHADES);
+}
 // Asks one light what it gives to a place. `pick` says which.
-void ask(Spot h, Odds odds, vec2 light, float pick, vec3 left, vec3 x, vec3 y, vec3 start, vec3 behind, uint bounce) {
+void ask(Spot h, Odds odds, vec2 light, float pick, vec3 left, vec3 x, vec3 y, vec3 start, vec3 behind, uint bounce, bool bare) {
     const uint lamps = job.size.w;
     Lamps lamp = Lamps(job.lamps);
     if (lamps > 0 && (odds.sum > 0.0 || lamps > MANY)) {
@@ -692,6 +724,7 @@ void ask(Spot h, Odds odds, vec2 light, float pick, vec3 left, vec3 x, vec3 y, v
         Way w;
         if (lamp_sample(lamp.v[i], start, light, w)) {
             vec3 to = vec3(dot(w.dir, x), dot(w.dir, y), dot(w.dir, h.looks));
+            if (bare && uint(lamp.v[i].at.w) == 5u && to.z < 0.0) return;
             bool above = dot(w.dir, h.flat_) > 0.0, under = h.curved && !above && to.z > 0.0;
             if ((under || above == (to.z > 0.0) && (above || skin.glass > 0.0)) && chance > 0.0) {
                 vec3 f = eval(to, p), c = left * f * w.light * (w.often > 0.0 ? part(w.often * chance, p) / (w.often * chance) : 1.0 / chance) * share(to, f, uint(lamp.v[i].cone.w) >> 1);
@@ -718,8 +751,9 @@ bool onward() {
     bool met = sees(from, dir, rays, h);
     float far = met ? h.far : FAR;
     if (open && job.fog.w > 0.0) { vec3 own; const float k = fogged(from, dir, far, own); add(left * own, true); left *= k; if (first) walk.seen = k; }
-    if (!first) for (uint i = 0; i < lamps; i++) { vec3 c; float p; if (lamp_hit(lamp.v[i], from, dir, far, c, p)) add(left * c * part(often, p * odds_of(last, i)), bounce > 1); }
+    if (!first) for (uint i = 0; i < lamps; i++) { vec3 c; float p; if (walk.bare && uint(lamp.v[i].at.w) == 5u) continue; if (lamp_hit(lamp.v[i], from, dir, far, c, p)) add(left * c * part(often, p * odds_of(last, i)), bounce > 1); }
     if (!met) {
+        if (walk.bare) { const float much = clamp((left.x + left.y + left.z) / 3.0, 0.0, 1.0); walk.base = vec3(0); walk.cover = vec2(1.0 - much, much * shaded(from, dir)); return true; }
         vec3 sky = job.flags.x != 0u ? (first || open ? sky_light(dir) : vec3(0)) : job.plain.xyz;
         if (open) walk.base *= min(sky, vec3(1));
         if (job.flags.x == 0u || first) add(left * sky, bounce > 1);
@@ -769,7 +803,7 @@ bool onward() {
     vec3 start = h.at + h.flat_ * (h.slack * 4.0), behind = h.at - h.flat_ * (h.slack * 4.0);
     Odds odds = odds_at(h.at);
     vec2 light = two(), more = two();
-    ask(h, odds, light, more.x, left, x, y, start, behind, bounce);
+    ask(h, odds, light, more.x, left, x, y, start, behind, bounce, walk.bare);
     const float far_ = h.far;
     if (skin.ask_deep > 0.0 && more.y >= 1.0 - skin.ask_deep) {
         const float part_ = skin.deep / skin.ask_deep;
@@ -780,7 +814,7 @@ bool onward() {
         start = h.at + h.flat_ * (h.slack * 4.0); behind = h.at - h.flat_ * (h.slack * 4.0);
         odds = odds_at(h.at);
         light = two();
-        ask(h, odds, light, two().x, left, x, y, start, behind, bounce);
+        ask(h, odds, light, two().x, left, x, y, start, behind, bounce, false);
         more.y = 0.5;
     }
     vec3 way, w; float p;
@@ -795,7 +829,7 @@ bool onward() {
     else { float k = matt_part(way, w * p); rays = k >= 0.9999 || (k > 0.0 && one() < k) ? MATT : MIRROR; }
     if (bounce >= 3) { float k = clamp(bright(left), 0.05, 0.95); if (one() >= k) return true; left /= k; }
     walk.from = low ? h.round + h.looks * (h.slack * 4.0) : above ? start : behind; walk.dir = to; walk.left = left; walk.often = p; walk.least = min(least, p); walk.last = odds; walk.first = false;
-    walk.open = open; walk.low = low; walk.rays = rays; walk.bounce = bounce + 1;
+    walk.bare = walk.bare && way.z < 0.0; walk.open = open; walk.low = low; walk.rays = rays; walk.bounce = bounce + 1;
     // The less likely this way was, the more ways there are beside it that bring light to the same pixel.
     if ((job.spare.x & 1u) == 0u) { walk.wide += far_ * walk.spread; walk.spread += wider(p); }
     return bounce + 1 >= bounces + 2;
@@ -822,7 +856,7 @@ void main() {
             if (walk.seen < 1.0) walk.base = walk.base * walk.seen + (1.0 - walk.seen);
             light += vec4(sum, 1);
             float n = 1.0 / light.w, y = bright(sum);
-            b += (walk.base - b) * n; l += (walk.looks - l) * n; lum += (min(y * y, 6e4) - lum) * n; far += (walk.away - far) * n;
+            b += (walk.base - b) * n; l += (walk.looks - l) * n; lum += ((job.clear.x > 0.0 ? walk.cover.y : min(y * y, 6e4)) - lum) * n; far += ((job.clear.x > 0.0 ? walk.cover.x : walk.away) - far) * n;
             if (++i >= end) break;
             dice = Dice(bitfieldReverse(i), both(pixel, 0), 0);
             begin(where, size);
