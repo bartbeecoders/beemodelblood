@@ -429,8 +429,8 @@ static void record(VkCommandBuffer c, VkImageView target, const float clear[4], 
         const float top = limits.lineWidthRange[1], w = !wide || !(line_width > 1) ? 1 : line_width < top ? line_width : top;
         if (wire) vkCmdSetLineWidth(c, w);
         objects(c, f, i, wire ? WIRE : SOLID);
-        // Behind all of it the sky, if it has a time of day.
-        if (!wire && !light && camera[i][43] > 1.5f && camera[i][36] < 0.5f && camera[i][47] > 0.5f) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pipe); vkCmdDraw(c, 3, 1, 0, 0); }
+        // Behind all of it the sky, if it has a time of day, and fog.
+        if (!wire && !light && camera[i][43] > 1.5f && camera[i][36] < 0.5f && (camera[i][47] > 0.5f || camera[i][59] > 0)) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pipe); vkCmdDraw(c, 3, 1, 0, 0); }
         if (!wire && chunks_of(EDGED)) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, wire_pipe); vkCmdSetLineWidth(c, w); objects(c, f, i, EDGED); }
         if (!no_grid) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, grid_pipe); vkCmdDraw(c, 3, 1, 0, 0); }
         edited(c, edit.through || wire);
@@ -596,7 +596,7 @@ int32_t bee_view_open(void) {
         pipeline(&depth_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, false, true}) &&
         pipeline(&seen_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, false, false, false, false}) &&
         pipeline(&grid_pipe, grid_vs, sizeof grid_vs, grid_fs, sizeof grid_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false, false}) &&
-        pipeline(&sky_pipe, full_vs, sizeof full_vs, sky_fs, sizeof sky_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, false, false, false}) &&
+        pipeline(&sky_pipe, full_vs, sizeof full_vs, sky_fs, sizeof sky_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false, false}) &&
         pipeline(&mask_pipe, mask_vs, sizeof mask_vs, mask_fs, sizeof mask_fs, (Kind){VK_FORMAT_R32_UINT, one, true, true, true, false, false, false}) &&
         pipeline(&there_pipe, mesh_vs, sizeof mesh_vs, there_fs, sizeof there_fs, (Kind){VK_FORMAT_R32G32_UINT, one, true, true, true, false, false, false}) &&
         pipeline(&ink_pipe, full_vs, sizeof full_vs, ink_fs, sizeof ink_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false, false}) &&

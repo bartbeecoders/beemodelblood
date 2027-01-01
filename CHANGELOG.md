@@ -2,6 +2,16 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.39.0] - 2027-01-01
+
+Fog, halos and beams of light. `./run.sh fog` shows mist that rises in a street, a lamp at night, and an attic where the sun comes in through a window.
+
+- Add, Fog, or Fog over the scene in Properties, Render. It gets thicker with distance, lies on the ground as high as you say, and has a colour. It shows in the 3D view, in drafts and in final pictures, on a cartoon as well.
+- In final pictures lamps have a halo in it, and the sun comes through a window in beams, on the processor and on the graphics card. A draft has both, more roughly. Beams says how much they shine: 1 is as in the world.
+- Amount, Height and Beams can have keys, so mist can rise. Fog, in Properties, Film, Shot, gives a shot its own, or none.
+- A picture with fog took a quarter to two thirds longer in three tries, and had less grain than the same one without.
+- `render.fog amount=0.02 height=3`, `render.fog off=true`, `shot.set fog=0.05` and `key.insert what=Amount` for scripts and the assistant.
+
 ## [0.38.0] - 2027-01-01
 
 Animals on four legs, and birds that fly. `./run.sh animals` opens a little film in which a dog walks up to a child and sits down, a horse goes by, and a bird flies from a branch to a hand.

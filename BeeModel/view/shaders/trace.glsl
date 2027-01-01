@@ -19,5 +19,6 @@ layout(buffer_reference, std430) readonly buffer Job {
     vec4 plain, turn;           // the sky, and where it is sharp; of the photograph: sine, cosine, strength, mean
     uvec4 size, grid;           // w, h, bounces, lamps; of the photograph: w, h, and of its tables
     uvec4 flags;                // a photograph is there, it is one of light, something lets light pass; what is nearer than this (a float) the camera doesn't see
+    vec4 fog, mist;             // its colour, and how thick it is, or 0; how high it lies, from where on, and how much lamps shine in it
 };
 #include "unfold.glsl"
