@@ -1,0 +1,409 @@
+/// What goes along a path, and what rolls.
+///
+/// Neither has keys for that. Where such a thing is at each frame is worked out whenever the path, or something else that it depends on, changes, and is kept
+/// beside it as its rail: so a point of the path that is moved changes all of the movement at once, and nothing is left behind. No file has the rail.
+namespace bee_scene
+
+/// Where it looks: the way it goes, also uphill; the same but upright; or as its own numbers and keys say.
+@derive(Copy, Eq) pub enum Facing { Way, Level, Keep }
+pub const FACINGS: [str; 3] = ["Way", "Level", "Keep"]
+pub fn facing_named(name: str) -> Option<Facing> { match name { "Way" => .Some(.Way), "Level" => .Some(.Level), "Keep" => .Some(.Keep), _ => .None } }
+pub fn Facing.name(f: Facing) -> str { match f { .Way => "Way", .Level => "Level", .Keep => "Keep" } }
+
+/// Once along a path, from a frame to another. Something can do that several times: then each goes on until the next one begins.
+@derive(Copy, Eq)
+pub struct Follow {
+    pub path: u64
+    /// What it looks at meanwhile instead of where it goes.
+    pub look: Option<u64> = .None
+    pub start: i32
+    pub end: i32
+    /// From where to where: 0 is where the path begins, and 1 where it ends. On one that is round 2 is twice around.
+    pub from: f32 = 0.0
+    pub to: f32 = 1.0
+    /// For which part of the time it gets faster at first, and slower in the end.
+    pub starts: f32 = 0.2
+    pub stops: f32 = 0.2
+    /// How much it leans into bends: 1 is as much as something does that flies or rides.
+    pub bank: f32 = 0.0
+    pub face: Facing = .Way
+    /// Degrees to the left from there.
+    pub turn: f32 = 0.0
+    /// Metres to the right of the path, above it, and behind where it would be.
+    pub aside: f32 = 0.0
+    pub above: f32 = 0.0
+    pub behind: f32 = 0.0
+}
+/// More times than that it isn't done.
+pub const MOST_FOLLOWS: u64 = 64
+
+/// How a wheel turns: about which of its own axes, how large it is (half as wide as high, in its own space), and how it is turned before it rolls.
+@derive(Copy, Eq)
+pub struct Rolls { pub axis: u64 = 0, pub radius: f32, pub rest: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+/// Where it is at each frame, from `from` on, as its own numbers; whether it is turned by that too; and how many degrees it has rolled.
+struct Rail { from: i32 = 0, spots: Vec<(Vec3, Vec3)> = [], turns: Vec<bool> = [], rolled_from: i32 = 0, rolled: Vec<f32> = [] }
+/// Frames that one may have.
+const LONGEST_RAIL: i32 = 1_000_000
+
+pub fn Object.is_led_along(o: Object) -> bool { !o.rail.spots.is_empty() }
+pub fn Object.is_rolling(o: Object) -> bool { !o.rail.rolled.is_empty() }
+/// It has a place of each frame that no key of its own says.
+priv fn on_rail(o: Object) -> bool { !o.rail.spots.is_empty() || !o.rail.rolled.is_empty() }
+/// The one of them that counts at a frame.
+pub fn follow_at(all: [Follow], f: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    for k in 0..all.len() {
+        if best is .Some(b) {
+            let (was, now) = (all[b].start.to_f32(), all[k].start.to_f32())
+            // The last one that has begun; before all of them, the first.
+            let better = if now <= f { was > f || now >= was } else { was > f && now < was }
+            if !better { continue }
+        }
+        best = .Some(k)
+    }
+    best
+}
+priv fn is_from_to(v: f32, low: f32, high: f32) -> bool { v >= low && v <= high }
+pub fn Follow.is_sound(w: Follow) -> bool {
+    w.start >= 0 && w.end <= LONGEST_RAIL && w.end >= w.start && is_from_to(w.from, -1000.0, 1000.0) && is_from_to(w.to, -1000.0, 1000.0) && is_from_to(w.starts, 0.0, 1.0) && is_from_to(w.stops, 0.0, 1.0) && is_from_to(w.bank, -10.0, 10.0) &&
+        is_from_to(w.turn, -36000.0, 36000.0) && is_from_to(w.aside, -1.0e5, 1.0e5) && is_from_to(w.above, -1.0e5, 1.0e5) && is_from_to(w.behind, -1.0e5, 1.0e5)
+}
+/// How far it has come after a part of the time, both from 0 to 1. It gets faster and slower softly.
+pub fn Follow.gone(w: Follow, time: f32) -> f32 {
+    let t = time.max(0.0).min(1.0)
+    let (a, b) = (w.starts.max(0.0), w.stops.max(0.0))
+    let sum = a + b
+    if sum > 1.0 {
+        a = a / sum
+        b = b / sum
+    }
+    // As fast as that it goes in between.
+    let v = 1.0 / (1.0 - (a + b) * 0.5)
+    if t < a {
+        let u = t / a
+        return v * a * (u * u * u - u * u * u * u * 0.5)
+    }
+    if t > 1.0 - b {
+        let u = (1.0 - t) / b
+        return 1.0 - v * b * (u * u * u - u * u * u * u * 0.5)
+    }
+    v * (t - a * 0.5)
+}
+
+// ---- where that is
+/// One that goes along it, and all that it needs for that: whether the path moves, and where it lies if it doesn't.
+priv struct Going { w: Follow, still: Option<Curve>, target_still: Option<Vec3> }
+
+priv fn curve_then(s: Scene, g: Going, f: f32) -> Option<Curve> { if g.still is .Some(c) { .Some(c.clone()) } else { curve_in(s, g.w.path, place_then(s, g.w.path, f)) } }
+/// Where it is then, and which way that goes.
+priv fn spot_then(c: Curve, w: Follow, f: f32) -> (Vec3, Vec3) {
+    let long = (w.end - w.start).to_f32()
+    let t = if long > 0.0 { (f - w.start.to_f32()) / long } else if f >= w.start.to_f32() { 1.0 } else { 0.0 }
+    let sign: f32 = if w.to < w.from { -1.0 } else { 1.0 }
+    let (p, d) = c.spot((w.from + (w.to - w.from) * w.gone(t)) * c.long() - w.behind * sign)
+    let d = d.times(sign)
+    let right = Vec3.new(d.y, -d.x, 0.0)
+    let side = if right.length() > 1.0e-4 { right.unit().times(w.aside) } else { Vec3.zero() }
+    (p.plus(side).plus(Vec3.new(0.0, 0.0, w.above)), d)
+}
+/// How many degrees something leans to the left that goes this way, from where it was and will be a quarter of a second before and after.
+priv fn lean_of(a: Vec3, b: Vec3, c: Vec3, seconds: f32, gravity: f32) -> f32 {
+    let p = Vec3.new(b.x - a.x, b.y - a.y, 0.0)
+    let q = Vec3.new(c.x - b.x, c.y - b.y, 0.0)
+    if !(p.length() > 1.0e-5 && q.length() > 1.0e-5) { return 0.0 }
+    let turn = (p.x * q.y - p.y * q.x).atan2(p.dot(q))
+    let fast = (p.length() + q.length()) * 0.5 / seconds
+    (fast * turn / seconds / gravity).atan() * DEG
+}
+/// How something is turned that looks along `d` and leans so many degrees to its left: with -Y in front and Z up, or as a lens, with -Z in front and Y up.
+/// `side`: what was on its left before, for when it goes straight up.
+priv fn turned_along(d: Vec3, lean: f32, turn: f32, lens: bool, mut side: Vec3) -> Mat4 {
+    let level = Vec3.axis(2).cross(d)
+    if level.length() > 1.0e-4 { side = level.unit() }
+    let up = d.cross(side).unit()
+    let left = up.cross(d).unit()
+    let (a, b) = (turn * RAD).sin_cos()
+    let ahead = d.times(b).plus(left.times(a))
+    left = left.times(b).minus(d.times(a))
+    let (e, f) = (lean * RAD).sin_cos()
+    let top = up.times(f).plus(left.times(e))
+    left = left.times(f).minus(up.times(e))
+    let (x, y, z) = if lens { (left.times(-1.0), top, ahead.times(-1.0)) } else { (left, ahead.times(-1.0), top) }
+    Mat4 { m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+/// Where its parents have what hangs on them then. `None`: it hangs on nothing.
+priv fn base_then(s: Scene, i: u64, f: f32) -> Option<Mat4> {
+    let .Some(h) = s.objects[i].hung else { return .None }
+    if h.to >= s.objects.len() { return .None }
+    .Some(place_then(s, h.to, f).times(h.fix))
+}
+
+// ---- what depends on what
+/// The frames at which something of it moves by itself: nothing before the first and after the second.
+priv fn busy(o: Object) -> Option<(i32, i32)> {
+    let out: Option<(i32, i32)> = .None
+    for t in o.motion.tracks { if t.prop < 9 && !t.keys.is_empty() {
+        let (a, b) = (t.keys[0].at.floor().to_i32(), t.keys[t.keys.len() - 1].at.ceil().to_i32())
+        out = .Some(if out is .Some(x) { (std.num.min(x.0, a), std.num.max(x.1, b)) } else { (a, b) })
+    } }
+    let r = o.rail.spots.len().to_i32()
+    if r > 0 { out = .Some(if out is .Some(x) { (std.num.min(x.0, o.rail.from), std.num.max(x.1, o.rail.from + r - 1)) } else { (o.rail.from, o.rail.from + r - 1) }) }
+    out
+}
+/// It goes on moving without an end, as its keys begin again.
+priv fn is_endless(o: Object) -> bool { o.motion.tracks.any({ t => t.prop < 9 && t.keys.len() > 1 && (t.before != .Hold || t.after != .Hold) }) }
+/// Something, and all above it.
+priv fn with_above(s: Scene, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = [i]
+    out.append_copy(s.above(i))
+    out
+}
+/// What the movement of this one depends on, but for itself.
+priv fn led_by(s: Scene, i: u64) -> Vec<u64> {
+    let out = s.above(i)
+    for w in s.objects[i].follows {
+        if w.path < s.objects.len() { out.append_copy(with_above(s, w.path)) }
+        if w.look is .Some(l) && l < s.objects.len() { out.append_copy(with_above(s, l)) }
+    }
+    out
+}
+/// Whether that depends on `what`, however far on.
+pub fn Scene.is_led_by(s: Scene, i: u64, what: u64) -> bool {
+    let seen: Vec<bool> = Vec.filled(s.objects.len(), false)
+    let list: Vec<u64> = [i]
+    while list.try_pop() is .Some(k) {
+        for o in led_by(s, k) { if !seen[o] {
+            if o == what { return true }
+            seen[o] = true
+            list.push(o)
+        } }
+    }
+    false
+}
+pub fn Object.goes_along(o: Object) -> bool { !o.gone && (!o.follows.is_empty() || o.rolls.is_some()) }
+/// Works the rails out again if one of them depends on something that was moved or changed, or `all`; and puts each on its rail, whatever it was moved to. Those that
+/// stand elsewhere by that are added to `moved`.
+priv fn lay_rails(mut s: Scene, mut moved: Vec<u64>, remade: [u64], all: bool) {
+    let who = [i for i in 0..s.objects.len() if s.objects[i].goes_along() || on_rail(s.objects[i])]
+    if who.is_empty() { return }
+    let changed: Vec<bool> = Vec.filled(s.objects.len(), false)
+    for i in moved { changed[i] = true }
+    for i in remade { changed[i] = true }
+    let due = all
+    for i in who {
+        if changed[i] { due = true }
+        if !due { for k in led_by(s, i) { if changed[k] { due = true } } }
+    }
+    if !due { return }
+    let was: Vec<(u64, Stand)> = [(i, s.objects[i].own()) for i in who]
+    // Each after those that it depends on. In a circle one of them goes first.
+    let state: Vec<u8> = Vec.filled(s.objects.len(), 0)
+    for i in who { s.objects[i].rail = Rail {} }
+    for i in who { lay_rail(mut s, i, mut state) }
+    for w in was {
+        ride(mut s.objects[w.0], s.frame_of(w.0))
+        if s.objects[w.0].own() != w.1 && !changed[w.0] { moved.push(w.0) }
+    }
+}
+/// Which frame one shows: a drawing may be held, but cameras go on.
+fn Scene.frame_of(s: Scene, i: u64) -> f32 { (if s.objects[i].lens().is_some() { s.now } else { s.held ?? s.now }).to_f32() }
+priv fn lay_rail(mut s: Scene, i: u64, mut state: Vec<u8>) {
+    if state[i] != 0 { return }
+    state[i] = 1
+    for k in led_by(s, i) { if s.objects[k].goes_along() { lay_rail(mut s, k, mut state) } }
+    if !s.objects[i].gone && !s.objects[i].follows.is_empty() { follow_out(mut s, i) }
+    if !s.objects[i].gone && s.objects[i].rolls is .Some(r) { roll_out(mut s, i, r) }
+    state[i] = 2
+}
+/// Between which frames that has to be known, given the first that it goes by itself. `None`: none of them ever moves.
+priv fn span_of(s: Scene, by: [u64], own: Option<(i32, i32)>) -> Option<(i32, i32)> {
+    let out = own
+    let endless = false
+    for k in by {
+        if busy(s.objects[k]) is .Some(b) { out = .Some(if out is .Some(x) { (std.num.min(x.0, b.0), std.num.max(x.1, b.1)) } else { b }) }
+        if is_endless(s.objects[k]) { endless = true }
+    }
+    if endless && out is .Some(x) { out = .Some((std.num.min(x.0, s.film.first), std.num.max(x.1, s.film.last + 1))) }
+    if out is .Some(x) { .Some((std.num.clamp(x.0, -LONGEST_RAIL, LONGEST_RAIL), std.num.clamp(x.1, -LONGEST_RAIL, LONGEST_RAIL))) } else { .None }
+}
+priv fn moves_ever(s: Scene, i: u64) -> bool { with_above(s, i).any({ k => busy(s.objects[k]).is_some() }) }
+priv fn follow_out(mut s: Scene, i: u64) {
+    let all: Vec<Going> = []
+    let own: Option<(i32, i32)> = .None
+    for w in s.objects[i].follows {
+        if !w.is_sound() || w.path == i || curve_in(s, w.path, place_then(s, w.path, w.start.to_f32())).is_none() { continue }
+        let target: Option<u64> = if w.look is .Some(l) && s.is_there(l) && l != i { w.look } else { .None }
+        all.push(Going { w: Follow { look: target, ..w }, still: if moves_ever(s, w.path) { .None } else { curve_in(s, w.path, place_then(s, w.path, 0.0)) }, target_still: if target is .Some(l) && !moves_ever(s, l) { .Some(place_then(s, l, 0.0).point(Vec3.zero())) } else { .None } })
+        own = .Some(if own is .Some(x) { (std.num.min(x.0, w.start), std.num.max(x.1, w.end)) } else { (w.start, w.end) })
+    }
+    let .Some(span) = span_of(s, led_by(s, i), own) else { return }
+    if all.is_empty() { return }
+    let follows = [g.w for g in all]
+    let moving_base = s.above(i).any({ k => busy(s.objects[k]).is_some() })
+    let back: Option<Mat4> = if base_then(s, i, 0.0) is .Some(b) { b.inverse() } else { .None }
+    let old = own_then(s.objects[i], span.0.to_f32()).turn
+    let side = Vec3.axis(0)
+    let rail = Rail { from: span.0 }
+    for f in span.0..span.1 + 1 {
+        let t = f.to_f32()
+        if moving_base { back = if base_then(s, i, t) is .Some(b) { b.inverse() } else { .None } }
+        let k = follow_at(follows, t) ?? 0
+        let .Some((at, turn)) = stand_then(s, i, all[k], t, mut side) else {
+            // What it goes along is gone for a moment, as one that is scaled to 0.
+            let last = if rail.spots.is_empty() { (s.objects[i].at, old) } else { rail.spots[rail.spots.len() - 1] }
+            rail.spots.push(last)
+            rail.turns.push(false)
+            continue
+        }
+        if back is .Some(b) {
+            at = b.point(at)
+            turn = b.times(turn)
+        }
+        let turns = follows[k].face != .Keep || follows[k].look.is_some()
+        if turns { old = turn.parted(old).turn }
+        rail.spots.push((at, old))
+        rail.turns.push(turns)
+    }
+    s.objects[i].rail = move rail
+}
+/// Where in the scene it is then, and how it is turned.
+priv fn stand_then(s: Scene, i: u64, g: Going, t: f32, mut side: Vec3) -> Option<(Vec3, Mat4)> {
+    let w = g.w
+    let .Some(c) = curve_then(s, g, t) else { return .None }
+    let (at, d) = spot_then(c, w, t)
+    if w.look is .Some(l) {
+        let to = if g.target_still is .Some(p) { p } else { place_then(s, l, t).point(Vec3.zero()) }
+        if to.minus(at).length() > 1.0e-4 { d = to.minus(at).unit() }
+    } else if w.face == .Keep { return .Some((at, Mat4.identity())) } else if w.face == .Level {
+        let flat = Vec3.new(d.x, d.y, 0.0)
+        d = if flat.length() > 1.0e-4 { flat.unit() } else { Vec3.axis(2).cross(side).times(-1.0).unit() }
+    }
+    let lean: f32 = 0.0
+    if w.bank != 0.0 {
+        let seconds: f32 = 0.25
+        let by = seconds * s.film.rate
+        lean = (lean_of(spot_then(c, w, t - by).0, at, spot_then(c, w, t + by).0, seconds, 9.81) * w.bank).max(-75.0).min(75.0)
+    }
+    .Some((at, turned_along(d, lean, w.turn, s.objects[i].lens().is_some(), mut side)))
+}
+/// It turns by how far its middle goes, as a wheel does that doesn't slide.
+priv fn roll_out(mut s: Scene, i: u64, r: Rolls) {
+    if !(r.radius > 1.0e-5) || r.axis > 2 { return }
+    let by = with_above(s, i)
+    let .Some(span) = span_of(s, by, .None) else { return }
+    let out: Vec<f32> = []
+    let sum: f32 = 0.0
+    let was = Vec3.zero()
+    for f in span.0..span.1 + 1 {
+        let m = place_then(s, i, f.to_f32())
+        let at = m.point(Vec3.zero())
+        let a = m.direction(Vec3.axis(r.axis))
+        let front = a.cross(Vec3.axis(2))
+        // How large it is beside its axis, where that points.
+        let large = r.radius * (m.direction(Vec3.axis((r.axis + 1) % 3)).length() + m.direction(Vec3.axis((r.axis + 2) % 3)).length()) * 0.5
+        if f > span.0 && front.length() > a.length() * 1.0e-3 && large > 1.0e-6 { sum += at.minus(was).dot(front.unit()) / large * DEG }
+        out.push(sum)
+        was = at
+    }
+    s.objects[i].rail.rolled_from = span.0
+    s.objects[i].rail.rolled = move out
+}
+
+// ---- and what is done with it
+/// Between two numbers of a list, and how far; the first and the last go on.
+priv fn between_frames(n: u64, from: i32, f: f32) -> (u64, u64, f32) {
+    let t = (f - from.to_f32()).max(0.0).min((n - 1).to_f32())
+    let k = t.floor().to_u64()
+    (k, std.num.min(k + 1, n - 1), t - k.to_f32())
+}
+priv fn mid_way(a: Vec3, b: Vec3, t: f32) -> Vec3 { if t == 0.0 { a } else { a.plus(b.minus(a).times(t)) } }
+/// Where its rail has it then, and how it is turned by that, and by rolling.
+priv fn railed(o: Object, move s: Stand, f: f32) -> Stand {
+    let out = s
+    let rest: Option<Vec3> = .None
+    if !o.rail.spots.is_empty() {
+        let (a, b, t) = between_frames(o.rail.spots.len(), o.rail.from, f)
+        out.at = mid_way(o.rail.spots[a].0, o.rail.spots[b].0, t)
+        if o.rail.turns[a] {
+            out.turn = mid_way(o.rail.spots[a].1, o.rail.spots[b].1, t)
+            rest = .Some(out.turn)
+        }
+    }
+    if o.rolls is .Some(r) && !o.rail.rolled.is_empty() {
+        let (a, b, t) = between_frames(o.rail.rolled.len(), o.rail.rolled_from, f)
+        let by = o.rail.rolled[a] + (o.rail.rolled[b] - o.rail.rolled[a]) * t
+        let first = rest ?? r.rest
+        out.turn = only_turned(first).times(Mat4.turned(Vec3.axis(r.axis), by % 360.0)).euler(first)
+    }
+    out
+}
+priv fn ride(mut o: Object, f: f32) {
+    if !on_rail(o) { return }
+    let s = railed(o, o.own(), f)
+    o.at = s.at
+    o.turn = s.turn
+}
+
+// ---- for others
+/// Everything that goes along this path.
+pub fn Scene.followers(s: Scene, path: u64) -> Vec<u64> { [i for i in 0..s.objects.len() if s.is_there(i) && s.objects[i].follows.any({ w => w.path == path })] }
+/// It goes along these from now on. Without any it stays where it is.
+pub fn Scene.set_follows(mut s: Scene, i: u64, move all: Vec<Follow>) {
+    all.sort_by({ (a: Follow, b: Follow) -> Ordering => a.start.cmp(b.start) })
+    if s.objects[i].follows == all { return }
+    s.touch_place(i)
+    s.objects[i].follows = all
+}
+/// It rolls from now on, or stays turned as it was before.
+pub fn Scene.set_rolls(mut s: Scene, i: u64, r: Option<Rolls>) {
+    if s.objects[i].rolls == r { return }
+    s.touch_place(i)
+    if r.is_none() && s.objects[i].rolls is .Some(was) { s.objects[i].turn = was.rest }
+    s.objects[i].rolls = r
+}
+/// Frames were put in, or taken out: `to` says where each is now.
+priv fn shift_follows(mut s: Scene, to: (i32) -> i32) {
+    for i in 0..s.objects.len() {
+        if s.objects[i].gone || s.objects[i].follows.is_empty() { continue }
+        let all = s.objects[i].follows.clone()
+        for k in 0..all.len() {
+            all[k].start = to(all[k].start)
+            all[k].end = std.num.max(to(all[k].end), all[k].start)
+        }
+        s.set_follows(i, move all)
+    }
+}
+
+// ---- in files
+priv fn Follow.of(f: bee_files.Follow, n: u64) -> Option<Follow> {
+    let v = f.values
+    if v.len() < 10 || f.path.to_u64() >= n { return .None }
+    let look: Option<u64> = if f.look is .Some(l) && l.to_u64() < n { .Some(l.to_u64()) } else { .None }
+    let w = Follow { path: f.path.to_u64(), look, start: f.start, end: f.end, from: v[0], to: v[1], starts: v[2], stops: v[3], bank: v[4], face: if v[5] == 1.0 { .Level } else if v[5] == 2.0 { .Keep } else { .Way }, turn: v[6], aside: v[7], above: v[8], behind: v[9] }
+    if w.is_sound() { .Some(w) } else { .None }
+}
+priv fn follows_of(t: bee_files.Thing, n: u64) -> Vec<Follow> {
+    let out: Vec<Follow> = []
+    for f in t.follows { if out.len() < MOST_FOLLOWS && Follow.of(f, n) is .Some(w) { out.push(w) } }
+    out
+}
+priv fn rolls_of(t: bee_files.Thing) -> Option<Rolls> {
+    let v = t.rolls
+    if v.len() < 5 || !(v[0] >= 0.0 && v[0] <= 2.0) || !(v[1] > 0.0 && v[1] <= 1.0e6) || !Vec3.new(v[2], v[3], v[4]).is_finite() { return .None }
+    .Some(Rolls { axis: v[0].to_u64(), radius: v[1], rest: Vec3.new(v[2], v[3], v[4]) })
+}
+priv fn keep_follows(o: Object, mut t: bee_files.Thing, to: [Option<u32>]) {
+    t.follows = []
+    for w in o.follows { if thing_of(to, .Some(w.path)) is .Some(p) {
+        let face: f32 = match w.face { .Way => 0.0, .Level => 1.0, .Keep => 2.0 }
+        t.follows.push(bee_files.Follow { path: p, look: thing_of(to, w.look), start: w.start, end: w.end, values: [w.from, w.to, w.starts, w.stops, w.bank, face, w.turn, w.aside, w.above, w.behind] })
+    } }
+    t.rolls = if o.rolls is .Some(r) { [r.axis.to_f32(), r.radius, r.rest.x, r.rest.y, r.rest.z] } else { [] }
+}
+/// The same along other paths, as copies or objects of another scene mean what came along with them. Those whose path didn't are left out.
+priv fn follows_to(all: [Follow], to: (u64) -> Option<u64>) -> Vec<Follow> {
+    let out: Vec<Follow> = []
+    for w in all { if to(w.path) is .Some(p) { out.push(Follow { path: p, look: if w.look is .Some(l) { to(l) } else { .None }, ..w }) } }
+    out
+}

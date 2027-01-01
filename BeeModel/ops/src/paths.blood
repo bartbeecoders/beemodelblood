@@ -1,0 +1,308 @@
+/// Paths by commands and in edit mode, and what goes along them: `scene/src/path.blood` and `follow.blood` say what those are.
+namespace bee_ops
+
+/// "x,y,z x,y,z" as places. A ; between them will do, too.
+priv fn places_read(t: str) -> Result<Vec<bee_scene.Vec3>, str> {
+    let out: Vec<bee_scene.Vec3> = []
+    let all = t.replace(";", " ").replace("\n", " ")
+    while all.contains(", ") || all.contains(" ,") { all = all.replace(", ", ",").replace(" ,", ",") }
+    for part in all.split(" ") {
+        if part.is_empty() { continue }
+        let v: Vec<f32> = [std.num.parse_f32(w.trim()) ?? std.f32.NAN for w in part.split(",")]
+        if v.len() != 3 || !v.all({ x => x.abs() <= 1.0e6 }) { return .Err("points are numbers for X, Y and Z with a space between one point and the next, as in points=\"0,4,0 1,0,0 0,-4,0\"") }
+        out.push(bee_scene.Vec3.new(v[0], v[1], v[2]))
+    }
+    if out.len() < 2 { return .Err("a path goes through two points at least") }
+    if out.len() > bee_scene.PATH_MOST { return .Err("a path goes through ${bee_scene.PATH_MOST} points at most") }
+    .Ok(out)
+}
+priv fn points_written(all: [bee_scene.Vec3]) -> str { std.text.join([three(p) for p in all], " ") }
+priv fn points_count(n: u64) -> str { if n == 1 { "1 point" } else { "$n points" } }
+priv fn add_path_asked(mut s: bee_scene.Scene, name: str, g: bee_commands.Given) -> Result<u64, str> {
+    if vector(g, "turn").is_some() { return .Err("a path isn't turned as it is added: object.rotate turns it") }
+    let round = g.flag("round") == .Some(true)
+    let points = bee_scene.path_shape(round)
+    if g.text("points") is .Some(t) { match places_read(t) { .Ok(p) => { points = p.clone() }, .Err(why) => return .Err(why.clone()) } }
+    .Ok(s.add_path(name, points, round, vector(g, "at") ?? bee_scene.Vec3.zero()))
+}
+/// The path of that name, or the one that is selected.
+priv fn path_asked(s: bee_scene.Scene, name: Option<str>) -> Result<u64, str> {
+    if name is .Some(n) {
+        let .Some(i) = s.named(n) else { return .Err("no object \"$n\"") }
+        return if s.objects[i].is_path() { .Ok(i) } else { .Err("$n isn't a path: object.add kind=Path makes one") }
+    }
+    for i in s.selected() { if s.objects[i].is_path() { return .Ok(i) } }
+    .Err("select a path first")
+}
+priv fn path_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    let i = path_asked(e.scene, g.text("name"))?
+    let name = e.scene.objects[i].name.clone()
+    let place = e.scene.objects[i].place
+    let points = e.scene.path_points(i)
+    if id == "path.list" {
+        let long = if e.scene.curve(i) is .Some(c) { c.long() } else { 0.0 }
+        let who = [bee_commands.quoted(e.scene.objects[k].name) for k in e.scene.followers(i)]
+        return .Ok("${bee_commands.quoted(name)} round=${e.scene.objects[i].is_round()} long=${in_short(long)} points=\"${points_written([place.point(p) for p in points])}\"${if who.is_empty() { "" } else { " goes along it: ${std.text.join(who, ", ")}" }}")
+    }
+    let .Some(back) = place.inverse() else { return .Err("$name is scaled to 0, so it can't be changed") }
+    let nth: u64 = 0
+    if g.number("index") is .Some(n) {
+        if !(n >= 1.0 && n <= points.len().to_f32()) { return .Err("$name has ${points_count(points.len())}: index is from 1 to ${points.len()}") }
+        nth = n.round().to_u64()
+    }
+    match id {
+        "path.set" => {
+            if g.text("points") is .Some(t) { match places_read(t) { .Ok(p) => e.scene.set_points(i, [back.point(q) for q in p], []), .Err(why) => return .Err(why.clone()) } }
+            if g.flag("round") is .Some(r) && r != e.scene.objects[i].is_round() { e.scene.set_round(i, r) }
+            if g.flag("reverse") == .Some(true) { turn_back(mut e.scene, i) }
+            .Ok("")
+        }
+        "path.point" => {
+            let at = back.point(vector(g, "at") ?? bee_scene.Vec3.zero())
+            if nth > 0 && g.flag("insert") != .Some(true) {
+                e.scene.move_points(i, [((nth - 1).to_u32(), at)])
+                return .Ok("")
+            }
+            if points.len() >= bee_scene.PATH_MOST { return .Err("a path goes through ${bee_scene.PATH_MOST} points at most") }
+            // Put in, it has that number.
+            let to = if nth == 0 { points.len() } else { nth - 1 }
+            let new = points[..to].to_vec()
+            new.push(at)
+            new.append_copy(points[to..].to_vec())
+            e.scene.set_points(i, new, [to.to_u32()])
+            .Ok("$name has ${points_count(new.len())} now")
+        }
+        "path.remove" => {
+            if points.len() <= 2 { return .Err("a path goes through two points at least") }
+            let new = points[..nth - 1].to_vec()
+            new.append_copy(points[nth..].to_vec())
+            e.scene.set_points(i, new, [])
+            .Ok("$name has ${points_count(new.len())} now")
+        }
+        _ => .Err("no command \"$id\"")
+    }
+}
+/// It begins where it ended.
+pub fn turn_back(mut s: bee_scene.Scene, i: u64) {
+    let all = s.path_points(i)
+    let n = all.len()
+    let on: Vec<u32> = if s.objects[i].chosen is .Some(c) && c.level == .Vertex { [(n - 1 - p.to_u64()).to_u32() for p in c.on if p.to_u64() < n] } else { [] }
+    s.set_points(i, [all[n - 1 - k] for k in 0..n], on)
+}
+
+// ---- what goes along
+/// What is looked at by that name: of somebody the head.
+priv fn seen_by_name(s: bee_scene.Scene, name: str) -> Result<u64, str> {
+    if s.folder_named(name) is .Some(f) && s.build_of(f).is_ok() { for b in s.skeleton_in(f) { if b.0 == "Head" { return .Ok(b.1) } } }
+    if s.named(name) is .Some(i) { .Ok(i) } else { .Err("no object \"$name\"") }
+}
+priv fn walks_instead(name: str, path: str) -> str { "$name has legs: action.add who=${bee_commands.quoted(name)} act=Walk to=${bee_commands.quoted(path)} has them walk along it" }
+/// Which frames one means who says none: those of the shot that is shown, or all of the film.
+pub fn frames_meant(s: bee_scene.Scene) -> (i32, i32) {
+    if s.shot_now() is .Some(k) { (s.movie.shots[k].start, s.movie.shots[k].start + s.movie.shots[k].length - 1) } else { (s.film.first, s.film.last) }
+}
+/// As it goes along a path that it was just put on.
+pub fn follow_new(s: bee_scene.Scene, path: u64) -> bee_scene.Follow {
+    let (a, b) = frames_meant(s)
+    let soft: f32 = if s.objects[path].is_round() { 0.0 } else { 0.2 }
+    bee_scene.Follow { path, start: std.num.max(a, 0), end: std.num.max(b, std.num.max(a, 0)), starts: soft, stops: soft }
+}
+/// Whether something can go along that path, or look at that meanwhile.
+pub fn can_follow(s: bee_scene.Scene, i: u64, path: u64, look: Option<u64>) -> Result<bool, str> {
+    let o = s.objects[i]
+    let p = s.objects[path].name.clone()
+    if i == path { return .Err("$p can't go along itself") }
+    if s.is_led_by(path, i) { return .Err("$p goes along with ${o.name}, so ${o.name} can't go along it") }
+    if s.somebody_of(i) is .Some(f) && o.bone().is_some() { return .Err(walks_instead(s.name_of_folder(f), p)) }
+    if look is .Some(l) && (l == i || s.is_led_by(l, i)) { return .Err("${s.objects[l].name} goes along with ${o.name}, so that can't look at it") }
+    .Ok(true)
+}
+priv fn goers_asked(s: bee_scene.Scene, g: bee_commands.Given, path: str) -> Result<Vec<u64>, str> {
+    if g.text("name") is .Some(n) && s.folder_named(n) is .Some(f) && s.build_of(f).is_ok() { return .Err(walks_instead(n, path)) }
+    asked(s, g)
+}
+priv fn follow_order(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let path: Option<u64> = .None
+    if g.text("path") is .Some(n) { path = .Some(path_asked(s, .Some(n))?) }
+    let ids = goers_asked(s, g, g.text("path") ?? "PATH")?
+    // One that is selected together with its path goes along that.
+    if g.text("name").is_none() {
+        if path.is_none() { for i in ids { if s.objects[i].is_path() { path = .Some(i) } } }
+        if path is .Some(p) { ids = [i for i in ids if i != p] }
+    }
+    if ids.is_empty() { return .Err("select what goes along it, too") }
+    let look: Option<Option<u64>> = .None
+    if g.text("look") is .Some(n) { look = if n.trim().is_empty() { .Some(.None) } else { .Some(.Some(seen_by_name(s, n)?)) } }
+    let views = false
+    for i in ids {
+        let all = s.objects[i].follows.clone()
+        let name = s.objects[i].name.clone()
+        let at: Option<u64> = .None
+        let w = if path is .Some(p) { follow_new(s, p) } else {
+            let .Some(k) = bee_scene.follow_at(all, s.frame().to_f32()) else { return .Err("$name goes along no path yet: path=NAME says along which one") }
+            at = .Some(k)
+            all[k]
+        }
+        if g.number("start") is .Some(v) { w.start = v.max(-1.0).min(1.0e6).round().to_i32() }
+        if g.number("end") is .Some(v) { w.end = v.max(-1.0).min(1.0e6).round().to_i32() }
+        if w.start < 0 || w.end < w.start { return .Err("it ends after it starts, and not before frame 0: start=${w.start} end=${w.end}") }
+        if g.number("ease") is .Some(v) {
+            w.starts = v
+            w.stops = v
+        }
+        w.starts = g.number("ease_in") ?? w.starts
+        w.stops = g.number("ease_out") ?? w.stops
+        w.bank = g.number("bank") ?? w.bank
+        w.turn = g.number("turn") ?? w.turn
+        w.aside = g.number("aside") ?? w.aside
+        w.above = g.number("above") ?? w.above
+        w.behind = g.number("behind") ?? w.behind
+        w.from = g.number("from") ?? w.from
+        w.to = g.number("to") ?? w.to
+        if g.text("face") is .Some(n) { w.face = bee_scene.facing_named(n) ?? w.face }
+        if look is .Some(l) { w.look = l }
+        if !w.is_sound() { return .Err("ease, ease_in and ease_out are parts of the time, from 0 to 1; bank is from -10 to 10; from and to are parts of the path, where 1 is its end") }
+        if can_follow(s, i, w.path, w.look) is .Err(why) { return .Err(why.clone()) }
+        if at is .Some(k) { all[k] = w } else if g.flag("more") == .Some(true) {
+            if all.len() >= bee_scene.MOST_FOLLOWS { return .Err("$name goes along ${bee_scene.MOST_FOLLOWS} paths already") }
+            all.retain({ o => o.start != w.start })
+            all.push(w)
+        } else { all = [w] }
+        if s.movie.shots.any({ k => k.view.is_some() && k.camera == .Some(i.to_u32()) }) { views = true }
+        s.set_follows(i, move all)
+    }
+    .Ok(if views { "The camera goes along the path now, and no longer as its shot said" } else { "" })
+}
+/// Which one of its times begins at a frame, or the one that counts there.
+priv fn unfollow_order(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let any = false
+    for i in asked(s, g)? {
+        let all = s.objects[i].follows.clone()
+        if all.is_empty() { continue }
+        if g.number("start") is .Some(f) { all.retain({ w => (w.start.to_f32() - f).abs() > 0.5 }) } else { all = [] }
+        if all.len() == s.objects[i].follows.len() { continue }
+        any = true
+        s.set_follows(i, move all)
+    }
+    if any { .Ok("") } else { .Err(if g.number("start").is_some() { "nothing of it starts at that frame" } else { "it goes along no path" }) }
+}
+priv fn roll_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Result<str, str> {
+    let ids = asked(s, g)?
+    if id == "object.wheels" {
+        let n: u64 = 0
+        for i in ids { n += s.part_wheels(i)?.len() }
+        s.select_only(ids)
+        return .Ok("${if n == 1 { "1 wheel turns" } else { "$n wheels turn" }} by how far it goes now")
+    }
+    for i in ids {
+        if g.flag("off") == .Some(true) {
+            s.set_rolls(i, .None)
+            continue
+        }
+        if s.objects[i].what != .Mesh { return .Err("${s.objects[i].name} has no shape that could roll") }
+        let axis: u64 = match g.text("axis") { .Some("X") => 0, .Some("Y") => 1, .Some("Z") => 2, _ => if s.objects[i].rolls is .Some(r) { r.axis } else { s.wheel_axis(i) } }
+        // In metres, as it is scaled.
+        let big = s.objects[i].place.direction(bee_scene.Vec3.axis((axis + 1) % 3)).length()
+        let radius = if g.number("radius") is .Some(r) { r / big.max(1.0e-9) } else { s.wheel_radius(i, axis) }
+        if !(radius > 1.0e-6 && radius <= 1.0e6) { return .Err("the radius of a wheel is more than 0") }
+        s.set_rolls(i, .Some(bee_scene.Rolls { axis, radius, rest: if s.objects[i].rolls is .Some(r) { r.rest } else { s.objects[i].turn } }))
+    }
+    .Ok("")
+}
+/// In a few words, for the list of objects and for an AI.
+pub fn follow_told(s: bee_scene.Scene, w: bee_scene.Follow) -> str {
+    let t = "path=${bee_commands.quoted(s.objects[w.path].name)} start=${w.start} end=${w.end} ease_in=${in_short(w.starts)} ease_out=${in_short(w.stops)} face=${w.face.name()}"
+    if w.look is .Some(l) && s.is_there(l) { t.push(" look=${bee_commands.quoted(s.objects[l].name)}") }
+    for v in [("bank", w.bank, 0.0f32), ("turn", w.turn, 0.0), ("aside", w.aside, 0.0), ("above", w.above, 0.0), ("behind", w.behind, 0.0), ("from", w.from, 0.0), ("to", w.to, 1.0)] { if v.1 != v.2 { t.push(" ${v.0}=${in_short(v.1)}") } }
+    t
+}
+pub fn path_told(s: bee_scene.Scene, i: u64) -> str {
+    let long = if s.curve(i) is .Some(c) { c.long() } else { 0.0 }
+    "path round=${s.objects[i].is_round()} long=${in_short(long)}, through ${points_count(s.path_points(i).len())}: path.list tells them"
+}
+
+// ---- in edit mode
+/// Whether the edited one is a path: it has only points.
+pub fn Editor.bends(e: Editor) -> bool { if e.scene.editing is .Some(i) { e.scene.objects[i].is_path() } else { false } }
+/// Another point after the one that is chosen, or before it if that is the first: at the same place, and chosen.
+fn Editor.further(mut e: Editor, i: u64) -> Result<bee_scene.Vec3, str> {
+    let all = e.scene.path_points(i)
+    if all.len() >= bee_scene.PATH_MOST { return .Err("a path goes through ${bee_scene.PATH_MOST} points at most") }
+    if all.is_empty() { return .Err(NOTHING) }
+    let c = e.chosen()
+    let at = all.len() - 1
+    for p in c.on { at = p.to_u64() }
+    let first = at == 0 && !e.scene.objects[i].is_round()
+    // How it went on so far.
+    let by = if first { all[0].minus(all[std.num.min(1, all.len() - 1)]) } else if at == 0 { bee_scene.Vec3.zero() } else { all[at].minus(all[at - 1]) }
+    let to = if first { 0 } else { at + 1 }
+    let new = all[..to].to_vec()
+    new.push(all[at])
+    new.append_copy(all[to..].to_vec())
+    e.scene.set_points(i, new, [to.to_u32()])
+    e.weave(i)
+    .Ok(by)
+}
+/// What a command of edit mode does to a path. `None`: the same as to any other mesh.
+priv fn bend_path(mut e: Editor, i: u64, id: str, g: bee_commands.Given) -> Option<Result<str, str>> {
+    let all = e.scene.path_points(i)
+    let c = e.chosen()
+    let on: Vec<bool> = Vec.filled(all.len(), false)
+    for p in c.on { if p.to_u64() < on.len() { on[p.to_u64()] = true } }
+    match id {
+        "mesh.move" | "mesh.rotate" | "mesh.scale" => return .None
+        "mesh.extrude" | "mesh.duplicate" => {
+            let by = match e.further(i) { .Ok(v) => v, .Err(why) => return .Some(.Err(why.clone())) }
+            if vector(g, "by") is .Some(v) { e.shift(i, v) } else { e.shift(i, e.scene.objects[i].place.direction(by)) }
+        }
+        "mesh.delete" | "mesh.dissolve" => {
+            if c.on.is_empty() { return .Some(.Err(NOTHING)) }
+            let left = [all[k] for k in 0..all.len() if !on[k]]
+            if left.len() < 2 { return .Some(.Err("a path goes through two points at least: delete it as an object")) }
+            e.scene.set_points(i, left, [])
+            return .Some(.Ok("${points_count(all.len() - left.len())} gone"))
+        }
+        "mesh.loop_cut" | "mesh.loop_cut_move" | "mesh.connect" => {
+            let round = e.scene.objects[i].is_round()
+            let .Some(way) = bee_scene.Curve.through(all, round) else { return .Some(.Err("its points are all in one place")) }
+            // Between those that are chosen, or everywhere if no two beside each other are.
+            let n = all.len()
+            let last = if round { n } else { n - 1 }
+            let some_on = false
+            for k in 0..last { if on[k] && on[(k + 1) % n] { some_on = true } }
+            let new: Vec<bee_scene.Vec3> = []
+            let fresh: Vec<u32> = []
+            for k in 0..n {
+                new.push(all[k])
+                if k >= last || (some_on && !(on[k] && on[(k + 1) % n])) { continue }
+                let a = way.nearest(all[k])
+                let b = way.nearest(all[(k + 1) % n])
+                if b <= a { b = way.long() }
+                fresh.push(new.len().to_u32())
+                new.push(way.spot((a + b) * 0.5).0)
+            }
+            if new.len() > bee_scene.PATH_MOST { return .Some(.Err("a path goes through ${bee_scene.PATH_MOST} points at most")) }
+            e.scene.set_points(i, new, fresh)
+        }
+        "mesh.fill" => {
+            let round = !e.scene.objects[i].is_round()
+            e.scene.set_round(i, round)
+            return .Some(.Ok(if round { "It ends where it begins" } else { "It is open again" }))
+        }
+        "mesh.flip" => {
+            turn_back(mut e.scene, i)
+            return .Some(.Ok("It goes the other way"))
+        }
+        _ => return .Some(.Err("a path has only points: E adds one, X deletes, Ctrl+R puts some between, F closes it and Alt+N turns its way around"))
+    }
+    .Some(.Ok(""))
+}
+/// A point of the path in edit mode that is under the pointer is chosen, to be dragged. `false`: none is.
+pub fn Editor.take_point(mut e: Editor) -> bool {
+    if !e.bends() || e.transform.is_some() { return false }
+    let .Some(i) = e.edited() else { return false }
+    let hit = e.lens(i).pick(e.scene.meshes[e.scene.objects[i].mesh], e.net, .Vertex, e.x, e.y, 14.0, true)
+    let .Some(p) = hit else { return false }
+    if !e.chosen().has(p) { e.choose_in_mesh(i, bee_scene.Chosen { level: .Vertex, on: [p] }) }
+    true
+}
