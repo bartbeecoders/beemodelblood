@@ -37,6 +37,36 @@ said="$(do_it --layout "$tmp/desk" --do "run app.areas")"
 [[ "$(areas 1)" == *"area 2 Properties area 3 Properties" ]] || fail "it isn't kept: $(cat desk) --- $said"
 echo "ok: an area shows another editor, and that is kept"
 
+# ---- pages: each has its areas, its tab in Properties, its shading and its tool
+chosen() { grep -E '^tab "Page [^"]*" true' <<<"$said" | sed -n "${1}p" | sed 's/^tab "Page \([^"]*\)".*/\1/'; }
+tab_of() { grep -E "^tab \"$1\" true" <<<"$said" | wc -l; }
+said="$(do_it --do "dump; click Page Film; dump; run app.areas")"
+[[ "$(chosen 1)" == Modeling && "$(chosen 2)" == Film && "$(areas 1)" == *"10 Film $usual" && "$(tab_of 'Film tab')" == 1 && "$(tab_of Material)" == 2 ]] || fail "the page Film: $said"
+said="$(do_it --do "click Page Sculpting; wait 1; dump")"; [[ "$(tab_of 'Tool Sculpt')" == 1 && "$(tab_of 'Brush tab')" == 1 ]] || fail "the brush for sculpting: $said"
+said="$(do_it --do "click Page Painting; click Page CAD; wait 1; dump; run app.areas")"; [[ "$(tab_of 'Tool Select')" == 3 && "$(tab_of Material)" == 3 && "$(areas 1)" == *3D_View*3D_View*3D_View*"$usual" ]] || fail "the brush is over, and CAD has three views: $said"
+said="$(do_it --do "click Page AI; dump; click Page Shading; dump; click Page UV; dump; click Page Animation; dump; click Page Rendering; dump")"
+has 'menu "Editor 16" Assistant'; has 'menu "Editor 9" Node editor'; has 'menu "Editor 8" UV editor'; has 'menu "Editor 7" Timeline'
+[[ "$(tab_of Rendered)" == 1 && "$(tab_of 'Render tab')" == 1 ]] || fail "the page Rendering: $said"
+# What is changed on one stays there, the view goes along, and keys go from one to the next and round.
+said="$(do_it --do "click Split below; run app.areas; key ctrl+PageDown; run app.areas; dump; key ctrl+PageUp; run app.areas; key ctrl+PageUp; dump; click Page Modeling; move 300 300; click View; click Top; click Page Animation; dump; shot top.ppm")"
+[[ "$(areas 1)" == *3D_View*3D_View* && "$(areas 2)" != *3D_View*3D_View* && "$(areas 3)" == "$(areas 1)" && "$(chosen 1)" == Sculpting && "$(chosen 2)" == AI ]] || fail "areas of its own, and keys: $said"
+# One of your own; another name; gone; and all of it is there the next time.
+said="$(do_it --layout "$tmp/pages" --do "click Page Film; click Add page; click Like this one; click Page Page; press right; release right; click Rename…; key ctrl+a; type My cuts; key Enter; run app.areas; dump; run app.page name=CAD; run app.page_remove; click Page UV; click Page My cuts; try app.page name=Nothing; dump; close")"
+[[ "$(chosen 1)" == "My cuts" && "$(chosen 2)" == "My cuts" && "$(areas 1)" == *"10 Film"* ]] || fail "a page of one's own: $said"
+has 'there is no page "Nothing"'
+said="$(do_it --layout "$tmp/pages" --do "dump; click Page UV; click Add page; click CAD; dump; run app.areas")"
+[[ "$(chosen 1)" == "My cuts" && "$(chosen 2)" == CAD && "$(grep -c '^tab "Page CAD"' <<<"$said")" == 1 && "$(areas 1)" == *3D_View*3D_View*3D_View* ]] || fail "pages aren't kept: $(cat pages) --- $said"
+# As it came.
+said="$(do_it --do "click Page Shading; click Split below; click Page Modeling; move 300 300; click Page Shading; press right; release right; click As it came; wait 1; run app.areas")"
+[[ "$(grep -o 3D_View <<<"$(areas 1)" | wc -l)" == 1 && "$(areas 1)" == *Node_editor* ]] || fail "as it came: $said"
+# What was kept before there were pages is the first one's; and a damaged file harms nothing.
+echo "beside 0.5 area 1 3D_View area 2 Outliner " >old; printf 'pages 99\nFilm beside | Film\nown area 0 x | \n\nUV standard | UV\nown area 7 Timeline | Mine\n' >bad
+said="$(do_it --layout "$tmp/old" --do "run app.areas; dump")"; [[ "$(areas 1)" == "beside 0.5 area 1 3D_View area 2 Outliner" && "$(chosen 1)" == Modeling ]] || fail "an old layout: $said"
+said="$(do_it --layout "$tmp/bad" --do "dump; click Page Mine; run app.areas")"; [[ "$(chosen 1)" == Film && "$(grep -c '^tab "Page ' <<<"$said")" == 3 && "$(areas 1)" == "area 7 Timeline" ]] || fail "a damaged layout: $said"
+# A sample begins on the page for it, and that isn't kept.
+said="$(do_it film --layout "$tmp/sample" --do "dump; close")"; [[ "$(chosen 1)" == Film && "$(cat sample 2>/dev/null || echo standard)" == standard ]] || fail "a sample: $(cat sample) --- $said"
+echo "ok: pages, with tabs at the top"
+
 # ---- views: from above X and Y move, from the right Y and Z; and each has its shading and its axes.
 said="$(do_it --do "run app.layout kind=Four; wait 1; run scene.list; move 200 200; key G; move 240 170; key Enter; run scene.list; move 700 600; key G; move 740 560; move 200 200; key Enter; run scene.list; key ctrl+z; key ctrl+z; run scene.list; move 700 600; click Wireframe; dump; shot four.ppm")"
 IFS=, read -r x1 y1 z1 <<<"$(at Cube 1)"; IFS=, read -r x2 y2 z2 <<<"$(at Cube 2)"; IFS=, read -r x3 y3 z3 <<<"$(at Cube 3)"

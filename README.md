@@ -62,6 +62,10 @@ pointer there does too), split it to the right or below, and close it; the menu 
 Properties. View has Standard layout and Four views: from above, the front and the right, and the one that you had. Each view has its own side and shading, and
 keys go to the one under the pointer. How the window is divided is kept for the next time.
 
+Beside the menus are the pages: Modeling, Sculpting, CAD, UV, Painting, Shading, Animation, Film, Rendering and AI. Each has areas of its own, and Sculpting and
+Painting put the brush in your hand. A click on a tab goes there, and so do Ctrl+PageUp and Ctrl+PageDown; the view goes along. + adds a page, and the right
+button on a tab gives it another name, puts it back as it came, or removes it. `BeeModel/app/src/pages.blood` has them all.
+
 The Outliner lists every object, in folders with colours, with children under their parents, and at the right whether it can be clicked, is in pictures and is shown.
 Two clicks rename, and Shift takes a row of them. Drag objects onto a folder to put them in it, onto an object to hang them on that, and below all rows to take them out.
 Below the list are a filter; Tidy, which sorts what is in no folder; and +, a new folder for what is selected. M in a view moves what is selected to a folder. All of
@@ -69,7 +73,7 @@ that can be undone and is in the file, as beemodelrt has it.
 
 Properties has a tab each for the object, its modifiers, physics and materials, and for pictures, the film and the view.
 
-In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run app.layout kind=Four`, `run app.tab name=Physics`. `./run.sh areas` tests all this.
+In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run app.page name=Film`, `run app.layout kind=Four`, `run app.tab name=Physics`. A tab is `click Page Film` there. `./run.sh areas` tests all this.
 
 ## Selecting, moving and undo
 
