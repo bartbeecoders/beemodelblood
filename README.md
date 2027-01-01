@@ -312,6 +312,21 @@ and `BEE_PROPS` name. In a script of the window that is `run set.add like=Kitche
 `run prop.add like=Stool beside=Mika side=Left`, `run character.add like=Mika in=Kitchen`, `run set.save name=Kitchen as=Mine`, `run prop.save name=Perch about="a stool for birds"`, and
 `run set.list` and `run prop.list`. `./run.sh staging` tests all this.
 
+### Trees, bushes and ivy
+
+`./run.sh trees` opens four shots: every kind round, every kind with single leaves, ivy on a wall with plants in pots, and a wood of a hundred trees. Space plays it, and the wind comes and goes.
+
+Add, Tree or bush… grows an oak, a birch, a willow, a cherry, an apple tree, a poplar, a spruce, a palm, a hazel or rose bush or a fern. Ivy is for what is selected, and goes along with it. In the Library they are among the props, under Nature: choose the look, and Another one like it until you
+like the one in the picture, which is the one that comes into the film. Round is for cartoons, Leaves has single leaves. A fern or a small tree in a Flower pot is put on the pot, and moves with it.
+
+Each of them is an object with the modifier Tree, which makes its shape from its numbers, so a file keeps only those. Properties, Modifiers has its Kind, Look, Height in metres (of ivy how far it climbs), Seed, how many Leaves (0 is winter), Width, Leaf size and how far it may Sway. Leaves, bark, and
+blossom or fruit are materials of their own. To sculpt one or to edit its points, apply the modifiers first.
+
+A Wind of the scene (Add, Wind) has them lean and sway about their foot, each at its own pace by its seed and its place, high ones slowly. What hangs on a tree, as a nest or a swing, goes along. Only their place changes and never their shape, so a wood in the wind takes no longer to show than one that stands
+still. A frame is the same whether it is played to or made by itself. Leaves don't flutter by themselves, and don't let light through yet.
+
+In a script that is `run tree.add kind=Oak height=6 seed=3 at=2,1,0`, `run tree.add kind=Ivy on=Wall height=2.5`, `run tree.add kind=Fern on=Pot`, `run tree.set name=Oak look=Leaves leaves=0.5 color=0.9,0.5,0.1`, `run tree.again name=Oak` and `run tree.list`. `./run.sh growing` tests all this.
+
 ### Actions
 
 `./run.sh actions` opens three friends who meet at a bench, and all that they do is made of ready actions: Space plays it. View, With the actions shows the Actions below any scene. Each character
