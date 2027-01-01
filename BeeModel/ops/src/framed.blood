@@ -1,0 +1,115 @@
+/// A camera for a shot by what it shows, as a close-up of somebody, and by how it moves: `shot.camera`. What isn't said is as it was, or as it fits the shot.
+namespace bee_ops
+
+/// What is looked at by its name: somebody, or a thing.
+priv fn aim_called(s: bee_scene.Scene, k: u64, name: str) -> Result<bee_files.Aim, str> {
+    let n = name.trim().clone()
+    if role_named(s, n, bee_scene.SOMEBODY) is .Ok(f) {
+        if s.movie.shots[k].absent.contains(f) { return .Err("$n isn't in the shot ${s.movie.shots[k].name}") }
+        return .Ok(bee_files.Aim { folder: f })
+    }
+    if s.named(n) is .Some(i) {
+        if s.objects[i].lens().is_some() { return .Err("$n is a camera itself") }
+        return .Ok(bee_files.Aim { thing: .Some(i.to_u32()) })
+    }
+    .Err("there is no character and no object called \"$n\"")
+}
+priv fn aims_called(s: bee_scene.Scene, k: u64, names: str) -> Result<Vec<bee_files.Aim>, str> {
+    let out: Vec<bee_files.Aim> = []
+    for part in names.split(",") {
+        if part.trim().is_empty() { continue }
+        match aim_called(s, k, part) { .Ok(a) => { if !out.contains(a) { out.push(a) } }, .Err(why) => return .Err(why.clone()) }
+    }
+    if out.is_empty() { return .Err("who? Give a name") }
+    if out.len() > bee_scene.AIMS_MOST { return .Err("that are too many for one picture") }
+    .Ok(out)
+}
+/// Those who are in a shot.
+pub fn folk_of(s: bee_scene.Scene, k: u64) -> Vec<u32> { [f for f in s.roles(bee_scene.SOMEBODY) if !s.movie.shots[k].absent.contains(f)] }
+/// Whom a shot is about if nobody says: who speaks first in it, or else who is told of first.
+priv fn usual_aim(s: bee_scene.Scene, k: u64, but: Option<bee_files.Aim>) -> Option<bee_files.Aim> {
+    let folk = [f for f in folk_of(s, k) if but != .Some(bee_files.Aim { folder: f })]
+    let shot: view bee_files.Shot = s.movie.shots[k]
+    for l in shot.lines { if folk.contains(l.who) { return .Some(bee_files.Aim { folder: l.who }) } }
+    let about = shot.about.lower()
+    let first: Option<(u64, u32)> = .None
+    for f in folk { if (try about.find(s.name_of_folder(f).lower())).ok() is .Some(at) { if first is .Some(x) && x.0 <= at { continue } else { first = .Some((at, f)) } } }
+    if first is .Some(x) { return .Some(bee_files.Aim { folder: x.1 }) }
+    if folk.is_empty() { .None } else { .Some(bee_files.Aim { folder: folk[0] }) }
+}
+/// What is selected, if a camera can look at it.
+pub fn aim_selected(s: bee_scene.Scene, k: u64) -> Option<bee_files.Aim> {
+    if who_is_selected(s) is .Some(f) { return if s.movie.shots[k].absent.contains(f) { .None } else { .Some(bee_files.Aim { folder: f }) } }
+    for i in s.selected() { if s.objects[i].what == .Mesh { return .Some(bee_files.Aim { thing: .Some(i.to_u32()) }) } }
+    .None
+}
+/// What is asked for, on top of what the shot has.
+priv fn view_asked(s: bee_scene.Scene, k: u64, g: bee_commands.Given) -> Result<bee_files.View, str> {
+    let had = s.movie.shots[k].view.clone()
+    let v = had.clone() ?? bee_files.View { kind: bee_scene.CLOSE_VIEW, who: [] }
+    if g.text("who") is .Some(n) { v.who = match aims_called(s, k, n) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) } }
+    let named = g.text("who").is_some()
+    if g.text("over") is .Some(n) { v.over = if n.trim().is_empty() { .None } else { match aim_called(s, k, n) { .Ok(a) => .Some(a), .Err(why) => return .Err(why.clone()) } } }
+    if g.text("view") is .Some(n) { v.kind = bee_scene.named_in(bee_scene.SHOWS, n) ?? v.kind } else if g.text("over").is_some() && v.over.is_some() && !bee_scene.needs_other(v.kind) { v.kind = bee_scene.SHOULDER_VIEW } else if had.is_none() && v.who.len() > 1 { v.kind = bee_scene.GROUP_VIEW }
+    // Who is seen, and whom the camera looks past.
+    if bee_scene.needs_other(v.kind) {
+        if v.who.is_empty() && usual_aim(s, k, v.over) is .Some(a) { v.who = [a] }
+        if v.over is .None || (v.over is .Some(o) && v.who.contains(o) && g.text("over").is_none()) { v.over = if usual_aim(s, k, if v.who.is_empty() { .None } else { .Some(v.who[0]) }) is .Some(a) && !v.who.contains(a) { .Some(a) } else { .None } }
+        let .Some(o) = v.over else { return .Err("whose ${if v.kind == bee_scene.SHOULDER_VIEW { "shoulder" } else { "eyes" }}? There has to be somebody else in the shot: give over=..") }
+        if v.who.contains(o) {
+            if named { return .Err("${s.aim_name(o)} can't be both who is seen and who it looks past") }
+            v.who = if usual_aim(s, k, .Some(o)) is .Some(a) { [a] } else { return .Err("there is nobody else in the shot to look at: give who=..") }
+        }
+        if v.who.len() > 1 && !named { v.who.truncate(1) }
+    } else { v.over = .None }
+    if v.kind == bee_scene.GROUP_VIEW && !named && v.who.len() < 2 {
+        v.who = [bee_files.Aim { folder: f } for f in folk_of(s, k)]
+        v.who.truncate(bee_scene.AIMS_MOST)
+    }
+    if v.kind != bee_scene.GROUP_VIEW && !named && v.who.len() > 1 { v.who = if usual_aim(s, k, .None) is .Some(a) { [a] } else { [v.who[0]] } }
+    if v.who.is_empty() {
+        let a = usual_aim(s, k, .None)
+        if a.is_none() { a = aim_selected(s, k) }
+        v.who = if a is .Some(x) { [x] } else { return .Err("who or what should be seen? Give who=..") }
+    }
+    if g.text("side") is .Some(n) { v.side = bee_scene.named_in(bee_scene.CAMERA_SIDES, n) ?? 0 }
+    if g.text("height") is .Some(n) { v.height = bee_scene.named_in(bee_scene.CAMERA_HEIGHTS, n) ?? 0 }
+    if g.number("room") is .Some(r) {
+        if !(r >= bee_scene.ROOMS.0 && r <= bee_scene.ROOMS.1) { return .Err("room is from ${bee_scene.ROOMS.0} to ${bee_scene.ROOMS.1}, and 1 is the usual") }
+        v.room = r
+    }
+    if g.text("to") is .Some(n) {
+        v.to = if n.trim().is_empty() { .None } else { match aim_called(s, k, n) { .Ok(a) => .Some(a), .Err(why) => return .Err(why.clone()) } }
+        if v.to is .Some(a) && v.who.contains(a) { return .Err("a pan goes from one to another: ${s.aim_name(a)} is where it begins") }
+    }
+    if g.text("move") is .Some(n) { v.goes = bee_scene.named_in(bee_scene.CAMERA_MOVES, n) ?? 0 } else if g.text("to").is_some() && v.to.is_some() { v.goes = bee_scene.CAM_PANS } else if had.is_none() {
+        // Nobody walks out of the picture.
+        v.goes = if s.goes_off(k, v) { bee_scene.CAM_FOLLOWS } else { bee_scene.CAM_STILL }
+    }
+    if v.goes != bee_scene.CAM_PANS {
+        if g.text("to").is_some() && v.to.is_some() { return .Err("only a Pan goes to somebody else") }
+        v.to = .None
+    } else if bee_scene.needs_other(v.kind) { return .Err("a pan is for a camera that stands by itself: not over a shoulder, and not through somebody's eyes") }
+    .Ok(v)
+}
+/// The view of a shot in a few words, or `None`.
+pub fn view_in_short(s: bee_scene.Scene, k: u64) -> Option<str> {
+    let .Some(v) = s.movie.shots[k].view else { return .None }
+    let to = if v.to is .Some(a) { " to ${s.aim_name(a)}" } else { "" }
+    .Some("${s.view_told(v)}${if v.goes == bee_scene.CAM_STILL { "" } else { ", ${bee_scene.CAMERA_MOVES[v.goes.to_u64()].label.lower()}$to" }}")
+}
+priv fn shot_camera(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let k = match shot_asked(e.scene, g) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    let name = e.scene.movie.shots[k].name.clone()
+    if g.flag("free") == .Some(true) {
+        if e.scene.movie.shots[k].view.is_none() { return .Ok("The camera of $name is free already") }
+        e.scene.touch_movie()
+        e.scene.movie.shots[k].view = .None
+        return .Ok("The camera of $name stays as it is now, whatever else moves")
+    }
+    let v = match view_asked(e.scene, k, g) { .Ok(v) => v.clone(), .Err(why) => return .Err(why.clone()) }
+    let r = match e.scene.show_view(k, v) { .Ok(r) => r, .Err(why) => return .Err("$name: $why") }
+    if e.scene.shot_now() == .Some(k) { e.look_through() }
+    let told = "$name: ${view_in_short(e.scene, k) ?? ""}, from ${bee_scene.long_told(r.far)} away"
+    .Ok(if r.clear { told } else { "$told. But not all of it is seen well: something is in the way, a face looks away, or they go out of the picture. Another side, move=Follow or more room may help" })
+}

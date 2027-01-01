@@ -2,6 +2,39 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.22.0] - 2027-01-01
+
+Camera moves by name. Ask for a close-up, a shot over the shoulder, a pan or a camera that follows, and the shot gets a camera that frames the character. `./run.sh camera` opens a little film of eight shots that are all made so.
+
+### What it shows
+
+- Camera, in the head of the Film, has eight views: wide shot, full shot, medium shot, close-up, extreme close-up, over the shoulder, all together, and through the eyes of somebody.
+- It works for characters, with and without bones, and for things: select the thing first.
+- The camera looks for a place where nothing is in the way, where the face is turned to it, and inside the room. It stays on the same side of two who talk as the shot before, so that they go on looking the same way.
+
+### How it moves
+
+- It stands still, follows, pans from one to another, moves in or out, goes around, or goes up. If you don't say how, it follows who would walk out of the picture, and otherwise stands still.
+- Properties, Film, Shot has all of it, and also from which side, from how high, and with how much room around.
+
+### Later changes
+
+- The camera goes along when somebody does something else or stands elsewhere. Once you move it by hand it stays where you put it.
+- Repair tries another side for the same view before it moves the camera in another way.
+
+### The AI
+
+- The assistant asks for cameras by these names, so it no longer has to work out places and angles.
+
+### By commands
+
+- `shot.camera` with `view`, `who`, `over`, `move`, `to`, `side`, `height` and `room`; `free=true` leaves the camera where it is.
+
+### Good to know
+
+- What falls by physics isn't followed, only what moves by keys or actions.
+- If a view can't be seen well from anywhere, the camera goes to the best place there is, and the command says so.
+
 ## [0.21.0] - 2027-01-01
 
 The AI checks its shots. BeeModel looks every shot through before the film is made, says what is wrong in centimetres, and repairs it: feet in the floor, faces that nobody sees, and heads that the picture cuts off. `./run.sh mistakes` opens a little film with a mistake in each shot but the first.

@@ -7,6 +7,7 @@
 #   ./run.sh hands              up some steps to a cup, which goes from hand to hand, while somebody comes over a hill: Space plays it
 #   ./run.sh squash             two who jump and two balls, as usual and as in a drawn cartoon, on every second frame: Space plays it
 #   ./run.sh mistakes           a little film with a mistake in each shot but the first: Check, in the Film, finds them, and Repair puts them right
+#   ./run.sh camera             the same film with a camera for each shot by its name: a close-up, over a shoulder, a pan, one that follows; the menu Camera, in the Film, changes it
 #   ./run.sh faces            a little film of three who talk, with moving mouths, moods and blinking: Shift+Space plays it
 #   ./run.sh voices             the same film to be heard: spoken lines, somebody who tells it, and music; Shift+Space plays it
 #   ./run.sh cartoon            the same film, drawn: flat colours and lines of ink; Properties, Material, Cartoon changes that
@@ -123,7 +124,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | squash | mistakes | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    falling | breaking | squash | mistakes | camera | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -143,6 +144,7 @@ case "$what" in
     reaching) build_model; tools/test_hands.sh ;;
     squashing) build_model; tools/test_squash.sh ;;
     checking) build_model; tools/test_checks.sh "$@" ;;
+    shooting) build_model; tools/test_camera.sh ;;
     drawing) build_model; tools/test_cartoon.sh ;;
     talking) build_model; tools/test_faces.sh ;;
     acting) build_model; tools/test_actions.sh ;;

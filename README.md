@@ -286,6 +286,14 @@ Feet need nothing: whoever walks or stands is on what is below, up to steps half
 
 In a script that is `run action.add who=Mika act=Hold to=Cup start=166 end=335 onto=Table`, `run action.add who=Mika act=Drink start=210`, or `run action.add who=Otto act=Glance to=Mika`. What is held gets ordinary keys while it is in a hand. `./run.sh reaching` tests all this.
 
+### Cameras by name
+
+`./run.sh camera` opens a little film of eight shots, each with a camera that was asked for by its name. Look at a shot, and Camera, in the head of the Film, gives it another one: a wide, full or medium shot, a close-up or an extreme one, over the shoulder, all together, or through the eyes of somebody. The same menu says how it moves: it stands still, follows, pans, moves in or out, goes around, or goes up.
+
+Properties, Film, Shot says whom it shows, and past whom; to whom a pan turns; and from which side, how high, and with how much room. To show a thing, select it first. The camera finds a place where nothing is in the way, and goes along when somebody does something else, until you move it by hand.
+
+In a script that is `run shot.camera name=Crumbs view=Shoulder who=Mika over=Otto`, `run shot.camera view=Close-up who=Otto to=Miso` for a pan, or `run shot.camera view=Full who=Miso move=Follow`. `./run.sh shooting` tests all this.
+
 ### Checking the shots
 
 `./run.sh mistakes` opens a little film with a mistake in each shot but the first. Check, in the head of the Film, looks all shots through and marks them: a foot in the floor or in a thing, somebody above the floor, a face that is hidden, turned away, too small or outside the picture, a head that the edge cuts off. Properties, Film, Shot says it in words, with measures, and goes to the frame where it is worst.
