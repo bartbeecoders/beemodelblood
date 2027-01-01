@@ -179,7 +179,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | weather | trees | fur | land | buildings | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | photo | fog | weather | trees | fur | land | buildings | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;

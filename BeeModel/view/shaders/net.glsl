@@ -2,7 +2,8 @@
 // Who includes this says what NET(i) is, a word of what worn.rt makes, and has pictures.glsl. With NET_SMALL a picture is taken as small as it is seen.
 const uint HELD = 24, STEPS = 2048;
 struct Feel { vec3 color; float metallic, roughness; bool bent; vec3 normal, glow; }; // the last only if it is bent: in metres along the object's axes
-const uint N_VALUE = 1, N_COLOR = 2, N_PLACE = 3, N_MAPPING = 4, N_NOISE = 5, N_VORONOI = 6, N_WAVE = 7, N_CHECKER = 8, N_GRADIENT = 9, N_BRICK = 10, N_MAGIC = 11, N_RAMP = 12, N_MIX = 13, N_MATH = 14, N_RANGE = 15, N_HUE = 16, N_BRIGHT = 17, N_INVERT = 18, N_GAMMA = 19, N_SPLIT = 20, N_JOIN = 21, N_PICTURE = 22, N_BUMP = 23, N_RELIEF = 24, N_VECTORS = 25, N_ROOMS = 26;
+const uint N_VALUE = 1, N_COLOR = 2, N_PLACE = 3, N_MAPPING = 4, N_NOISE = 5, N_VORONOI = 6, N_WAVE = 7, N_CHECKER = 8, N_GRADIENT = 9, N_BRICK = 10, N_MAGIC = 11, N_RAMP = 12, N_MIX = 13, N_MATH = 14, N_RANGE = 15, N_HUE = 16, N_BRIGHT = 17, N_INVERT = 18, N_GAMMA = 19, N_SPLIT = 20, N_JOIN = 21, N_PICTURE = 22, N_BUMP = 23, N_RELIEF = 24, N_VECTORS = 25, N_ROOMS = 26, N_WEAR = 27;
+float net_edge = 0.0, net_dim = 0.0, net_luck = 0.5; // what rays found out before, and a number of its own: see PointOn
 vec3 net_held[HELD];
 vec3 net_whole, net_looks; vec2 net_map; // at the place where the order at hand is run
 float net_wide, net_blur; // how many metres across what is seen at once there is, or 0, and how much of that is by scattered light: `wide` and `blur` of a Point in net.rt
@@ -200,7 +201,7 @@ Feel net_run(uint wear, vec3 own_, vec2 map, vec3 normal, vec3 flat_, vec3 size,
     net_wide = wide; net_blur = blur;
     const vec3 part = uintBitsToFloat(uvec3(NET(wear), NET(wear + 1), NET(wear + 2)));
     const vec3 whole = own_ * part + uintBitsToFloat(uvec3(NET(wear + 3), NET(wear + 4), NET(wear + 5)));
-    const uint tape = NET(wear + 7), first = tape + 8, last = first + NET(tape);
+    const uint tape = NET(wear + 7), first = tape + 9, last = first + NET(tape);
     net_looks = normal / max(size, vec3(1e-12)); net_looks /= max(length(net_looks), 1e-30);
     // What a bump looks at besides this place: a little further on, two ways.
     vec3 sides[4]; sides[0] = sides[3] = vec3(0); along_(net_looks, sides[1], sides[2]);
@@ -327,6 +328,7 @@ Feel net_run(uint wear, vec3 own_, vec2 map, vec3 normal, vec3 flat_, vec3 size,
             case N_JOIN: r = vec3(a[0].x, a[1].x, a[2].x); if (way == 1u) r = rgb_(r); break;
             case N_VECTORS: r = vectors_(way, a[0], a[1], a[2], a[3].x); break;
             case N_ROOMS: r = rooms_(way, o, net_whole * extent - a[1], net_looks, way_, drawn_, a[0], a[2].x, a[3].x, a[4].x, a[5].x, a[6], a[7].x); break;
+            case N_WEAR: r = vec3(o == 0u ? net_edge : o == 1u ? net_dim : net_luck); break;
             case N_PICTURE: {
                 const uint i = NET(args + 1);
                 if (i == 0u) break;

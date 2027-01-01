@@ -5,7 +5,7 @@
 #include <string.h>
 // Nets of nodes, as worn.rt makes them and net.glsl reads them. Shaders look at no length: so all that they will read is looked at here.
 #define NET_WEAR 11u // six numbers of a box, whether there is a map, where the tape is, and how long the box is
-#define NET_HEAD 8u  // how many words of orders, where the numbers are, five arguments, and how strongly it glows, which is a number
+#define NET_HEAD 9u  // how many words of orders, where the numbers are, five arguments, and two numbers: how strongly it glows, and how near an edge it asks for
 #define NET_RAMP 12u
 #define NET_PICTURE 22u
 static inline bool net_arg(const uint32_t *w, size_t n, uint32_t numbers, uint32_t a) { (void)w; return !(a & 1u << 16) || a & 1u << 17 || (uint64_t)numbers + (uint64_t)(a & 0xffffu) * 3 + 3 <= n; }
@@ -13,7 +13,7 @@ static inline bool net_tape(const uint32_t *w, size_t n, uint32_t t) {
     if ((uint64_t)t + NET_HEAD > n) return false;
     const uint32_t many = w[t], numbers = w[t + 1], first = t + NET_HEAD;
     if ((uint64_t)first + many > n) return false;
-    for (uint32_t k = 2; k < NET_HEAD - 1; k++) if (!net_arg(w, n, numbers, w[t + k])) return false;
+    for (uint32_t k = 2; k < 7; k++) if (!net_arg(w, n, numbers, w[t + k])) return false;
     for (uint32_t i = 0; i + 1 < many;) {
         const uint32_t head = w[first + i], args = head >> 24;
         if (args > 14 || i + 2 + args > many) return false;
