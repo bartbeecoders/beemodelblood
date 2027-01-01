@@ -15,9 +15,9 @@ const A_NORMAL: u32 = 1048576
 const A_MAPPED: u32 = 2097152
 
 /// `code`: for each order what it does and with how many arguments, where that goes, and its arguments. `outs`: colour,
-/// metallic, roughness and normal of the surface. `pictures`: which of the scene's, and where in the code its number is: that
+/// metallic, roughness, normal and glow of the surface. `shines`: how strongly it glows, if that comes by a line; else 0. `pictures`: which of the scene's, and where in the code its number is: that
 /// counts from 1 here, and the GPU has its own.
-pub struct Tape { pub code: Vec<u32>, pub numbers: Vec<[f32; 3]>, pub outs: [u32; 4], pub pictures: Vec<(u64, u64)> }
+pub struct Tape { pub code: Vec<u32>, pub numbers: Vec<[f32; 3]>, pub outs: [u32; 5], pub shines: f32 = 0.0, pub pictures: Vec<(u64, u64)> }
 
 /// As Blender does it: a colour that is used as a number is how bright it is, and a vector the mean.
 priv fn made_sort(from: Flow, to: Flow) -> u32 { if to != .Number { 0 } else { match from { .Number => 0, .Color => A_GREY, _ => A_MEAN } } }
@@ -192,7 +192,7 @@ priv fn tape_of(n: NodeNet, apart: bool, told: bool) -> Result<Tape, str> {
         } }
         if still { break }
     }
-    let m = TapeMaker { moves, fine, bends: bending_nodes(n), told, tape: Tape { code: [], numbers: [], outs: [0; 4], pictures: [] }, held: Vec.filled(HELD, .None) }
+    let m = TapeMaker { moves, fine, bends: bending_nodes(n), told, tape: Tape { code: [], numbers: [], outs: [0; 5], pictures: [] }, held: Vec.filled(HELD, .None) }
     let order = m.ordered(n)
     // Until when each output is needed; after that its place is free.
     let last: Map<u64, u64> = Map.new()
@@ -213,6 +213,8 @@ priv fn TapeMaker.arguments(mut m: TapeMaker, n: NodeNet, at: u64) -> Option<Vec
             let .Some(p) = m.held.find_index({ h => if h is .Some(x) { x.0 == f } else { false } }) else { return .None }
             args.push(p.to_u32() | made_sort(n.nodes[f / 16].kind.out_sort(f % 4), sort))
         } else if sort == .Normal { args.push(A_NORMAL) }
+        // No light of its own.
+        else if kind == .Surface && t.0 == 4 { args.push(0) }
         // Flat on something is by its map, as in Blender.
         else if kind.in_place(t.0) { args.push(if kind == .Picture && n.nodes[k].way < 2 { A_MAPPED } else { A_PLACE }) }
         else { args.push(m.tape.number(n.nodes[k].ins[t.0].value)) }
@@ -224,7 +226,7 @@ priv fn TapeMaker.add_node(mut m: TapeMaker, n: NodeNet, at: u64, step: u64, las
     let kind = n.nodes[k].kind
     let .Some(args) = m.arguments(n, at) else { return .Err("the net goes round in a circle") }
     if kind == .Surface {
-        for i in 0..4 { m.tape.outs[i] = args[i] }
+        for i in 0..5 { m.tape.outs[i] = args[i] }
         return .Ok(())
     }
     if kind == .Ramp {
@@ -286,6 +288,10 @@ pub struct PointOn {
     /// Of that, about what light being scattered on its way made, without what a pixel is across. For noise that bends the
     /// surface only this counts: bumps too small for a pixel still spread what it mirrors, and are worked out.
     pub blur: f32 = 0.0
+    /// From where it is seen: the way of the ray that got there, in metres along its axes. None: straight on. And it is drawn, not
+    /// real: see `toon.blood`. Only rooms behind glass ask for these.
+    pub way: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub drawn: bool = false
 }
 pub fn PointOn.none() -> PointOn {
     let one = Vec3.new(1.0, 1.0, 1.0)
@@ -358,9 +364,9 @@ fn lies_beside(n: Vec3) -> (Vec3, Vec3) {
 }
 
 /// What the surface is there. `normal`: where it seems to look, in metres along the object's axes; `None` if that is as its shape
-/// says.
+/// says. `glow`: the light that it gives by its net.
 @derive(Copy, Eq)
-pub struct Feel { pub color: Vec3, pub metallic: f32, pub roughness: f32, pub normal: Option<Vec3> }
+pub struct Feel { pub color: Vec3, pub metallic: f32, pub roughness: f32, pub normal: Option<Vec3>, pub glow: Vec3 }
 fn three_of(v: Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
 priv fn grey_of(c: [f32; 3]) -> f32 { c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722 }
 /// Where a ramp's colours begin, how many there are, and which picture, are among the arguments too, and are read here for nothing:
@@ -371,6 +377,7 @@ priv fn Tape.read(t: Tape, a: u32, held: [[f32; 3]; 24], p: PointOn) -> [f32; 3]
     if a & A_GREY != 0 { [grey_of(v); 3] } else if a & A_MEAN != 0 { [(v[0] + v[1] + v[2]) / 3.0; 3] } else { v }
 }
 priv fn at_most_one(v: f32) -> f32 { if v > 0.0 { v.min(1.0) } else { 0.0 } }
+priv fn glow_of(v: f32, k: f32) -> f32 { if v > 0.0 { (v * k).min(1.0e4) } else { 0.0 } }
 /// `pictures`: those of the scene.
 pub fn Tape.run(t: Tape, p: PointOn, pictures: [Picture]) -> Feel {
     let held: [[f32; 3]; 24] = [[0.0; 3]; 24]
@@ -407,5 +414,10 @@ pub fn Tape.run(t: Tape, p: PointOn, pictures: [Picture]) -> Feel {
         let l = v.length()
         if l > 1.0e-12 && l.is_finite() { normal = .Some(v.times(1.0 / l)) }
     }
-    Feel { color: Vec3.new(at_most_one(c[0]), at_most_one(c[1]), at_most_one(c[2])), metallic: at_most_one(t.read(t.outs[1], held, p)[0]), roughness: at_most_one(t.read(t.outs[2], held, p)[0]), normal }
+    let glow = Vec3.zero()
+    if t.shines > 0.0 {
+        let g = t.read(t.outs[4], held, p)
+        glow = Vec3.new(glow_of(g[0], t.shines), glow_of(g[1], t.shines), glow_of(g[2], t.shines))
+    }
+    Feel { color: Vec3.new(at_most_one(c[0]), at_most_one(c[1]), at_most_one(c[2])), metallic: at_most_one(t.read(t.outs[1], held, p)[0]), roughness: at_most_one(t.read(t.outs[2], held, p)[0]), normal, glow }
 }
