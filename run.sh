@@ -6,6 +6,8 @@
 #   ./run.sh actions            three friends who walk, wave, sit, jump and dance, all by ready actions: Space plays it
 #   ./run.sh hands              up some steps to a cup, which goes from hand to hand, while somebody comes over a hill: Space plays it
 #   ./run.sh squash             two who jump and two balls, as usual and as in a drawn cartoon, on every second frame: Space plays it
+#   ./run.sh words              three who do what no ready action does, made from words by NVIDIA's Kimodo: Space plays it, and above the blocks you type what somebody does
+#   ./run.sh get-motion [small] fetch and build the program that makes such movements, 9 GB, into your home; it needs a graphics card (tools/motion.sh)
 #   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
 #   ./run.sh mistakes           a little film with a mistake in each shot but the first: Check, in the Film, finds them, and Repair puts them right
 #   ./run.sh versions           one shot in three versions side by side, playing in step: Use takes one, Keep only drops the others, and Another version begins the next
@@ -68,6 +70,7 @@
 #   ./run.sh staging            test the library of sets and props, without a window (tools/test_sets.sh)
 #   ./run.sh acting             test ready actions and their blocks in time, without a window (tools/test_actions.sh)
 #   ./run.sh reaching           test hands that take, hold and reach, feet on steps and eyes that follow, without a window (tools/test_hands.sh)
+#   ./run.sh wording            test movements from words, with a stand-in for the program that makes them, without a window (tools/test_words.sh)
 #   ./run.sh squashing          test squash and stretch, and drawings that stay for some frames, without a window (tools/test_squash.sh)
 #   ./run.sh blurring           test motion blur in pictures and films, without a window (tools/test_blur.sh)
 #   ./run.sh checking           test the check and the repair of shots, by hand and by an AI, without a window (tools/test_checks.sh)
@@ -109,6 +112,7 @@ cd "$(dirname "$0")"
 # That needs nothing of what follows.
 if [[ "${1:-}" == get-voices ]]; then shift; exec tools/voices.sh "$@"; fi
 if [[ "${1:-}" == get-music ]]; then shift; exec tools/music.sh "$@"; fi
+if [[ "${1:-}" == get-motion ]]; then shift; exec tools/motion.sh "$@"; fi
 # Where Blood's installer puts it, if the shell doesn't know that yet.
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
 # The C has #embed, which clang knows from 19 on.
@@ -148,7 +152,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    versions | languages | series | titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    versions | languages | series | titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -169,6 +173,7 @@ case "$what" in
     blurring) build_model; tools/test_blur.sh ;;
     publishing) build_model; tools/test_youtube.sh ;;
     reaching) build_model; tools/test_hands.sh ;;
+    wording) build_model; tools/test_words.sh ;;
     squashing) build_model; tools/test_squash.sh ;;
     checking) build_model; tools/test_checks.sh "$@" ;;
     translating) build_model; tools/test_languages.sh "$@" ;;

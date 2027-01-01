@@ -301,6 +301,16 @@ Feet need nothing: whoever walks or stands is on what is below, up to steps half
 
 In a script that is `run action.add who=Mika act=Hold to=Cup start=166 end=335 onto=Table`, `run action.add who=Mika act=Drink start=210`, or `run action.add who=Otto act=Glance to=Mika`. What is held gets ordinary keys while it is in a hand. `./run.sh reaching` tests all this.
 
+### Movement from words
+
+Where no ready action fits, write what somebody does: in the Actions, above the blocks, type `sneaks in and trips` and press Enter. A movement is made of it, and whoever the head of the Actions names does it from the frame that is shown on. `./run.sh words` opens a sample with five such movements.
+
+The program for it has to be fetched once: `./run.sh get-motion`, 9.3 GB, or `./run.sh get-motion small`, 6.2 GB. It is NVIDIA's Kimodo, run by [kimodo.cpp](https://github.com/localai-org/kimodo.cpp), which is built on your computer, and wants git, CMake, Ninja, a C++ compiler and what Vulkan programs are built with; the script says what is missing. It works on the graphics card, or much slower on the processor, and nothing of what you write leaves your computer. It learned from English sentences, so write in English, and what one does rather than why: "limps forward, then sits down on the ground". What comes one after the other, with "then", is made as parts that go over into each other, of ten seconds at most each and thirty together.
+
+A movement is a block as any other: drag it, change how long it takes, and give it a place or somebody to go to. Arms and head can do something else meanwhile, a hand can hold something, and the face has its moods. Steps are as long as the legs, feet that stand stay where they are, and who falls stays down until the next action. Properties has the words, and Another way makes the same once more, otherwise. Each movement is kept in the .bee file, so the film plays on any computer, also without Kimodo.
+
+In a script it is `run action.add who=Mika act=Do words="sneaks in and trips"` and `run action.again who=Mika id=3`; the assistant has both. `./run.sh wording` tests all this with a stand-in for the program. Kimodo's model is under the NVIDIA Open Model License: films with it may earn money, and NVIDIA claims nothing of what it makes. What reads the words is Built with Meta Llama 3, under the Meta Llama 3 Community License.
+
 ### Cameras by name
 
 `./run.sh camera` opens a little film of eight shots, each with a camera that was asked for by its name. Look at a shot, and Camera, in the head of the Film, gives it another one: a wide, full or medium shot, a close-up or an extreme one, over the shoulder, all together, or through the eyes of somebody. The same menu says how it moves: it stands still, follows, pans, moves in or out, goes around, or goes up.
