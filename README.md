@@ -479,6 +479,20 @@ far away don't turn black. The 3D view shows it in Material and Rendered. With F
 
 In a script that is `run material.cartoon all=true steps=3 darkest=0.35 ink=4`, `run material.cartoon all=true off=true`, or for one thing `run object.set name=Cup steps=2 ink=6 ink_color=0.2,0,0`. `./run.sh drawing` tests all this.
 
+### Sky and sun by the time of day
+
+`./run.sh sky` shows one day in a street, in six shots: Shift+Space plays it, and F12 makes a picture. `./run.sh cartoonsky` is the same as a cartoon.
+
+Add, Sky puts a sky above the scene, as does Sky, By the time of day, in Properties, Render, Light all around. Hour has Dawn, Morning, Noon, Evening, Sunset and Night, and Time any other. All else follows: the colours of the sky, where the sun
+or the moon stands and how it shines, and which lamps are on. Haze is 2 on a clear day and more on a dull one, and Clouds says how much of the sky they cover. Turn of the sky has the sun come from elsewhere. Time, Haze and Clouds can have keys.
+A cartoon gets a sky of a few flat colours, which Look of it changes.
+
+The sky is an object of the scene, and one in the folder of a set is there only in the shots of that set. It takes the place of a lamp of the kind Sun. Street lamps are on from before sunset, and the daylight of rooms and behind their windows is there by day; Shines, among
+the values of a light, says it otherwise. In the Film each shot can have an hour of its own, among its values in Properties.
+
+In a script that is `run render.sky time=18:30 haze=2 clouds=0.3`, `run render.sky time=Night`, `run render.sky off=true`, `run shot.set name=Home time=21:15`, `run light.set shines=At_night` and `run key.insert name=Sky what=Time value=20 frame=100`.
+`./run.sh skies` tests all this.
+
 ### Drafts
 
 `./run.sh draft` opens that drawn film with its pictures set to Draft: F12 makes one in about a second, and Render, Film… the whole film.

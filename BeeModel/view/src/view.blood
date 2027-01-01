@@ -104,11 +104,17 @@ pub struct View {
     priv edit: Option<([f32; 16], bool, f32)>
     /// Or which faces sculpting leaves as they are: of which object, where that is, and the numbers of its mesh and of those faces.
     priv masked: Option<(u64, [f32; 16], u64, u64)> = .None
+    priv above: Above = Above { of: .None, numbers: [0.0; 20] }
     /// The object that shows how much a bone pulls on it, and another number whenever that isn't the same.
     priv tint: Option<(u64, u64)> = .None
 }
+/// What the 3D view has of the sky: of which it is, and five times four numbers as `common.glsl` reads them.
+@derive(Copy)
+struct Above { of: Option<bee_scene.Heaven>, numbers: [f32; 20] }
 /// In place of a mesh and of a picture of the scene: those that show how much a bone pulls.
 const TINTED: u64 = std.u64.MAX
+/// And the sky of a time of day.
+const SKY: u64 = std.u64.MAX - 7
 
 pub fn View.new() -> View { View { loaded: [], known: Set.new(), next: 0, free: [], sent: false, left_out: 0, pictures: [], bare: 0, traced: Traced { desk: bee_render.Desk.new() }, edit: .None } }
 /// `false` if the GPU can't. A window must be open.
@@ -189,12 +195,15 @@ pub fn View.forget(mut v: View) needs { Shim } {
 
 /// What the next frame shows. `scale`: how many pixels wide a thin line is.
 pub fn View.show(mut v: View, s: bee_scene.Scene, views: [Shown], grid: bool, scale: f32) needs { Shim } {
-    let cameras: Vec<f32> = []
-    for one in views { if one.w >= 1.0 && one.h >= 1.0 { push_camera(one, v.traced.can, scale, mut cameras) } }
-    let _ = Shim.camera(cameras, scale.max(1.0))
-    Shim.grid(if grid { 1 } else { 0 })
+    // Its time may be another one though nothing moves.
+    let h = s.heaven()
+    if h != v.above.of { v.sent = false }
     let same = v.sent
     if !same { v.sent = send(mut v, s) }
+    let cameras: Vec<f32> = []
+    for one in views { if one.w >= 1.0 && one.h >= 1.0 { push_camera(one, v.traced.can, scale, v.above.numbers, mut cameras) } }
+    let _ = Shim.camera(cameras, scale.max(1.0))
+    Shim.grid(if grid { 1 } else { 0 })
     trace(mut v, s, views, same)
 }
 /// Views in which light is followed. `same`: nothing changed since the last frame.
@@ -259,13 +268,15 @@ fn ways_of(p: bee_render.Plan) -> [f32; 10] {
     let (turn, strength, mean) = if p.sky is .Some(a) { (a.turn, a.strength, a.mean) } else { ((0.0f32, 1.0f32), 1.0f32, 0.0f32) }
     [p.plain[0], p.plain[1], p.plain[2], turn.0, turn.1, strength, mean, if p.thin { 1.0 } else { 0.0 }, p.bounces.to_f32(), p.samples.to_f32()]
 }
+fn sky_sent(which: u32, q: bee_scene.Picture, t: bee_render.Around) -> bool needs { Shim } { Shim.trace_sky(which, q.image.dots, q.image.w, q.image.h, if q.is_light() { 1 } else { 0 }, t.parts, t.rows) != 0 }
 /// The photograph all around, unless the GPU has it. `false` if there is no room.
 priv fn send_sky(mut v: View, s: bee_scene.Scene, p: bee_render.Plan) -> bool needs { Shim } {
     let key: Option<(u64, u64)> = if p.sky is .Some(a) { .Some((a.picture, a.state)) } else { .None }
     if v.traced.sky == key { return true }
     let fits = if p.sky is .Some(a) && v.traced.desk.sky is .Some(t) {
-        let q: view bee_scene.Picture = s.pictures[a.picture]
-        Shim.trace_sky(0, q.image.dots, q.image.w, q.image.h, if q.is_light() { 1 } else { 0 }, t.parts, t.rows) != 0
+        if a.picture == bee_render.HEAVEN {
+            if v.traced.desk.heaven is .Some(q) { sky_sent(0, q, t) } else { false }
+        } else { sky_sent(0, s.pictures[a.picture], t) }
     } else { Shim.trace_sky(0, [], 0, 0, 0, [], []) != 0 }
     v.traced.sky = if fits { key } else { .Some((std.u64.MAX, 0)) }
     fits
@@ -405,8 +416,8 @@ priv fn push_point(p: bee_scene.Vec3, on: bool, mut out: Vec<u32>) {
     for f in [p.x, p.y, p.z] { out.push(f.to_bits()) }
     out.push(if on { 1 } else { 0 })
 }
-/// 44 floats, as `common.glsl` reads them.
-priv fn push_camera(s: Shown, traces: bool, scale: f32, mut out: Vec<f32>) {
+/// 64 floats, as `common.glsl` reads them.
+priv fn push_camera(s: Shown, traces: bool, scale: f32, above: [f32; 20], mut out: Vec<f32>) {
     let c = s.camera
     let vp = c.view_projection(s.w / s.h)
     let back = c.axes().back
@@ -418,6 +429,7 @@ priv fn push_camera(s: Shown, traces: bool, scale: f32, mut out: Vec<f32>) {
     for f in (vp.inverse() ?? bee_scene.Mat4.identity()).m { out.push(f) }
     let rest: [f32; 12] = [s.x, s.y, s.w, s.h, if c.flat { 1.0 } else { 0.0 }, c.depth_scale(), c.distance, plane, eye.x, eye.y, eye.z, how]
     for f in rest { out.push(f) }
+    for f in above { out.push(f) }
 }
 /// Cuts a mesh in pieces for the GPU, once.
 priv fn load(mut v: View, s: bee_scene.Scene, mesh: u64, smooth: bool) needs { Shim } {
@@ -501,6 +513,7 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     let objects: Vec<f32> = Vec.with_capacity(list.len() * 28)
     let runs: Vec<u32> = []
     let balls: Vec<f32> = []
+    let on: Vec<Option<f32>> = if s.heaven() is .Some(h) { s.shining(h) } else { [] }
     v.worn.clear()
     for i in 0..list.len() {
         let d = list[i]
@@ -513,6 +526,7 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         let o: view bee_scene.Object = s.objects[d.object]
         let wear = if tinted { 0u32 } else { v.worn.wear(s, o.looks[d.look], o.mesh, s.meshes[o.shown].is_mapped()) }
         let look = if tinted { bee_scene.Look { color: [1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.8 } } else { o.looks[d.look] }
+        if !on.is_empty() { look.strength *= on[d.object] ?? 1.0 }
         let fine: f32 = if look.toon.ink > 0.0 { s.broadest_line(d.object) } else { 0.0 }
         push_object(o, d, look, s.active == .Some(d.object), cover, wear, fine, mut objects)
         if i > 0 && list[i - 1].slot == d.slot && list[i - 1].how == d.how {
@@ -524,6 +538,7 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         let (c, r) = s.meshes[s.objects[d.object].shown].bounds()
         for f in [c.x, c.y, c.z, r] { balls.push(f) }
     }
+    look_up(mut v, s)
     let nets = v.worn.words.clone()
     for n in v.worn.pictures.clone() { nets[n.0] = pictured(mut v, s, n.1) }
     for i in 0..v.pictures.len() { if v.pictures[i] is .Some(p) && !p.seen && p.picture != HELD {
@@ -531,6 +546,38 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         v.pictures[i] = .None
     } }
     Shim.scene(objects, runs, balls, nets) != 0
+}
+/// The sky of the scene, if it has a time of day, as a picture for the GPU and in numbers.
+priv fn look_up(mut v: View, s: bee_scene.Scene) needs { Shim } {
+    let h = s.heaven()
+    let .Some(k) = h else {
+        v.above = Above { of: .None, numbers: [0.0; 20] }
+        return
+    }
+    let had: Option<u64> = .None
+    let free = v.pictures.len()
+    for i in 0..v.pictures.len() { if v.pictures[i] is .Some(p) { if p.picture == SKY { had = .Some(i) } } else { free = std.num.min(free, i) } }
+    if had is .Some(i) && v.above.of == h && v.pictures[i] is .Some(p) {
+        v.pictures[i] = .Some(Pictured { seen: true, ..p })
+        return
+    }
+    let i = had ?? free
+    let n: [f32; 20] = [0.0; 20]
+    if i < PICTURES {
+        let p = k.picture(true)
+        let fits = Shim.picture(i.to_u32(), p.image.w, p.image.h, p.for_screen()) != 0
+        if i == v.pictures.len() { v.pictures.push(.None) }
+        v.pictures[i] = .Some(Pictured { picture: SKY, fits, seen: true, strokes: 0 })
+        let hue = p.hue()
+        if fits { n[3] = i.to_f32() + 1.0 }
+        for c in 0..3u64 { n[8 + c] = hue.get(c) }
+    }
+    if k.beam() is .Some(b) { for c in 0..3u64 {
+        n[c] = b.to.get(c)
+        n[4 + c] = b.color.get(c) * b.power
+    } }
+    n[7] = if k.drawn { 1.0 } else { 0.0 }
+    v.above = Above { of: h, numbers: n }
 }
 /// 28 floats, as `common.glsl` reads them.
 priv fn push_object(o: bee_scene.Object, d: Drawn, l: bee_scene.Look, active: bool, cover: [f32; 4], wear: u32, fine: f32, mut out: Vec<f32>) {
