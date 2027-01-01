@@ -16,6 +16,10 @@ const EVEN_BY: f32 = 0.012
 @derive(Copy)
 struct Pass { g: Gaze, turn: f32, off: (f32, f32), nudge: [f32; 16], cone: Cone }
 
+/// A pixel: what it had in all and how often, how much there is of it, what was in it the first time, and whether it is done.
+@derive(Copy)
+struct Dot { sum: bee_scene.Vec3, had: u32, cover: Cover, item: u32, calm: bool }
+
 /// A picture that is being drawn.
 pub struct Drawing {
     w: u64
@@ -26,21 +30,18 @@ pub struct Drawing {
     gain: f32
     /// It may be decided which pixels are done: nothing moves while the shutter is open.
     still: bool = true
-    /// What each pixel had in all, and how often, row by row.
-    sum: Vec<bee_scene.Vec3>
-    had: Vec<u32>
-    /// How much there is of each, of one with a clear background.
-    cover: Vec<Cover> = []
-    /// Those that are done, and what was in each pixel the first time.
-    calm: Vec<bool> = []
-    items: Vec<u32> = []
+    /// It has a clear background.
+    clear: bool
+    /// Each pixel, row by row; and whether it is known which of them are calm.
+    dots: Vec<Dot>
+    sorted: bool = false
     done: u32 = 0
     turn: Option<Turn> = .None
     beams: Option<(Vec<Beam>, Slices)> = .None
 }
 pub fn Drawing.new(s: bee_scene.Setup) -> Drawing {
     let n = s.width.to_u64() * s.height.to_u64()
-    Drawing { w: s.width.to_u64(), h: s.height.to_u64(), soft: Soft.new(), of: s.samples, gain: s.tone.exposure.exp2(), sum: Vec.filled(n, grey(0.0)), had: Vec.filled(n, 0), cover: if s.clear { Vec.filled(n, Cover {}) } else { [] } }
+    Drawing { w: s.width.to_u64(), h: s.height.to_u64(), soft: Soft.new(), of: s.samples, gain: s.tone.exposure.exp2(), clear: s.clear, dots: Vec.filled(n, Dot { sum: grey(0.0), had: 0, cover: Cover {}, item: NO_TRI, calm: false }) }
 }
 /// What a scene is set to for it: no more times than are of use.
 pub fn for_drawing(s: bee_scene.Setup) -> bee_scene.Setup { bee_scene.Setup { samples: std.num.min(s.samples, DRAFT), noise: 0.0, denoise: false, bounces: 0, quick: true, ..s.clone() } }
@@ -54,7 +55,7 @@ pub fn Drawing.begin(mut d: Drawing, t: Turn) {
 }
 /// What there is of it.
 pub fn Drawing.film(d: Drawing) -> Exposed {
-    let e = Exposed { clear: !d.cover.is_empty(), ..Exposed.empty(d.w.to_u32(), d.h.to_u32()) }
+    let e = Exposed { clear: d.clear, ..Exposed.empty(d.w.to_u32(), d.h.to_u32()) }
     if d.done == 0 { return e }
     for i in 0..e.tiles.len() {
         let f = e.frame(i)
@@ -62,8 +63,8 @@ pub fn Drawing.film(d: Drawing) -> Exposed {
         let much: Vec<Cover> = []
         for r in 0..f.h { for c in 0..f.w {
             let k = (f.y + r) * d.w + f.x + c
-            l.push(d.sum[k].times(1.0 / std.num.max(d.had[k], 1).to_f32()))
-            if e.clear { much.push(d.cover[k].times(1.0 / std.num.max(d.had[k], 1).to_f32())) }
+            l.push(d.dots[k].sum.times(1.0 / std.num.max(d.dots[k].had, 1).to_f32()))
+            if e.clear { much.push(d.dots[k].cover.times(1.0 / std.num.max(d.dots[k].had, 1).to_f32())) }
         } }
         e.tiles[i] = Tile { sum: move l, rays: 1, cover: move much }
     }
@@ -95,33 +96,35 @@ pub fn Drawing.go_on(mut d: Drawing, s: Stage, stop: Halt) -> bool needs { std.t
     let rows = (d.h + BAND - 1) / BAND
     let made = std.tasks.for_n_bounded(rows, hands, { j => s.draw_rows(d, p, strips, shade.0, shade.1, margin, j) })
     if stop.is_over() { return false }
-    for j in 0..rows {
+    let (w, done, sorted) = (d.w, d.done, d.sorted)
+    std.tasks.par_for_chunks_mut(mut d.dots, BAND * w) { j, mut some =>
         let k: u64 = 0
-        for y in j * BAND..std.num.min((j + 1) * BAND, d.h) { for x in 0..d.w {
-            let i = y * d.w + x
-            if !d.wants(i, named(p.g, strips, x + margin, y + margin).0) { continue }
-            if !d.calm.is_empty() && d.calm[i] {
+        for i in 0..some.len() {
+            let t = some[i]
+            if sorted && t.calm && t.item == named(p.g, strips, i % w + margin, j * BAND + i / w + margin).0 { continue }
+            if t.calm {
                 // All the times before would have been as that one.
-                d.calm[i] = false
-                d.sum[i] = d.sum[i].times(d.done.to_f32() / d.had[i].to_f32())
-                if !d.cover.is_empty() { d.cover[i] = d.cover[i].times(d.done.to_f32() / d.had[i].to_f32()) }
-                d.had[i] = d.done
+                let much = done.to_f32() / t.had.to_f32()
+                t = Dot { sum: t.sum.times(much), cover: t.cover.times(much), had: done, calm: false, ..t }
             }
-            d.sum[i] = d.sum[i].plus(made[j][k].0)
-            if !d.cover.is_empty() { d.cover[i] = d.cover[i].plus(made[j][k].1) }
-            d.had[i] += 1
+            some[i] = Dot { sum: t.sum.plus(made[j][k].0), cover: t.cover.plus(made[j][k].1), had: t.had + 1, ..t }
             k += 1
-        } }
+        }
     }
     d.done += 1
     if d.still && d.done == 1 && d.of > 1 {
-        d.calm = calm_of(d, hands)
-        for y in 0..d.h { for x in 0..d.w { d.items.push(named(p.g, strips, x + margin, y + margin).0) } }
+        let calm = calm_of(d, hands)
+        for y in 0..d.h { for x in 0..d.w {
+            let i = y * d.w + x
+            d.dots[i].calm = calm[i]
+            d.dots[i].item = named(p.g, strips, x + margin, y + margin).0
+        } }
+        d.sorted = true
     }
     true
 }
 /// It isn't done there, or there is something else this time.
-@inline priv fn Drawing.wants(d: Drawing, i: u64, item: u32) -> bool { d.calm.is_empty() || !d.calm[i] || d.items[i] != item }
+@inline priv fn Drawing.wants(d: Drawing, i: u64, item: u32) -> bool { !d.sorted || !d.dots[i].calm || d.dots[i].item != item }
 /// All of it at once: as `blurred_picture_of`.
 pub fn drawn_picture_of(mut s: bee_scene.Scene, view_: bee_scene.Camera, stop: Halt) -> Option<Exposed> needs { std.tasks.Tasks } {
     s.setup = for_drawing(s.setup)
@@ -193,7 +196,7 @@ priv fn calm_of(d: Drawing, hands: u64) -> Vec<bool> needs { std.tasks.Tasks } {
         let end = std.num.min((j + 1) * BAND, d.h)
         let a: Vec<bee_scene.Vec3> = Vec.with_capacity((end + 1 - first) * d.w)
         // What is there and black isn't what isn't there.
-        for i in first * d.w..std.num.min(end + 1, d.h) * d.w { a.push(eyed(d.sum[i], d.gain).plus(if d.cover.is_empty() { grey(0.0) } else { vec(d.cover[i].solid, 0.0, d.cover[i].shade) })) }
+        for i in first * d.w..std.num.min(end + 1, d.h) * d.w { a.push(eyed(d.dots[i].sum, d.gain).plus(if d.clear { vec(d.dots[i].cover.solid, 0.0, d.dots[i].cover.shade) } else { grey(0.0) })) }
         let out: Vec<bool> = Vec.with_capacity((end - j * BAND) * d.w)
         for y in j * BAND..end { for x in 0..d.w {
             let own = a[(y - first) * d.w + x]

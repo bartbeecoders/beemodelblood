@@ -80,28 +80,62 @@ priv fn slanting(i: u64) -> bee_scene.Vec3 {
 }
 /// For clear things with these indices.
 pub fn Tables.new(iors: [f32]) -> Tables {
-    let t = Tables { back: Vec.filled(N * N, 0.0), all: Vec.filled(N, 0.0), skins: [], glass: [] }
+    let own = once_each(iors)
+    let sides = both_ways(own)
+    Tables.put(own, sides, [row_back(j, own) for j in 0..N], [row_glass(j, sides) for j in 0..N])
+}
+/// The same, by all cores.
+fn Tables.together(iors: [f32]) -> Tables needs { std.tasks.Tasks } {
+    let own = once_each(iors)
+    let sides = both_ways(own)
+    let back = std.tasks.for_n_bounded(N, 64, { j => row_back(j, own) })
+    Tables.put(own, sides, back, std.tasks.for_n_bounded(N, 64, { j => row_glass(j, sides) }))
+}
+priv fn once_each(l: [f32]) -> Vec<f32> {
     let own: Vec<f32> = []
-    for i in iors { if !own.contains(i) { own.push(i) } }
-    let sheets: Vec<Vec<f32>> = []
-    for _ in own { sheets.push(Vec.filled(N * N, 0.0)) }
-    for j in 0..N {
-        let a = alpha_of(j.to_f32() / LAST)
-        for i in 0..N {
-            let from = slanting(i)
-            let sum: f32 = 0.0
-            let skin: Vec<f32> = Vec.filled(own.len(), 0.0)
-            for k in 0..512u32 {
-                let h = facet(from, a, ((k.to_f32() + 0.5) / 512.0, k.reverse_bits().to_f32() / 4294967296.0))
-                let to = h.times(2.0 * from.dot(h)).minus(from)
-                if to.z <= 0.0 { continue }
-                let w = shade(from, to, a) / shade_one(from, a) / 512.0
-                sum += w
-                for s in 0..own.len() { skin[s] += w * clear(from.dot(h), own[s]) }
-            }
-            t.back[j * N + i] = sum.max(1.0e-3).min(1.0)
-            for s in 0..own.len() { sheets[s][j * N + i] = skin[s] }
+    for i in l { if !own.contains(i) { own.push(i) } }
+    own
+}
+/// From outside, and from inside.
+priv fn both_ways(own: [f32]) -> Vec<f32> {
+    let l: Vec<f32> = []
+    for i in own {
+        l.push(i)
+        l.push(1.0 / i)
+    }
+    once_each(l)
+}
+/// For one roughness and all angles: what comes back at once, and of that what each skin throws back.
+priv fn row_back(j: u64, own: [f32]) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let back: Vec<f32> = Vec.with_capacity(N)
+    let skins: Vec<Vec<f32>> = []
+    for _ in own { skins.push(Vec.filled(N, 0.0)) }
+    let a = alpha_of(j.to_f32() / LAST)
+    for i in 0..N {
+        let from = slanting(i)
+        let sum: f32 = 0.0
+        for k in 0..512u32 {
+            let h = facet(from, a, ((k.to_f32() + 0.5) / 512.0, k.reverse_bits().to_f32() / 4294967296.0))
+            let to = h.times(2.0 * from.dot(h)).minus(from)
+            if to.z <= 0.0 { continue }
+            let w = shade(from, to, a) / shade_one(from, a) / 512.0
+            sum += w
+            for s in 0..own.len() { skins[s][i] += w * clear(from.dot(h), own[s]) }
         }
+        back.push(sum.max(1.0e-3).min(1.0))
+    }
+    (back, skins)
+}
+priv fn row_glass(j: u64, sides: [f32]) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for e in sides { out.push([all_of_glass(slanting(i), alpha_of(j.to_f32() / LAST), e) for i in 0..N]) }
+    out
+}
+/// All of it out of those rows.
+priv fn Tables.put(own: [f32], sides: [f32], rows: [(Vec<f32>, Vec<Vec<f32>>)], glass: [Vec<Vec<f32>>]) -> Tables {
+    let t = Tables { back: Vec.with_capacity(N * N), all: Vec.filled(N, 0.0), skins: [], glass: [] }
+    for j in 0..N {
+        for v in rows[j].0 { t.back.push(v) }
         // Over all angles, each by how much falls in from there.
         let sum: f32 = 0.0
         for i in 0..N - 1 {
@@ -111,19 +145,20 @@ pub fn Tables.new(iors: [f32]) -> Tables {
         }
         t.all[j] = sum.min(1.0)
     }
-    for j in 0..N { for s in 0..own.len() { for i in 0..N {
-        let k = t.again(i.to_f32() / LAST, j.to_f32() / LAST, clear_all(own[s]))
-        sheets[s][j * N + i] = (sheets[s][j * N + i] * k).min(1.0)
-    } } }
-    for s in 0..own.len() { t.skins.push((own[s], sheets[s].clone())) }
-    for i in own { for e in [i, 1.0 / i] {
-        let there = false
-        for g in t.glass { if g.0 == e { there = true } }
-        if there { continue }
-        let all: Vec<f32> = Vec.with_capacity(N * N)
-        for j in 0..N { for i in 0..N { all.push(all_of_glass(slanting(i), alpha_of(j.to_f32() / LAST), e)) } }
-        t.glass.push((e, all))
-    } }
+    for s in 0..own.len() {
+        let sheet: Vec<f32> = Vec.with_capacity(N * N)
+        let much = clear_all(own[s])
+        for j in 0..N { for i in 0..N {
+            let k = t.again(i.to_f32() / LAST, j.to_f32() / LAST, much)
+            sheet.push((rows[j].1[s][i] * k).min(1.0))
+        } }
+        t.skins.push((own[s], sheet))
+    }
+    for s in 0..sides.len() {
+        let sheet: Vec<f32> = Vec.with_capacity(N * N)
+        for j in 0..N { for v in glass[j][s] { sheet.push(v) } }
+        t.glass.push((sides[s], sheet))
+    }
     t
 }
 priv fn all_of_glass(from: bee_scene.Vec3, a: f32, e: f32) -> f32 {

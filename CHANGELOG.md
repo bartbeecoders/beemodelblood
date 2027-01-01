@@ -2,6 +2,16 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.54.0] - 2027-01-01
+
+Faster, with the same pictures to the last dot. `./run.sh speed` measures it on your own computer.
+
+- Scenes open sooner: `sets` and `trees` in less than half the time, `fog`, `buildings` and `cartoon` in about half.
+- A film that the processor makes, and every draft film, keeps what didn't change from one frame to the next, in place of making all of it ready again.
+- Final pictures by the processor lose their grain in about 60% of the time.
+- Drafts use many cores better, and large models and fur are ready for rays sooner.
+- `./run.sh speed` tells how long each sample takes to open, to show in the 3D view, as a draft, and as a final picture by the graphics card and by the processor. `BEEMODEL=path ./run.sh speed` does it with another version.
+
 ## [0.53.0] - 2027-01-01
 
 Pictures that look more real. `./run.sh photo` shows an ear with a lamp behind it, new and worn crates, and a neon sign at night: F12 makes a picture.

@@ -87,6 +87,7 @@
 #   ./run.sh editing            test selecting, moving, edit mode and undo in BeeModel, without a window (tools/test_editing.sh)
 #   ./run.sh areas              test dividing the window, several views, and the Outliner, without a window (tools/test_areas.sh)
 #   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
+#   ./run.sh speed              how fast BeeModel is on this computer, scene by scene, without a window; names of samples after it measure only those (tools/speed.sh)
 #   ./run.sh filming            test shots, the Film and films made of shots, without a window (tools/test_film.sh)
 #   ./run.sh casting            test the library of characters, without a window (tools/test_characters.sh)
 #   ./run.sh staging            test the library of sets and props, without a window (tools/test_sets.sh)
@@ -216,6 +217,7 @@ case "$what" in
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
+    speed) if [ -z "${BEEMODEL:-}" ]; then build_model; fi; exec tools/speed.sh "$@" ;;
     window) build; build_model; tools/test_window.sh ;;
     saving) build_model; tools/test_saving.sh ;;
     editing) build_model; tools/test_editing.sh ;;
