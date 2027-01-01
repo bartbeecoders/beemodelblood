@@ -71,7 +71,7 @@ fn Soft.at(s: Soft, u: f32) -> f32 {
 /// What is there, for telling grain from pattern: the colour and direction of the first thing that isn't just a mirror or
 /// glass.
 @derive(Copy)
-pub struct Hint { pub base: bee_scene.Vec3, pub looks: bee_scene.Vec3 }
+pub struct Hint { pub base: bee_scene.Vec3, pub looks: bee_scene.Vec3, pub cover: Cover = Cover { solid: 1.0, shade: 0.0 } }
 @inline priv fn add_light(mut sum: bee_scene.Vec3, l: bee_scene.Vec3, deep: bool) {
     let most = l.x.max(l.y).max(l.z)
     if (l.x + l.y + l.z).is_finite() { sum = sum.plus(if deep && most > BRIGHTEST { l.times(BRIGHTEST / most) } else { l }) }
@@ -110,6 +110,8 @@ pub fn Stage.see(s: Stage, soft: Soft, x: u32, y: u32, size: (u32, u32), bounces
     let cone = Cone.of(2.0 * s.look.half.0 / size.0.to_f32(), s.look.flat)
     let hint = Hint { base: grey(1.0), looks: grey(0.0) }
     let open = true
+    // It went through nothing but glass and holes so far: then what is behind is clear, if that is asked for.
+    let bare = s.clear.is_some()
     // How much of what the camera sees first isn't behind fog.
     let seen: f32 = 1.0
     for bounce in 0..bounces + 2 {
@@ -124,9 +126,15 @@ pub fn Stage.see(s: Stage, soft: Soft, x: u32, y: u32, size: (u32, u32), bounces
         // The camera doesn't see the lights themselves, as in Blender.
         if after {
             let far = if spot is .Some(h) { h.far } else { std.f32.INFINITY }
-            for i in 0..s.lamps.len() { if s.hit_lamp(i, from, dir, far) is .Some(k) { add_light(mut sum, mul(left, k.0).times(part_of(often, k.1 * odds.of(i))), deep) } }
+            for i in 0..s.lamps.len() { if !(bare && s.lamps[i].around) && s.hit_lamp(i, from, dir, far) is .Some(k) { add_light(mut sum, mul(left, k.0).times(part_of(often, k.1 * odds.of(i))), deep) } }
         }
         let .Some(h) = spot else {
+            if bare && s.clear is .Some(c) {
+                let much = ((left.x + left.y + left.z) / 3.0).max(0.0).min(1.0)
+                hint.base = grey(0.0)
+                hint.cover = Cover { solid: 1.0 - much, shade: much * s.shaded(c, from, dir, mut dice, mut room) }
+                break
+            }
             let sky = if s.around is .Some(a) { if !after || open { a.0.light(a.1, dir) } else { grey(0.0) } } else { s.sky }
             if open { hint.base = mul(hint.base, vec(sky.x.min(1.0), sky.y.min(1.0), sky.z.min(1.0))) }
             // The lights have counted the photograph already, but not for the camera's own rays.
@@ -136,9 +144,12 @@ pub fn Stage.see(s: Stage, soft: Soft, x: u32, y: u32, size: (u32, u32), bounces
         // Into the thing itself, which isn't as round as it looks.
         if low && !h.out { break }
         let m = s.made_of(h)
+        // By way of something matt nobody sees how its edges are and what lies on it, or what goes on inside.
+        let plain = after && rays == MATT
+        if !plain && m.steps == 0.0 { m = s.worn(mut h, m, dir, mut dice, mut room) }
         if m.ink > 0.0 && !after && s.inked(h, m, aim, size, dir, mut dice, mut room) {
             sum = sum.plus(m.ink_color.times(seen))
-            hint = Hint { base: m.ink_color, looks: h.looks }
+            hint = Hint { base: m.ink_color, looks: h.looks, cover: hint.cover }
             break
         }
         let glows = m.glow.x + m.glow.y + m.glow.z > 0.0
@@ -165,7 +176,7 @@ pub fn Stage.see(s: Stage, soft: Soft, x: u32, y: u32, size: (u32, u32), bounces
         let (ax, ay) = frame(h.looks)
         // As Blender's "Filter glossy" of 1.
         let blur: f32 = if least < 1.0 { (1.0 - least).sqrt() * 0.5 } else { 0.0 }
-        let skin = Skin.new(m, to_own(ax, ay, h.looks, dir.times(-1.0)), blur, h.out, s.tables)
+        let skin = Skin.new(m, to_own(ax, ay, h.looks, dir.times(-1.0)), blur, h.out, !plain && h.out, s.tables)
         let start = h.at.plus(h.flat.times(h.slack * 4.0))
         let behind = h.at.minus(h.flat.times(h.slack * 4.0))
         odds.ask(s, h.at)
@@ -174,7 +185,29 @@ pub fn Stage.see(s: Stage, soft: Soft, x: u32, y: u32, size: (u32, u32), bounces
         let (pick, more) = dice.two()
         if odds.all > 0 && (odds.sum > 0.0 || odds.all > MANY) {
             let i = odds.pick(pick)
-            ask_light(s, h, skin, i, odds.of(i), light, left, to_own_of(ax, ay, h.looks), start, behind, bounce > 0, mut sum, mut room)
+            ask_light(s, h, skin, i, odds.of(i), light, left, to_own_of(ax, ay, h.looks), start, behind, bounce > 0, bare, mut sum, mut room)
+        }
+        if skin.goes_in(more) {
+            // It comes out somewhere else, and goes on from there as from paper.
+            let (out, lost) = s.walked(h, m, dir, mut dice, mut room)
+            left = mul(left, lost).times(skin.deep / skin.ask_deep)
+            if !(left.x + left.y + left.z > 0.0) { break }
+            out.far = h.far
+            h = out
+            let (bx, by) = frame(h.looks)
+            ax = bx
+            ay = by
+            skin = Skin.paper(vec(0.0, 0.0, 1.0))
+            start = h.at.plus(h.flat.times(h.slack * 4.0))
+            behind = h.at.minus(h.flat.times(h.slack * 4.0))
+            odds.ask(s, h.at)
+            light = dice.two()
+            let (again, _) = dice.two()
+            if odds.all > 0 && (odds.sum > 0.0 || odds.all > MANY) {
+                let i = odds.pick(again)
+                ask_light(s, h, skin, i, odds.of(i), light, left, to_own_of(ax, ay, h.looks), start, behind, bounce > 0, false, mut sum, mut room)
+            }
+            more = 0.5
         }
         let .Some(next) = skin.sample(dice.two(), more) else { break }
         let (way, w, p) = next
@@ -184,6 +217,7 @@ pub fn Stage.see(s: Stage, soft: Soft, x: u32, y: u32, size: (u32, u32), bounces
         if above != (way.z > 0.0) && !low { break }
         left = mul(left, w)
         rays = skin.kind(way, w.times(p), mut dice)
+        bare = bare && way.z < 0.0
         // What hardly matters any more is dropped now and then, and what is left counts for it.
         if bounce >= 3 {
             let k = bright(left).max(0.05).min(0.95)
@@ -204,7 +238,7 @@ pub fn Stage.see(s: Stage, soft: Soft, x: u32, y: u32, size: (u32, u32), bounces
 struct Own { x: bee_scene.Vec3, y: bee_scene.Vec3, z: bee_scene.Vec3 }
 @inline priv fn to_own_of(x: bee_scene.Vec3, y: bee_scene.Vec3, z: bee_scene.Vec3) -> Own { Own { x, y, z } }
 /// Asks one light, which is asked with a chance of `chance`, what it gives to a place.
-priv fn ask_light(s: Stage, h: Spot, skin: Skin, i: u64, chance: f32, u: (f32, f32), left: bee_scene.Vec3, own: Own, start: bee_scene.Vec3, behind: bee_scene.Vec3, deep: bool, mut sum: bee_scene.Vec3, mut room: Room) {
+priv fn ask_light(s: Stage, h: Spot, skin: Skin, i: u64, chance: f32, u: (f32, f32), left: bee_scene.Vec3, own: Own, start: bee_scene.Vec3, behind: bee_scene.Vec3, deep: bool, bare: bool, mut sum: bee_scene.Vec3, mut room: Room) {
     let .Some(w) = s.sample_lamp(i, start, u) else { return }
     if !(chance > 0.0) { return }
     let to = to_own(own.x, own.y, own.z, w.dir)
@@ -212,6 +246,8 @@ priv fn ask_light(s: Stage, h: Spot, skin: Skin, i: u64, chance: f32, u: (f32, f
     // Both the triangle and what it is a part of have to agree on which side that is. Something smooth decides alone: at the
     // height where it would be round, light passes over the edge of the triangle, unless something is in the way.
     let low = h.curved && !above && to.z > 0.0
+    // What is all around isn't behind glass either, then.
+    if bare && s.lamps[i].around && to.z < 0.0 { return }
     if !low && !(above == (to.z > 0.0) && (above || skin.is_clear())) { return }
     let (f, p) = skin.eval(to)
     let k = if w.often > 0.0 { part_of(w.often * chance, p) / (w.often * chance) } else { 1.0 / chance }

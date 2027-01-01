@@ -15,6 +15,7 @@
 #   ./run.sh animals            a dog walks up to a child and sits down, a horse goes by, and a bird flies from a branch to a hand: Space plays it
 #   ./run.sh sky                one day in a street: morning, noon, evening, sunset and night, each shot with its own time, and then a day that goes by. Space plays it
 #   ./run.sh cartoonsky         the same as a cartoon, with a sky of a few flat colours
+#   ./run.sh photo              pictures that look more real: an ear and a candle with light in them, new and worn crates, and a neon sign at night, as a photograph and as an old film. F12 makes a picture, which shows all of it
 #   ./run.sh fog                mist that rises in a street, a lamp at night with a halo, and an attic with the sun in beams: F12 makes a picture, which shows all of it
 #   ./run.sh land               landscapes: somebody comes over a hill, and a lake in the mountains, dunes, an island, and hills behind a street: Shift+Space plays it; a click on one and Properties, Object changes it
 #   ./run.sh bend               a house that dances, with its door and windows, a lamp that bows, posts that are twisted or uneven, and a car in a cage of points to drag: Space plays it
@@ -99,6 +100,7 @@
 #   ./run.sh skies              test the sky by the time of day, without a window (tools/test_sky.sh)
 #   ./run.sh portraying         test characters from drawings, with a stand-in for the programs that make them, without a window (tools/test_drawing.sh)
 #   ./run.sh weathers           test rain, snow, storms and dry rooms, without a window (tools/test_weather.sh)
+#   ./run.sh photos             test skin, worn things, clear backgrounds and the look of a photograph, without a window (tools/test_photo.sh)
 #   ./run.sh fogs               test fog, halos and beams of light, without a window (tools/test_fog.sh)
 #   ./run.sh building           test buildings and the rooms behind their windows, without a window (tools/test_buildings.sh)
 #   ./run.sh lands              test landscapes, without a window (tools/test_land.sh)
@@ -188,7 +190,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    bend | flow | gears | meadow | versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | weather | trees | fur | land | buildings | mistakes | camera | cloth | soft | wind | rain | water | float | chest | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    bend | flow | gears | meadow | versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | photo | fog | weather | trees | fur | land | buildings | mistakes | camera | cloth | soft | wind | rain | water | float | chest | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -225,6 +227,7 @@ case "$what" in
     sounding) build_model; tools/test_sound.sh ;;
     stepping) build_model; tools/test_effects.sh ;;
     fogs) build_model; tools/test_fog.sh ;;
+    photos) build_model; tools/test_photo.sh ;;
     lands) build_model; tools/test_land.sh ;;
     weathers) build_model; tools/test_weather.sh ;;
     growing) build_model; tools/test_trees.sh ;;

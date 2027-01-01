@@ -8,8 +8,8 @@
 #include <string.h>
 
 #define FRAMES BEE_FRAMES
-#define THING 44u // words, as in plan.rt and trace.glsl
-#define MATTER 24u
+#define THING 52u // words, as in plan.rt and trace.glsl
+#define MATTER 32u
 #define LAMP 24u
 #define CAMERA 20u
 #define JOBS 8u
@@ -29,7 +29,7 @@ typedef struct {
     bool fresh; // it has to begin anew
     uint64_t tried; // the frame in which there was no room for it
 } Job;
-typedef struct { uint64_t tree, things, matters, lamps, numbers, sky, parts, rows, nets, spare; float eye[4], right[4], up[4], back[4], plain[4], turn[4]; uint32_t size[4], grid[4], flags[4]; float fog[4], mist[4]; } Said; // as in trace.glsl
+typedef struct { uint64_t tree, things, matters, lamps, numbers, sky, parts, rows, nets, spare; float eye[4], right[4], up[4], back[4], plain[4], turn[4]; uint32_t size[4], grid[4], flags[4]; float fog[4], mist[4], clear[4]; } Said; // as in trace.glsl
 typedef struct { uint64_t job, grains; uint32_t first, count, row, rows, step, wide, high, fresh; uint64_t calm; } Go;
 
 static VkDevice dev; static VkPhysicalDevice phys; static bool rays, fast;
@@ -372,7 +372,7 @@ static void told(unsigned f, uint32_t i, const Scene *x, const Job *j) {
     const float *v = j->camera;
     Said s = {x->tree.at, address(x->frame[f].things.b), address(x->frame[f].matters.b), address(x->frame[f].lamps.b), address(x->frame[f].numbers.b), x->sky.there ? address(x->sky.dots.b) : 0, x->sky.there ? address(x->sky.tables.b) : 0, x->sky.there ? address(x->sky.tables.b) + (uint64_t)x->sky.grid[2] * x->sky.grid[3] * 4 : 0, address(x->frame[f].nets.b), fine,
         .size = {j->w, j->h, x->bounces, x->lamps_n}, .flags = {x->sky.there, x->sky.light, x->thin}};
-    memcpy(s.eye, v, 64); memcpy(s.plain, x->plain, 12); s.plain[3] = v[16]; memcpy(&s.flags[3], v + 17, 4); memcpy(s.turn, x->turn, 16); memcpy(s.grid, x->sky.grid, 16); memcpy(s.fog, x->fog, 32);
+    memcpy(s.eye, v, 64); memcpy(s.plain, x->plain, 12); s.plain[3] = v[16]; memcpy(&s.flags[3], v + 17, 4); s.clear[0] = v[18]; s.clear[1] = v[19]; memcpy(s.turn, x->turn, 16); memcpy(s.grid, x->sky.grid, 16); memcpy(s.fog, x->fog, 32);
     memcpy((uint8_t *)x->frame[f].jobs.p + i * 512, &s, sizeof s);
 }
 // Rays for so many pixels across and down, by the pipeline that is bound.
@@ -503,7 +503,7 @@ static void develop(VkCommandBuffer c, unsigned f, double *paths) {
     if (clean_ && neat.stage < 3 && paths_of[f] == 0) neaten(c, f, *paths * cost);
     if (back.asked && !j->row && j->done && !(clean_ && neat.stage < 3)) {
         // What the processor gets: the light without its grain too; or all there is, if it has to take the grain out itself; or else no more than it shows.
-        const uint32_t form = clean_ ? 1 : (whole && neat.asked) || !neat.out.b ? 0 : 2;
+        const uint32_t form = clean_ ? 1 : (whole && neat.asked) || !neat.out.b || shot.camera[18] > 0 ? 0 : 2; // with a clear background all of it is needed each time
         if (form == 2) {
             const struct { uint64_t grains, sheet, spare; uint32_t wide, high, round, across, down, halves; } go = {j->room.at, 0, neat.out.at, j->w, j->h, 4, 0, 0, (done_a ? 1 : 0) | (done_b ? 2 : 0)};
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, tidy_pipe);

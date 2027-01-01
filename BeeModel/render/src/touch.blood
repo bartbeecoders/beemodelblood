@@ -1,0 +1,205 @@
+/// What is put on a picture once it is made, as a lens and a film do: fringes of colour, glow around what is bright, the brown of age, dark corners and grain. It needs
+/// nothing but the picture, so another look is there at once, and a film gets one without being made again.
+namespace bee_render
+
+/// From a byte of a picture to light, and back.
+priv fn lights_of() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(256)
+    for i in 0..256u32 {
+        let c = i.to_f32() / 255.0
+        out.push(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) })
+    }
+    out
+}
+/// So many places from 0 to 1 are known on the way back.
+const BACKS: u64 = 4096
+priv fn bytes_of() -> Vec<f32> { [on_screen(i.to_f32() / BACKS.to_f32()) for i in 0..BACKS + 1] }
+@inline priv fn bent_by(t: [f32], v: f32) -> f32 {
+    let k = v.max(0.0).min(1.0) * BACKS.to_f32()
+    let i = std.num.min(k.to_u64(), BACKS - 1)
+    t[i] + (t[i + 1] - t[i]) * (k - i.to_f32())
+}
+@inline priv fn to_even(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A small picture of light, and how much of it there is at each place.
+struct Shine { w: u64, h: u64, v: Vec<bee_scene.Vec3> }
+/// How wide the glow is, of the height of the picture, and how much each counts.
+const HALOS: [(f32, f32); 3] = [(0.006, 0.45), (0.022, 0.33), (0.075, 0.22)]
+/// The bright parts of it, `n` times smaller each way.
+priv fn shine_of(p: Picture, n: u64, lights: [f32]) -> Shine needs { std.tasks.Tasks } {
+    let (pw, ph) = (p.w.to_u64(), p.h.to_u64())
+    let w = (pw + n - 1) / n
+    let h = (ph + n - 1) / n
+    let rows = std.tasks.par_map_dynamic(counted(h), 8, { y =>
+        let out: Vec<bee_scene.Vec3> = Vec.with_capacity(w)
+        for x in 0..w {
+            let sum = grey(0.0)
+            let all: f32 = 0.0
+            for r in y * n..std.num.min(y * n + n, ph) { for c in x * n..std.num.min(x * n + n, pw) {
+                let i = r * pw + c
+                all += 1.0
+                let a = p.rgb[i * 3]
+                let b = p.rgb[i * 3 + 1]
+                let d = p.rgb[i * 3 + 2]
+                let most = std.num.max(a, std.num.max(b, d)).to_f32() / 255.0
+                if most < 0.6 { continue }
+                // What is bright and has a colour shines rather than being white, as a neon sign does.
+                let least = std.num.min(a, std.num.min(b, d)).to_f32() / 255.0
+                let k = to_even(0.6, 1.0, most) * (0.45 + 0.9 * (most - least)) * (if p.solid.is_empty() { 1.0 } else { p.solid[i].to_f32() / 255.0 })
+                let l = vec(lights[a.to_u64()], lights[b.to_u64()], lights[d.to_u64()])
+                // A lamp is nearly white in the middle of the picture: what shines around it has its colour.
+                let m = (l.x + l.y + l.z) / 3.0
+                sum = sum.plus(vec((m + (l.x - m) * 1.8).max(0.0), (m + (l.y - m) * 1.8).max(0.0), (m + (l.z - m) * 1.8).max(0.0)).times(k))
+            } }
+            out.push(sum.times(1.0 / all.max(1.0)))
+        }
+        out
+    })
+    let v: Vec<bee_scene.Vec3> = Vec.with_capacity(w * h)
+    for r in rows { v.append_copy(r) }
+    Shine { w, h, v }
+}
+/// The mean of so many on both sides, along each row; and it is turned over, so that a second time does the columns.
+priv fn evened(s: Shine, wide: u64) -> Shine needs { std.tasks.Tasks } {
+    let rows = std.tasks.par_map_dynamic(counted(s.h), 8, { y =>
+        let out: Vec<bee_scene.Vec3> = Vec.with_capacity(s.w)
+        let sum = grey(0.0)
+        for x in 0..std.num.min(wide, s.w) { sum = sum.plus(s.v[y * s.w + x]) }
+        for x in 0..s.w {
+            if x + wide < s.w { sum = sum.plus(s.v[y * s.w + x + wide]) }
+            out.push(sum.times(1.0 / (2 * wide + 1).to_f32()))
+            if x >= wide { sum = sum.minus(s.v[y * s.w + x - wide]) }
+        }
+        out
+    })
+    let v: Vec<bee_scene.Vec3> = Vec.with_capacity(s.v.len())
+    for x in 0..s.w { for y in 0..s.h { v.push(rows[y][x]) } }
+    Shine { w: s.h, h: s.w, v }
+}
+priv fn halo_of(s: Shine, wide: f32) -> Shine needs { std.tasks.Tasks } {
+    let n = std.num.max((wide + 0.5).to_u64(), 1)
+    // Three times the mean is as good as round.
+    let a = evened(evened(s, n), n)
+    let b = evened(evened(a, n), n)
+    evened(evened(b, n), n)
+}
+@inline priv fn Shine.at(s: Shine, x: f32, y: f32) -> bee_scene.Vec3 {
+    let a = (x - 0.5).max(0.0).min((s.w - 1).to_f32())
+    let b = (y - 0.5).max(0.0).min((s.h - 1).to_f32())
+    let i = a.to_u64()
+    let j = b.to_u64()
+    let i2 = std.num.min(i + 1, s.w - 1)
+    let j2 = std.num.min(j + 1, s.h - 1)
+    let u = a - i.to_f32()
+    let v = b - j.to_f32()
+    let top = s.v[j * s.w + i].times(1.0 - u).plus(s.v[j * s.w + i2].times(u))
+    let low = s.v[j2 * s.w + i].times(1.0 - u).plus(s.v[j2 * s.w + i2].times(u))
+    top.times(1.0 - v).plus(low.times(v))
+}
+
+@inline priv fn chance(x: u64, y: u64, seed: u32) -> f32 { unit_of(both(both(x.to_u32(), y.to_u32()), seed)) }
+/// Grain of a film: even numbers from -1 to 1 between places that lie `1 / k` pixels apart.
+@inline priv fn grain_near(x: f32, y: f32, seed: u32) -> f32 {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let u = x - i.to_f32()
+    let v = y - j.to_f32()
+    let a = chance(i, j, seed) * (1.0 - u) + chance(i + 1, j, seed) * u
+    let b = chance(i, j + 1, seed) * (1.0 - u) + chance(i + 1, j + 1, seed) * u
+    (a * (1.0 - v) + b * v) * 2.0 - 1.0
+}
+/// A colour of the picture beside a pixel, from 0 to 255.
+@inline priv fn shifted(p: Picture, x: f32, y: f32, c: u64) -> f32 {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let a = x.max(0.0).min((w - 1).to_f32())
+    let b = y.max(0.0).min((h - 1).to_f32())
+    let i = a.to_u64()
+    let j = b.to_u64()
+    let i2 = std.num.min(i + 1, w - 1)
+    let j2 = std.num.min(j + 1, h - 1)
+    let u = a - i.to_f32()
+    let v = b - j.to_f32()
+    let top = p.rgb[(j * w + i) * 3 + c].to_f32() * (1.0 - u) + p.rgb[(j * w + i2) * 3 + c].to_f32() * u
+    let low = p.rgb[(j2 * w + i) * 3 + c].to_f32() * (1.0 - u) + p.rgb[(j2 * w + i2) * 3 + c].to_f32() * u
+    top * (1.0 - v) + low * v
+}
+
+/// As it is with them. `frame`: which one of a film: each has other grain.
+pub fn Picture.touched(p: Picture, t: bee_scene.Touches, frame: i32) -> Picture needs { std.tasks.Tasks } {
+    if !t.does_something() || p.w == 0 || p.h == 0 { return p.clone() }
+    let lights = lights_of()
+    let backs = bytes_of()
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let n = std.num.max(std.num.min(w, h) / 270, 1)
+    let halos: Vec<Shine> = []
+    if t.glow > 0.0 {
+        let s = shine_of(p, n, lights)
+        for k in HALOS { halos.push(halo_of(s, k.0 * h.to_f32() / n.to_f32() * 0.6)) }
+    }
+    let seed = both((frame.to_i64() + 1000000).to_u32(), 77)
+    // An old film flickers a little, and has a scratch now and then.
+    let flicker = 1.0 - t.age * 0.07 * unit_of(both(seed, 1))
+    let scratch: Option<f32> = if t.age > 0.3 && unit_of(both(both((std.num.max(frame, 0) / 5).to_u32(), 9), 3)) < 0.35 { .Some((0.08 + 0.84 * unit_of(both(both((std.num.max(frame, 0) / 5).to_u32(), 9), 4))) * w.to_f32()) } else { .None }
+    let fine = (h.to_f32() / 620.0).max(1.0)
+    let rows = std.tasks.par_map_dynamic(counted((h + TILE - 1) / TILE), 1, { j =>
+        let out: Vec<u8> = Vec.with_capacity(w * TILE * 4)
+        for y in j * TILE..std.num.min((j + 1) * TILE, h) { for x in 0..w {
+            let i = y * w + x
+            let c: [f32; 3] = [p.rgb[i * 3].to_f32() / 255.0, p.rgb[i * 3 + 1].to_f32() / 255.0, p.rgb[i * 3 + 2].to_f32() / 255.0]
+            // From the middle, 1 at the corners.
+            let dx = (x.to_f32() + 0.5) / w.to_f32() * 2.0 - 1.0
+            let dy = (y.to_f32() + 0.5) / h.to_f32() * 2.0 - 1.0
+            let out_ = (dx * dx + dy * dy) * 0.5
+            if t.fringes > 0.0 {
+                let k = t.fringes * 0.007 * out_
+                let (fx, fy) = (x.to_f32(), y.to_f32())
+                let (mx, my) = (dx * w.to_f32() * 0.5 * k, dy * h.to_f32() * 0.5 * k)
+                c[0] = shifted(p, fx - mx, fy - my, 0) / 255.0
+                c[2] = shifted(p, fx + mx, fy + my, 2) / 255.0
+            }
+            let solid: f32 = if p.solid.is_empty() { 1.0 } else { p.solid[i].to_f32() / 255.0 }
+            if t.glow > 0.0 {
+                let g = grey(0.0)
+                for k in 0..halos.len() { g = g.plus(halos[k].at((x.to_f32() + 0.5) / n.to_f32(), (y.to_f32() + 0.5) / n.to_f32()).times(HALOS[k].1)) }
+                g = g.times(t.glow * 1.6)
+                // Added, but so that nothing is cut off: what is bright already takes less of it.
+                let own = vec(lights[(c[0] * 255.0 + 0.5).to_u64()], lights[(c[1] * 255.0 + 0.5).to_u64()], lights[(c[2] * 255.0 + 0.5).to_u64()]).times(solid)
+                let much = (solid + (1.0 - solid) * g.x.max(g.y).max(g.z).min(1.0)).max(1.0e-4)
+                let sum = vec(own.x + g.x * (1.0 - own.x), own.y + g.y * (1.0 - own.y), own.z + g.z * (1.0 - own.z)).times(1.0 / much)
+                c = [bent_by(backs, sum.x), bent_by(backs, sum.y), bent_by(backs, sum.z)]
+                solid = much
+            }
+            if t.age > 0.0 {
+                let l = (c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11) * 0.88 + 0.06
+                let old: [f32; 3] = [l.min(1.0).pow(0.86), l * 0.95, l * 0.78]
+                for k in 0..3u64 { c[k] = (c[k] + (old[k] - c[k]) * t.age) * flicker }
+                if scratch is .Some(s) && (x.to_f32() - s - (y.to_f32() * 0.004).sin() * 2.0).abs() < fine * 0.5 { for k in 0..3u64 { c[k] = c[k] + (0.9 - c[k]) * 0.35 * t.age } }
+            }
+            if t.corners > 0.0 {
+                let k = 1.0 - t.corners * 0.75 * to_even(0.1, 1.15, out_)
+                for q in 0..3u64 { c[q] = c[q] * k }
+            }
+            if t.grain > 0.0 {
+                let (gx, gy) = (x.to_f32() / fine, y.to_f32() / fine)
+                let g = (grain_near(gx, gy, seed) * 0.65 + grain_near(gx * 0.47 + 31.0, gy * 0.47 + 17.0, both(seed, 2)) * 0.5)
+                let l = (c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11).max(0.0).min(1.0)
+                // Least where it is black or white.
+                let k = t.grain * 0.22 * g * (0.25 + 3.0 * l * (1.0 - l))
+                for q in 0..3u64 { c[q] = c[q] + k }
+            }
+            for q in 0..3u64 { out.push((c[q].max(0.0).min(1.0) * 255.0 + 0.5).to_u8()) }
+            out.push((solid.max(0.0).min(1.0) * 255.0 + 0.5).to_u8())
+        } }
+        out
+    })
+    let out = Picture { w: p.w, h: p.h, rgb: Vec.with_capacity(w * h * 3) }
+    for r in rows { for i in 0..r.len() / 4 {
+        for q in 0..3u64 { out.rgb.push(r[i * 4 + q]) }
+        if !p.solid.is_empty() { out.solid.push(r[i * 4 + 3]) }
+    } }
+    out
+}

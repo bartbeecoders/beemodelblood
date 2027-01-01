@@ -1,0 +1,136 @@
+/// A picture with nothing behind what there is: how much of each pixel is covered, and the shadow that lies on a ground that isn't there.
+namespace bee_render
+
+/// So many places of light are asked for the shadow by each ray.
+const SHADES: u32 = 4
+/// Of a scene whose pictures have a clear background: how dark the shadow is, and how high the ground lies that it is on.
+@derive(Copy, Eq)
+pub struct Clear { pub shadow: f32, pub ground: f32 }
+/// The ground is where the scene has its own, or lower if something reaches below that.
+fn clear_of(s: bee_scene.Scene, k: Props) -> Option<Clear> {
+    if !s.setup.clear { return .None }
+    let low: f32 = 0.0
+    if s.setup.shadow > 0.0 { for i in k.items {
+        if i.soaks == NOT_SOAKED { continue }
+        // How high a point comes to lie: a row of its matrix.
+        let m = i.to.m
+        for p in s.meshes[i.mesh].places() {
+            let z = m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]
+            if z < low { low = z }
+        }
+    } }
+    .Some(Clear { shadow: s.setup.shadow, ground: low })
+}
+/// The place of the ground that a way down leads to.
+@inline fn Clear.at(c: Clear, from: bee_scene.Vec3, dir: bee_scene.Vec3) -> Option<bee_scene.Vec3> {
+    if !(c.shadow > 0.0) || !(dir.z < -1.0e-4) || !(from.z > c.ground) { return .None }
+    let p = from.plus(dir.times((c.ground - from.z) / dir.z))
+    .Some(vec(p.x, p.y, c.ground + 1.0e-5 + (p.x.abs().max(p.y.abs()) + c.ground.abs()) * 1.0e-6))
+}
+/// How much of the light that the ground there would get is kept from it: one light is asked at a time, each as often as what it gives is a part of all.
+fn Stage.shaded(s: Stage, c: Clear, from: bee_scene.Vec3, dir: bee_scene.Vec3, mut dice: Dice, mut room: Room) -> f32 {
+    let .Some(p) = c.at(from, dir) else { return 0.0 }
+    let dark: f32 = 0.0
+    let all = s.lamps.len()
+    for _ in 0..SHADES {
+        let sum: f32 = 0.0
+        let to: Option<(bee_scene.Vec3, f32)> = .None
+        let first: u64 = if all > MANY { std.num.min((dice.one() * all.to_f32()).to_u64(), all - 1) } else { 0 }
+        for n in 0..std.num.min(all, MANY) {
+            let i = (first + n) % all
+            let u = dice.two()
+            let pick = dice.one()
+            if s.lamps[i].rays & MATT == 0 { continue }
+            let .Some(w) = s.sample_lamp(i, p, u) else { continue }
+            let k = bright(w.light) * w.dir.z * (if w.often > 0.0 { 1.0 / w.often } else { 1.0 })
+            if !(k > 0.0) || !k.is_finite() { continue }
+            sum += k
+            if pick * sum < k { to = .Some((w.dir, w.far)) }
+        }
+        if s.around.is_none() {
+            let u = dice.two()
+            let pick = dice.one()
+            let k = bright(s.sky) * PI
+            sum += k
+            if k > 0.0 && pick * sum < k {
+                let r = u.0.sqrt()
+                let (b, a) = (u.1 * 6.2831853).sin_cos()
+                to = .Some((vec(r * a, r * b, (1.0 - u.0).max(0.0).sqrt()), std.f32.INFINITY))
+            }
+        }
+        if to is .Some(t) { dark += 1.0 - s.passes(p, t.0, t.1 * 0.9999, mut room) }
+    }
+    dark * c.shadow / SHADES.to_f32()
+}
+
+/// How much of a pixel there is, and how much shadow lies in what is left of it: sums over its rays.
+@derive(Copy)
+pub struct Cover { pub solid: f32 = 0.0, pub shade: f32 = 0.0 }
+@inline fn Cover.plus(a: Cover, b: Cover) -> Cover { Cover { solid: a.solid + b.solid, shade: a.shade + b.shade } }
+@inline fn Cover.times(a: Cover, k: f32) -> Cover { Cover { solid: a.solid * k, shade: a.shade * k } }
+
+/// How far the smoothing looks each time, in pixels.
+const STEPS: [u64; 3] = [1, 2, 4]
+/// Takes the grain out of the shadow, and out of what is solid by chance: neither has a pattern, so it is smoothed as far as chance alone may have made it differ. `rays`: how many each pixel had.
+fn smoothed(move cover: Vec<Cover>, w: u64, h: u64, rays: [u32]) -> Vec<Cover> needs { std.tasks.Tasks } {
+    let out = move cover
+    if !out.any({ c => c.shade > 0.0 || c.solid > 0.0 && c.solid < 1.0 }) { return out }
+    for step in STEPS {
+        let rows = std.tasks.par_map_dynamic(counted((h + TILE - 1) / TILE), 1, { j => smooth_rows(out, w, h, rays, step, j * TILE, std.num.min((j + 1) * TILE, h)) })
+        let next: Vec<Cover> = Vec.with_capacity(w * h)
+        for r in rows { next.append_copy(r) }
+        out = move next
+    }
+    out
+}
+priv fn smooth_rows(a: [Cover], w: u64, h: u64, rays: [u32], step: u64, from: u64, to: u64) -> Vec<Cover> {
+    let out: Vec<Cover> = Vec.with_capacity((to - from) * w)
+    for y in from..to { for x in 0..w {
+        let own = a[y * w + x]
+        let free = 1.0 - own.solid
+        let many = rays[y * w + x].to_f32()
+        let here = if free > 0.01 { own.shade / free } else { 0.0 }
+        // So much may be chance: twice what so many throws of a coin are off. At the ends, where it is 0 or 1 so far, a little is allowed for as well.
+        let off = by_chance(here, many * SHADES.to_f32() * free)
+        // Glass, and what moves fast, is solid by chance, too. An edge is not: there nothing and all are side by side.
+        let some = own.solid > 0.0 && own.solid < 1.0 && !is_edge(a, w, h, x, y)
+        let solid_off = by_chance(own.solid, many)
+        let (sum, all): (f32, f32) = (0.0, 0.0)
+        let (solid, held): (f32, f32) = (0.0, 0.0)
+        for j in 0..5u64 { for i in 0..5u64 {
+            if y + j * step < 2 * step || x + i * step < 2 * step { continue }
+            let r = y + j * step - 2 * step
+            let c = x + i * step - 2 * step
+            if r >= h || c >= w { continue }
+            let q = a[r * w + c]
+            let far = BELL[i] * BELL[j]
+            if some {
+                let d = (q.solid - own.solid).abs() / solid_off
+                if d < 1.0 {
+                    solid += q.solid * far * (1.0 - d * d)
+                    held += far * (1.0 - d * d)
+                }
+            }
+            let much = 1.0 - q.solid
+            if !(much > 0.01) || !(free > 0.01) { continue }
+            let d = (q.shade / much - here).abs() / off
+            if d >= 1.0 { continue }
+            let k = far * much * (1.0 - d * d)
+            sum += q.shade / much * k
+            all += k
+        } }
+        let now = if held > 0.0 { solid / held } else { own.solid }
+        out.push(Cover { solid: now, shade: if all > 0.0 { sum / all * (1.0 - now) } else { own.shade.min(1.0 - now) } })
+    } }
+    out
+}
+priv fn by_chance(v: f32, n: f32) -> f32 { 2.0 * ((v * (1.0 - v)).max(0.0).sqrt() / n.max(1.0).sqrt() + 0.5 / n.max(1.0)) + 0.002 }
+priv fn is_edge(a: [Cover], w: u64, h: u64, x: u64, y: u64) -> bool {
+    let (least, most): (f32, f32) = (1.0, 0.0)
+    for r in y - std.num.min(y, 1)..std.num.min(y + 2, h) { for c in x - std.num.min(x, 1)..std.num.min(x + 2, w) {
+        least = least.min(a[r * w + c].solid)
+        most = most.max(a[r * w + c].solid)
+    } }
+    least < 0.02 && most > 0.98
+}
+const BELL: [f32; 5] = [0.25, 0.75, 1.0, 0.75, 0.25]

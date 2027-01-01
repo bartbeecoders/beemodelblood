@@ -35,6 +35,10 @@ struct Item {
     whose: u64
     /// How much rain and snow do to it.
     soaks: u32
+    owner: u32
+    large: f32
+    luck: u32
+    own_way: [f32; 4]
 }
 const NO_ITEM: u32 = 0xffffffff
 /// Where the picture is seen from.
@@ -77,6 +81,8 @@ pub struct Stage {
     mist: Option<bee_scene.Mist>
     /// What rain and snow do, as `Scene.soaked` has it; or empty.
     soak: Vec<u32>
+    /// Nothing is behind what there is.
+    clear: Option<Clear>
     pub look: Lookout
     /// There was no light in the scene, so it got some.
     pub lit: bool
@@ -262,7 +268,7 @@ priv fn stage_after(move old: Option<Stage>, s: bee_scene.Scene, view: bee_scene
         let body = need.find_index({ q => q == key }) ?? need.len()
         if body == need.len() { need.push(key) }
         if p.cover is .Some(c) { used[c.picture] = true }
-        items.push(Item { body, to: p.to, back: p.back, matter: p.matter, lamp: p.lamp, rays: p.rays, cover: p.cover, steps: p.steps, size: p.size, net: p.net, around: p.around, fur: p.fur, reach: p.reach, whose: p.whose, soaks: p.soaks })
+        items.push(Item { body, to: p.to, back: p.back, matter: p.matter, lamp: p.lamp, rays: p.rays, cover: p.cover, steps: p.steps, size: p.size, net: p.net, around: p.around, fur: p.fur, reach: p.reach, whose: p.whose, soaks: p.soaks, owner: p.owner, large: p.large, luck: p.luck, own_way: p.own_way })
     }
     let (tapes, inside) = tapes_of(s, worn)
     // Where each comes from: the stage before, or made anew.
@@ -311,6 +317,7 @@ priv fn stage_after(move old: Option<Stage>, s: bee_scene.Scene, view: bee_scene
         if i >= pictures.len() { pictures.push(.None) }
         if used[i] && pictures[i].is_none() { pictures[i] = .Some(s.pictures[i].clone()) }
     }
+    let clear = clear_of(s, props)
     let Props { matters, lamps, .. } = move props
     let around: Option<(Around, bee_scene.Picture)> = .None
     if s.heaven() is .Some(h) {
@@ -322,14 +329,16 @@ priv fn stage_after(move old: Option<Stage>, s: bee_scene.Scene, view: bee_scene
         around = if same { std.mem.take(mut round) } else { .Some((Around.of(s.pictures[k], s.setup.turn, s.setup.strength), s.pictures[k].clone())) }
         if around is .Some(a) && a.0.mean() > 0.0 { lamps.push(Lit.all_around(a.0.mean())) }
     }
-    .Some(Stage { bodies, keys: need, items, top, tables, iors, thin, matters, lamps, pictures, tapes, inside, sky: bee_scene.lights(s.setup.sky).times(s.setup.strength), around, mist: s.mist(), soak: s.soaked().to_vec(), look, lit, triangles })
+    .Some(Stage { bodies, keys: need, items, top, tables, iors, thin, matters, lamps, pictures, tapes, inside, sky: bee_scene.lights(s.setup.sky).times(s.setup.strength), around, mist: s.mist(), soak: s.soaked().to_vec(), clear, look, lit, triangles })
 }
 
 /// What is there, by what it is made of, its picture, and the weather.
 @inline fn Stage.made_of(s: Stage, h: Spot) -> Matter {
     let m = s.matters[h.matter]
     if h.feel is .Some(f) { m = Matter { base: f.color, metallic: f.metallic, roughness: f.roughness, glow: m.glow.plus(f.glow), ..m } }
-    m.base = mul(m.base, h.tint)
+    let k: view Item = s.items[h.item]
+    m.base = mul(mul(m.base, h.tint), vec(k.own_way[0], k.own_way[1], k.own_way[2]))
+    m.roughness = (m.roughness + k.own_way[3]).max(0.0).min(1.0)
     if s.soak.is_empty() { m } else { m.soaked(s.soak, s.items[h.item].soaks, h.at, h.looks) }
 }
 /// Towards one of its lights.
@@ -411,7 +420,7 @@ struct Met { far: f32, item: u32, pack: u32, slot: u32, u: f32, v: f32 }
     best
 }
 /// The nearest triangle before `far`.
-priv fn Stage.nearest(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32, rays: u32, mut room: Room) -> Met {
+fn Stage.nearest(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32, rays: u32, mut room: Room) -> Met {
     let best = Met { far, item: NO_ITEM, pack: 0, slot: 0, u: 0.0, v: 0.0 }
     let low = std.mem.take(mut room.low)
     cross(s.top.nodes, from, dir, far, mut room.top, { first, _, _ =>
@@ -551,7 +560,8 @@ fn Stage.spot_of(s: Stage, best: Met, dir: bee_scene.Vec3) -> Spot {
 @inline priv fn along_axis(m: [f32; 16], k: u64, v: f32, size: f32) -> bee_scene.Vec3 { if size > 0.0 { vec(m[k], m[k + 1], m[k + 2]).times(v / size) } else { grey(0.0) } }
 /// Works out the net of nodes of the place that a ray came to.
 priv fn shared_by(v: f32, size: f32) -> f32 { if size > 0.0 { v / size } else { 0.0 } }
-fn Stage.feel_there(s: Stage, mut h: Spot, dir: bee_scene.Vec3, cone: Cone) {
+/// `edge`, `dim`: what rays have found out for it.
+fn Stage.feel_there(s: Stage, mut h: Spot, dir: bee_scene.Vec3, cone: Cone, edge: f32, dim: f32) {
     let item: view Item = s.items[h.item]
     let .Some(k) = item.net else { return }
     let m = item.to.m
@@ -559,7 +569,7 @@ fn Stage.feel_there(s: Stage, mut h: Spot, dir: bee_scene.Vec3, cone: Cone) {
     let flat = vec(m[0] * d.x + m[1] * d.y + m[2] * d.z, m[4] * d.x + m[5] * d.y + m[6] * d.z, m[8] * d.x + m[9] * d.y + m[10] * d.z)
     let (wide, blur) = cone.at(h.far)
     let b = item.around
-    let f = s.tapes[k].run(bee_scene.PointOn { own: h.own, whole: b.at(h.own), map: h.map, normal: h.own_looks, flat, size: item.size, part: b.times, long: b.long, lean: h.lean, wide, blur, way: vec(shared_by(m[0] * dir.x + m[1] * dir.y + m[2] * dir.z, item.size.x), shared_by(m[4] * dir.x + m[5] * dir.y + m[6] * dir.z, item.size.y), shared_by(m[8] * dir.x + m[9] * dir.y + m[10] * dir.z, item.size.z)), drawn: s.matters[h.matter].steps > 0.0 }, s.inside)
+    let f = s.tapes[k].run(bee_scene.PointOn { edge, dim, luck: unit_of(item.luck), own: h.own, whole: b.at(h.own), map: h.map, normal: h.own_looks, flat, size: item.size, part: b.times, long: b.long, lean: h.lean, wide, blur, way: vec(shared_by(m[0] * dir.x + m[1] * dir.y + m[2] * dir.z, item.size.x), shared_by(m[4] * dir.x + m[5] * dir.y + m[6] * dir.z, item.size.y), shared_by(m[8] * dir.x + m[9] * dir.y + m[10] * dir.z, item.size.z)), drawn: s.matters[h.matter].steps > 0.0 }, s.inside)
     h.feel = .Some(f)
     let .Some(n) = f.normal else { return }
     let w = along_axis(m, 0, n.x, item.size.x).plus(along_axis(m, 4, n.y, item.size.y)).plus(along_axis(m, 8, n.z, item.size.z))
@@ -579,7 +589,13 @@ fn Stage.look_for(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, rays: u32
         let a = k.alpha
         if a >= 1.0 || dice.one() < a {
             k.far += gone
-            s.feel_there(mut k, dir, cone)
+            let (edge, dim): (f32, f32) = (0.0, 0.0)
+            let wide = if s.items[k.item].net is .Some(n) { s.tapes[n].wear } else { 0.0 }
+            if wide > 0.0 && rays != MATT {
+                edge = ((1.0 - s.rounded(k, wide, dir, true, mut dice, mut room).dot(k.looks)) * 3.4).max(0.0).min(1.0)
+                dim = s.dimmed(k, s.items[k.item].large, mut dice, mut room)
+            }
+            s.feel_there(mut k, dir, cone, edge, dim)
             return .Some(k)
         }
         let next = k.at.minus(k.flat.times(k.slack * 4.0))
