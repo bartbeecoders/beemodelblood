@@ -38,7 +38,7 @@ said="$(do_it film --do "wait 1; move 500 700; key Space; wait 1; dump; wait 2.5
 is "it plays over its cuts" "$(grep '^field "Shot name"' <<<"$said" | sed 's/^field "Shot name" \(.*\) \[.*/\1/' | paste -sd'|')" "The garden|The flower|Oh!|The garden|The garden"
 echo "ok: the numbers go through the film, keys from shot to shot, and Space plays over the cuts"
 
-said="$(do_it film --do "wait 1; click Mo in The garden; run shot.list; key ctrl+z; run shot.list; click Pip; run shot.list; key ctrl+z; move 500 630; press right; release right; click Cut it here; run time.go to=90; run shot.cut; run shot.list; run shot.remove; run shot.list")"
+said="$(do_it film --do "wait 1; click Mo in The garden; run shot.list; key ctrl+z; run shot.list; reveal Pip; wait 1; click Pip; run shot.list; key ctrl+z; move 500 630; press right; release right; click Cut it here; run time.go to=90; run shot.cut; run shot.list; run shot.remove; run shot.list")"
 is "who is in it" "$(grep '^"The garden"' <<<"$said" | head -3 | sed 's/.*who="\([^"]*\)".*/\1/' | paste -sd'|')" "Pip, Mo|Pip|"
 [[ "$(grep -c '^"The flower 2" start=90 end=120\|^"Shot 1" start=90 end=120' <<<"$said")" == 1 ]] || fail "a cut: $said"
 echo "ok: characters come and go, and a shot is cut in two"
