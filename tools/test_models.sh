@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tries ways of modelling by scripts, without a window: bending whole things, cages, and shapes that flow together.
+# Tries ways of modelling by scripts, without a window: bending whole things, cages, shapes that flow together, gears and threads.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 model="$PWD/build/beemodel"
@@ -49,3 +49,11 @@ said="$(do_it flow --size 1000x800 --do 'wait 1; run action.list who=Walker; run
 has 'act=Walk'
 ! same i.ppm j.ppm || fail "nobody walks: $said"
 echo "ok: shapes flow into one skin that follows them, and a figure of it walks"
+
+# Gears by the menu: the second one fits the first, and the teeth are in Properties.
+said="$(do_it --size 1280x1100 --do 'wait 1; click Add; wait 1; click Machine part…; wait 1; click Gear; wait 1; run app.tab name=Modifiers; wait 1; dump; click Add; wait 1; click Machine part…; wait 1; click Gear that fits the selected one; wait 1; run scene.list; click Add; wait 1; click Machine part…; wait 1; click Bolt; wait 1; click Add; wait 1; click Machine part…; wait 1; click Nut for the selected bolt; wait 1; run scene.list')"
+has 'number "Teeth" 24'; has 'number "Module"'; has '0.048'; has 'Nut'; has 'Bolt'
+# A motor turns the last of four gears.
+said="$(do_it gears --size 1000x800 --do 'wait 1; run time.go to=1; bench 2; shot k.ppm; run time.go to=60; bench 2; shot l.ppm')"
+! same k.ppm l.ppm || fail "nothing turns: $said"
+echo "ok: gears come from the menu and fit, and turn each other"

@@ -4,7 +4,7 @@ What each version of BeeModel in Blood brought. The number is in `BeeModel/app/s
 
 ## [0.50.0] - 2027-01-01
 
-More ways to model: bend whole things, and let shapes flow into each other.
+More ways to model: bend whole things, let shapes flow into each other, and make gears, bolts and nuts.
 
 Bend whole things, as a house that dances with its door and windows. `./run.sh bend` shows it.
 
@@ -19,6 +19,13 @@ Shapes flow into each other, so a figure made of balls gets one smooth skin. `./
 - Each part keeps its colour, and the skin is closed, of even squares, so it bends well. Put bones in makes it walk.
 - `object.flow name=Bob round=0.06`, and `done=true` for a mesh of its own, for scripts and the assistant.
 - Not yet: colours that blend into each other where two parts meet.
+
+Gears that turn each other, and bolts with nuts that fit. `./run.sh gears` shows them.
+
+- Add, Machine part… makes a gear, a bolt, a nut, a rod or a tap. Their teeth and sizes are in Properties, Modifiers, in millimetres.
+- A second gear comes beside the selected one with its teeth in the gaps, and in physics one that has a motor turns all the others, of 6 teeth or of 400.
+- A nut has as much room around the thread of its bolt as you ask for, so both can be 3D printed. Holes of gears are true cylinders in STEP files.
+- `object.gear` and `object.thread` for scripts and the assistant.
 
 ## [0.47.0] - 2027-01-01
 

@@ -218,6 +218,23 @@ Properties, Modifiers has "Flows over", how round it is, and Size, that of the s
 To let it walk, apply the modifiers and use Put bones in, if it stands with its arms stretched out to the sides. An assistant does all that with `object.flow name=Bob
 round=0.06 done=true`, `character.bones name=Bob` and `action.add who=Bob act=Walk`. Not yet: colours that blend where parts meet.
 
+### Gears, bolts and nuts
+
+`./run.sh gears` opens a motor that turns four gears by physics alone, and a nut that goes down a bolt.
+
+Add, Machine part… has them, with sizes in millimetres, as they are sold: a first gear is 52 mm wide, and Num . shows it from near. Properties, Modifiers has its teeth, module
+(how large the teeth are), height, bore and play. All gears of one module fit each other, also those of 6 teeth, which are hollowed at the foot for it. "Gear that fits the
+selected one" puts another one beside it with its teeth in the gaps. When you change how many teeth it has, place it again: `object.gear name=Small teeth=18 with=Large side=90`.
+
+To let them turn: each gets physics, Active, and a hinge to the world along its axis, and one of the hinges a speed and a force. Each tooth is a solid of its own there.
+
+A bolt, a nut and a rod have a metric thread of the usual pitch: 8 wide is M8. Room is how far the faces of a nut are from those of its bolt: 0.2 mm suits most 3D printers. Export them
+as STL with × 1000. A tap is what a Boolean takes out of something for a bolt to go in. In STEP files the bore of a gear is a true cylinder; threads are made of flat faces there.
+In physics a bolt is a plain pin and a nut a ring: they don't screw. Not yet: helical and bevel gears, racks, and other threads than metric ones.
+
+In scripts: `run object.gear name=Large teeth=24 module=2 height=8 bore=5`, `run object.gear name=Small teeth=12 with=Large side=90`,
+`run object.thread kind=Bolt name=Bolt wide=8 long=25`, `run object.thread kind=Nut with=Bolt along=10 room=0.2`.
+
 ### Bending by commands
 
 In scripts: `run object.deform name=House way=Bend angle=40`, `run modifier.set name=House index=1 angle=-20`, `run key.insert what=Bend name=House frame=25 value=30`,
