@@ -2,6 +2,16 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.32.0] - 2027-01-01
+
+Music and songs for a film, made of a few words.
+
+- + at Music in the Film has Make music…: say what it is like, or begin with a mood such as Sneaky or Chase. With words to sing it becomes a song.
+- It is made in the background, for the whole film or one shot, and gets quieter while somebody speaks. Another like it makes a new one in its place.
+- GroovaMusic makes it, on your own computer: `./run.sh get-music` fetches it once, 16 GB. It is for a graphics card of NVIDIA with 8 GB free.
+- GroovaMusic is licensed for academic research alone. Whoever has the permission of Ant Group ticks that in the form; otherwise the list of sources warns before the film is published.
+- `music.make` and `music.stop` for scripts and the assistant.
+
 ## [0.31.0] - 2027-01-01
 
 Choose which program speaks in your films, now also Atlas TTS: a small English voice that is done at once.

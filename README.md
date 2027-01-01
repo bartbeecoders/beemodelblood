@@ -383,6 +383,18 @@ Which program speaks is chosen in Edit, Settings, Text to speech, or with `run a
 The + at Sounds in the Actions, and at Music in the Film, takes a file: `run file.sound path=door.wav start=48`, or `track=Film` for music, which goes on over the cuts. WAV files need nothing else, and MP3, OGG, FLAC and M4A need ffmpeg.
 Their blocks can be dragged, made shorter and removed with X; loudness and fading are in Properties. It is heard through PulseAudio or PipeWire, or else ALSA. `./run.sh sounding` tests all this.
 
+### Music and songs made of words
+
+The + at Music in the Film also has Make music…: say what it is like, as "sneaky, pizzicato strings, clarinet, slow", or begin with one of eight moods. Write what is sung for a song, with a / after each line, or leave that empty. It is made while you go on working, for the whole film or the
+shot that is shown, and lies in the line Music then. Another like it, among its values in Properties, makes a new one in its place, and Ctrl+Z brings the old one back. By commands: `run music.make words="calm piano" start=1 seconds=20`, with `sung="[verse] / Oh cookie / where are you"` for a song, and `music.stop`.
+The assistant can do it too.
+
+[GroovaMusic](https://github.com/inclusionAI/GroovaMusic) of Ant Group makes it, on your own computer. `./run.sh get-music` fetches it once into `~/.local/share/beemodel-blood/music`: 16 GB, and 19 GB on the disk. It needs Linux on an x86-64 processor, and a graphics card of NVIDIA with 8 GB free. Without one it
+works too, but takes about a minute and a half for each second of music, and 16 GB of memory.
+
+**Its licence is for academic research that earns nothing.** To use it for your films you need the permission of Ant Group. If you have that, tick I have Ant Group's permission in the form: new music is listed as used with permission then. Otherwise the list of sources says that it isn't for publishing. As with all
+music made by an AI, YouTube wants to be told.
+
 ### Other languages
 
 `./run.sh languages` opens the film about the last cookie in English, Dutch, French and German. Click a language on the page at the left, and the film is in it: what is said and heard, its title, and what is written in its pictures. View, With the languages, opens that page for any film.
