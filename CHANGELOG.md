@@ -13,6 +13,20 @@ Fur, hair and grass: a furry cat, a plush bear, a carpet or a lawn by one settin
 - `fur.add who=Bruno look=Fur`, `fur.add name=Lawn look=Grass top=true`, `fur.set` and `fur.remove` for scripts and the assistant.
 - Not yet: wind that moves fur, strands in files for other programs, and painting where it grows.
 
+## [0.44.0] - 2027-01-01
+
+Trees, bushes and ivy that grow from a few numbers, each one different. `./run.sh trees` shows every kind in the wind, ivy on a wall, and a wood of a hundred trees.
+
+- Seven trees and a palm: oak, birch, willow, cherry, apple, poplar and spruce; two bushes, hazel and rose; a fern for in a wood or a pot; and ivy, which grows on whatever you put it on: a wall, a house, another tree.
+- Each has two looks: round and simple for a cartoon, or with single leaves. Height is in metres, and a seed makes each another one. Leaves says how many it has, down to none as in winter, and its colour can be that of autumn.
+- Add, Tree or bush… grows one. In the Library each has a picture of the very one that you get, its look, and Another one like it. Afterwards Properties, Modifiers changes all of it, with the same button.
+- They sway in the wind of the scene, slowly, each at its own pace. Any frame looks the same however you come to it, so films stay whole when a part of them is rendered again.
+- The forest and the street of the library have such trees now, no two alike. Sets that are in your films already stay as they are.
+- A hundred trees play smoothly, as the 3D view no longer measures every shape again in every frame. That helps all large scenes: with a hundred leafy trees the processor's part of a frame went from 454 ms to less than 1 ms.
+- New among the props: Flower pot, for a fern, a rose or a small palm. What is put on it goes along with it.
+- `tree.add kind=Oak height=6 seed=3`, `tree.set`, `tree.again` and `tree.list` for scripts and the assistant.
+- Not yet: leaves that let light through.
+
 ## [0.43.0] - 2027-01-01
 
 Rain, snow and storms for whole films. `./run.sh weather` shows a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry.
