@@ -2,6 +2,40 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.23.0] - 2027-01-01
+
+Words in the picture. A film gets its title, credits, speech balloons and subtitles, drawn in cartoon letters right into the pictures. `./run.sh titles` opens the little film about the last cookie with all of them in it.
+
+### Titles and credits
+
+- Text, in the head of the Film, puts a title before the film, credits after it, or words between two shots. They stand on a card: a shot of one colour, with rings or rays if you like, that takes no time from the scene.
+- A title or a text can also stand in any shot, over what happens there.
+- Letters pop up one by one, fade in and out, roll through the picture, or are simply there. Colour, size, place and time are in Properties, Film, Shot.
+- Credits write themselves: who plays in the film, and whose voices, sounds, models and pictures are in it. You can write your own instead.
+
+### What is said
+
+- Choose subtitles, balloons or both, for the whole film or for one shot. The words come from what the characters say, at the moment when they say it.
+- A balloon looks for a place where it hides no face, and its tail points to who speaks. A narrator gets a box of their own.
+
+### In the film
+
+- You see all of it in the view while you work, and it is in films, in pictures by F12, and in the folder for YouTube.
+- When you change only words, no shot is drawn again. A film that took a minute and a half to make had other subtitles in five seconds.
+
+### The AI
+
+- The assistant can write titles, credits, balloons and subtitles too, and sees them when it checks the shots.
+
+### By commands
+
+- `text.add`, `text.set`, `text.remove` and `text.list`, and `film.text said=Balloons`. `shot.add` and `shot.set` have `card`, `look` and `said`.
+
+### Good to know
+
+- The letters are for languages in Latin and Cyrillic writing; the large ones of titles are Latin only. Properties says so when a letter isn't there.
+- The folder for YouTube still has subtitles that a viewer can switch on. With subtitles in the picture as well, the list in that folder reminds you.
+
 ## [0.22.0] - 2027-01-01
 
 Camera moves by name. Ask for a close-up, a shot over the shoulder, a pan or a camera that follows, and the shot gets a camera that frames the character. `./run.sh camera` opens a little film of eight shots that are all made so.

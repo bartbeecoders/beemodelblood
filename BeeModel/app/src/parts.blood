@@ -17,8 +17,12 @@ fn Batch.told(b: Batch) -> str {
         .Waits => if b.there > 0 { "waits, has ${b.there} of ${b.frames} frames" } else { "waits" }
     }
 }
-/// What is to be made for one: the marks of its frames, and the name of its video.
-struct Piece { id: u32, first: i32, marks: Vec<str>, name: str }
+/// What is to be made for one: the marks of its frames, and the name of its video. Something may be written in it: then that is laid over this video, and
+/// the one that goes into the film has the name `written`. So other words need no new pictures. `sheets`: what is written at each frame. A card has no marks,
+/// as it has no pictures of its own.
+struct Piece { id: u32, first: i32, marks: Vec<str>, name: str, frames: u64, written: str = "", sheets: Vec<Vec<bee_letter.Item>> = [] }
+/// The one that goes into the film.
+fn Piece.last(p: Piece) -> str { if p.written.is_empty() { p.name.clone() } else { p.written.clone() } }
 
 fn parts_folder(path: str) -> str { "${path[..(path.rfind(".") ?? path.len())]}.parts" }
 /// Videos that can be joined without being made anew: MP4 also for an MKV, whose own times are too coarse.
@@ -53,7 +57,7 @@ fn make_whole(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Came
     defer std.sys.Fs.close_quiet(move lock)
     if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { return .Err("another window is making the same film") }
     if w.fresh { clear_parts(folder, w.kind.ending(), []) }
-    let pieces = pieces_of(scene, w, marks)
+    let pieces = pieces_of(scene, how.case, w, marks)
     make_pieces(t, id, move scene, eye, w, gpu, mut how, mut next, mut last, program, folder, pieces, heard)
 }
 /// The mark of each frame of the film. Nothing is drawn for that, so it takes little. `None`: it was stopped.
@@ -67,21 +71,40 @@ priv fn marks_of(t: Tray, id: u64, mut scene: bee_scene.Scene, eye: bee_scene.Ca
             pin(t, Progress { id, stage: .Works, reel: .Some(Reel { first: w.first, last: w.last, now: f, looks: true }) })
             seen = now
         }
+        if scene.film_frame(f.to_i64() - 1) is .Some(at) && scene.movie.shots[at.0].card.is_some() {
+            out.push("")
+            continue
+        }
         if !go_to_frame(mut scene, w, f, stop) { return .None }
         for k in scene.take_stale() { marker.renew(k) }
         out.push(marker.of(scene, eye))
     }
     .Some(out)
 }
-priv fn pieces_of(scene: bee_scene.Scene, w: Wish, marks: Vec<str>) -> Vec<Piece> {
+priv fn pieces_of(scene: bee_scene.Scene, c: bee_letter.Case, w: Wish, marks: Vec<str>) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let at: u64 = 0
-    for s in scene.movie.shots {
+    let size = (scene.setup.width.to_u64(), scene.setup.height.to_u64())
+    for k in 0..scene.movie.shots.len() {
+        let s: view bee_files.Shot = scene.movie.shots[k]
         let to = at + s.length.to_u64()
-        let own: Vec<str> = [marks[i].clone() for i in at..to]
+        let card = s.card.is_some()
+        let own: Vec<str> = if card { [] } else { [marks[i].clone() for i in at..to] }
         // Another version may draw otherwise.
-        let all = "$VERSION\n${std.text.join(w.kind.picture_words(), " ")}\n${scene.film.rate}\n${std.text.join(own, "\n")}"
-        out.push(Piece { id: s.id, first: at.to_i32() + 1, marks: own, name: "${bee_render.short_mark(std.bytes.of_str(all))}${w.kind.ending()}" })
+        let how = "$VERSION\n${std.text.join(w.kind.picture_words(), " ")}\n${scene.film.rate}\n"
+        let p = Piece { id: s.id, first: at.to_i32() + 1, name: if card { "" } else { "${bee_render.short_mark(std.bytes.of_str("$how${std.text.join(own, "\n")}"))}${w.kind.ending()}" }, marks: own, frames: to - at }
+        if scene.has_writing(k) {
+            p.sheets = [bee_ops.written(scene, c, k, s.start + i.to_i32(), size.0, size.1) for i in 0..p.frames]
+            if p.sheets.any({ l => !l.is_empty() }) {
+                let all = "$how${p.name}\n${size.0} ${size.1}\n"
+                for l in p.sheets {
+                    for it in l { all.push("${it.told()}\n") }
+                    all.push("-\n")
+                }
+                p.written = "${bee_render.short_mark(std.bytes.of_str(all))}${w.kind.ending()}"
+            } else { p.sheets = [] }
+        }
+        out.push(move p)
         at = to
     }
     out
@@ -93,16 +116,17 @@ priv fn make_pieces(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scen
     let due: Set<str> = Set.new()
     let kept: u64 = 0
     for k in 0..pieces.len() {
-        let b = Batch { name: scene.movie.shots[k].name.clone(), frames: pieces[k].marks.len() }
-        if kind_of("$folder/${pieces[k].name}") == .Some(.File) {
+        let b = Batch { name: scene.movie.shots[k].name.clone(), frames: pieces[k].frames }
+        if kind_of("$folder/${pieces[k].last()}") == .Some(.File) {
             b.stage = .Kept
             b.there = b.frames
             kept += 1
-        } else { for m in pieces[k].marks { if kind_of("$folder/$m.png") == .Some(.File) { b.there += 1 } else { let _ = due.insert(m.clone()) } } }
+        } else if !has_pictures(folder, pieces[k]) { for m in pieces[k].marks { if kind_of("$folder/$m.png") == .Some(.File) { b.there += 1 } else { let _ = due.insert(m.clone()) } } }
         queue.push(b)
     }
     show_queue(t, queue)
-    let reel = Reel { first: w.first, last: w.last, now: w.first, kept: marks_in(pieces) - due.len() }
+    let reel = Reel { first: w.first, last: w.last, now: w.first, kept: frames_in(pieces) - due.len() }
+    let size = (scene.setup.width, scene.setup.height)
     let tone = scene.setup.tone.clone()
     let clean = scene.setup.denoise
     let began = std.sys.Clock.now()
@@ -111,16 +135,20 @@ priv fn make_pieces(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scen
         queue[k].stage = .Works
         queue[k].there = 0
         show_queue(t, queue)
-        for i in 0..pieces[k].marks.len() {
+        let bare = has_pictures(folder, pieces[k])
+        if bare { queue[k].there = queue[k].frames }
+        for i in 0..(if bare { 0 } else { pieces[k].marks.len() }) {
             if stop.is_over() { break }
             let file = "$folder/${pieces[k].marks[i]}.png"
             if kind_of(file) != .Some(.File) {
                 reel.now = pieces[k].first + i.to_i32()
                 if !go_to_frame(mut scene, w, reel.now, stop) { break }
+                how.items = if pieces[k].sheets.is_empty() { [] } else { pieces[k].sheets[i].clone() }
                 last = expose(t, id, scene.clone(), eye, .Some(reel), gpu, mut how, mut next)
                 // Half a picture is none.
                 if stop.is_over() { break }
                 let .Some(e) = last else { break }
+                // Without what is written in it: that is laid over the video.
                 if write_picture(file, e.develop(tone, clean).to_png(), true) is .Err(why) { return .Err(why.clone()) }
                 reel.done += 1
                 let took = ((std.sys.Clock.now() - began).to_f64() / 1.0e9).to_f32()
@@ -135,30 +163,45 @@ priv fn make_pieces(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scen
             show_queue(t, queue)
             return .Ok("Stopped at frame ${reel.now}: $n of ${pieces.len()} shots are done. To make it again goes on from there")
         }
-        if encode_piece(program, folder, pieces[k], w, scene.film.rate) is .Some(why) { return .Err("${queue[k].name}: $why") }
+        if !bare && encode_piece(program, folder, pieces[k], w, scene.film.rate) is .Some(why) { return .Err("${queue[k].name}: $why") }
+        if !pieces[k].written.is_empty() {
+            how.items = []
+            if write_on_piece(t, mut how, program, folder, pieces[k], w, scene.film.rate, size) is .Some(why) { return .Err("${queue[k].name}: $why") }
+        }
         queue[k].stage = .Done
         show_queue(t, queue)
         // Its pictures take much more room than it does.
         let later: Set<str> = Set.new()
-        for o in k + 1..pieces.len() { if queue[o].stage != .Kept { for m in pieces[o].marks { let _ = later.insert(m.clone()) } } }
-        for m in pieces[k].marks { if !later.contains(m) { let _ = try std.sys.Fs.remove("$folder/$m.png") } }
+        for o in k + 1..pieces.len() { if queue[o].stage != .Kept && !has_pictures(folder, pieces[o]) { for m in pieces[o].marks { let _ = later.insert(m.clone()) } } }
+        if !bare { for m in pieces[k].marks { if !later.contains(m) { let _ = try std.sys.Fs.remove("$folder/$m.png") } } }
     }
     pin(t, Progress { id, stage: .Works, reel: .Some(Reel { ends: true, ..reel }) })
     if join_pieces(program, folder, pieces, w, heard) is .Some(why) { return .Err(why.clone()) }
-    clear_parts(folder, w.kind.ending(), [p.name.clone() for p in pieces])
+    let needed: Vec<str> = []
+    for p in pieces { for n in [p.name.clone(), p.written.clone()] { if !n.is_empty() { needed.push(n.clone()) } } }
+    clear_parts(folder, w.kind.ending(), needed)
     if w.pack is .Some(p) {
-        let r = fill_folder(p, w.path, w.programs)
+        let r = fill_folder(p, w.path, w.programs, still_from(folder, pieces, p.thumb))
         if r.is_err() { let _ = try std.sys.Fs.remove(w.path) }
         return r
     }
-    let n = marks_in(pieces)
+    let n = frames_in(pieces)
     let same = if kept == 0 { "" } else if kept == pieces.len() { "; no shot looks otherwise than before" } else { "; $kept of ${pieces.len()} shots were there already" }
     .Ok("The film is ready: ${w.path} with $n frame${if n == 1 { "" } else { "s" }}$same")
 }
-priv fn marks_in(pieces: Vec<Piece>) -> u64 {
+priv fn frames_in(pieces: Vec<Piece>) -> u64 {
     let n: u64 = 0
-    for p in pieces { n += p.marks.len() }
+    for p in pieces { n += p.frames }
     n
+}
+/// The video without words is there, or it is a card, which has none.
+priv fn has_pictures(folder: str, p: Piece) -> bool needs { std.sys.Fs } { p.name.is_empty() || kind_of("$folder/${p.name}") == .Some(.File) }
+/// Where a picture of the film is without what is written in it: which video, and which of its frames. `None`: only in the film.
+priv fn still_from(folder: str, pieces: Vec<Piece>, n: i64) -> Option<(str, i64)> needs { std.sys.Fs } {
+    for p in pieces { if n >= p.first.to_i64() - 1 && n < p.first.to_i64() - 1 + p.frames.to_i64() {
+        return if p.name.is_empty() || !has_pictures(folder, p) { .None } else { .Some(("$folder/${p.name}", n - p.first.to_i64() + 1)) }
+    } }
+    .None
 }
 priv fn quiet_ffmpeg(program: str) -> std.sys.Command {
     let c = std.sys.command(program)
@@ -185,6 +228,41 @@ priv fn encode_piece(program: str, folder: str, p: Piece, w: Wish, rate: f32) ->
     if why.is_some() { let _ = try std.sys.Fs.remove(part) }
     why
 }
+/// What is written lies on a sheet over each picture, clear where there is nothing.
+priv const OVER: str = "[1:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p[t];[0:v][t]overlay=format=yuv420:shortest=1,format=yuv420p"
+/// The video of a shot with what is written in it, of the one without; or of a card alone. Gives why there is none.
+priv fn write_on_piece(t: Tray, mut how: How, program: str, folder: str, p: Piece, w: Wish, rate: f32, size: (u32, u32)) -> Option<str> needs { bee_window.Waker, std.sys.Fs, std.sys.Process } {
+    let part = "$folder/${p.written}.part"
+    let c = quiet_ffmpeg(program)
+    let card = p.name.is_empty()
+    if !card { for a in ["-i", "file:$folder/${p.name}"] { std.sys.arg(mut c, a) } }
+    for a in ["-f", "rawvideo", "-pix_fmt", if card { "rgb24" } else { "rgba" }, "-s", "${size.0}x${size.1}", "-framerate", "$rate", "-i", "pipe:0", "-an"] { std.sys.arg(mut c, a) }
+    let words = w.kind.picture_words()
+    // The first two are how pictures become a video.
+    if !card { for a in ["-filter_complex", OVER] { std.sys.arg(mut c, a) } }
+    for i in (if card { 0u64 } else { 2u64 })..words.len() { std.sys.arg(mut c, words[i]) }
+    for a in w.kind.piece().file_words() { std.sys.arg(mut c, a) }
+    std.sys.arg(mut c, "file:$part")
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }) { .Ok(k) => k, .Err(_) => return .Some("ffmpeg can't start") }
+    let wrong: Option<str> = .None
+    for i in 0..p.sheets.len() {
+        let good = if card {
+            how.items = p.sheets[i].clone()
+            let all = how.lettered(blank(size))
+            if i == p.sheets.len() / 2 { show_picture(t, all, how.turn) }
+            (try child.write_all(all.rgb)).is_ok()
+        } else { (try child.write_all(bee_letter.draw(mut how.case, p.sheets[i], size.0.to_u64(), size.1.to_u64()).pixels)).is_ok() }
+        if !good {
+            wrong = .Some("ffmpeg ended")
+            break
+        }
+    }
+    how.items = []
+    let ended = how_it_ended(move child)
+    let why: Option<str> = if ended is .Some(y) { .Some(y.clone()) } else if wrong is .Some(y) { .Some(y.clone()) } else if (try std.sys.Fs.rename(part, "$folder/${p.written}")) is .Err(_) { .Some("$folder can't be written") } else { .None }
+    if why.is_some() { let _ = try std.sys.Fs.remove(part) }
+    why
+}
 /// The film: its shots as they are, one after another, with what is heard. Gives why there is none.
 priv fn join_pieces(program: str, folder: str, pieces: Vec<Piece>, w: Wish, heard: Option<Vec<u8>>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let above = (try std.path.parent(w.path)).ok() ?? "/"
@@ -200,7 +278,7 @@ priv fn join_pieces(program: str, folder: str, pieces: Vec<Piece>, w: Wish, hear
 }
 priv fn pieces_joined(program: str, pieces: Vec<Piece>, w: Wish, heard: Option<Vec<u8>>, part: str, list: str, hum: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     // They are beside the list.
-    let names = std.text.join(["file ${p.name}\n" for p in pieces], "")
+    let names = std.text.join(["file ${p.last()}\n" for p in pieces], "")
     if (try std.sys.Fs.write(list, std.bytes.of_str(names))).is_err() { return .Some("$list can't be written") }
     if heard is .Some(d) && (try std.sys.Fs.write(hum, d)).is_err() { return .Some("there is no room for the sound") }
     let c = quiet_ffmpeg(program)

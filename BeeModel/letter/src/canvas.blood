@@ -1,0 +1,192 @@
+/// A clear sheet that lies over a picture, and what can be drawn on it. Colours are 0xRRGGBB, places are in pixels from the top left corner.
+namespace bee_letter
+
+/// Four bytes a pixel, row by row from the top: red, green, blue, and how much of it covers what is below.
+@derive(Eq)
+pub struct Canvas { pub w: u64, pub h: u64, pub pixels: Vec<u8> }
+pub fn Canvas.new(w: u64, h: u64) -> Canvas { Canvas { w, h, pixels: Vec.filled(w * h * 4, 0) } }
+
+/// What is drawn, in the order in which it lies over each other.
+@derive(Eq)
+pub enum Item {
+    /// All of the picture. `look`: 0 one colour, 1 rings around the middle, 2 rays from there.
+    Ground { colour: u32, look: u32 },
+    /// A row of letters from `x` on, that stand on `y`. `edge`: how wide the ink around them is; `fall`: how far below them it is seen again, as a shadow.
+    Row { face: u64, words: str, x: f32, y: f32, px: f32, colour: u32, edge: f32, ink: u32, fall: f32, much: f32 },
+    /// What somebody says stands in it. `tip`: where its tail ends, if it has one. `round`: how round the corners are. `edge`: how wide its ink is.
+    Balloon { x: f32, y: f32, w: f32, h: f32, round: f32, tip: Option<(f32, f32)>, colour: u32, edge: f32, ink: u32, much: f32 },
+}
+
+priv fn part_of(c: u32, k: u32) -> f32 { ((c >> (16 - 8 * k)) & 255).to_f32() }
+/// More of a colour over a pixel; `a` from 0 to 1.
+priv fn lay(mut out: Vec<u8>, at: u64, r: f32, g: f32, b: f32, a: f32) {
+    if a <= 0.0 { return }
+    let was = out[at + 3].to_f32() / 255.0 * (1.0 - a)
+    let all = a + was
+    out[at] = ((r * a + out[at].to_f32() * was) / all + 0.5).to_u8()
+    out[at + 1] = ((g * a + out[at + 1].to_f32() * was) / all + 0.5).to_u8()
+    out[at + 2] = ((b * a + out[at + 2].to_f32() * was) / all + 0.5).to_u8()
+    out[at + 3] = (all * 255.0 + 0.5).min(255.0).to_u8()
+}
+/// The same colour, so much lighter.
+priv fn lighter(c: f32, by: f32) -> f32 { c + (255.0 - c) * by }
+
+priv const RAYS: f32 = 14.0
+priv fn ground(w: u64, h: u64, colour: u32, look: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let (r, g, b) = (part_of(colour, 0), part_of(colour, 1), part_of(colour, 2))
+    let cx = w.to_f32() * 0.5
+    let cy = h.to_f32() * 0.5
+    let wide = h.to_f32() * 0.115
+    for y in 0..h { for x in 0..w {
+        // How much of the lighter colour there is, with a soft edge of a pixel.
+        let k: f32 = 0.0
+        if look != 0 {
+            let dx = x.to_f32() + 0.5 - cx
+            let dy = y.to_f32() + 0.5 - cy
+            let far = (dx * dx + dy * dy).sqrt()
+            let (t, px) = if look == 1 { (far / wide, wide) } else { (dy.atan2(dx) / 6.2831855 * RAYS * 2.0 + RAYS * 2.0, far * 6.2831855 / (RAYS * 2.0)) }
+            // From 0 to 2: the first half is light.
+            let p = t - (t / 2.0).floor() * 2.0
+            let inside = (0.5 - (p - 0.5).abs()).max(p - 2.0) * px
+            k = (inside + 0.5).max(0.0).min(1.0) * 0.16
+        }
+        out.push((lighter(r, k) + 0.5).to_u8())
+        out.push((lighter(g, k) + 0.5).to_u8())
+        out.push((lighter(b, k) + 0.5).to_u8())
+        out.push(255)
+    } }
+    out
+}
+
+/// How far a place is from a box with round corners, and from a triangle; less than 0 inside.
+priv fn from_box(x: f32, y: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let a = x.abs() - hw + r
+    let b = y.abs() - hh + r
+    (a.max(0.0) * a.max(0.0) + b.max(0.0) * b.max(0.0)).sqrt() + a.max(b).min(0.0) - r
+}
+priv fn from_triangle(x: f32, y: f32, c: [(f32, f32); 3]) -> f32 {
+    let best: f32 = 1.0e18
+    let all_left = true
+    let all_right = true
+    for i in 0..3u64 {
+        let a = c[i]
+        let b = c[(i + 1) % 3]
+        let ex = b.0 - a.0
+        let ey = b.1 - a.1
+        let px = x - a.0
+        let py = y - a.1
+        let t = ((px * ex + py * ey) / (ex * ex + ey * ey).max(1.0e-9)).max(0.0).min(1.0)
+        let dx = px - ex * t
+        let dy = py - ey * t
+        best = best.min(dx * dx + dy * dy)
+        let side = ex * py - ey * px
+        if side < 0.0 { all_left = false }
+        if side > 0.0 { all_right = false }
+    }
+    if all_left || all_right { -best.sqrt() } else { best.sqrt() }
+}
+struct Bubble { x: f32, y: f32, w: f32, h: f32, round: f32, tip: Option<(f32, f32)>, colour: u32, edge: f32, ink: u32, much: f32 }
+priv fn Canvas.balloon(mut c: Canvas, b: Bubble) {
+    if !(b.w > 0.0 && b.h > 0.0) { return }
+    let mx = b.x + b.w * 0.5
+    let my = b.y + b.h * 0.5
+    let tail: Option<[(f32, f32); 3]> = .None
+    if b.tip is .Some(t) {
+        let dx = t.0 - mx
+        let dy = t.1 - my
+        let far = (dx * dx + dy * dy).sqrt()
+        if far > 1.0 {
+            // Its foot is inside, where the way to the tip goes through the smaller side.
+            let wide = (b.h.min(b.w) * 0.2).max(2.0)
+            let fx = mx + (dx * 0.45).max(-b.w * 0.5 + b.round).min(b.w * 0.5 - b.round)
+            let fy = my + (dy * 0.45).max(-b.h * 0.3).min(b.h * 0.3)
+            let ux = t.0 - fx
+            let uy = t.1 - fy
+            let n = (ux * ux + uy * uy).sqrt().max(1.0)
+            tail = .Some([(fx - uy / n * wide, fy + ux / n * wide), (fx + uy / n * wide, fy - ux / n * wide), t])
+        }
+    }
+    let low = (b.x, b.y)
+    let high = (b.x + b.w, b.y + b.h)
+    if b.tip is .Some(t) {
+        low = (low.0.min(t.0), low.1.min(t.1))
+        high = (high.0.max(t.0), high.1.max(t.1))
+    }
+    let out = b.edge + 2.0
+    let x0 = (low.0 - out).max(0.0).to_u64()
+    let y0 = (low.1 - out).max(0.0).to_u64()
+    let x1 = std.num.min((high.0 + out).max(0.0).to_u64() + 1, c.w)
+    let y1 = std.num.min((high.1 + out).max(0.0).to_u64() + 1, c.h)
+    let half = b.edge * 0.5
+    for y in y0..y1 { for x in x0..x1 {
+        let px = x.to_f32() + 0.5
+        let py = y.to_f32() + 0.5
+        let d = from_box(px - mx, py - my, b.w * 0.5, b.h * 0.5, b.round)
+        if tail is .Some(t) { d = d.min(from_triangle(px, py, t)) }
+        let any = (0.5 - d + half).max(0.0).min(1.0)
+        if any <= 0.0 { continue }
+        let fill = (0.5 - d - half).max(0.0).min(1.0)
+        let mix = fill / any
+        lay(mut c.pixels, (y * c.w + x) * 4, part_of(b.ink, 0) * (1.0 - mix) + part_of(b.colour, 0) * mix, part_of(b.ink, 1) * (1.0 - mix) + part_of(b.colour, 1) * mix, part_of(b.ink, 2) * (1.0 - mix) + part_of(b.colour, 2) * mix, any * b.much)
+    } }
+}
+/// What covers a place, from 0 to 255, in a part of the picture that can lie between two rows.
+fn Canvas.stamp(mut c: Canvas, mask: [u8], w: u64, h: u64, x: i64, y: f32, colour: u32, much: f32) {
+    if w == 0 || h == 0 || much <= 0.0 { return }
+    let top = y.floor()
+    let low = y - top
+    let (r, g, b) = (part_of(colour, 0), part_of(colour, 1), part_of(colour, 2))
+    let first = top.to_i64()
+    for j in 0..h + 1 {
+        let at = first + j.to_i64()
+        if at < 0 || at >= c.h.to_i64() { continue }
+        for i in 0..w {
+            let to = x + i.to_i64()
+            if to < 0 || to >= c.w.to_i64() { continue }
+            let here = if j < h { mask[j * w + i].to_f32() } else { 0.0 }
+            let above = if j > 0 { mask[(j - 1) * w + i].to_f32() } else { 0.0 }
+            let a = here * (1.0 - low) + above * low
+            if a > 0.0 { lay(mut c.pixels, (at.to_u64() * c.w + to.to_u64()) * 4, r, g, b, a / 255.0 * much) }
+        }
+    }
+}
+/// The sheet laid over a picture of the same size, three bytes a pixel.
+pub fn Canvas.over(c: Canvas, mut rgb: Vec<u8>) {
+    if rgb.len() != c.w * c.h * 3 { return }
+    for i in 0..c.w * c.h {
+        let a = c.pixels[i * 4 + 3].to_u32()
+        if a == 0 { continue }
+        for k in 0..3u64 { rgb[i * 3 + k] = ((c.pixels[i * 4 + k].to_u32() * a + rgb[i * 3 + k].to_u32() * (255 - a) + 127) / 255).to_u8() }
+    }
+}
+
+/// The same words for the same picture, to tell one from another by.
+pub fn Item.told(it: Item) -> str {
+    match it {
+        .Ground { colour, look } => "G $colour $look"
+        .Row { face, words, x, y, px, colour, edge, ink, fall, much } => "R $face $x $y $px $colour $edge $ink $fall $much $words"
+        .Balloon { x, y, w, h, round, tip, colour, edge, ink, much } => "B $x $y $w $h $round ${if tip is .Some(t) { "${t.0} ${t.1}" } else { "" }} $colour $edge $ink $much"
+    }
+}
+/// All of it in that order, on a clear sheet.
+pub fn draw(mut c: Case, items: [Item], w: u64, h: u64) -> Canvas {
+    let out = Canvas { w, h, pixels: [] }
+    for it in items { if it is .Ground { colour, look } {
+        let of = (w, h, colour, look)
+        if c.ground_of != of || c.ground.is_empty() {
+            c.ground = ground(w, h, colour, look)
+            c.ground_of = of
+        }
+        out.pixels = c.ground.clone()
+    } }
+    if out.pixels.is_empty() { out = Canvas.new(w, h) }
+    for it in items {
+        match it {
+            .Ground { .. } => {}
+            .Row { face, words, x, y, px, colour, edge, ink, fall, much } => c.row(mut out, Letters { face, words: words.clone(), x, y, px, colour, edge, ink, fall, much })
+            .Balloon { x, y, w, h, round, tip, colour, edge, ink, much } => out.balloon(Bubble { x, y, w, h, round, tip, colour, edge, ink, much })
+        }
+    }
+    out
+}

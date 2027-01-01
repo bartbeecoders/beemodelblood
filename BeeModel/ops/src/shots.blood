@@ -61,6 +61,7 @@ priv fn told_shot(s: bee_scene.Scene, mut to: bee_files.Shot, g: bee_commands.Gi
     }
     if g.text("scene") is .Some(t) { to.scene = on_a_line(t, 200) }
     if g.number("every") is .Some(v) { to.hold = match every_asked(v) { .Ok(n) => n, .Err(why) => return .Err(why.clone()) } }
+    if told_card(mut to, g) is .Err(why) { return .Err(why.clone()) }
     if g.text("lines") is .Some(t) {
         if t.len() > bee_scene.TELLS { return .Err("that is too long") }
         to.lines = match lines_read(s, t) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
@@ -117,13 +118,20 @@ pub fn script_told(s: bee_scene.Scene) -> str {
         }
         out.push("${k + 1}. ${shot_in_short(s, k)}\n")
         if !m.shots[k].about.trim().is_empty() { out.push("${m.shots[k].about.trim()}\n") }
+        for t in m.shots[k].texts { out.push("    (Written: ${words_written(s, t).replace(HEADING, "").replace("\n\n", "\n").replace("\n", " / ").trim()})\n") }
         for l in m.shots[k].lines { if !l.words.trim().is_empty() { out.push("    ${speaker(s, l).upper()}: ${l.words.trim()}\n") } }
         out.push("\n")
     }
     out.trim_end()
 }
 /// The first shot of a scene, which is all shots after it that have the same heading.
-pub fn begins_scene(m: bee_files.Movie, k: u64) -> bool { if k == 0 { !m.shots[k].scene.is_empty() || m.shots.any({ s => !s.scene.is_empty() }) } else { m.shots[k].scene != m.shots[k - 1].scene } }
+pub fn begins_scene(m: bee_files.Movie, k: u64) -> bool {
+    // A card belongs to no scene, and doesn't end one.
+    if m.shots[k].card.is_some() { return false }
+    let before = k
+    while before > 0 && m.shots[before - 1].card.is_some() { before -= 1 }
+    if before == 0 { !m.shots[k].scene.is_empty() || m.shots.any({ s => !s.scene.is_empty() }) } else { m.shots[k].scene != m.shots[before - 1].scene }
+}
 /// How many frames a shot needs for what is said in it, with a breath after it, in quarters of a second.
 pub fn frames_to_say(s: bee_files.Shot, rate: f32) -> i32 { std.num.max((((bee_scene.spoken(s) + 0.5) * 4.0).ceil() * 0.25 * rate).ceil().min(1.0e6).to_i32(), 1) }
 /// A new camera where one looks from.
@@ -195,6 +203,10 @@ priv fn add_shot_by(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
     let placed = g.text("before").is_some() && n > 0
     let still = placed && !e.scene.moves()
     if placed { after = .Some(std.num.max(at, 1) - 1) }
+    // A card says nothing of where the scene is.
+    while after is .Some(k) && e.scene.movie.shots[k].card.is_some() { after = if k > 0 { .Some(k - 1) } else { .None } }
+    let card = (g.text("card") is .Some(c) && !c.trim().is_empty()) || g.text("look").is_some()
+    if card { after = .None }
     let film = e.scene.film
     let new = bee_files.Shot { id: 0, name: g.text("name") ?? "", start: film.first, length: std.num.max((SHOT_LASTS * film.rate).round().to_i32(), 1) }
     if after is .Some(k) {
@@ -210,7 +222,7 @@ priv fn add_shot_by(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
     if told_shot(e.scene, mut new, g) is .Err(why) { return .Err(why.clone()) }
     // What is said has to fit in it.
     if g.number("end").is_none() && g.number("seconds").is_none() && !new.lines.is_empty() { new.length = std.num.min(std.num.max(new.length, frames_to_say(new, film.rate)), 1_000_001 - new.start) }
-    if g.flag("here") == .Some(true) || (new.camera.is_none() && e.scene.eye().is_none() && g.text("camera").is_none()) { new.camera = .Some(camera_for_shot(mut e)) }
+    if g.flag("here") == .Some(true) || (!card && new.camera.is_none() && e.scene.eye().is_none() && g.text("camera").is_none()) { new.camera = .Some(camera_for_shot(mut e)) }
     let .Some(id) = e.scene.add_shot(new, at) else { return .Err("there are too many shots") }
     if g.number("start").is_none() && still { e.scene.make_room(id) }
     let k = e.scene.shot_at(id) ?? 0
@@ -253,7 +265,8 @@ priv fn cut_shot(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
     let had = e.scene.movie.shots[k].clone()
     let f = if g.number("at") is .Some(v) { frame_of(v) } else { e.scene.frame() }
     if f <= had.start || f >= bee_scene.shot_end(had) { return .Err("go to a frame in the middle of ${had.name} first: it goes from ${had.start} to ${bee_scene.shot_end(had) - 1}, and is cut before the frame that is shown") }
-    let new = bee_files.Shot { view: .None, about: "", lines: [], start: f, length: bee_scene.shot_end(had) - f, ..had.clone() }
+    if had.card.is_some() { return .Err("${had.name} is a card: there is nothing to cut in it") }
+    let new = bee_files.Shot { view: .None, about: "", lines: [], texts: [], start: f, length: bee_scene.shot_end(had) - f, ..had.clone() }
     if g.text("camera") is .Some(_) {
         let own = match told_camera(e.scene, g) { .Ok(c) => c, .Err(why) => return .Err(why.clone()) }
         new.camera = own
@@ -365,6 +378,7 @@ priv fn movie_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str
             if g.number("seconds").is_some() { e.scene.movie.seconds = long.round().to_u32() }
             .Ok("")
         }
+        "film.text" => said_order(mut e.scene, g)
         "film.motion" => move_as_drawn(mut e.scene, g)
         "film.script" => .Ok(script_told(e.scene))
         "film.thumbnail" => thumb_order(mut e, g)
@@ -429,11 +443,14 @@ priv fn each_shot(s: bee_scene.Scene) -> Vec<str> {
     let out: Vec<str> = []
     for k in 0..s.movie.shots.len() {
         let shot: view bee_files.Shot = s.movie.shots[k]
-        let line = "${bee_commands.quoted(shot.name)} start=${shot.start} end=${bee_scene.shot_end(shot) - 1} seconds=${in_short(shot.length.to_f32() / s.film.rate)} camera=${named_or(s, s.shot_eye(k), "none")}"
+        let line = "${bee_commands.quoted(shot.name)} start=${shot.start} end=${bee_scene.shot_end(shot) - 1} seconds=${in_short(shot.length.to_f32() / s.film.rate)}${if shot.card.is_some() { "" } else { " camera=${named_or(s, s.shot_eye(k), "none")}" }}"
         if shot.set != 0 { line.push(" set=${bee_commands.quoted(folder_called(s, shot.set))}") }
         if !s.roles(bee_scene.SOMEBODY).is_empty() { line.push(" who=${bee_commands.quoted(std.text.join(folk_in(s, k), ", "))}") }
         if view_in_short(s, k) is .Some(v) { line.push(" shows=${bee_commands.quoted(v)}") }
         if shot.hold != 0 { line.push(" every=${shot.hold}") }
+        if shot.card is .Some(c) { line.push(" card=${ink_told(c.colour)}${if c.look == 0 { "" } else { " look=${CARD_LOOKS[c.look.to_u64()]}" }}") }
+        if shot.said != 0 { line.push(" said=${SAID_AS[(shot.said - 1).to_u64()]}") }
+        if !shot.texts.is_empty() { line.push(" written=${bee_commands.quoted(std.text.join([WRITING_KINDS[t.kind.to_u64()].clone() for t in shot.texts], ", "))}") }
         if !shot.scene.is_empty() { line.push(" scene=${bee_commands.quoted(shot.scene)}") }
         if !shot.about.is_empty() { line.push(" about=${bee_commands.quoted(shot.about)}") }
         if !shot.lines.is_empty() {
@@ -455,7 +472,7 @@ priv fn movie_told(s: bee_scene.Scene, all: bool) -> Option<bee_mcp.Json> {
     if m.title.is_empty() && m.script.is_empty() && m.idea.is_empty() && m.roles.is_empty() && m.shots.is_empty() { return if all { .Some(text_json("there is none yet: film.set, film.cast and shot.add make one")) } else { .None } }
     let long = in_short(s.film_frames().to_f32() / s.film.rate)
     if !all { return .Some(text_json("${if m.title.is_empty() { "a film" } else { bee_commands.quoted(m.title) }} of $long s in ${m.shots.len()} shots, with ${s.roles(bee_scene.SOMEBODY).len()} characters and ${s.roles(bee_scene.PLACE).len()} sets: ask with \"film\" true for all of it")) }
-    .Some(bee_mcp.Json.map([("title", text_json(m.title)), ("idea", text_json(shorter(m.idea, 20_000))), ("story", text_json(shorter(m.script, 20_000))), ("description", text_json(shorter(m.blurb, 20_000))), ("sources", .List([text_json(origin_told(o)) for o in origins(s)])), ("everyFrames", .Number(std.num.max(m.hold, 1).to_f64())), ("wantedSeconds", .Number(m.seconds.to_f64())), ("seconds", text_json(long)), ("roles", .List([role_told(s, r) for r in m.roles])), ("shots", .List([text_json(l) for l in each_shot(s)])), ("actions", .List([text_json(l) for l in all_acts(s)])), ("voices", .List([text_json(voice_told(s, f)) for f in who_speak(s)])), ("sounds", .List([text_json(l) for l in clips_listed(s)]))]))
+    .Some(bee_mcp.Json.map([("title", text_json(m.title)), ("idea", text_json(shorter(m.idea, 20_000))), ("story", text_json(shorter(m.script, 20_000))), ("description", text_json(shorter(m.blurb, 20_000))), ("sources", .List([text_json(origin_told(o)) for o in origins(s)])), ("everyFrames", .Number(std.num.max(m.hold, 1).to_f64())), ("wantedSeconds", .Number(m.seconds.to_f64())), ("seconds", text_json(long)), ("roles", .List([role_told(s, r) for r in m.roles])), ("shots", .List([text_json(l) for l in each_shot(s)])), ("actions", .List([text_json(l) for l in all_acts(s)])), ("voices", .List([text_json(voice_told(s, f)) for f in who_speak(s)])), ("sounds", .List([text_json(l) for l in clips_listed(s)])), ("written", text_json(writings_listed(s)))]))
 }
 priv fn who_speak(s: bee_scene.Scene) -> Vec<u32> {
     let out: Vec<u32> = [0]

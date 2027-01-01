@@ -12,6 +12,7 @@
 #   ./run.sh voices             the same film to be heard: spoken lines, somebody who tells it, and music; Shift+Space plays it
 #   ./run.sh cartoon            the same film, drawn: flat colours and lines of ink; Properties, Material, Cartoon changes that
 #   ./run.sh youtube            the same film, with Properties at the folder for YouTube: Make the folder makes it, with all that goes with it
+#   ./run.sh titles             that film with a title, balloons, subtitles and credits in its pictures
 #   ./run.sh get-voices [small] fetch the program and the voices that speak new lines, 0.4 GB, into your home (tools/voices.sh)
 #   ./run.sh film               a small film of a bee: four shots, two sets, two characters; Shift+Space plays it
 #   ./run.sh script             the same film with its script beside the view: change it, or let the assistant write one from an idea
@@ -57,6 +58,7 @@
 #   ./run.sh reaching           test hands that take, hold and reach, feet on steps and eyes that follow, without a window (tools/test_hands.sh)
 #   ./run.sh squashing          test squash and stretch, and drawings that stay for some frames, without a window (tools/test_squash.sh)
 #   ./run.sh checking           test the check and the repair of shots, by hand and by an AI, without a window (tools/test_checks.sh)
+#   ./run.sh titling            test titles, balloons, subtitles and credits, without a window (tools/test_titles.sh)
 #   ./run.sh talking            test faces, spoken lines and voices, without a window (tools/test_faces.sh)
 #   ./run.sh sounding           test voices, sounds and films with sound, without a window (tools/test_sound.sh)
 #   ./run.sh drawing            test the cartoon look, without a window (tools/test_cartoon.sh)
@@ -124,7 +126,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | squash | mistakes | camera | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    titles | falling | breaking | squash | mistakes | camera | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -145,6 +147,7 @@ case "$what" in
     squashing) build_model; tools/test_squash.sh ;;
     checking) build_model; tools/test_checks.sh "$@" ;;
     shooting) build_model; tools/test_camera.sh ;;
+    titling) build_model; tools/test_titles.sh "$@" ;;
     drawing) build_model; tools/test_cartoon.sh ;;
     talking) build_model; tools/test_faces.sh ;;
     acting) build_model; tools/test_actions.sh ;;

@@ -294,6 +294,12 @@ Properties, Film, Shot says whom it shows, and past whom; to whom a pan turns; a
 
 In a script that is `run shot.camera name=Crumbs view=Shoulder who=Mika over=Otto`, `run shot.camera view=Close-up who=Otto to=Miso` for a pan, or `run shot.camera view=Full who=Miso move=Follow`. `./run.sh shooting` tests all this.
 
+`./run.sh titles` opens the film about the last cookie with words in its pictures. Text, in the head of the Film, has it all: a title before the film, credits after it, and words between two shots, each on a card of its own; a title or a text in the shot that is looked at; and what is said, as subtitles, in balloons, or both. A card is a shot too, so it can be moved, made longer and taken out like one, but it takes no time from the scene.
+
+Properties, Film, has what is said and how large the letters are for the whole film. For a shot it has the same, and each text with its words, colour, size and place, how it comes, after how many seconds and for how long. A line that begins with `# ` is a heading. A title without words is that of the film, and credits without words name who plays in it and whose work is in it. Words are put on after a shot is drawn, so a film with other words is made in seconds.
+
+In a script that is `run text.add kind=Title card=Night look=Rays`, `run text.add kind=Text words="The End" place=Bottom`, `run text.add kind=Credits card=Night` or `run film.text said=Balloons`. `./run.sh titling` tests all this.
+
 ### Checking the shots
 
 `./run.sh mistakes` opens a little film with a mistake in each shot but the first. Check, in the head of the Film, looks all shots through and marks them: a foot in the floor or in a thing, somebody above the floor, a face that is hidden, turned away, too small or outside the picture, a head that the edge cuts off. Properties, Film, Shot says it in words, with measures, and goes to the frame where it is worst.

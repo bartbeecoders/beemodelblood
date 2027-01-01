@@ -21,7 +21,7 @@ static VkQueryPool queries; static float ns_per_tick; static uint64_t tick_mask;
 static char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 typedef BeeBuf Buf; typedef BeeImg Img;
 static const BeeContent *content;
-static Buf ui_buf[FRAMES], shot; static Img target, atlas, images[3]; static uint32_t image_w[3], image_h[3]; static VkSampler smooth; static int tw, th;
+static Buf ui_buf[FRAMES], shot; static Img target, atlas, images[4]; static uint32_t image_w[4], image_h[4]; static VkSampler smooth; static int tw, th;
 static unsigned frame_no; // frames submitted
 static VkDescriptorSetLayout dsl; static VkDescriptorPool dpool; static VkDescriptorSet dset; static VkSampler sampler;
 static VkPipelineLayout layout; static VkPipeline ui_pipe;
@@ -217,15 +217,15 @@ bool gpu_open(void) {
     TRY(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * FRAMES}, 0, &queries));
     TRY(vkCreateSampler(dev, &(VkSamplerCreateInfo){.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE}, 0, &sampler)); // nearest: glyphs sit on whole pixels
     TRY(vkCreateSampler(dev, &(VkSamplerCreateInfo){.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE}, 0, &smooth));
-    TRY(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = (VkDescriptorSetLayoutBinding[]){{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}}}, 0, &dsl));
-    TRY(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &(VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}}, 0, &dpool));
+    TRY(vkCreateDescriptorSetLayout(dev, &(VkDescriptorSetLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = (VkDescriptorSetLayoutBinding[]){{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}}}, 0, &dsl));
+    TRY(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &(VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5}}, 0, &dpool));
     TRY(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dpool, .descriptorSetCount = 1, .pSetLayouts = &dsl}, &dset));
     TRY(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128}}, 0, &layout));
     VkVertexInputAttributeDescription ua[5]; for (uint32_t i = 0; i < 5; i++) ua[i] = (VkVertexInputAttributeDescription){i, 0, VK_FORMAT_R32G32B32A32_SFLOAT, i * 16};
     VkPipelineVertexInputStateCreateInfo none = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO}, ui = none;
     ui.vertexBindingDescriptionCount = 1;
     ui.pVertexBindingDescriptions = &(VkVertexInputBindingDescription){0, UI_STRIDE, VK_VERTEX_INPUT_RATE_INSTANCE}; ui.vertexAttributeDescriptionCount = 5; ui.pVertexAttributeDescriptions = ua;
-    for (uint32_t i = 0; i < 3; i++) if (bee_image(i, (uint8_t[3]){0}, 3, 1, 1) != 1) return false; // so that there is always one
+    for (uint32_t i = 0; i < 4; i++) if (bee_image(i, (uint8_t[4]){0}, i < 3 ? 3 : 4, 1, 1) != 1) return false; // so that there is always one
     return pipeline(&ui_pipe, ui_vs, sizeof ui_vs, ui_fs, sizeof ui_fs, &ui, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
 }
 
@@ -263,13 +263,14 @@ int32_t bee_atlas(const uint8_t *px, size_t n, uint32_t w, uint32_t h) {
     return lost ? -1 : r;
 }
 
-// One of the two images that the UI can show (mode 3), 0 or 1: w * h * 3 bytes of RGB, as a screen has them. As bee_atlas.
+// One of the images that the UI can show (mode 3), 0 to 2: w * h * 3 bytes of RGB, as a screen has them; 3, which lies over what is there: RGBA. As bee_atlas.
 int32_t bee_image(uint32_t which, const uint8_t *rgb, size_t n, uint32_t w, uint32_t h) {
-    if (!dev || which > 2 || !w || !h || w > 16384 || h > 16384 || n != (size_t)w * h * 3) return 0;
+    if (!dev || which > 3 || !w || !h || w > 16384 || h > 16384 || n != (size_t)w * h * (which < 3 ? 3 : 4)) return 0;
     Buf s; VkCommandBuffer c; Img *image = &images[which];
     if (!bee_buf_new(&s, (size_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false)) return 0;
     uint32_t *p = s.p;
-    for (size_t i = 0; i < (size_t)w * h; i++) p[i] = rgb[i * 3] | (uint32_t)rgb[i * 3 + 1] << 8 | (uint32_t)rgb[i * 3 + 2] << 16 | 0xff000000u;
+    if (which == 3) memcpy(p, rgb, n);
+    else for (size_t i = 0; i < (size_t)w * h; i++) p[i] = rgb[i * 3] | (uint32_t)rgb[i * 3 + 1] << 8 | (uint32_t)rgb[i * 3 + 2] << 16 | 0xff000000u;
     const VkImageAspectFlags a = VK_IMAGE_ASPECT_COLOR_BIT; const VkPipelineStageFlags2 fs = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, copy = VK_PIPELINE_STAGE_2_COPY_BIT;
     bool new = !image->v || image_w[which] != w || image_h[which] != h, r = true;
     if (new) { // the one that is shown stays until there is another
@@ -455,7 +456,7 @@ void gpu_close(void) {
         if (content) { content->close(); content = 0; }
         for (int i = 0; i < FRAMES; i++) { bee_buf_free(&ui_buf[i]); vkDestroyFence(dev, fence[i], 0); vkDestroySemaphore(dev, got_sem[i], 0); }
         for (int i = 0; i < 8; i++) vkDestroySemaphore(dev, done_sem[i], 0);
-        bee_img_free(&target); bee_img_free(&atlas); bee_img_free(&images[0]); bee_img_free(&images[1]); bee_img_free(&images[2]); vkDestroySampler(dev, smooth, 0);
+        bee_img_free(&target); bee_img_free(&atlas); bee_img_free(&images[0]); bee_img_free(&images[1]); bee_img_free(&images[2]); bee_img_free(&images[3]); vkDestroySampler(dev, smooth, 0);
         vkDestroyPipeline(dev, ui_pipe, 0);
         vkDestroyPipelineLayout(dev, layout, 0); vkDestroyDescriptorPool(dev, dpool, 0); vkDestroyDescriptorSetLayout(dev, dsl, 0);
         vkDestroySampler(dev, sampler, 0); vkDestroyQueryPool(dev, queries, 0); vkDestroyCommandPool(dev, pool, 0);
