@@ -540,6 +540,19 @@ only the haze.
 
 In a script that is `run render.fog amount=0.02 height=3 color=0.9,0.95,1 beams=2`, `run render.fog off=true`, `run shot.set name=Attic fog=0.07` and `run key.insert name=Fog what=Amount value=0.05 frame=90`. `./run.sh fogs` tests all this.
 
+### Rain, snow and storms
+
+`./run.sh weather` opens four shots: a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry. Shift+Space plays them one after the other, and F12 makes a picture.
+
+Add, Weather has it rain over the scene, as does Weather over the scene in Properties, Render. What falls is Rain, Snow or a Storm, and Amount how much, 1 as usual. Wet ground, or Snow lies, is how wet or how white what faces up is: that is set, and doesn't come
+by itself from what falls. Wind is in metres a second, and flags, hair and cloth feel it too. The sky gets clouds, and the air a little haze, unless the scene has fog. Amount and Lying can have keys. In the Film each shot can have a weather of its own, among its values in Properties.
+
+What falls is made anew for each frame around whoever looks, near drops small and far ones larger and fewer. Each drop has its place in the world, so a camera moves through them, and a frame always looks the same. A map of how high everything is, seen from above and 80 metres
+wide, says what is under a roof: there nothing falls, and nothing gets wet or white. A folder in which two things or more have a name that ends in "wall" is a room, and has a roof for the weather though it has none to be seen. A shot that shows only rooms is dry, and hears the rain muffled.
+Characters get a little wet, but snow doesn't lie on them. In `View` and `Draft` puddles mirror only the sky; final pictures show the houses in them.
+
+In a script that is `run render.weather kind=Snow amount=1.5 lying=0.9 wind=3 toward=90`, `run render.weather off=true`, `run shot.set name=Home weather=Storm falls=1` and `run key.insert name=Weather what=Amount value=0 frame=1`. `./run.sh weathers` tests all this.
+
 ### Drafts
 
 `./run.sh draft` opens that drawn film with its pictures set to Draft: F12 makes one in about a second, and Render, Film… the whole film.

@@ -1,0 +1,74 @@
+/// What rain and snow do to what they get to: wet ground is darker and smoother, with puddles where it lies level, and snow lies on what faces up. Where a roof or a
+/// tree is over it, it is as it was. `soak.glsl` of the view does the same, for all its ways of drawing.
+namespace bee_render
+
+/// So far under the height of what is there, in metres, a place still counts as not covered.
+const UNDER: f32 = 0.25
+@inline priv fn tangled(x: i32, y: i32) -> f32 {
+    let h = (x + 1_000_000).to_u32().wrapping_mul(0x8da6_b343) ^ (y + 1_000_000).to_u32().wrapping_mul(0xd816_3841)
+    h = (h ^ h >> 13).wrapping_mul(0x9e37_79b1)
+    ((h ^ h >> 16) & 0xff_ffff).to_f32() / 16777216.0
+}
+/// Soft spots, about one for each step: from 0 to 1.
+priv fn spotted(x: f32, y: f32) -> f32 {
+    let (i, j) = (x.floor(), y.floor())
+    let (u, v) = (x - i, y - j)
+    u = u * u * (3.0 - 2.0 * u)
+    v = v * v * (3.0 - 2.0 * v)
+    let (a, b) = (i.max(-9.0e5).min(9.0e5).to_i32(), j.max(-9.0e5).min(9.0e5).to_i32())
+    let low = tangled(a, b) * (1.0 - u) + tangled(a + 1, b) * u
+    let high = tangled(a, b + 1) * (1.0 - u) + tangled(a + 1, b + 1) * u
+    low * (1.0 - v) + high * v
+}
+@inline priv fn ramp(low: f32, high: f32, v: f32) -> f32 {
+    let t = ((v - low) / (high - low)).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+/// How open to the sky a place is, from 0 to 1.
+priv fn open_at(w: [u32], at: bee_scene.Vec3) -> f32 {
+    let n = std.f32.from_bits(w[5])
+    let x = (at.x - std.f32.from_bits(w[2])) * std.f32.from_bits(w[4]) - 0.5
+    let y = (at.y - std.f32.from_bits(w[3])) * std.f32.from_bits(w[4]) - 0.5
+    if !(x >= 0.0 && y >= 0.0 && x < n - 1.0 && y < n - 1.0) { return 1.0 }
+    let (i, j) = (x.to_u64(), y.to_u64())
+    let (u, v) = (x - i.to_f32(), y - j.to_f32())
+    let least = (at.z + UNDER - std.f32.from_bits(w[6])) / std.f32.from_bits(w[7])
+    let sum: f32 = 0.0
+    for k in 0..4u64 {
+        let c = (j + k / 2) * n.to_u64() + i + k % 2
+        let high = (w[bee_scene.SOAK_HEAD + c / 2] >> (if c % 2 == 0 { 0u32 } else { 16u32 }) & 0xffff).to_f32()
+        if high <= least { sum += (if k % 2 == 0 { 1.0 - u } else { u }) * (if k / 2 == 0 { 1.0 - v } else { v }) }
+    }
+    sum
+}
+/// What it is made of there. `soaks`: how much of it the thing gets, as `Scene.soaks` has it. `looks`: where the surface seems to look.
+fn Matter.soaked(m: Matter, w: [u32], soaks: u32, at: bee_scene.Vec3, looks: bee_scene.Vec3) -> Matter {
+    if w.is_empty() || soaks > 1 || m.glass > 0.0 { return m }
+    let snow = std.f32.from_bits(w[0]) > 1.5
+    if snow && soaks > 0 { return m }
+    // A wall is as open as what is before it.
+    let open = open_at(w, vec(at.x + looks.x * 0.25, at.y + looks.y * 0.25, at.z))
+    if !(open > 0.0) { return m }
+    let lies = std.f32.from_bits(w[1])
+    let some = spotted(at.x * 0.7, at.y * 0.7) * 0.65 + spotted(at.x * 2.6 + 17.0, at.y * 2.6 + 5.0) * 0.35
+    let out = m
+    if snow {
+        let c = open * ramp(0.05, 0.3, looks.z) * ramp(0.28, 0.5, looks.z * 0.62 + (some - 0.5) * 0.55 + (lies - 0.5) * 0.75)
+        if !(c > 0.0) { return m }
+        out.base = m.base.times(1.0 - c).plus(vec(0.83, 0.86, 0.92).times(c))
+        out.metallic = m.metallic * (1.0 - c)
+        out.roughness = m.roughness + (0.9 - m.roughness) * c
+        return out
+    }
+    let wet = open * lies * (0.4 + 0.6 * looks.z.max(0.0)) * (if soaks > 0 { 0.5 } else { 1.0 })
+    out.base = m.base.times(1.0 - 0.42 * wet * (1.0 - m.metallic))
+    out.roughness = m.roughness + (m.roughness.min(0.24) - m.roughness) * 0.8 * wet
+    if soaks > 0 { return out }
+    let from = 0.86 - 0.4 * lies
+    let pool = open * ramp(0.965, 0.985, looks.z) * ramp(from, from + 0.05, some)
+    if !(pool > 0.0) { return out }
+    // What is drawn mirrors nothing, so there a puddle has the colour of the sky.
+    out.base = if m.steps > 0.0 { out.base.times(1.0 - 0.6 * pool).plus(vec(0.5, 0.58, 0.68).times(0.6 * pool)) } else { out.base.times(1.0 - 0.45 * pool) }
+    out.roughness += (0.03 - out.roughness) * pool
+    out
+}
