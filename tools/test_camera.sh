@@ -33,7 +33,7 @@ film)
     has "shows=\"Over Otto's shoulder at Mika\""; has "shows=\"Over Otto's shoulder at Mika, moves in\""
     has 'menu "Shows" Over the shoulder'; has 'menu "Of" Mika'; has 'menu "Past" Otto'; has 'menu "Movement" Moves in'
     echo "ok: the menu Camera gives a shot a view and a movement, and Properties has them"
-    said="$(do_it camera --size 1500x1000 --do 'wait 1; click Shot Miso; run app.tab name=Film; wait 1; click Shows; wait 1; click Close-up; wait 1; run shot.list; click Turns to; wait 1; click Mika; wait 1; run shot.list; key ctrl+z; key ctrl+z; wait 1; run shot.list')"
+    said="$(do_it camera --size 1500x1000 --do 'wait 1; click Shot Miso; run app.tab name=Film; wait 1; click Shows; wait 1; click Close-up; wait 1; run shot.list; reveal Turns to; click Turns to; wait 1; click Mika; wait 1; run shot.list; key ctrl+z; key ctrl+z; wait 1; run shot.list')"
     has 'shows="Close-up of Otto, pans to Miso"'; has 'shows="Close-up of Otto, pans to Mika"'
     [[ "$(grep -cF 'shows="Medium shot of Otto, pans to Miso"' <<<"$said")" == 1 ]] || fail "undo: $said"
     echo "ok: the values in Properties change it, and undo takes that back"
