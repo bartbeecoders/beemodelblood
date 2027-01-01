@@ -3,7 +3,7 @@
 # photograph, in the panels, in files, in pictures and in films.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-model="$PWD/build/beemodel"
+model="$PWD/build/beemodel"; bars="$PWD/BeeModel/blend/samples/skin/bars_45.blend"
 fail() { head -c 6000 <<<"FAIL: $*" >&2; exit 1; }
 HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME XDG_DATA_HOME
 trap 'rm -rf "$HOME"' EXIT
@@ -55,6 +55,16 @@ said="$(do_it --do "$ear; $small; run render.start device=CPU; run render.save p
 read -r r g b _ <<<"$(part skin.png 0.47 0.48 0.51 0.64)"; read -r r0 _ _ _ <<<"$(part paint.png 0.47 0.48 0.51 0.64)"
 ((r > r0 + 30 && r > g * 2)) || fail "the ear doesn't glow: $r $g $b, and $r0 as paint: $said"
 echo "ok: an ear with a lamp behind it glows red ($r $g $b, and $r0 as paint)"
+
+# Four plates of Blender's with the light behind them, which goes through more of them the less deep they are for it: as Cycles of Blender 4.5 shows them,
+# by 64 samples and without taking out the grain.
+said="$(do_it "$bars" --do "run render.set width=480 height=170 samples=32; run render.start device=CPU; run render.save path=~/bars.png")"
+at=(0.209 0.375 0.563 0.729); cycles=("76 122 131" "138 163 166" "184 194 195" "212 216 216")
+for i in 0 1 2 3; do
+    read -r r g b <<<"${cycles[i]}"; read -r r0 g0 b0 _ <<<"$(part bars.png "${at[i]}" 0.44 "0.$((10#${at[i]#0.} + 62))" 0.56)"
+    for d in $((r - r0)) $((g - g0)) $((b - b0)); do ((d <= 4 && d >= -4)) || fail "plate $i is $r0 $g0 $b0, and in Cycles $r $g $b: $said"; done
+done
+echo "ok: light goes through Blender's plates as in Cycles"
 
 # A ball that hangs in the air over nothing: whole in the middle, nothing in the corner, black shadow below it, and the same as a draft.
 ball='run select.all; run object.delete; run object.add kind=Sphere name=Ball at=0,0,0.7 size=1,1,1 color=0.9,0.2,0.1 smooth=true; run object.add kind=Light name=Lamp at=0,0,4 power=500; run object.add kind=Camera name=Eye at=0,-5,1.6 turn=78,0,0; run render.set sky=0,0.2,1 clear=true'

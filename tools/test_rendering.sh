@@ -31,7 +31,7 @@ P
 }
 small="run render.set width=160 height=90 samples=16"
 
-said="$(do_it --still --do "$small; key F12; run render.told; click Save picture; click Save picture; dump; click Replace it; run render.set exposure=2; run render.save path=~/bright; run render.save path=~/bright.png; run render.told; run render.save path=/no/such/a.png; run render.told")"
+said="$(do_it --still --do "$small; key F12; run render.told; reveal Save picture; click Save picture; reveal Save picture; click Save picture; dump; reveal Replace it; click Replace it; run render.set exposure=2; run render.save path=~/bright; run render.save path=~/bright.png; run render.told; run render.save path=/no/such/a.png; run render.told")"
 has "160 × 90    16 of 16 samples"; hasnt "No lights"; has 'button "Replace it"'; has "/bright.png is there already"; has "there is no such folder"
 read -r w h dark <<<"$(png "$tmp/Untitled.png")"; read -r _ _ bright <<<"$(png "$tmp/bright.png")"
 [[ "$w $h" == "160 90" ]] && ((dark > 20 && bright > dark + 20)) || fail "the pictures: $w $h, $dark and $bright"
