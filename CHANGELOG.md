@@ -2,6 +2,19 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.49.0] - 2027-01-01
+
+Files for games, for 3D printers and for phones. `./run.sh game` writes Mika for Godot and Blender, and `./run.sh print` a coaster in two colours for your slicer.
+
+- A GLB of a character has its bones now, all ready actions as movements with a name of their own, such as Walk, Wave and Laugh, and the looks of its face as shapes: twelve of them, for the mouth, the eyes and the mood. What walks stays in one place, as games want it. Movement, in File, Export…, chooses between that and only what the film shows.
+- Bones can have the names of BeeModel, of Unity's Humanoid or of Mixamo, so that the movements you have there fit.
+- Such a GLB comes back as it went out: bones, skin, clothes and every movement, one after another in time. Its message says which frames each one has.
+- 3MF is new, for PrusaSlicer, OrcaSlicer and Bambu Studio: one thing of several parts, each with its name and its colour, in millimetres, standing on the bed. It can be imported too.
+- Before it is printed BeeModel says which part isn't closed and where, what is thinner than 0.8 mm, and whether it is larger than the printer. Printer, in File, Export…, knows common sizes, and As large as fits makes it so.
+- USDZ is new, for iPhones and Macs, which show such a file in the room as well: with materials and pictures, standing still.
+- `file.export path=mika.glb clips=all bones=Mixamo`, `clips=Walk,Wave`, `file.export path=x.3mf bed=256,256,256 fit=true` and `path=x.usdz` for scripts and the assistant.
+- Not yet: shapes of a face that a GLB file brings, and movement in USDZ.
+
 ## [0.48.0] - 2027-01-01
 
 Buildings for the streets of your films, each one different, with rooms behind every window. `./run.sh buildings` shows a street of ten by day, at night, past its windows and as a cartoon.
