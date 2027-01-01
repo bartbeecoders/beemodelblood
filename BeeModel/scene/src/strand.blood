@@ -1,0 +1,235 @@
+/// Strands: what is long and soft on somebody, as a tail, an ear or the end of a scarf, gets bones of its own along it, beside the standard ones. Each
+/// has only what it is given of a mesh: it never pulls on the body next to it. How they swing is in `swing.blood`.
+namespace bee_scene
+
+/// So many bones along one.
+pub const STRAND_MOST: u64 = 12
+/// What is made of a mesh. `line`: from where it is fixed to its tip, in the scene. `reach`: farther from the line than that, the mesh stays as it was.
+/// `side`: behind the numbers in the names, as `.L`.
+pub struct Tress { pub name: str, pub side: str = "", pub line: Vec<Vec3>, pub bones: u64, pub reach: f32, pub swing: Swing }
+
+priv fn line_long(l: [Vec3]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..l.len() { sum += l[i].minus(l[i - 1]).length() }
+    sum
+}
+/// So far along a line.
+priv fn along_line(l: [Vec3], far: f32) -> Vec3 {
+    let left = far
+    for i in 1..l.len() {
+        let d = l[i].minus(l[i - 1])
+        let long = d.length()
+        if left <= long && long > 0.0 { return l[i - 1].plus(d.times(left / long)) }
+        left -= long
+    }
+    l[l.len() - 1]
+}
+/// The same line in `n` parts of one length, as far as it goes round its bends.
+priv fn even_line(l: [Vec3], n: u64) -> Vec<Vec3> {
+    let long = line_long(l)
+    [along_line(l, long * i.to_f32() / n.to_f32()) for i in 0..n + 1]
+}
+priv fn smooth_step(t: f32) -> f32 {
+    let u = t.max(0.0).min(1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+/// How much of a point each bone along a line has; what is left of it stays with what it had.
+priv fn strand_share(l: [Vec3], reach: f32, p: Vec3) -> Vec<f32> {
+    let n = l.len() - 1
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let best: u64 = 0
+    let least = std.f32.INFINITY
+    let at: f32 = 0.0
+    for i in 0..n {
+        let d = l[i + 1].minus(l[i])
+        let t = p.minus(l[i]).dot(d) / d.dot(d).max(1.0e-30)
+        let far = p.minus(l[i].plus(d.times(t.max(0.0).min(1.0)))).length()
+        if far < least {
+            least = far
+            best = i
+            at = t
+        }
+    }
+    let whole = 1.0 - smooth_step((least / reach - 1.0) / 0.5)
+    if !(whole > 0.0) { return out }
+    // Around each joint the two bones at it share, over as much as half the length of one.
+    let wide: f32 = 0.5
+    let mine: f32 = 1.0
+    if best > 0 || at < wide {
+        let k = (1.0 - smooth_step((if best > 0 { at.max(0.0) } else { at }) / wide * 0.5 + 0.5)).max(0.0)
+        if best > 0 { out[best - 1] = k * whole }
+        mine -= k
+    }
+    if best + 1 < n {
+        let k = (1.0 - smooth_step((1.0 - at).max(0.0) / wide * 0.5 + 0.5)).max(0.0)
+        out[best + 1] = k * whole
+        mine -= k
+    }
+    out[best] = mine.max(0.0) * whole
+    out
+}
+
+/// Where a mesh is fixed to a bone, and the line from there to what is farthest on its surface.
+pub fn Scene.line_along(s: Scene, i: u64, on: u64) -> Result<Vec<Vec3>, str> {
+    let name = s.objects[i].name.clone()
+    if s.objects[i].what != .Mesh || s.meshes[s.objects[i].shown].points.len() < 8 { return .Err("$name has no shape that bones could go along") }
+    let .Some(ends) = s.bone_ends(on) else { return .Err("${s.objects[on].name} is no bone") }
+    let m: view Mesh = s.meshes[s.objects[i].shown]
+    let place = s.objects[i].place
+    let points: Vec<Vec3> = [place.point(p) for p in m.points]
+    let l = links_in(m, points)
+    let first: u64 = 0
+    let least = std.f32.INFINITY
+    for k in 0..points.len() {
+        let d = points[k].minus(nearest_along(points[k], ends.0, ends.1.minus(ends.0)).0).length()
+        if d < least {
+            least = d
+            first = k
+        }
+    }
+    let far = far_over(l, points, first)
+    let most: f32 = 0.0
+    for d in far { if d.is_finite() { most = most.max(d) } }
+    if !(most > 1.0e-5) { return .Err("$name has no length") }
+    // The middle of what is about as far.
+    let rings: u64 = 12
+    let sums: Vec<(Vec3, f32)> = Vec.filled(rings, (Vec3.zero(), 0.0))
+    for k in 0..points.len() { if far[k].is_finite() {
+        let r = std.num.min((far[k] / most * rings.to_f32()).to_u64(), rings - 1)
+        sums[r] = (sums[r].0.plus(points[k]), sums[r].1 + 1.0)
+    } }
+    let mids: Vec<Vec3> = [a.0.times(1.0 / a.1) for a in sums if a.1 > 0.0]
+    if mids.len() < 2 { return .Err("$name has no length") }
+    let out: Vec<Vec3> = [points[first].plus(mids[0]).times(0.5)]
+    for k in 1..mids.len() { out.push(mids[k]) }
+    // To its tip.
+    for k in 0..points.len() { if far[k] == most {
+        out.push(points[k])
+        break
+    } }
+    .Ok(out)
+}
+/// How far each point is from one of them, over the surface.
+priv fn far_over(l: Links, points: [Vec3], first: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(points.len(), std.f32.INFINITY)
+    let waits: Vec<bool> = Vec.filled(points.len(), false)
+    out[first] = 0.0
+    let now: Vec<u64> = [first]
+    while !now.is_empty() {
+        let next: Vec<u64> = []
+        for p in now { waits[p] = false }
+        for p in now { for c in l.starts[p]..l.starts[p + 1] {
+            let q = l.to[c.to_u64()].to_u64()
+            let d = out[p] + l.by[c.to_u64()].sqrt()
+            if d < out[q] {
+                out[q] = d
+                if !waits[q] {
+                    waits[q] = true
+                    next.push(q)
+                }
+            }
+        } }
+        now = next
+    }
+    out
+}
+/// The bone that a mesh hangs on, or that has most of it.
+pub fn Scene.carrier_of(s: Scene, i: u64) -> Option<u64> {
+    if s.objects[i].hung is .Some(h) && s.is_there(h.to) && s.objects[h.to].is_bone() && s.objects[i].modifiers.find_index({ m => m.kind == SKELETON }).is_none() { return .Some(h.to) }
+    let .Ok(r) = rigged(s, i) else { return .None }
+    let all = if seen_pulls(s, i) is .Some(t) { t.1 } else { return .None }
+    let sum: Vec<f32> = Vec.filled(r.who.len(), 0.0)
+    for p in all { for l in p { if l.share > 0.0 && limb_of(r, l.bone) is .Some(k) { sum[k.to_u64()] += l.share } } }
+    let best: Option<u64> = .None
+    for k in 0..sum.len() { if !r.limbs[k].apart && sum[k] > (if best is .Some(b) { sum[b] } else { 0.0 }) { best = .Some(k) } }
+    if best is .Some(b) { .Some(r.who[b]) } else { .None }
+}
+
+/// Bones along a part of these shapes, on a bone of a skeleton that they hang on or are bent by. All may stand in any pose. Gives the first new bone. A
+/// part of the open transaction.
+pub fn Scene.add_strand(mut s: Scene, ids: [u64], on: u64, t: Tress) -> Result<u64, str> {
+    for i in ids {
+        let name = s.objects[i].name.clone()
+        if s.objects[i].what != .Mesh || s.meshes[s.objects[i].mesh].points.is_empty() { return .Err("$name has no shape that bones could go along") }
+        if s.objects[i].modifiers.find_index({ m => m.kind == SKELETON }).is_none() && s.objects[i].motion.has(0, 9) { return .Err("$name has keys of its own: take these out first") }
+    }
+    if t.bones < 1 || t.bones > STRAND_MOST { return .Err("it can have 1 to $STRAND_MOST bones") }
+    if t.line.len() < 2 || !(line_long(t.line) > 2.0e-4 * t.bones.to_f32()) || !(t.reach > 0.0) { return .Err("the line for the bones is too short") }
+    if !t.swing.is_sound() { return .Err("nothing swings like that") }
+    let .Some(top) = s.top_bone(on) else { return .Err("${s.objects[on].name} is no bone") }
+    if s.bones(top).len() + t.bones > BONES { return .Err("a skeleton can have $BONES bones at most") }
+    let line = even_line(t.line, t.bones)
+    let _ = s.settle_bones(top, false)
+    // From the scene to where it all rests, as the bone that carries it has it.
+    let .Some(from) = place_now(s, on).inverse() else { return .Err("${s.objects[on].name} is scaled to 0") }
+    let rest = if s.objects[on].bone() is .Some(b) { b.rest ?? Mat4.identity() } else { Mat4.identity() }
+    let back = rest.times(from)
+    for i in ids { if bend_whole(mut s, i, on, top, back) is .Err(why) { return .Err(why.clone()) } }
+    let made: Vec<u64> = []
+    for k in 0..t.bones {
+        let b = match s.add_bone("${t.name} ${k + 1}${t.side}", line[k], line[k + 1], .Some(if k == 0 { on } else { made[k - 1] })) { .Ok(b) => b, .Err(why) => return .Err(why.clone()) }
+        if s.objects[b].bone() is .Some(o) { s.set_bone(b, Bone { apart: true, swing: if k == 0 { .Some(t.swing) } else { .None }, ..o }) }
+        made.push(b)
+    }
+    let _ = s.settle_bones(top, false)
+    let at: Vec<Vec3> = [back.point(p) for p in line]
+    for i in ids { if give_shares(mut s, i, made, at, t.reach) is .Err(why) { return .Err(why.clone()) } }
+    .Ok(made[0])
+}
+/// A shape that hangs on a bone is bent by the whole skeleton from now on, but still goes with that one alone. `back`: from the scene to where that rests.
+priv fn bend_whole(mut s: Scene, i: u64, on: u64, top: u64, back: Mat4) -> Result<(), str> {
+    if s.objects[i].modifiers.find_index({ m => m.kind == SKELETON }).is_some() { return match s.fix_pulls(i) { .Ok(_) => .Ok(()), .Err(why) => .Err(why.clone()) } }
+    let rests = place_now(s, top).times(back).times(place_now(s, i))
+    if s.hang(i, top) is .Err(why) { return .Err(why.clone()) }
+    let turn = s.objects[i].turn
+    s.put_own(i, rests.parted(turn))
+    // It is bent by itself from now on, also if others have the same shape.
+    s.touch_shape(i)
+    if s.sharing(i).len() > 1 {
+        s.shares += 1
+        s.objects[i].share = s.shares
+    }
+    let m = Modifier.new(SKELETON)
+    m.object = .Some(top)
+    m.held = s.held_from(i, top)
+    if m.held.is_none() { return .Err("${s.objects[i].name} is flat: give it a size first") }
+    let l = s.objects[i].modifiers.clone()
+    let at = l.find_index({ k => k.kind != MIRROR }) ?? l.len()
+    let all: Vec<Modifier> = [k for k in l[..at]]
+    all.push(m)
+    for k in l[at..] { all.push(k) }
+    s.objects[i].modifiers = all
+    s.objects[i].pullers = [.Some(on)]
+    let whole = STILL
+    whole[0].share = 1.0
+    let count = s.meshes[s.objects[i].mesh].points.len()
+    s.put_pulls(i, Vec.filled(count, whole))
+    .Ok(())
+}
+/// Each of these bones gets its part of the mesh. `at`: their joints at rest, as the top one sees them.
+priv fn give_shares(mut s: Scene, i: u64, made: [u64], at: [Vec3], reach: f32) -> Result<(), str> {
+    let name = s.objects[i].name.clone()
+    let slots: Vec<u32> = []
+    for b in made { if puller(mut s, i, b) is .Some(n) { slots.push(n) } else { return .Err("$name is pulled by too many bones") } }
+    let back = match rigged(s, i) { .Ok(r) => r.back, .Err(why) => return .Err(why.clone()) }
+    let own = s.meshes[s.objects[i].mesh].points.clone()
+    let now = s.meshes[s.objects[i].mesh].pulls.clone()
+    if now.len() != own.len() { return .Err("$name can't be bent by these") }
+    for p in 0..own.len() {
+        let all = strand_share(at, reach, back.point(own[p]))
+        let sum: f32 = 0.0
+        for a in all { sum += a }
+        if !(sum > 1.0e-4) { continue }
+        let x = Mix {}
+        for k in 0..all.len() { if all[k] > 1.0e-4 {
+            let l = STILL
+            l[0] = bee_files.Pull { bone: slots[k], share: 1.0 }
+            add_to(mut x, l, all[k])
+        } }
+        let old = now[p]
+        if sum < 1.0 { add_to(mut x, old, 1.0 - sum) }
+        now[p] = mixed_pull(x)
+    }
+    s.put_pulls(i, move now)
+    .Ok(())
+}

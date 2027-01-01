@@ -345,6 +345,16 @@ thing has its own Squash besides: 0 is none, 1 usual, and 2 wild. Of characters 
 
 In a script that is `run film.motion squash=1 every=2`, `run action.set who=Mika id=2 squash=1.5`, `run object.set name=Ball squash=1`, or `run shot.set name=One every=1`. `./run.sh squashing` tests all this.
 
+### Tails, ears and scarves that swing along
+
+`./run.sh swing` shows a woman with long hair, a cat, a rabbit and a robot who walk, turn, run and jump, and then stand in a wind. Ears, tail, hair, scarf and the lamp on a spring follow by themselves, a little later. Space plays it.
+
+They have bones of their own beside the standard ones, so every action fits as before. How those swing isn't kept as keys: it follows from how the body moved in the five seconds before, so each frame is the same whether the film plays or that frame is rendered alone, on whatever computer.
+
+Properties, Film, Swinging along changes it for a part of who is selected, or of all. How much says how far it swings, Stiffness how fast it comes back, Damping how soon it rests, and Limp whether it keeps its shape as a tail does or hangs down as cloth. Bones that you made can swing too, and a shape that is fixed to a bone, as a braid, gets bones along it with one command.
+
+In a script that is `run bone.swing name="Miso Tail" stiff=2 much=1.5`, `run bone.swing name=Miso on=false`, `run bone.along name=Braid bones=4`, or `run bone.swings` for a list. `./run.sh swinging` tests all this.
+
 ### Motion blur
 
 `./run.sh blur` opens a little film of fast things: the same moment sharp and with motion blur, a camera that runs along, drawings on every second frame, and a camera that swings round. Render, Make a film… makes it, and F12 a picture of the moment that is shown.

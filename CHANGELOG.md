@@ -2,6 +2,18 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.33.0] - 2027-01-01
+
+Tails, ears, hair and scarves swing along with what somebody does. `./run.sh swing` opens a scene with a cat, a rabbit, a robot and a woman with long hair.
+
+- Miso's tail, scarf and ears, Fern's long ears, Nora's hair, Pip's scarf and the lamp on Nib's head follow a little later when they walk, run, jump or turn, and come to rest after it. Nobody sets a key for it.
+- Wind moves them too: a scarf flies, a tail bends.
+- A frame always looks the same, whether the film plays or only that frame is rendered. So films that are made in parts, or by several computers, fit together.
+- Properties, Film, Swinging along has How much, Stiffness, Damping and Limp for each of them. They are beside the other values of its bones, too.
+- A tail or a braid of your own can do it as well: `bone.along` puts bones along a shape that is fixed to somebody.
+- `bone.swing`, `bone.along` and `bone.swings` for scripts and the assistant.
+- Who is in a saved film already stays as they were, until you add them again or give them bones with `bone.along`.
+
 ## [0.30.1] - 2027-01-01
 
 End puts what is selected on the ground.
