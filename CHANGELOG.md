@@ -2,6 +2,466 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.29.0] - 2027-01-01
+
+Versions of a shot: try it in several ways, see them side by side, and keep the best. `./run.sh versions` opens a short film with one shot in three versions.
+
+- View, With the versions shows all versions of the shot side by side. They play in step, and the bar above them goes through all at once. Use takes one into the film, Keep only drops the others, and undo brings them back.
+- Another version, there or in the menu Shot, keeps the shot as it is and begins one more. Each version has its own camera, length, lines and words, and its own actions and movements. Each can have a name and a note.
+- What isn't in use is out of the way: the scene and the film have only the version in use, and a .bee file keeps them all.
+- Ask the assistant on that page for other ways. It tries each as a version, and sees all of them in one picture.
+- Shots with versions show how many in the Film, and Properties, Film, Shot has Version to choose one.
+- `version.add`, `version.use`, `version.set`, `version.keep`, `version.remove` and `version.list` for scripts and the assistant, and `check` with `versions` for an AI.
+
+## [0.28.0] - 2027-01-01
+
+A film can be left rendering: in the background, in a terminal, or by several computers together.
+
+- Made, on the page for a film, is In this window or In the background. In the background it goes on when BeeModel is closed, and you can go on changing the scene. Several films go one after another.
+- Properties, Render, In the background says how far each is, with Stop and Go on. One that was cut off, as by a power cut, goes on from its finished pictures.
+- The folder for YouTube can be made in the background as well.
+- `./run.sh make-film scene.bee film.mp4` makes a film in a terminal, on a computer without a desktop too.
+- `./run.sh help-film FOLDER` on another computer makes some of the pictures, when both see the folder that the film goes into. Nobody waits for a computer that is turned off.
+- `render.leave`, `render.left`, `render.left_stop`, `render.left_again` and `render.left_forget` for scripts and the assistant.
+- The cat's whiskers are whole in rendered pictures; their ends were torn. A cat that is already in a saved film stays as it is until it is added again.
+
+## [0.27.0] - 2027-01-01
+
+Drafts: a cartoon is rendered about ten times sooner, and looks nearly the same. `./run.sh draft` opens the drawn film about the cookie with its pictures set to Draft.
+
+- Made as, in Properties, Render, Quality, is Draft or Final. A draft follows no rays of light. It has the steps, shadows, lines of ink, motion blur and depth of focus that the final picture has.
+- It needs no graphics card, and looks the same on every computer.
+- What isn't a cartoon can be made as a draft too, with simpler light: to see how a film goes before it is made in full.
+- Render, Film… asks for Draft or Final each time. The shots of both are kept apart, so that one doesn't undo the other.
+- The assistant can make a draft of the film when you ask it for a quick one.
+- `render.set quality=Draft`, and `quality=` with `render.start`, `render.film` and `render.package`.
+
+## [0.26.0] - 2027-01-01
+
+A library of sets and props. A kitchen, a living room, a street and a forest are ready to film in, with 62 things to put in them, and what you make yourself is kept for the next film. `./run.sh sets` opens a little film through three of them, with the library beside it.
+
+### Sets
+
+- Four to begin with: a kitchen, a living room, a street with houses and a shop, and a forest with a clearing and a campfire. Each has its own lights and its own light from all around, and is open to the front, where the cameras stand.
+- A set comes into the film as a folder, beside the sets that are there. Everything in it is an object of its own, to move, colour or delete.
+- Each has three free places on its floor, as "Kitchen Middle", to which characters can be sent.
+- A set that the script only named gets its button: Choose a set for it.
+
+### Props
+
+- 62 of them: furniture, things for the kitchen, toys, houses, street lamps, a car, trees, rocks, a tent. A word finds them.
+- Each takes another name, height and colour. Put it on, or beside, what is selected: it finds a free place there itself.
+- Everything has its foot at its place, so that characters can hold it, walk to it and sit on it by its name.
+
+### Your own
+
+- Save keeps a set of your film, or whatever is selected, in the library with its materials. They are `.bee` files in `~/.local/share/beemodel-blood/sets` and `props`.
+
+### By asking
+
+- Ask for something, in the library: "three cups on the table", "a beach with palm trees". The assistant takes what the library has, puts it where you say, and builds what isn't there.
+- `set.add`, `prop.add` with `on`, `beside` or `in`, `set.save`, `prop.save` and their lists. `character.add` has `in`, for the middle of a set.
+
+### Besides
+
+- The library has three pages: Characters, Sets and Props. Add has Set… and Prop….
+- Who sits down on a chair with a back sits with the back to it, whichever side they come from.
+- In a film that is drawn as a cartoon, what comes from the library is drawn like the rest.
+
+## [0.25.0] - 2027-01-01
+
+Motion blur. What is fast is smeared in the pictures of a film, as a film camera sees it, so it moves smoothly in place of jumping from picture to picture. `./run.sh blur` opens a little film of it: Mika runs by, sharp and with motion blur, and a camera swings round.
+
+### Motion blur
+
+- Properties, Film, Cartoon movement has Motion blur: None, A little, Usual or Strong. Usual is as film cameras have it. Each shot can have its own.
+- Everything that moves is blurred, along the way that it really goes: characters and their arms and legs, things with keys, what falls, cloth, water and sparks, and their shadows. When the camera moves, what stands still is smeared.
+- It works with the cartoon look: the lines of ink are smeared along with the colours.
+- It works with drawings that stay for two frames or more: each is smeared as far as it goes until the next one. Cameras stay smooth.
+- At the last picture of a shot it never looks into the next one, where somebody may stand elsewhere.
+
+### In the film
+
+- It is in films and in pictures by F12, made by the graphics card or by the processor: both give the same picture.
+- A picture takes about as long as without it, as its rays are only shared out over the time.
+- Where nothing moves the picture is exactly as sharp as before, and when you change the motion blur only the shots that look otherwise are made again.
+
+### By commands
+
+- `film.motion blur=1`, and `shot.add` and `shot.set` have `blur` for one shot. The assistant knows it too.
+
+### Good to know
+
+- Films that you made before stay sharp until you choose it.
+- The view doesn't show it, also not while the film plays: press F12 for a picture of the moment.
+- A picture with fewer than 16 samples gets up to 16 where something moves far, or you would see the single moments.
+
+## [0.24.0] - 2027-01-01
+
+Music and effects. Footsteps and bumps are heard by themselves, from what happens in the scene, and music gets quieter while somebody speaks. `./run.sh effects` opens a little film of it: Mika walks over five floors, and then things fall.
+
+### Footsteps and bumps
+
+- Whoever walks, runs, sneaks or jumps is heard each time a foot comes down. What is under the foot says how it sounds: wood, stone, grass, steel, snow and more.
+- Things that fall are heard when they hit something, and louder when they are faster. What breaks is heard to break, and a door or a lift that stops all at once is heard too.
+- The names of materials and things tell what they sound like. Sounds like, in Properties, Object, changes it: eleven materials, a sound of your own from a file, or none.
+- Each character has shoes, boots, bare feet or paws for the ear, and Properties, Film makes all footsteps and all bumps louder or silent.
+- BeeModel makes all these sounds itself. Nobody else has rights to them, so they are free for your films.
+
+### Music
+
+- Music in the film makes room for what is said: it goes down just before somebody speaks, and comes back after it. Makes room, among its values, says by how much.
+
+### In the window
+
+- The Actions show with thin lines when feet come down and when things hit each other, and the music in the Film is drawn as loud as it is heard.
+
+### The AI
+
+- The assistant knows that footsteps and bumps come by themselves, and can say what things sound like.
+
+### By commands
+
+- `sound.effects` and `sound.like`. `sound.add`, `sound.set` and `file.sound` have `room`, and `sound.list` tells all of it.
+
+### Good to know
+
+- Films that you made before get footsteps, bumps and quieter music under speech too. Properties, Film, Footsteps and bumps at 0, and Makes room at 0, make them sound as before.
+- New music is at loudness 0.5 in place of 0.4, as it now goes down under speech.
+- Steps are found for characters with the standard bones, as all in the library have them.
+
+## [0.23.0] - 2027-01-01
+
+Words in the picture. A film gets its title, credits, speech balloons and subtitles, drawn in cartoon letters right into the pictures. `./run.sh titles` opens the little film about the last cookie with all of them in it.
+
+### Titles and credits
+
+- Text, in the head of the Film, puts a title before the film, credits after it, or words between two shots. They stand on a card: a shot of one colour, with rings or rays if you like, that takes no time from the scene.
+- A title or a text can also stand in any shot, over what happens there.
+- Letters pop up one by one, fade in and out, roll through the picture, or are simply there. Colour, size, place and time are in Properties, Film, Shot.
+- Credits write themselves: who plays in the film, and whose voices, sounds, models and pictures are in it. You can write your own instead.
+
+### What is said
+
+- Choose subtitles, balloons or both, for the whole film or for one shot. The words come from what the characters say, at the moment when they say it.
+- A balloon looks for a place where it hides no face, and its tail points to who speaks. A narrator gets a box of their own.
+
+### In the film
+
+- You see all of it in the view while you work, and it is in films, in pictures by F12, and in the folder for YouTube.
+- When you change only words, no shot is drawn again. A film that took a minute and a half to make had other subtitles in five seconds.
+
+### The AI
+
+- The assistant can write titles, credits, balloons and subtitles too, and sees them when it checks the shots.
+
+### By commands
+
+- `text.add`, `text.set`, `text.remove` and `text.list`, and `film.text said=Balloons`. `shot.add` and `shot.set` have `card`, `look` and `said`.
+
+### Good to know
+
+- The letters are for languages in Latin and Cyrillic writing; the large ones of titles are Latin only. Properties says so when a letter isn't there.
+- The folder for YouTube still has subtitles that a viewer can switch on. With subtitles in the picture as well, the list in that folder reminds you.
+
+## [0.22.0] - 2027-01-01
+
+Camera moves by name. Ask for a close-up, a shot over the shoulder, a pan or a camera that follows, and the shot gets a camera that frames the character. `./run.sh camera` opens a little film of eight shots that are all made so.
+
+### What it shows
+
+- Camera, in the head of the Film, has eight views: wide shot, full shot, medium shot, close-up, extreme close-up, over the shoulder, all together, and through the eyes of somebody.
+- It works for characters, with and without bones, and for things: select the thing first.
+- The camera looks for a place where nothing is in the way, where the face is turned to it, and inside the room. It stays on the same side of two who talk as the shot before, so that they go on looking the same way.
+
+### How it moves
+
+- It stands still, follows, pans from one to another, moves in or out, goes around, or goes up. If you don't say how, it follows who would walk out of the picture, and otherwise stands still.
+- Properties, Film, Shot has all of it, and also from which side, from how high, and with how much room around.
+
+### Later changes
+
+- The camera goes along when somebody does something else or stands elsewhere. Once you move it by hand it stays where you put it.
+- Repair tries another side for the same view before it moves the camera in another way.
+
+### The AI
+
+- The assistant asks for cameras by these names, so it no longer has to work out places and angles.
+
+### By commands
+
+- `shot.camera` with `view`, `who`, `over`, `move`, `to`, `side`, `height` and `room`; `free=true` leaves the camera where it is.
+
+### Good to know
+
+- What falls by physics isn't followed, only what moves by keys or actions.
+- If a view can't be seen well from anywhere, the camera goes to the best place there is, and the command says so.
+
+## [0.21.0] - 2027-01-01
+
+The AI checks its shots. BeeModel looks every shot through before the film is made, says what is wrong in centimetres, and repairs it: feet in the floor, faces that nobody sees, and heads that the picture cuts off. `./run.sh mistakes` opens a little film with a mistake in each shot but the first.
+
+### The check
+
+- Check, in the head of the Film, looks at all shots, at about one a second. Each shot gets a mark, and Properties, Film, Shot says what is wrong, with a button to the frame where it is worst.
+- It finds feet in the floor or in a thing, feet above the floor, faces that are hidden, turned away, too small or outside the picture, heads that the edge cuts off, something right before the camera, and a camera that sees nothing.
+- Only those who belong in a shot have to be seen: who speaks in it, and whom its description names.
+- What you change takes the marks away, so an old one never stays.
+
+### The repair
+
+- Repair puts it right. Somebody who stands wrong is raised or lowered; a single foot comes up by bending the leg; and a camera goes as little as it can to where the face is seen. One undo takes all of it back.
+- A camera that other shots use stays as it is, and the shot gets one of its own. Cameras and characters that move by keys go on moving.
+
+### The AI
+
+- A new tool, `check`, gives an AI what was measured and one picture with a frame of each shot through its own camera. It is told to use it before it asks for the film.
+- Ask the assistant, in the Film, has it look, repair, and look again. It also sees what can't be measured, as a dull or empty picture.
+- When an AI asks to make the film and the last check found something wrong, the question says so.
+
+### By commands
+
+- `shot.check` and `shot.repair` take `name`, or `all=true`.
+
+### Good to know
+
+- Arms that go through a body, and two who stand in each other, aren't measured. The assistant may see them in the picture.
+- Whoever jumps, runs, dances or sits may be off the floor.
+
+## [0.20.0] - 2026-12-31
+
+Squash, stretch and timing. Whoever jumps gets long in the air and flat where they land, balls bounce like rubber, and the film has a new drawing only at every second frame, as drawn cartoons do. `./run.sh squash` shows it beside the same without it.
+
+### Squash and stretch
+
+- The actions Jump, Walk, Run, Sneak, Sit and Dance have a value Squash: 0 is none, 1 is usual, and 2 is wild. The body stays as large as it was: it gets thinner when it gets longer. With it a jump also begins with a deeper crouch and hangs longer at its top.
+- Things that fall by physics or move by keys have it too, among their values in Properties. They are flat where they hit something and long where they are fast, by themselves; the way they fall stays the same.
+- Properties, Film, Cartoon movement turns it on or off for all that moves.
+
+### Timing
+
+- Drawing, at the same place, says for how many frames each drawing stays: one, two, three or four. A shot can have its own.
+- Cameras still move at every frame, and each shot begins with a new drawing.
+- It shows while it plays and in films. When it stands still, you see each frame as it is, so keys go where you see them.
+- A film in which the camera stands still is made about twice as fast on every second frame, since each picture is made once.
+
+### By commands
+
+- `film.motion` sets both for all of the film, `action.add` and `action.set` have `squash`, as has `object.set`, and `shot.add` and `shot.set` have `every`. The assistant knows them.
+- `.bee` files keep it all. Earlier versions open them: characters are squashed there too, as those are ordinary keys, but things aren't, and every frame has a new drawing.
+
+### Good to know
+
+- Turning it on for all is for what moves then. An action that you add later begins without it.
+- Cloth, soft bodies and shapes that bones bend aren't squashed as things.
+
+## [0.19.0] - 2026-12-31
+
+Hands and feet that reach. Characters take a cup from the table, drink, and hand it to somebody; their feet stand on steps and hills, and their eyes follow who comes. `./run.sh hands` opens a little story with all of it.
+
+### Hands
+
+- Hold takes a thing, carries it along while they walk, sit or drink, and puts it down at its end: back where it was if that is within reach, or down before them. Put on, in Properties, has it put on top of something else, or at a place.
+- Large things are taken with both hands, and long ones such as a broom where the hand is. They bend, turn and go down on their knees as far as it takes.
+- When somebody else takes the thing before it is put down, it goes from hand to hand.
+- Drink brings what is held to the mouth and tips it.
+- Reach lays a hand on something, or on somebody's shoulder, and keeps it there when that moves.
+- What is too far away stays where it is, and Properties says by how much it is out of reach. The commands say it too.
+- Move the thing by hand before they take it, and they take it there; move it after they put it down, and they put it there.
+
+### Feet and eyes
+
+- Whoever walks, sneaks, runs, jumps or stands does so on what is below: steps, slopes and hills. Feet go over the edges of steps, and nothing has to be set for it.
+- Look, Point, Reach and Hold turn the eyes too, and Glance only them. They follow whoever walks past.
+- The dials Aside and Up of a face move the eyes farther than before.
+
+### By commands
+
+- `action.add` has the new acts Hold, Drink, Reach and Glance, and `onto` for where Hold puts something. The assistant knows them.
+- `.bee` files keep it all. Earlier versions open them, and leave out the new actions; the thing still moves as it did, by its keys.
+
+### Good to know
+
+- A walk goes up a step as high as half a leg, and not through walls: it doesn't look for a way around things.
+- Hands have no fingers that close, so a hand lies against what it holds.
+- Two people who stand close and bend to each other can touch: a little more room between them helps.
+
+## [0.18.0] - 2026-12-31
+
+The cartoon look. Things can be drawn instead of lit: their colours in a few flat steps, with lines of ink around them. `./run.sh cartoon` opens the film about the cookie like that.
+
+### Colours and lines
+
+- Properties, Material, has Cartoon: Cartoon look gives three steps and a line. Steps goes from 2 to 6, Darkest step says how deep the shadows are, and Ink line and Ink colour are for the line. Each material has its own, and Like this for all gives everything the same.
+- Render, Cartoon look for all turns the whole scene into a cartoon and back. Colours stay what they are.
+- Lines go around things, where one thing touches another, and along sharp bends. They are finer on small things, such as eyes, and on what is far away.
+- The shadows of things fall as flat patches with a sharp edge, and lamps still give their colour.
+
+### Where it shows
+
+- The 3D view shows it in Material and Rendered, and pictures and films have it. The graphics card and the processor draw the same.
+- What is drawn has no grain, so it needs few samples: 12 to 16 are enough for smooth edges.
+- `.bee` files keep it. Earlier versions open such a file and leave it out, and so do GLB, OBJ and STL files.
+- `material.cartoon` does it by a command, for what is selected or with `all=true`, and `object.set` has `steps`, `darkest`, `ink` and `ink_color`. The assistant knows them too.
+
+### Good to know
+
+- What is drawn throws back no reflections, and glass that is drawn isn't clear. Mirrors and glass that aren't drawn show drawn things in flat colours, but without their lines.
+- The sun in a photograph all around makes no sharp shadows on drawn things; a Sun light does.
+
+## [0.17.0] - 2026-12-31
+
+Ready for YouTube. BeeModel knows where the things in a film come from, and puts all that an upload needs in one folder. `./run.sh youtube` opens the film about the cookie with that in sight. Uploading stays with you.
+
+### Where things come from
+
+- Properties, Film, has Where things come from: each model, picture, sound and voice in the film, with who made it, its page and its licence. A dot says how it stands: green is fine, orange is to be looked at, red may not be published.
+- Files that say it themselves fill it in: GLB files, also as Sketchfab gives them, the tags of music, and the author in Blender files. The ready characters, the sample music and the voices of Kokoro are known already.
+- For the rest a click opens it, and Licence has the usual ones to choose from. BeeModel knows what Creative Commons licences ask for, and warns of those that forbid earning money or changes. It is a help, and no legal advice.
+- `film.credits` prints the credits, `source.list` all that is known, and `source.set` changes it.
+
+### The folder
+
+- For YouTube, below it, and Render, Folder for YouTube… make the film and a folder with it, a thumbnail, subtitles, the title, the description with the credits below it, the credits alone, and `checklist.txt`: what to look at first, and what YouTube will ask.
+- Any frame can be the thumbnail: Take this frame. Without that it is the middle of the longest shot.
+- The folder is written over only when you say so, and other files in it stay. Shots that look as before aren't made again.
+- The assistant can ask for the folder instead of only the film.
+
+### Mended
+
+- Two different pictures of the same name, such as two called `wood.png`, are kept apart now.
+
+## [0.16.0] - 2026-12-31
+
+The whole film. The shots are made one after another and put together as one video with its sound, and only what changed is made again.
+
+### Making it
+
+- Render, Make a film… goes shot by shot for MP4, MOV, MKV and WebM. The render page lists the shots: which are done, how far this one is, and which wait.
+- Each shot is kept in a folder beside the film, such as `film.parts`. When the film is made again, shots that look as before are taken from there. That goes by what is in the picture, not by a list of changes, so undo, saving and opening again make no difference.
+- A new sound, voice or piece of music needs no new pictures, unless mouths move with it.
+- A film that was stopped, or cut off by a crash, goes on with the frame where it was.
+- A film that was there already stays as it is until the new one is whole.
+- "Shots that look as before" in the form makes all of them again.
+
+### The assistant
+
+- The assistant, and other AI programs of yours, can have the film made. It asks each time: a line at the bottom says how many shots, how long, how large and where to, with Make film and No. Nothing starts before you say yes.
+- It can wait for the film, tell how far it is, and stop it.
+
+### Mended
+
+- A film made by a script of the window (`--do`) ended after ten minutes, with only the frames that were ready by then. It is now made to its end.
+
+## [0.15.0] - 2026-12-31
+
+Voices and sound. `./run.sh voices` opens the film about the cookie with its lines spoken, somebody who tells how it begins, and music: Shift+Space plays it.
+
+### Voices
+
+- The lines of the script are spoken aloud, each character with a voice of its own, and the mouths follow. Forty voices: American and British English, French, Spanish, Italian, Brazilian Portuguese and Hindi. There is no Dutch one yet.
+- They are made on your own computer by Kokoro, a free model that films may use, also those that earn money. `./run.sh get-voices` fetches it once, about 0.4 GB. Nothing that is said goes to anybody else.
+- Properties has for everybody in the film who speaks for them, how high, how fast and how loud, and a button to listen. The narrator has a voice too.
+- A shot that is too short for what is said in it gets longer by itself. Only lines that changed are spoken anew.
+- The assistant chooses the voices and has the lines spoken.
+
+### Sounds and music
+
+- Sounds of a scene are blocks above the characters in the Actions, and music is a block below the shots in the Film: drag them, drag their ends, and see the sound in them. WAV files are read as they are, and MP3, OGG, FLAC and M4A by ffmpeg.
+- How loud, how it comes in and fades out, and where in the sound it begins are in Properties. A sound that is shorter than its block begins again.
+- Sounds are kept in the `.bee` file.
+
+### Hearing it
+
+- Playing the scene or the film plays its sound, in time with the picture. The loudspeaker beside the play button turns it off, and Volume here in Properties says how loud it is.
+- Films have their sound: MP4, MOV and MKV as AAC with 48,000 samples a second, as YouTube asks for, and WebM as Opus. Numbered pictures get a WAV file beside them, and a name that ends with .wav makes the sound alone.
+
+Earlier versions of BeeModel show such a file without its sounds, and say before they write over it that it holds more than they know.
+
+## [0.14.0] - 2026-12-31
+
+Talking faces. `./run.sh faces` opens a little film in which three characters talk about a cookie: Shift+Space plays it.
+
+### Faces
+
+- All eight characters of the library have faces that move: a mouth with lips, teeth and a tongue, eyelids that shut and open wide, brows and cheeks. Pip's beak opens, Otto's moustache goes along, and Nib's face is made of light.
+- Twelve sliders in Properties for whoever has a face, each with keys: how open and broad the mouth is, the smile, the lids, the brows, and where the eyes look. Eleven moods set them all at once, as Happy, Angry, Surprised or Sleepy.
+- Moods, blinking and winking are actions too, on two lines of their own in the Actions, and mix with walking and waving.
+- Say, a new action: the mouth goes through the sounds of the words, shuts for an m, a b or a p, and is round for an o. It works from how words are written, so it does for any language, and takes as long as saying them does.
+- On the script page, Say all the lines has everybody say their lines in their shots, one after the other.
+- Follow a voice takes a WAV file: the mouth opens as the voice gets louder, rests where it is silent, and the action lasts as long. The mouth shapes of Rhubarb Lip Sync (TSV or JSON) are taken as well. The sound itself isn't played yet.
+- Give a face, in the library, puts a moving face on a character of your own, on one that was made with an earlier version, or on any other thing.
+- The assistant gives moods, has characters say their lines, and sets faces.
+
+A GLB file has faces as they are at the frame that is shown. Earlier versions of BeeModel show them at rest, and say that the file has more than they know.
+
+## [0.13.0] - 2026-12-31
+
+Ready actions. `./run.sh actions` opens a scene with three friends who do everything by them.
+
+### Actions
+
+- Nineteen actions for every character with the standard bones. All of the body: stand, walk, run, sneak, turn, jump, sit, dance and bow. Arms and head, meanwhile: wave, point, nod, shake, look, clap, cheer, shrug, talk and think.
+- The Actions, a new editor below the view (View, With the actions): each action is a block in time. Drag it to another time, drag its end to make it longer, and click it for its values in Properties. Each blends into the next one, for as long as you say.
+- Say where to by name: somebody walks to a character or a thing and stops before it, sits on it, points or looks at it. When that is moved, they go where it is then. A place in numbers works too.
+- Feet stay where they are put. Small characters take quick steps, and a walk takes as long as the way needs.
+- Move a character by hand, and its way ends there, or begins there if it hasn't gone anywhere yet.
+- The assistant says who does what, when and where to, and is told where they are then. It asks first before it changes what you had them do.
+- Turn into keys makes ordinary keys of the bones of it all, to change by hand. Files have those keys in any case, so a GLB file and earlier versions of BeeModel show the same movement.
+
+### Characters
+
+- Trousers don't stay on the ground any more when a foot leaves it.
+- Each character that comes from the library has a colour of its own in the lists.
+
+## [0.12.0] - 2026-12-31
+
+A library of characters. `./run.sh characters` opens a scene with all eight of them, moving.
+
+### Characters
+
+- The library, a new editor: Mika, Nora, Otto, Oslo the bear, Miso the cat, Fern the rabbit, Nib the robot and Pip the chick, each with a picture. Give one a name, a height and colours of your own, and add it to the film.
+- They all have the same seventeen bones with the same names, such as Hip, Arm.L and Foot.R, so a movement made for one fits all.
+- Save a character of your film with its bones and materials, and use it in another one. Each is an ordinary `.bee` file in a folder of your own. What you take out of the library goes to a folder beside it, and isn't deleted.
+- Put bones in what is selected gives a figure that you made yourself the same bones.
+- Who is still to be made can be chosen from the library: from the script page, and from the page Film in Properties. They get the name and the place that the film has for them.
+- The assistant knows the library, adds characters from it, and can give them colours.
+- A button in the head of a 3D view hides the bones.
+
+## [0.11.0] - 2026-12-31
+
+From an idea to a script. `./run.sh script` opens the page with the small film in it.
+
+### The script page
+
+- The Script, a new editor: the idea, the title and the story of the film, its characters and sets, and below them every shot, by scene. All of it can be typed in.
+- Give it an idea and how long the film should be, and the assistant writes the script and the list of shots. One undo takes all of it back.
+- Change it asks the assistant for a change, of the whole script or the shot that is looked at. What touches your own words comes as a proposal, with what is different marked in the script, to accept or to reject.
+- What is said belongs to a shot, each line to a character or to the narrator.
+- A shot too short for what is said in it says so, and one click makes it long enough.
+- Characters and sets can be in the script before they are made. The page and Properties say which ones still are to be made.
+- As long as nothing moves yet, the shots after a longer one make room for it.
+- Copy as text puts the script on the clipboard.
+
+### Changed
+
+- What the last version called the script of a film is now its story. Films of the last version open; the last version can't read the shots of films of this one.
+- In commands, `film.set script=` is now `film.set story=`.
+
+## [0.10.0] - 2026-12-31
+
+The first step to making cartoons: a `.bee` file can hold a whole film. `./run.sh film` opens a small one to try.
+
+### Films
+
+- A film has a title, a script, characters, sets and shots, all in one file. Characters and sets are folders: change a character once, and it is changed in every shot.
+- A shot shows some frames of the scene by one camera, with its own set and only those who are in it.
+- The Film, a new editor below the view: the shots in their order. Drag them to another place, drag their end to make them longer, cut them in two, and click who is in which.
+- Shift+Space plays all shots one after the other, each through its camera.
+- Make a film… renders the shots in their order into one video.
+- Properties has a tab Film, with room for a script of many lines.
+- The assistant can read the film, write its script, give roles and make shots.
+
 ## [0.9.0] - 2026-12-31
 
 The first version of BeeModel in Blood with a number. The main parts of the Rattle edition are rebuilt, and it opens Rhino files, which no earlier edition did. From here on it is improved in small versions.

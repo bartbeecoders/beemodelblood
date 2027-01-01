@@ -1,0 +1,210 @@
+/// How somebody gets from one place to another: on two feet that stay where they are put. A way is some steps; at step `x` one foot is on
+/// its way from where it stood to where it will stand, and the body is over the other.
+namespace bee_scene
+
+/// Where somebody is, and how many degrees they are turned to the left.
+@derive(Copy, Eq)
+pub struct Stance { pub at: Vec3, pub yaw: f32 }
+/// A part of a way, in one line or on the spot: which steps those are.
+@derive(Copy)
+struct Stretch { from: Stance, to: Stance, begin: f32, steps: f32, goes: bool }
+
+/// A way to walk. `long`: a step, in lengths of the leg; `lift`: how high a foot goes, in those; `push` and `land`: how far its toes point down
+/// when it leaves and up when it lands; `early`: how much later than the other one lands a foot leaves, or sooner, if both are in the air for a
+/// moment; `arms`: how far they swing; `elbow`: how much they are bent; `lean`: forwards; `hop`: how high the body goes up; `crouch`: how low it stays; `rate`: steps in a second.
+@derive(Copy)
+struct Gait { long: f32, lift: f32, push: f32, land: f32, early: f32, arms: f32, elbow: f32, lean: f32, hop: f32, crouch: f32, rate: f32 }
+const WALKS: Gait = Gait { long: 0.92, lift: 0.1, push: 34.0, land: 15.0, early: 0.14, arms: 32.0, elbow: 16.0, lean: 3.0, hop: 0.0, crouch: 0.012, rate: 2.4 }
+const RUNS: Gait = Gait { long: 1.45, lift: 0.34, push: 52.0, land: 6.0, early: -0.35, arms: 52.0, elbow: 88.0, lean: 13.0, hop: 0.1, crouch: 0.05, rate: 3.6 }
+const SNEAKS: Gait = Gait { long: 0.62, lift: 0.3, push: 38.0, land: -14.0, early: 0.12, arms: 12.0, elbow: 95.0, lean: 20.0, hop: 0.0, crouch: 0.16, rate: 1.4 }
+
+/// More steps than this no way has.
+const STEPS_MOST: f32 = 4000.0
+
+/// How much of a stretch is behind one after so many of its steps: it starts and stops gently, and is there half a step before the last foot is.
+priv fn gone_by(x: f32, steps: f32) -> f32 {
+    let t = (steps - 0.5).max(0.5)
+    let r = (t * 0.5).min(1.0)
+    let v = 1.0 / (t - r)
+    if x <= 0.0 { 0.0 } else if x < r { v * x * x / (2.0 * r) } else if x < t - r { v * (x - r * 0.5) } else if x < t { 1.0 - v * (t - x) * (t - x) / (2.0 * r) } else { 1.0 }
+}
+/// Steps for so many of a step's length.
+priv fn steps_for(far: f32, step: f32) -> f32 {
+    let n = (far / step + 1.5).round().max(2.0)
+    n.min(STEPS_MOST)
+}
+priv fn turn_steps(degrees: f32) -> f32 { ((degrees.abs() / 65.0).ceil() + 1.0).max(2.0) }
+
+/// From one place to another. It looks where it goes; `facing`: how it is turned in the end.
+fn way_to(b: Build, from: Stance, to: Vec3, facing: Option<f32>, g: Gait) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let step = g.long * b.leg() * b.k
+    let way = at3(to.x - from.at.x, to.y - from.at.y, 0.0)
+    let now = from
+    let n: f32 = 0.0
+    if way.length() > step * 0.08 {
+        let by = turn_between(from.yaw, heading_of(way))
+        // For a short way nobody turns around if they turn back then.
+        let aside = way.length() < step * 0.9 && facing is .Some(f) && turn_between(from.yaw, f).abs() < by.abs()
+        if aside { by = 0.0 }
+        if by.abs() > 80.0 {
+            let k = turn_steps(by)
+            let next = Stance { at: now.at, yaw: now.yaw + by }
+            out.push(Stretch { from: now, to: next, begin: n, steps: k, goes: false })
+            n += k
+            now = next
+        }
+        let k = steps_for(way.length(), step)
+        let next = Stance { at: to, yaw: from.yaw + by }
+        out.push(Stretch { from: now, to: next, begin: n, steps: k, goes: true })
+        n += k
+        now = next
+    }
+    if facing is .Some(f) && turn_between(now.yaw, f).abs() > 1.0 {
+        let by = turn_between(now.yaw, f)
+        let k = turn_steps(by)
+        out.push(Stretch { from: Stance { at: now.at, yaw: now.yaw }, to: Stance { at: to, yaw: now.yaw + by }, begin: n, steps: k, goes: false })
+    }
+    out
+}
+/// How far one comes straight on with so many steps.
+fn far_with(b: Build, steps: f32, g: Gait) -> f32 { g.long * b.leg() * b.k * (steps - 1.5).max(0.4) }
+fn steps_in(way: [Stretch]) -> f32 { if way.is_empty() { 0.0 } else { way[way.len() - 1].begin + way[way.len() - 1].steps } }
+/// Where the body is after so many steps, and the end of the part that this is in.
+fn spot_after(way: [Stretch], x: f32) -> Stance {
+    let k: u64 = 0
+    while k + 1 < way.len() && x >= way[k + 1].begin { k += 1 }
+    let s = way[k]
+    let on = x - s.begin
+    let u = gone_by(on, s.steps)
+    // Somebody who sets off turns with the first steps.
+    let v = if s.goes { smooth(on / (s.steps - 0.5).min(1.8)) } else { u }
+    Stance { at: between_places(s.from.at, s.to.at, u), yaw: mix_of(s.from.yaw, s.to.yaw, v) }
+}
+/// Where the foot stands that step `k` puts down, how it is turned, and how far its toes point down on that ground. `high`: how high the way is at
+/// each half step, or empty if it goes straight from its one end to the other.
+priv fn trod(b: Build, way: [Stretch], ground: Ground, high: [f32], k: i64, side: u64) -> (Vec3, f32, f32) {
+    let x = if k < 0 { 0.0f32 } else { (k.to_f32() + 1.5).min(steps_in(way)) }
+    let at = if k < 0 { way[0].from } else { spot_after(way, x) }
+    let foot = b.foot_at(at.at, at.yaw, side)
+    if high.is_empty() { return (foot, at.yaw, 0.0) }
+    let z = high[std.num.min((x * 2.0).round().to_u64(), high.len() - 1)]
+    if k >= 0 && x < steps_in(way) { foot = foot.plus(way_ahead(at.yaw).times(-b.stubs(ground, foot, z, at.yaw))) }
+    let (p, toes) = b.on_ground(ground, at3(foot.x, foot.y, foot.z - at.at.z + z), z, at.yaw)
+    (p, at.yaw, toes)
+}
+/// How far back a foot has to be put so that its toes aren't in the next step up.
+priv fn Build.stubs(b: Build, g: Ground, foot: Vec3, z: f32, yaw: f32) -> f32 {
+    let a = b.ankle * b.k
+    let leg = b.leg() * b.k
+    let ahead = way_ahead(yaw)
+    let here = if g.under(foot.x, foot.y, z + STEP_UP * leg, (STEP_UP + STEP_DOWN) * leg) is .Some(h) { h.0 } else { return 0.0 }
+    for i in 1..6 {
+        let v = foot.plus(ahead.times(a * 0.4 * i.to_f32()))
+        if g.under(v.x, v.y, z + STEP_UP * leg, (STEP_UP + STEP_DOWN) * leg) is .Some(h) && h.0 > here + a { return a * (2.0 - 0.4 * (i - 1).to_f32()) }
+    }
+    0.0
+}
+/// How large a step is, beside a usual one.
+priv fn small_pace(b: Build, way: [Stretch], ground: Ground, high: [f32], k: i64, side: u64, g: Gait) -> f32 {
+    if k < 0 || k.to_f32() >= steps_in(way) { return 0.0 }
+    let (p, a, _) = trod(b, way, ground, high, k - 2, side)
+    let (q, c, _) = trod(b, way, ground, high, k, side)
+    let far = q.minus(p)
+    let size = (far.length() / (2.0 * g.long * b.leg() * b.k)).min(1.0)
+    // Back and to the side the feet stay flatter.
+    if far.dot(way_ahead(c)) < far.length() * 0.5 { size *= 0.4 }
+    size.max(((c - a).abs() / 180.0).min(0.35))
+}
+/// Up a step a foot goes first, and down it last.
+priv fn foot_rises(from: f32, to: f32, u: f32) -> f32 { mix_of(from, to, if to > from { smooth(u * 1.7) } else { smooth(u * 1.7 - 0.7) }) }
+/// How much higher a foot has to go on its way from `p` to `q`, so that it doesn't touch the edges between them. `lift`: how high it goes anyway.
+priv fn over_edges(b: Build, ground: Ground, p: Vec3, q: Vec3, yaw: f32, lift: f32) -> f32 {
+    let a = b.ankle * b.k
+    let from = p.z.max(q.z) + a
+    let more: f32 = 0.0
+    for i in 2..10 {
+        let u = i.to_f32() / 10.0
+        let at = between_places(p, q, mix_of(u, smooth(u), 0.8))
+        let up = (u * std.f32.PI).sin()
+        let has = foot_rises(p.z, q.z, u) + lift * up
+        for y in [1.6f32, -0.5] {
+            let v = at.plus(way_ahead(yaw).times(y * a))
+            if ground.under(v.x, v.y, from, from - p.z.min(q.z) + a * 2.0) is .Some(h) { more = more.max((h.0 + a - has) / up.pow(0.6)) }
+        }
+    }
+    more.min(b.leg() * b.k * 0.5)
+}
+/// Somebody after so many steps of a way.
+fn Build.goes(b: Build, way: [Stretch], ground: Ground, high: [f32], x: f32, g: Gait) -> Figure {
+    let all = steps_in(way)
+    let at = spot_after(way, x)
+    if !high.is_empty() { at.at.z = height_after(high, x) }
+    let f = b.stands(at.at, at.yaw)
+    // The foot at the side to which one turns goes first.
+    let first: u64 = if way[0].to.yaw < way[0].from.yaw { 1 } else { 0 }
+    let k = x.floor().to_i64()
+    let size: f32 = 0.0
+    let air: [bool; 2] = [false, false]
+    for side in 0..2u64 {
+        // The last step of this foot that has begun.
+        let s = k + 1
+        while s >= 0 && (((s % 2 == 0) != (side == first)) || x < s.to_f32() + g.early || s.to_f32() >= all) { s -= 1 }
+        if s < 0 { s = if side == first { -2 } else { -1 } }
+        let now = small_pace(b, way, ground, high, s, side, g)
+        let next = small_pace(b, way, ground, high, s + 2, side, g)
+        size = size.max(now).max(next)
+        let (q, yaw, flat) = trod(b, way, ground, high, s, side)
+        if s >= 0 && x < s.to_f32() + 1.0 {
+            let (p, before, was) = trod(b, way, ground, high, s - 2, side)
+            let from = (s.to_f32() + g.early).max(0.0)
+            let u = ((x - from) / (s.to_f32() + 1.0 - from)).max(0.0).min(1.0)
+            let push = if from <= 0.0 { 0.0f32 } else { g.push }
+            let toes = mix_of(push, if s.to_f32() + 1.0 >= all { 0.0 } else { -g.land }, smooth(u * 1.15)) * now
+            let mid = between_places(p, q, mix_of(u, smooth(u), 0.8))
+            mid.z = foot_rises(p.z, q.z, u)
+            if !high.is_empty() { mid.z += over_edges(b, ground, p, q, yaw, g.lift * b.leg() * b.k * now) * (u * std.f32.PI).sin().max(0.0).pow(0.6) }
+            let aim = mix_of(before, yaw, smooth(u))
+            f.feet[side] = b.tipped(mid, aim, toes).plus(at3(0.0, 0.0, g.lift * b.leg() * b.k * now * (u * std.f32.PI).sin() * (if g.early < 0.0 { 1.35 - 0.7 * u } else { 1.0 })))
+            f.toes[side] = toes + mix_of(was, flat, smooth(u))
+            f.aims[side] = aim
+            air[side] = true
+        } else {
+            let on = if s >= 0 { x - s.to_f32() - 1.0 } else { 1.0 }
+            let leaves = (s + 2).to_f32() + g.early
+            let lands = if s.to_f32() + 1.0 >= all { 0.0f32 } else { g.land }
+            let toes = -lands * now * (1.0 - smooth(on / 0.22)) + (if leaves > 0.0 { g.push * next * smooth(1.0 - (leaves - x) / leaves.min(0.55)) } else { 0.0 })
+            f.feet[side] = b.tipped(q, yaw, toes)
+            f.toes[side] = toes + flat
+            f.aims[side] = yaw
+        }
+    }
+    // 1 when the left foot is in front, -1 when the right one is.
+    let c = (x * std.f32.PI).cos() * (if first == 0 { -1.0f32 } else { 1.0 })
+    let e = smooth(x) * smooth(all - x) * size.min(1.0)
+    let near = smooth(x) * smooth(all - x)
+    f.hip = at3(g.lean * e, 0.0, -7.0 * c * e)
+    f.chest = at3(g.lean * 0.4 * e, 0.0, 13.0 * c * e)
+    f.head = at3(-g.lean * 1.1 * e, 0.0, -6.0 * c * e)
+    // Over the foot that stands.
+    let over = (x * std.f32.PI).sin() * (if first == 0 { -1.0f32 } else { 1.0 })
+    f.lift = at3(over * 0.045 * b.leg() * near, 0.0, -g.crouch * b.leg() * near)
+    f.hip.y = -over * 3.0 * near
+    if g.hop > 0.0 {
+        let up = (0.5 - 0.5 * ((x - 0.32) * 2.0 * std.f32.PI).cos()) * g.hop * b.leg() * e
+        f.lift.z += up
+        for side in 0..2u64 { if f.toes[side] > g.push * 0.5 * size || (if high.is_empty() { f.feet[side].z > at.at.z + b.ankle * b.k * 1.5 } else { air[side] }) { f.feet[side].z += up * b.k * 0.5 } }
+    }
+    for side in 0..2u64 {
+        let m: f32 = if side == 0 { 1.0 } else { -1.0 }
+        let swing = (-c * m * g.arms * e) * RAD
+        let bent = swing + (g.elbow * (if g.elbow > 60.0 { 1.0 } else { 1.0 + 0.6 * -c * m }) * e) * RAD
+        let wide = if g.elbow > 60.0 { 0.1 } else { 0.24 }
+        let hangs = f.arms[side]
+        let low = at3(m * wide, -bent.sin(), -bent.cos())
+        f.arm_to(side, [at3(m * 0.3, -swing.sin(), -swing.cos()), low, low], near)
+        // Hardly a step hardly moves them.
+        if size < 0.2 { for i in 0..3 { f.arms[side][i] = between_ways(hangs[i], f.arms[side][i], size * 5.0) } }
+    }
+    f
+}

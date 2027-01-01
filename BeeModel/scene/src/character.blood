@@ -1,0 +1,305 @@
+/// Characters: folders that play in a film, and can go from one scene to another. Those that have the standard bones, with the same
+/// names and the same turns, can all make the same movements.
+///
+/// The space of a skeleton is that of its Root, which lies on the floor between the feet: X is at the character's left, Z is up,
+/// and the character looks along -Y, however large it is and wherever the Root was put.
+namespace bee_scene
+
+/// The standard bones: what each is called, the one that it hangs on, and whether there is one on each side, as in `Arm.L`.
+priv const PARTS: [(str, str, bool); 11] = [
+    ("Root", "", false), ("Hip", "Root", false), ("Chest", "Hip", false), ("Neck", "Chest", false), ("Head", "Neck", false),
+    ("Arm", "Chest", true), ("Forearm", "Arm", true), ("Hand", "Forearm", true), ("Thigh", "Hip", true), ("Shin", "Thigh", true), ("Foot", "Shin", true),
+]
+/// All of them, each after the one that it hangs on. Left is where X is more than 0.
+pub fn standard_bones() -> Vec<str> {
+    let out: Vec<str> = [p.0.clone() for p in PARTS if !p.2]
+    for side in [".L", ".R"] { for p in PARTS { if p.2 { out.push("${p.0}$side") } } }
+    out
+}
+/// Which of the standard bones that is, by its name: "Pip Arm.L" and "Pip Arm.L.001" are both `Arm.L`.
+pub fn part_named(name: str) -> Option<str> {
+    let end = name.len()
+    if end > 4 && name.byte(end - 4) == 46 {
+        let digits = true
+        for b in end - 3..end { if name.byte(b) < 48 || name.byte(b) > 57 { digits = false } }
+        if digits { end -= 4 }
+    }
+    let start: u64 = 0
+    for b in 0..end { if name.byte(b) == 32 { start = b + 1 } }
+    let word = name[start..end].clone()
+    if standard_bones().contains(word) { .Some(word) } else { .None }
+}
+/// The standard bones that are in a folder, by what they are called.
+pub fn Scene.skeleton_in(s: Scene, folder: u32) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for i in s.in_folder(folder) {
+        if !s.objects[i].is_bone() { continue }
+        if part_named(s.objects[i].name) is .Some(p) && !out.any({ o => o.0 == p }) { out.push((p.clone(), i)) }
+    }
+    out
+}
+/// Those that it doesn't have: ready movements need them.
+pub fn Scene.missing_bones(s: Scene, folder: u32) -> Vec<str> {
+    let has = s.skeleton_in(folder)
+    [p.clone() for p in standard_bones() if !has.any({ h => h.0 == p })]
+}
+
+// ---- making them
+/// Where the joints of somebody are who stands with the arms stretched out, in metres: how high the hips, the neck, the chin and the
+/// top are, how far from the middle a leg, the shoulder, the elbow, the wrist and the tips of the fingers, and how high the
+/// shoulders, the knees and the ankles.
+@derive(Copy)
+pub struct Joints { pub hip: f32, pub neck: f32, pub chin: f32, pub top: f32, pub leg: f32, pub shoulder: f32, pub elbow: f32, pub wrist: f32, pub tip: f32, pub arm: f32, pub knee: f32, pub ankle: f32 }
+/// As in a cartoon: for somebody so tall whose hands reach so far from the middle, with a head that is so much of the height.
+pub fn Joints.guessed(tall: f32, reach: f32, head: f32) -> Joints {
+    let chin = tall * (1.0 - head)
+    let hip = chin * 0.52
+    let neck = chin * 0.95
+    let shoulder = reach * 0.3
+    let arm = reach - shoulder
+    Joints { hip, neck, chin, top: tall, leg: reach * 0.16, shoulder, elbow: shoulder + arm * 0.42, wrist: shoulder + arm * 0.82, tip: reach, arm: neck - tall * 0.04, knee: hip * 0.55, ankle: tall * 0.05 }
+}
+priv fn joint_ends(j: Joints, part: str) -> (Vec3, Vec3) {
+    match part {
+        "Root" => (Vec3.zero(), at3(0.0, j.top * 0.2, 0.0))
+        "Hip" => (at3(0.0, 0.0, j.hip), at3(0.0, 0.0, j.hip + (j.neck - j.hip) * 0.3))
+        "Chest" => (at3(0.0, 0.0, j.hip + (j.neck - j.hip) * 0.3), at3(0.0, 0.0, j.neck))
+        "Neck" => (at3(0.0, 0.0, j.neck), at3(0.0, 0.0, j.chin))
+        "Head" => (at3(0.0, 0.0, j.chin), at3(0.0, 0.0, j.top))
+        "Arm" => (at3(j.shoulder, 0.0, j.arm), at3(j.elbow, 0.0, j.arm))
+        "Forearm" => (at3(j.elbow, 0.0, j.arm), at3(j.wrist, 0.0, j.arm))
+        "Hand" => (at3(j.wrist, 0.0, j.arm), at3(j.tip, 0.0, j.arm))
+        "Thigh" => (at3(j.leg, 0.0, j.hip), at3(j.leg, 0.0, j.knee))
+        "Shin" => (at3(j.leg, 0.0, j.knee), at3(j.leg, 0.0, j.ankle))
+        // Always as steep, so that it is turned as all others.
+        _ => (at3(j.leg, 0.0, j.ankle), at3(j.leg, j.ankle * -1.6, j.ankle * 0.5))
+    }
+}
+/// The standard bones as "NAME Root" and so on, all at their places in the scene. Gives the Root.
+pub fn Scene.add_skeleton(mut s: Scene, name: str, j: Joints) -> Result<u64, str> {
+    let made: Map<str, u64> = Map.new()
+    for part in standard_bones() {
+        let (stem, side) = if part.contains(".") { (part[..part.len() - 2].clone(), part[part.len() - 2..].clone()) } else { (part.clone(), "") }
+        let (from, to) = joint_ends(j, stem)
+        if side == ".R" {
+            from.x = -from.x
+            to.x = -to.x
+        }
+        let on: Option<u64> = .None
+        for p in PARTS { if p.0 == stem && !p.1.is_empty() { on = if made.lookup("${p.1}$side") is .Some(i) { .Some(i) } else { made.lookup(p.1) } } }
+        match s.add_bone("$name $part", from, to, on) {
+            .Ok(i) => { made.insert(part.clone(), i) }
+            .Err(why) => return .Err(why.clone())
+        }
+    }
+    .Ok(made.lookup("Root") ?? 0)
+}
+/// These shapes are bent by a skeleton, which rests as it is now.
+priv fn bend_by(mut s: Scene, ids: [u64], root: u64) {
+    let _ = s.settle_bones(root, true)
+    for i in ids {
+        let m = Modifier.new(SKELETON)
+        m.object = .Some(root)
+        m.held = s.held_from(i, root)
+        s.touch_shape(i)
+        s.objects[i].modifiers.push(m)
+        let _ = s.hang(i, root)
+    }
+}
+/// The standard bones for these shapes, around the place between the feet; they are bent by them from now on. Gives the Root.
+pub fn Scene.give_skeleton(mut s: Scene, ids: [u64], name: str, j: Joints, at: Vec3) -> Result<u64, str> {
+    let root = match s.add_skeleton(name, j) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    s.touch_place(root)
+    s.objects[root].at = at
+    bend_by(mut s, ids, root)
+    s.select_only([root])
+    .Ok(root)
+}
+
+// ---- how they stand
+/// The bone goes along `way` from now on, as seen while the one that it hangs on rests: as short a turn as it can from where it rests.
+pub fn Scene.point_bone(mut s: Scene, i: u64, way: Vec3) -> bool {
+    let .Some(b) = s.objects[i].bone() else { return false }
+    let .Some(rest) = b.rest else { return false }
+    let .Some(h) = s.objects[i].hung else { return false }
+    let .Some(up) = s.objects[h.to].bone() else { return false }
+    let base = (up.rest ?? Mat4.identity()).times(h.fix)
+    let from = rest.direction(Vec3.axis(1)).unit()
+    let to = way.unit()
+    let axis = from.cross(to)
+    if axis.length() < 1.0e-5 { return false }
+    let turn = Mat4.turned(axis.unit(), axis.length().atan2(from.dot(to)) * (180.0 / std.f32.PI))
+    let at = rest.point(Vec3.zero())
+    let new = turn.times(rest)
+    new.m[12] = at.x
+    new.m[13] = at.y
+    new.m[14] = at.z
+    let .Some(own) = base.to_other(new) else { return false }
+    let was = s.objects[i].own()
+    let p = own.parted(was.turn)
+    s.put_own(i, Stand { at: was.at, turn: p.turn, scale: was.scale })
+    true
+}
+/// With the arms down, instead of stretched out. Only somebody with the standard bones that nothing moves can.
+pub fn Scene.stand_easy(mut s: Scene, folder: u32) {
+    for b in s.skeleton_in(folder) {
+        if !s.objects[b.1].motion.is_empty() { continue }
+        let side: f32 = if b.0.ends_with(".L") { 1.0 } else { -1.0 }
+        if b.0.starts_with("Arm.") { let _ = s.point_bone(b.1, at3(side * 0.36, 0.0, -1.0)) }
+        if b.0.starts_with("Forearm.") { let _ = s.point_bone(b.1, at3(side, -0.3, 0.0)) }
+    }
+}
+/// All that these show, as they are now: its lowest and its highest corner.
+pub fn Scene.extent(s: Scene, ids: [u64]) -> Option<(Vec3, Vec3)> {
+    let low = at3(1.0e30, 1.0e30, 1.0e30)
+    let high = low.times(-1.0)
+    let any = false
+    for i in ids {
+        if s.objects[i].what != .Mesh { continue }
+        let m: view Mesh = s.meshes[s.objects[i].shown]
+        for p in m.points {
+            let q = s.objects[i].place.point(p)
+            any = true
+            for k in 0..3 {
+                low = low.with(k, low.get(k).min(q.get(k)))
+                high = high.with(k, high.get(k).max(q.get(k)))
+            }
+        }
+    }
+    if any { .Some((low, high)) } else { .None }
+}
+
+// ---- from one scene to another
+/// Who a scene has: the first one that plays in its film.
+pub fn Scene.first_character(s: Scene) -> Option<u32> { for r in s.movie.roles { if r.kind == SOMEBODY && !s.in_folder(r.folder).is_empty() { return .Some(r.folder) } }
+    .None }
+pub fn Scene.name_of_folder(s: Scene, folder: u32) -> str { if s.folder(folder) is .Some(k) { s.folders[k].name.clone() } else { "" } }
+pub fn Scene.told_of(s: Scene, folder: u32) -> str { if s.role_of(folder) is .Some(k) { s.movie.roles[k].about.clone() } else { "" } }
+/// All that moves along with `m`, as it is seen in the scene.
+priv fn carry_all(mut s: Scene, tops: [u64], m: Mat4) {
+    for i in tops {
+        let was = s.objects[i].own()
+        s.put_own(i, m.times(s.stands_at(i)).parted(was.turn))
+    }
+}
+/// A scene with nobody but this one in it, who stands at its middle and looks to the front, with the bones at rest. `moves`: with
+/// the keys, too, and as they have it at the first frame.
+pub fn Scene.only_character(s: Scene, folder: u32, moves: bool) -> Result<Scene, str> {
+    let .Some(k) = s.folder(folder) else { return .Err("there is no such folder") }
+    let ids = s.in_folder(folder)
+    if ids.is_empty() { return .Err("${s.folders[k].name} has nothing in it yet") }
+    let c = s.clone()
+    // What bends it may be elsewhere.
+    for i in s.in_folder(folder) { for m in s.objects[i].modifiers { if m.kind == SKELETON && m.object is .Some(b) && s.top_bone(b) is .Some(t) { for x in s.bones(t) { if !ids.contains(x) { ids.push(x) } } } } }
+    c.put_in_folder([i for i in ids if folder_within(c.folders, c.objects[i].folder, folder) == false], folder)
+    c.touch_folders()
+    c.folders[k].inside = 0
+    if moves { let _ = c.show_frame(c.film.first, std.u64.MAX) } else {
+        for i in ids { if !c.objects[i].motion.is_empty() {
+            c.touch(i)
+            c.objects[i].motion = Motion {}
+            c.objects[i].posed = .None
+        } }
+        for i in ids { if c.top_bone(i) == .Some(i) { let _ = c.rest_bones(i) } }
+    }
+    let had = marked(c, ids)
+    c.remove([i for i in 0..c.objects.len() if !had[i] && !c.objects[i].gone])
+    c.settle(true)
+    let tops = c.tops(ids)
+    let root: Option<u64> = .None
+    for b in c.skeleton_in(folder) { if b.0 == "Root" { root = .Some(b.1) } }
+    if root is .Some(r) {
+        let was = c.objects[r].own()
+        let new = Stand { at: Vec3.zero(), turn: Vec3.zero(), scale: was.scale }
+        if was.place().inverse() is .Some(back) && c.objects[r].hung.is_none() { carry_all(mut c, tops, new.place().times(back)) }
+    } else if c.extent(ids) is .Some(e) { carry_all(mut c, tops, Mat4.placed(at3(-0.5 * (e.0.x + e.1.x), -0.5 * (e.0.y + e.1.y), -e.0.z), Vec3.zero(), at3(1.0, 1.0, 1.0))) }
+    c.settle(true)
+    let out = Scene.bare()
+    let film = s.film
+    let name = s.folders[k].name.clone()
+    let about = s.told_of(folder)
+    out.adopt(move c, false)
+    if out.folder_named(name) is .Some(f) {
+        let _ = out.give_role(f, SOMEBODY, .Some(about))
+        // They speak as they do here, and so wherever they come.
+        if s.movie.voices.find_index({ v => v.folder == folder }) is .Some(v) { let _ = out.set_voice(bee_files.Voice { folder: f, ..s.movie.voices[v].clone() }) }
+        // And they wear the same shoes.
+        let _ = out.set_tread(bee_files.Tread { folder: f, ..s.tread_of(folder) })
+    }
+    if moves { let _ = out.set_film(film) }
+    out.select_only([])
+    out.set_active(.None)
+    let _ = out.commit("Character")
+    out.settle(true)
+    .Ok(move out)
+}
+priv fn renamed_as(name: str, old: str, new: str) -> str { if name == old { new.clone() } else if name.starts_with("$old ") { "$new${name[old.len()..]}" } else { name.clone() } }
+/// Its folder, its things and its materials are called after it.
+pub fn Scene.call_character(mut s: Scene, name: str) { if s.first_character() is .Some(f) { call_it(mut s, f, name) } }
+priv fn call_it(mut s: Scene, folder: u32, new: str) {
+    let old = s.name_of_folder(folder)
+    if s.folder(folder) is .Some(k) { s.folders[k].name = new.clone() }
+    if old == new { return }
+    for i in 0..s.objects.len() {
+        s.objects[i].name = renamed_as(s.objects[i].name, old, new)
+        s.objects[i].group = renamed_as(s.objects[i].group, old, new)
+        for k in 0..s.objects[i].called.len() { s.objects[i].called[k] = renamed_as(s.objects[i].called[k], old, new) }
+    }
+}
+/// Each character has a colour of its own, as far as there are some.
+pub const ROLE_COLORS: [u32; 7] = [2, 6, 3, 7, 5, 1, 8]
+/// The folder `who` of another scene, with all that is in it, comes into this one under this name as somebody or a place of the film, moved by
+/// `m`; it is selected, and a part of the open transaction. A folder of that name which has that role and nothing in it yet is filled; if
+/// there is something else of that name, it gets a number. Gives the folder.
+priv fn bring_role(mut s: Scene, move from: Scene, who: u32, kind: u32, name: str, m: Mat4) -> Result<u32, str> {
+    let about = from.told_of(who)
+    let free: Option<u32> = .None
+    if s.folder_named(name) is .Some(f) && s.in_folder(f).is_empty() && s.role_of(f) is .Some(r) && s.movie.roles[r].kind == kind { free = .Some(f) }
+    let new = name.clone()
+    let n: u32 = 2
+    while free.is_none() && s.folder_named(new).is_some() {
+        new = "$name $n"
+        n += 1
+    }
+    call_it(mut from, who, new)
+    // Its name is free, or the one that waits for it gives it back below.
+    s.adopt(move from, false)
+    let all = s.selected()
+    let got: u32 = 0
+    for i in all { if s.objects[i].folder != 0 && (got == 0 || !folder_within(s.folders, s.objects[i].folder, got)) { got = s.objects[i].folder } }
+    while s.folder(got) is .Some(g) && s.folders[g].inside != 0 { got = s.folders[g].inside }
+    carry_all(mut s, s.tops(all), m)
+    let f = got
+    if free.is_none() && s.folder(got) is .Some(g) {
+        s.touch_folders()
+        s.folders[g].color = if kind == PLACE { 4 } else { ROLE_COLORS[(s.roles(SOMEBODY).len() + ROLE_COLORS.len() - (if s.role_of(got).is_some() { 1u64 } else { 0u64 })) % ROLE_COLORS.len()] }
+    }
+    if free is .Some(to) {
+        s.put_in_folder([i for i in all if s.objects[i].folder == got], to)
+        s.touch_folders()
+        for i in 0..s.folders.len() { if s.folders[i].inside == got { s.folders[i].inside = to } }
+        s.remove_folder(got)
+        f = to
+    }
+    // What was told of the one that was waited for says how it should be; what is known of this one doesn't undo that.
+    let had = s.told_of(f)
+    if !s.give_role(f, kind, .Some(if had.is_empty() { about } else { had })) { return .Err("so many can't play in a film") }
+    .Ok(f)
+}
+/// Whoever is in `from` comes into this scene under this name, as `bring_role` has it, and looks to the front but for so many degrees.
+/// `tall`: how tall it becomes, or as it is. Gives the folder.
+pub fn Scene.take_character(mut s: Scene, move from: Scene, name: str, at: Vec3, facing: f32, tall: Option<f32>) -> Result<u32, str> {
+    let .Some(who) = from.first_character() else { return .Err("there is no character in it") }
+    let treads = from.tread_of(who)
+    let speaks: Option<bee_files.Voice> = if from.movie.voices.find_index({ v => v.folder == who }) is .Some(v) { .Some(from.movie.voices[v].clone()) } else { .None }
+    let k: f32 = 1.0
+    if tall is .Some(t) && from.extent(from.in_folder(who)) is .Some(e) {
+        let is_now = e.1.z - e.0.z
+        if !(t >= 0.01 && t <= 1000.0) { return .Err("somebody is from 1 centimetre to 1 kilometre tall") }
+        if is_now > 1.0e-4 { k = t / is_now }
+    }
+    let f = match bring_role(mut s, move from, who, SOMEBODY, name, Mat4.placed(at, at3(0.0, 0.0, facing), at3(k, k, k))) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+    if speaks is .Some(v) && !s.movie.voices.any({ o => o.folder == f }) { let _ = s.set_voice(bee_files.Voice { folder: f, ..v.clone() }) }
+    if !s.movie.treads.any({ o => o.folder == f }) { let _ = s.set_tread(bee_files.Tread { folder: f, ..treads.clone() }) }
+    .Ok(f)
+}

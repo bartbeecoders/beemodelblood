@@ -1,0 +1,281 @@
+/// Pictures that are drawn in place of traced: what is seen in each pixel is found by `raster.blood`, and shadows by `shade.blood`, so no ray is followed. What is
+/// drawn as a cartoon looks as the tracer has it. Anything else gets the light of the lamps and of the sky, but none that is thrown from one thing to another, and
+/// mirrors only the sky.
+/// A picture is drawn several times, each time a little beside the last one, for smooth edges. Where the first time gave the same as all around, that is it, unless
+/// something comes up there later.
+namespace bee_render
+
+/// Times that a picture is drawn at most, without motion blur.
+pub const DRAFT: u32 = 16
+/// And with a lens that isn't sharp everywhere.
+const DEEP: f32 = 48.0
+/// How much what two pixels show may differ to count as even: of 1, as an eye sees it.
+const EVEN_BY: f32 = 0.012
+
+/// Which time it is: where in each pixel it looks, where through the lens, and how far beside on the sheets.
+@derive(Copy)
+struct Pass { g: Gaze, turn: f32, off: (f32, f32), nudge: [f32; 16], cone: Cone }
+
+/// A picture that is being drawn.
+pub struct Drawing {
+    w: u64
+    h: u64
+    soft: Soft
+    of: u32
+    /// How much brighter it gets later.
+    gain: f32
+    /// It may be decided which pixels are done: nothing moves while the shutter is open.
+    still: bool = true
+    /// What each pixel had in all, and how often, row by row.
+    sum: Vec<bee_scene.Vec3>
+    had: Vec<u32>
+    /// Those that are done, and what was in each pixel the first time.
+    calm: Vec<bool> = []
+    items: Vec<u32> = []
+    done: u32 = 0
+    turn: Option<Turn> = .None
+    beams: Option<(Vec<Beam>, Slices)> = .None
+}
+pub fn Drawing.new(s: bee_scene.Setup) -> Drawing {
+    let n = s.width.to_u64() * s.height.to_u64()
+    Drawing { w: s.width.to_u64(), h: s.height.to_u64(), soft: Soft.new(), of: s.samples, gain: s.tone.exposure.exp2(), sum: Vec.filled(n, grey(0.0)), had: Vec.filled(n, 0) }
+}
+/// What a scene is set to for it: no more times than are of use.
+pub fn for_drawing(s: bee_scene.Setup) -> bee_scene.Setup { bee_scene.Setup { samples: std.num.min(s.samples, DRAFT), noise: 0.0, denoise: false, bounces: 0, quick: true, ..s.clone() } }
+pub fn Drawing.rays(d: Drawing) -> (u32, u32) { (d.done, d.of) }
+pub fn Drawing.is_done(d: Drawing) -> bool { d.done >= d.of }
+/// The times from now on are for a stage that shows that moment.
+pub fn Drawing.begin(mut d: Drawing, t: Turn) {
+    d.turn = .Some(t)
+    d.still = false
+    d.beams = .None
+}
+/// What there is of it.
+pub fn Drawing.film(d: Drawing) -> Exposed {
+    let e = Exposed.empty(d.w.to_u32(), d.h.to_u32())
+    if d.done == 0 { return e }
+    for i in 0..e.tiles.len() {
+        let f = e.frame(i)
+        let l: Vec<bee_scene.Vec3> = Vec.with_capacity(f.w * f.h)
+        for r in 0..f.h { for c in 0..f.w {
+            let k = (f.y + r) * d.w + f.x + c
+            l.push(d.sum[k].times(1.0 / std.num.max(d.had[k], 1).to_f32()))
+        } }
+        e.tiles[i] = Tile { sum: move l, rays: 1 }
+    }
+    e
+}
+/// Draws it once more. `false`: it is done for this stage, or was stopped.
+pub fn Drawing.go_on(mut d: Drawing, s: Stage, stop: Halt) -> bool needs { std.tasks.Tasks } {
+    let end = if d.turn is .Some(t) { t.end } else { d.of }
+    if d.done >= end || stop.is_over() { return false }
+    // One is left for the window.
+    let hands = std.num.min(std.num.max(std.tasks.Tasks.width(), 2) - 1, 64)
+    let margin = s.broadest(d.h)
+    let .Some(p) = s.pass(d, margin) else {
+        // Nothing can be seen that way.
+        d.done = end
+        return false
+    }
+    let strips = s.drawn(p.g, CAMERA, true, p.turn, hands)
+    if stop.is_over() { return false }
+    if d.beams.is_none() {
+        d.beams = .Some(s.beams(p.g, strips, std.num.max(d.w, d.h).to_f32() * (if d.turn.is_some() { 1.0 } else { 1.5 }), hands))
+        if s.look.lens > 0.0 {
+            d.still = false
+            if d.turn.is_none() { d.of = std.num.max(d.of, times_for(s.look, reach_of(p.g, strips, hands), d.h)) }
+        }
+        if stop.is_over() { return false }
+    }
+    let .Some(shade) = d.beams else { return false }
+    let rows = (d.h + BAND - 1) / BAND
+    let made = std.tasks.for_n_bounded(rows, hands, { j => s.draw_rows(d, p, strips, shade.0, shade.1, margin, j) })
+    if stop.is_over() { return false }
+    for j in 0..rows {
+        let k: u64 = 0
+        for y in j * BAND..std.num.min((j + 1) * BAND, d.h) { for x in 0..d.w {
+            let i = y * d.w + x
+            if !d.wants(i, named(p.g, strips, x + margin, y + margin).0) { continue }
+            if !d.calm.is_empty() && d.calm[i] {
+                // All the times before would have been as that one.
+                d.calm[i] = false
+                d.sum[i] = d.sum[i].times(d.done.to_f32() / d.had[i].to_f32())
+                d.had[i] = d.done
+            }
+            d.sum[i] = d.sum[i].plus(made[j][k])
+            d.had[i] += 1
+            k += 1
+        } }
+    }
+    d.done += 1
+    if d.still && d.done == 1 && d.of > 1 {
+        d.calm = calm_of(d, hands)
+        for y in 0..d.h { for x in 0..d.w { d.items.push(named(p.g, strips, x + margin, y + margin).0) } }
+    }
+    true
+}
+/// It isn't done there, or there is something else this time.
+@inline priv fn Drawing.wants(d: Drawing, i: u64, item: u32) -> bool { d.calm.is_empty() || !d.calm[i] || d.items[i] != item }
+/// All of it at once: as `blurred_picture_of`.
+pub fn drawn_picture_of(mut s: bee_scene.Scene, view_: bee_scene.Camera, stop: Halt) -> Option<Exposed> needs { std.tasks.Tasks } {
+    s.setup = for_drawing(s.setup)
+    let blur = Exposure.of(mut s, view_)
+    if blur is .Some(e) { s.setup.samples = e.samples() }
+    let d = Drawing.new(s.setup)
+    let stage: Option<Stage> = .None
+    let _ = s.take_stale()
+    for i in 0..(if blur is .Some(e) { e.turns() } else { 1 }) {
+        if blur is .Some(e) {
+            s.expose_at(e.shutter, e.turn(i).part)
+            d.begin(e.turn(i))
+        }
+        stage = Stage.bare_after(std.mem.take(mut stage), s, view_, s.take_stale(), stop)
+        if stage is .Some(now) { while d.go_on(now, stop) {} } else { break }
+    }
+    if blur.is_some() { s.unexpose() }
+    if stop.is_over() { .None } else { .Some(d.film()) }
+}
+/// So often that what isn't sharp is seen as one, and not as several.
+priv fn times_for(l: Lookout, reach: (f32, f32), h: u64) -> u32 {
+    if !(reach.0 <= reach.1) { return 1 }
+    let most: f32 = 0.0
+    for t in [reach.0, reach.1] { most = most.max(l.lens * (1.0 / l.focus.max(1.0e-6) - (if l.flat { 1.0 } else { 1.0 / t.max(1.0e-6) })).abs()) }
+    (most / l.half.1 * h.to_f32() * 2.0).ceil().min(DEEP).to_u32()
+}
+/// How many pixels beyond its edges the picture needs, for lines there.
+priv fn Stage.broadest(s: Stage, h: u64) -> u64 {
+    let most: f32 = 0.0
+    for m in s.matters { most = most.max(m.ink) }
+    if most > 0.0 { (most * h.to_f32()).ceil().min(200.0).to_u64() + 2 } else { 0 }
+}
+priv fn Stage.pass(s: Stage, d: Drawing, margin: u64) -> Option<Pass> {
+    let l = s.look
+    let dice = Dice.new(0, d.done, 11)
+    let (a, b) = dice.two()
+    let nudge: [f32; 16] = [0.0; 16]
+    for i in 0..8u64 {
+        let (x, y) = dice.two()
+        nudge[i * 2] = x - 0.5
+        nudge[i * 2 + 1] = y - 0.5
+    }
+    let (ox, oy) = dice.two()
+    let side = vec(0.0, 0.0, 0.0)
+    if l.lens > 0.0 {
+        let (c, e) = dice.two()
+        let r = c.sqrt() * l.lens
+        let (q, p) = (e * 6.2831853).sin_cos()
+        side = l.right.times(r * p).plus(l.up.times(r * q))
+    }
+    let m = margin.to_f32()
+    let w = d.w.to_f32()
+    let h = d.h.to_f32()
+    let corner = l.right.times(((0.5 + d.soft.at(a) - m) / w * 2.0 - 1.0) * l.half.0).plus(l.up.times((1.0 - (0.5 + d.soft.at(b) - m) / h * 2.0) * l.half.1))
+    let along = l.back.times(-1.0)
+    if l.lens > 0.0 { along = along.minus(side.times(1.0 / l.focus)) }
+    let limit = if l.flat { -l.near } else { 1.0 / l.near.max(1.0e-9) }
+    let g = Gaze.of(l.eye.plus(side).plus(if l.flat { corner } else { grey(0.0) }), if l.flat { along } else { along.plus(corner) }, l.right.times(2.0 * l.half.0 / w), l.up.times(-2.0 * l.half.1 / h), l.flat, d.w + margin * 2, d.h + margin * 2, limit)
+    if g is .Some(one) { .Some(Pass { g: one, turn: (d.done.to_f32() * 0.618034).fract(), off: (ox - 0.5, oy - 0.5), nudge, cone: Cone.of(2.0 * l.half.0 / w, l.flat) }) } else { .None }
+}
+/// As an eye sees it, about.
+@inline priv fn eyed(v: bee_scene.Vec3, k: f32) -> bee_scene.Vec3 { vec((v.x * k).max(0.0).min(1.0).sqrt(), (v.y * k).max(0.0).min(1.0).sqrt(), (v.z * k).max(0.0).min(1.0).sqrt()) }
+@inline priv fn unlike(a: bee_scene.Vec3, b: bee_scene.Vec3) -> bool { (a.x - b.x).abs() > EVEN_BY || (a.y - b.y).abs() > EVEN_BY || (a.z - b.z).abs() > EVEN_BY }
+/// Which pixels are like all around them, the first time.
+priv fn calm_of(d: Drawing, hands: u64) -> Vec<bool> needs { std.tasks.Tasks } {
+    let rows = (d.h + BAND - 1) / BAND
+    let even = std.tasks.for_n_bounded(rows, hands, { j =>
+        let first = (if j > 0 { j * BAND - 1 } else { 0 })
+        let end = std.num.min((j + 1) * BAND, d.h)
+        let a: Vec<bee_scene.Vec3> = Vec.with_capacity((end + 1 - first) * d.w)
+        for i in first * d.w..std.num.min(end + 1, d.h) * d.w { a.push(eyed(d.sum[i], d.gain)) }
+        let out: Vec<bool> = Vec.with_capacity((end - j * BAND) * d.w)
+        for y in j * BAND..end { for x in 0..d.w {
+            let own = a[(y - first) * d.w + x]
+            let calm = true
+            for r in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, d.h) { for c in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, d.w) { if calm && unlike(own, a[(r - first) * d.w + c]) { calm = false } } }
+            out.push(calm)
+        } }
+        out
+    })
+    let out: Vec<bool> = Vec.with_capacity(d.w * d.h)
+    for e in even { out.append_copy(e) }
+    out
+}
+/// The pixels of some rows that aren't done, one after the other.
+priv fn Stage.draw_rows(s: Stage, d: Drawing, p: Pass, strips: [Strip], beams: [Beam], slices: Slices, margin: u64, j: u64) -> Vec<bee_scene.Vec3> {
+    let out: Vec<bee_scene.Vec3> = []
+    for y in j * BAND..std.num.min((j + 1) * BAND, d.h) { for x in 0..d.w { if d.wants(y * d.w + x, named(p.g, strips, x + margin, y + margin).0) { out.push(s.draw_at(p, strips, beams, slices, x + margin, y + margin, d.h.to_f32())) } } }
+    out
+}
+@inline priv fn named(g: Gaze, strips: [Strip], x: u64, y: u64) -> (u32, u32) {
+    let t: view Strip = strips[y / BAND]
+    let k = y % BAND * g.stride() + x
+    (t.item[k], t.id[k])
+}
+priv fn Stage.draw_at(s: Stage, p: Pass, strips: [Strip], beams: [Beam], slices: Slices, x: u64, y: u64, high: f32) -> bee_scene.Vec3 {
+    let (item, id) = named(p.g, strips, x, y)
+    if item == NO_TRI { return s.beyond(p.g.dir(x.to_f32(), y.to_f32()).unit()) }
+    let (met, dir) = s.met(p.g, item, id, x, y)
+    let h = s.spot_of(met, dir)
+    // Along the way in which it looks, as the slices count it.
+    let deep = h.far * p.g.far.dot(dir)
+    h.far -= s.look.near * h.far / deep.max(1.0e-20)
+    s.feel_there(mut h, dir, p.cone)
+    let m = s.matters[h.matter]
+    if h.feel is .Some(f) { m = Matter { base: f.color, metallic: f.metallic, roughness: f.roughness, ..m } }
+    m.base = mul(m.base, h.tint)
+    if m.ink > 0.0 && s.lined(p, strips, h, m, dir, item, id, x, y, high) { return m.ink_color }
+    let c = if m.steps > 0.0 { s.toon_by(h, m, m.base, { i, _, _ => if beams[i].reaches(slices, h.round, h.flat, deep, h.slack, p.off) { 1.0 } else { 0.0 } }) } else { s.plainly(h, m, dir, { i, _, _ => if beams[i].reaches(slices, h.round, h.flat, deep, h.slack, p.off) { 1.0 } else { 0.0 } }) }
+    let all = c.plus(m.glow)
+    if (all.x + all.y + all.z).is_finite() { all } else { grey(0.0) }
+}
+/// What is there where nothing is.
+priv fn Stage.beyond(s: Stage, dir: bee_scene.Vec3) -> bee_scene.Vec3 { if s.around is .Some(a) { a.0.light(a.1, dir) } else { s.sky } }
+/// As `inked`, by what is in the pixels around it.
+priv fn Stage.lined(s: Stage, p: Pass, strips: [Strip], h: Spot, m: Matter, dir: bee_scene.Vec3, item: u32, id: u32, x: u64, y: u64, size: f32) -> bool {
+    let high = 2.0 * s.look.half.1 * (if s.look.flat { 1.0 } else { h.far })
+    let across = (high * m.ink).min(m.fine)
+    let wide = across / high * size
+    for n in 0..AROUND {
+        let (b, a) = ((n.to_f32() + 0.5) * 0.78539816).sin_cos()
+        // To a pixel's middle: each time rounded otherwise, so that a line is as broad as it should be on the whole.
+        let i = (x.to_f32() + a * wide + p.nudge[n * 2]).round().max(0.0).min(p.g.w.to_f32() - 1.0).to_u64()
+        let j = (y.to_f32() + b * wide + p.nudge[n * 2 + 1]).round().max(0.0).min(p.g.h.to_f32() - 1.0).to_u64()
+        let (other, its) = named(p.g, strips, i, j)
+        if other == NO_TRI { return true }
+        if other == item && its == id { continue }
+        let (met, way) = s.met(p.g, other, its, i, j)
+        let q = s.spot_of(met, way)
+        if s.ends_at(h, q, across, dir) { return true }
+    }
+    false
+}
+/// Light on something that isn't drawn in steps.
+@inline priv fn Stage.plainly(s: Stage, h: Spot, m: Matter, dir: bee_scene.Vec3, through: (u64, Way, bool) -> f32) -> bee_scene.Vec3 {
+    let (ax, ay) = frame(h.looks)
+    let from = to_own(ax, ay, h.looks, dir.times(-1.0))
+    // Glass is a thin pane: see `clearness`.
+    let k = Matter { glass: 0.0, ..m }
+    let skin = Skin.new(k, from, 0.0, h.out, s.tables)
+    let sky = if s.around is .Some(a) { grey(a.0.mean()) } else { s.sky }
+    // From all around, less from below; and what it mirrors of that. Most of it comes by way of other things, which take a part of it, and of its colour.
+    sky = sky.plus(grey((sky.x + sky.y + sky.z) / 3.0)).times(0.4)
+    let sum = mul(skin.matt, sky).times(0.75 + 0.25 * h.looks.z)
+    let gloss = skin.mirrored(s.tables, m.roughness)
+    let back = dir.minus(h.looks.times(2.0 * dir.dot(h.looks)))
+    sum = sum.plus(mul(gloss, if m.roughness < 0.35 { sky.plus(s.beyond(back)).times(0.5) } else { sky }))
+    let start = h.at.plus(h.flat.times(h.slack * 4.0))
+    for i in 0..std.num.min(s.lamps.len(), DRAWN_BY) {
+        if s.lamps[i].around { continue }
+        let .Some(w) = s.sample_middle(i, start) else { continue }
+        let to = to_own(ax, ay, h.looks, w.dir)
+        let above = w.dir.dot(h.flat) > 0.0
+        let low = h.curved && !above
+        if !(to.z > 0.0) || !(above || low) { continue }
+        let (f, _) = skin.eval(to)
+        let c = mul(f, w.light).times((if w.often > 0.0 { 1.0 / w.often } else { 1.0 }) * skin.share(to, f, s.lamps[i].rays))
+        if !(c.x + c.y + c.z > 0.0) || !(c.x + c.y + c.z).is_finite() { continue }
+        let k = through(i, w, low)
+        if k > 0.0 { sum = sum.plus(c.times(k)) }
+    }
+    sum
+}

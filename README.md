@@ -64,7 +64,7 @@ Two clicks rename, and Shift takes a row of them. Drag objects onto a folder to 
 Below the list are a filter; Tidy, which sorts what is in no folder; and +, a new folder for what is selected. M in a view moves what is selected to a folder. All of
 that can be undone and is in the file, as beemodelrt has it.
 
-Properties has a tab each for the object, its modifiers, physics and materials, and for pictures and the view.
+Properties has a tab each for the object, its modifiers, physics and materials, and for pictures, the film and the view.
 
 In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run app.layout kind=Four`, `run app.tab name=Physics`. `./run.sh areas` tests all this.
 
@@ -200,9 +200,9 @@ same picture. Sky, under Light all around, puts a photograph around the scene fo
 The menu Add has lights and cameras, and Properties has their values. 0 looks through the camera and back, and Ctrl+Alt+0 puts it where you look from, or
 makes one there.
 
-Make a film…, in the menu Render or beside the picture, makes a picture of each frame of the timeline, with all that falls and moves. By how its name ends it becomes
+Make a film…, in the menu Render or beside the picture, makes a picture of each frame of the timeline, or of the shots of a film, with all that falls and moves. By how its name ends it becomes
 an MP4, WebM, GIF or MKV, for which `ffmpeg` has to be installed, or with `.png` a folder of numbered pictures. Stop keeps what there is, and such a folder goes on
-where it was stopped. In a script that is `run render.film path=~/x.mp4 start=1 end=50`, and `render.start device=GPU` or `CPU` says who makes a picture.
+where it was stopped, as does a film of shots. In a script that is `run render.film path=~/x.mp4 start=1 end=50`, and `render.start device=GPU` or `CPU` says who makes a picture.
 
 `BeeModel/render` follows the rays on the processor, and `BeeModel/view` has the graphics card do it.
 `./run.sh rendering` makes the same pictures here and in beemodelrt and compares them, which needs `rustc` and a checkout of beemodelrt beside
@@ -221,6 +221,237 @@ and after the last, such as the same again. The right button has a menu of all t
 view follows. What has keys pushes what falls. `./run.sh timeline` tests it.
 
 Render, Make a film… makes a film of it: see Pictures.
+
+## Films of shots
+
+`./run.sh film` opens a small film to try it with: a bee, its friend, two sets and four shots. For any scene, View, With the Film shows the shots below the view.
+
+A film is one `.bee` file. Its characters and sets are folders of the Outliner: the right button on one there, or the tab Film of Properties, makes one of a folder or of
+what is selected. So a character is there once, and a change to it shows in every shot. The tab has the title, too, and the values of the shot that
+is looked at.
+
+A shot is some frames of the scene, seen by a camera, with one of the sets, and without those who aren't in it. Two shots can show the same frames from two sides, and their
+order in the film doesn't have to be that of the scene. From this view adds one with a camera where you look from, and Add shot one that goes on where the last ended. In
+the Film a click looks at a shot, a drag moves it, a drag of its end makes it longer or shorter, and the lines below it say who is in it. C cuts it in two before the frame
+that is shown, and X takes it out; its camera and all that is in it stay. While a shot is looked at, the view, F12 and Space show only that shot. Shift+Space plays all of
+the film, and Shot, All of the scene goes back to everything.
+
+`./run.sh script` opens the same film with its script beside it; elsewhere it is View, With the script. On top is the idea: type what the film is about and how many seconds
+it should last, and Write the script has the assistant write the story, who is in it and the shots, each with what happens and what is said. That needs
+[Claude Code](https://claude.com/claude-code), signed in, as the assistant does. All of it is one step to undo, and all of it can be typed in and changed. Change it, below the idea,
+asks for a change in your own words. What touches something of yours comes as a proposal: the page then shows the script with the changes marked, until you accept or reject it.
+Each line belongs to a shot, and to a character or the narrator; how it is said stands in brackets before it. A shot that is too short for its lines says so, and a click makes
+it as long as they take. The characters and sets of a script are empty folders at first, "still to be made". In a script of the window that is `run script.write`,
+`run script.ask text="…"`, and `run film.script` prints it.
+
+### Characters
+
+`./run.sh characters` opens a scene with all characters of the library, who move alike: Space plays it. View, With the library shows the library beside any scene, and so does
+Add, Character…. There are eight to begin with. Click one, give it a name, a height and colours, and Add to the film puts it on the floor, beside whoever is there. Who is "still to be made" in a script can
+be chosen from the library too, with the button at their name on the script page or on the page Film of Properties.
+
+Every character is a folder of the Outliner with the same seventeen bones: Root, Hip, Chest, Neck and Head, and Arm, Forearm, Hand, Thigh, Shin and Foot with `.L` or `.R`, each behind
+the name, as in `Mika Arm.L`. In rest it stands with its arms to the sides and looks along -Y, so the same turn of the same bone looks alike on all of them.
+
+Save, below the pictures, keeps the character that is selected, with its bones and materials, for other films. Each is a `.bee` file in `~/.local/share/beemodel-blood/characters`,
+or in the folder that `BEE_CHARACTERS` names; those files can be opened, copied and given away. Take out of the library moves one to the folder `taken out` there. For a figure of your
+own, select its shapes and click Put bones in what is selected: its bones are guessed from its size, and can be moved after that. In a script of the window that is
+`run character.add like=Miso name=Tom height=1.2 top=0.1,0.3,0.8`, `run character.list`, `run character.bones name=Tom`, `run character.save`, which takes its keys along with `moves=true`, and `run view.bones`, which hides the
+bones or shows them. `./run.sh casting` tests all this.
+
+### Sets and props
+
+`./run.sh sets` opens a little film, "Where is Teddy?", through a kitchen, a street and a forest of the library, which is beside it: Shift+Space plays it. View, With the library and
+Add, Set… or Prop… show the library beside any scene. Click a set and Add to the film: it comes as a folder of the Outliner, beside the sets that are there, as each shot shows only its own.
+It is open along -Y, where the cameras stand, has its own lights, and three empties mark free places on its floor: `Kitchen Middle`, `Kitchen Left spot` and `Kitchen Right spot`. The first set
+of a film also gives it its light from all around, unless you changed that already; the sky of a street or a forest goes before that of a room. A set that is "still to be made" in a script is chosen with the button at its name.
+
+A prop is a single object, or a group, with its foot at its place, looking along -Y. Give it a name, a height and a colour, and put it on or beside what is selected, or into the set that is
+looked at: a free place is found. Ask for something has the assistant do that, in your own words, and build what the library lacks.
+
+Save, below the pictures, keeps a set of the film, or what is selected as a prop. They are `.bee` files in `~/.local/share/beemodel-blood/sets` and `props`, or in the folders that `BEE_SETS`
+and `BEE_PROPS` name. In a script of the window that is `run set.add like=Kitchen name="Grandma's kitchen"`, `run prop.add like=Cup on="Kitchen Table" color=0.1,0.2,0.8`,
+`run prop.add like=Stool beside=Mika side=Left`, `run character.add like=Mika in=Kitchen`, `run set.save name=Kitchen as=Mine`, `run prop.save name=Perch about="a stool for birds"`, and
+`run set.list` and `run prop.list`. `./run.sh staging` tests all this.
+
+### Actions
+
+`./run.sh actions` opens three friends who meet at a bench, and all that they do is made of ready actions: Space plays it. View, With the actions shows the Actions below any scene. Each character
+has a line for what all of its body does, as Walk, Sit or Dance, and two for what its arms and head do meanwhile, as Wave, Point or Nod.
+
+The + at a name, or the right button at a frame, adds an action from there on. If something is selected the action is about that: Walk goes to it, Sit sits on it, Look looks at it. Drag a block to another time and its end
+to another length; it holds on to the blocks beside it. A click shows its values in Properties, on the page Film: what it is about, how long it lasts, how they are turned in the end, which hand, how much of it, and how
+many seconds it takes to blend in and out. X removes it.
+
+Whoever goes to something goes where it is at the end of that action, also when it is moved later on. Move the Root of a character by hand, and its last way ends there. The bones have ordinary keys for all this, which are
+made anew whenever an action changes; so keys that you put within an action are lost then, and those outside of it stay. Action, Turn all that … does into keys ends that, to change the keys by hand.
+
+In a script of the window, and for the assistant, that is `run action.add who=Mika act=Walk to=Bench`, with `start`, `end` or `seconds`, `at=x,y,z` in place of `to`, `facing`, `side`, `much` and `blend`; `run action.set who=Mika id=2 …`,
+`run action.remove`, `run action.home who=Mika at=0,1,0` for where the first one begins, `run action.keys` and `run action.list`. `./run.sh acting` tests all this.
+
+### Hands, feet and eyes
+
+`./run.sh hands` opens a little story: Mika goes up some steps, takes a cup and drinks, Otto gets it from Mika's hand and puts it back on the table, and Miso comes over a hill. Space plays it.
+
+Hold is an action beside the others: select a cup, then Add for Mika, Hold. The cup is taken soon after the start of the block, carried along through whatever Mika does meanwhile, and put down at its end. Put on, in Properties, says where: By itself is back to where it
+was, or down in front; or choose a thing, and it goes on top of that. Large things are taken with both hands. If somebody else has a Hold for the same thing that begins before the first one ends, it goes from hand to hand. Drink brings it to the mouth meanwhile. Reach lays
+a hand on a thing or on a shoulder. They have to stand near enough: if not, Properties says how far it is Out of reach, and a Walk before it helps.
+
+Feet need nothing: whoever walks or stands is on what is below, up to steps half a leg high. Look, Point, Reach and Hold turn the eyes to what they are about, and Glance only the eyes.
+
+In a script that is `run action.add who=Mika act=Hold to=Cup start=166 end=335 onto=Table`, `run action.add who=Mika act=Drink start=210`, or `run action.add who=Otto act=Glance to=Mika`. What is held gets ordinary keys while it is in a hand. `./run.sh reaching` tests all this.
+
+### Cameras by name
+
+`./run.sh camera` opens a little film of eight shots, each with a camera that was asked for by its name. Look at a shot, and Camera, in the head of the Film, gives it another one: a wide, full or medium shot, a close-up or an extreme one, over the shoulder, all together, or through the eyes of somebody. The same menu says how it moves: it stands still, follows, pans, moves in or out, goes around, or goes up.
+
+Properties, Film, Shot says whom it shows, and past whom; to whom a pan turns; and from which side, how high, and with how much room. To show a thing, select it first. The camera finds a place where nothing is in the way, and goes along when somebody does something else, until you move it by hand.
+
+In a script that is `run shot.camera name=Crumbs view=Shoulder who=Mika over=Otto`, `run shot.camera view=Close-up who=Otto to=Miso` for a pan, or `run shot.camera view=Full who=Miso move=Follow`. `./run.sh shooting` tests all this.
+
+`./run.sh titles` opens the film about the last cookie with words in its pictures. Text, in the head of the Film, has it all: a title before the film, credits after it, and words between two shots, each on a card of its own; a title or a text in the shot that is looked at; and what is said, as subtitles, in balloons, or both. A card is a shot too, so it can be moved, made longer and taken out like one, but it takes no time from the scene.
+
+Properties, Film, has what is said and how large the letters are for the whole film. For a shot it has the same, and each text with its words, colour, size and place, how it comes, after how many seconds and for how long. A line that begins with `# ` is a heading. A title without words is that of the film, and credits without words name who plays in it and whose work is in it. Words are put on after a shot is drawn, so a film with other words is made in seconds.
+
+In a script that is `run text.add kind=Title card=Night look=Rays`, `run text.add kind=Text words="The End" place=Bottom`, `run text.add kind=Credits card=Night` or `run film.text said=Balloons`. `./run.sh titling` tests all this.
+
+### Versions of a shot
+
+`./run.sh versions` opens a short film in which one shot has three versions: from afar, close, and with a jump for joy. View, With the versions (or Compare its versions in the menu Shot, in the Film) shows all versions of the shot that is looked at side by side. They play in
+step: Space, or the button in the head, plays them, and the bar above them goes through all at once. Use, or a click on a picture, takes that version into the film; Keep only keeps that one and drops the others, and Ctrl+Z brings them back.
+
+Another version keeps the shot as it is and begins one more, which is the same at first. What you change in the shot then is only in the new one: its camera and how that moves, its length, what is said and written, who is in it, and what the characters do. What has no keys
+and no actions in the shot, as a table, is the same in all versions, and so are its name and its place in the film. A version that is longer makes what comes after it later. Each can have a name and a note on what is special in it. A shot can have twenty.
+
+The scene and the film always have the version in use, and only that one is rendered. The others are kept beside it, in the .bee file too. Pictures on the page are made by the graphics card, a few at a time, and get smoother while they play.
+
+Ask the assistant, on the same page, for other ways: "from below, and closer". It makes each as a version, with a note, and looks at all of them in one picture. In a script that is `run version.add name=Crumbs as=Close note="We see the face"`, `run version.use version=Close`,
+`run version.keep version=Close`, `run version.list` and `run app.compare seconds=1.5`. `./run.sh comparing` tests all this.
+
+### Checking the shots
+
+`./run.sh mistakes` opens a little film with a mistake in each shot but the first. Check, in the head of the Film, looks all shots through and marks them: a foot in the floor or in a thing, somebody above the floor, a face that is hidden, turned away, too small or outside the picture, a head that the edge cuts off. Properties, Film, Shot says it in words, with measures, and goes to the frame where it is worst.
+
+Repair puts right what was found, as one step to undo: it raises or lowers somebody, bends a leg, or moves the camera as little as it can. Ask the assistant has the AI do it. It gets the same measures by its tool `check`, with a picture of each shot, and so also sees what can't be measured. Only who speaks in a shot, or is named in its description, has to be seen in it.
+
+In a script that is `run shot.check all=true` and `run shot.repair all=true`, or `name=One` for one shot. `./run.sh checking` tests all this.
+
+### Squash, stretch and timing
+
+`./run.sh squash` shows two who jump, run and dance, and two balls: the blue ones move as usual, and the red ones as in a drawn cartoon. Space plays it, with a new drawing at every second frame.
+
+Properties, Film, Cartoon movement has both for all of the film. Drawing says for how many frames each drawing stays; a shot can have its own. Squash and stretch turns that on for all that jumps, walks, runs, sneaks, sits, dances, falls or moves by keys. Each action and each
+thing has its own Squash besides: 0 is none, 1 usual, and 2 wild. Of characters it becomes ordinary keys of the size of their bone Root; things keep their size, and are only shown otherwise. When nothing plays, every frame is shown as it is, and not the drawing that would stay there.
+
+In a script that is `run film.motion squash=1 every=2`, `run action.set who=Mika id=2 squash=1.5`, `run object.set name=Ball squash=1`, or `run shot.set name=One every=1`. `./run.sh squashing` tests all this.
+
+### Motion blur
+
+`./run.sh blur` opens a little film of fast things: the same moment sharp and with motion blur, a camera that runs along, drawings on every second frame, and a camera that swings round. Render, Make a film… makes it, and F12 a picture of the moment that is shown.
+
+Motion blur, in Properties, Film, Cartoon movement, smears what is fast, as a film camera does while its shutter is open: None, A little, Usual or Strong. Each shot has its own there too. It is in films and in pictures, but not in the view. Usual has the shutter open for half the time from one frame to the next, and Strong for all of it. Characters, things, what falls or flows, shadows, lines of ink and moving cameras are all smeared along the way that they go. A drawing that stays for two frames is smeared as far as it goes until the next one.
+
+In a script that is `run film.motion blur=1`, or `run shot.set name=One blur=0.5`, where 0 is none and -1 is as in all of the film. `./run.sh blurring` tests all this.
+
+### Faces
+
+`./run.sh faces` opens a little film in which three characters talk. In the Actions each character has two more lines, for its face: moods, blinking and winking, and what it says. The + at a name adds them. Say has
+its words in Properties, and the mouth follows how they are written; what stands in brackets, as (whispers), isn't said. How much is how far the mouth opens, or how strong a mood is.
+
+With lines in the script, Say all the lines on the script page does it for every shot; in a script of the window that is `run shot.speak all=true`. After a line is changed, do it again: it takes the place of what was said in that shot.
+
+Follow a voice takes a WAV file, plain PCM as any program for sound writes, and the mouth opens as the voice gets louder. With the words given as well it goes through their sounds in that time. Rhubarb Lip Sync finds the mouth shapes in a
+recording more exactly; its TSV or JSON file can be chosen in the same place: `run file.voice path=hello.wav who=Mika start=48 words="Hello"`. It is heard with the film, too.
+
+What holds a face together is its Expression, an object on the head with twelve values. Select it, or a part of the face, for the sliders in Properties, or say `run face.set who=Mika mood=Happy` or `open=0.5 smile=1`, and `key=true` for a
+key at this frame. While an action has the face, the sliders say how it looks between the actions. `run face.give` puts a face on a character without a moving one, or with `on=Ball` on anything. `./run.sh talking` tests all this.
+
+### Voices and sound
+
+`./run.sh voices` opens the same film to be heard: Shift+Space plays it. Its lines are spoken already. To have others spoken, `./run.sh get-voices` fetches Sherpa-ONNX and the voices of Kokoro 1.0 once (both Apache 2.0; 0.4 GB, or 0.2 GB
+with `small`) into `~/.local/share/beemodel-blood/voices`. They work on the processor, without a network, and need a few seconds for each line.
+
+Say all the lines on the script page then speaks them, or `run voice.speak all=true`: with the voice of whom says it, and with a longer shot where there isn't enough time. In Properties, Film, are the voices of the characters and the
+narrator, with their pitch, pace and loudness: `run voice.set who=Otto name=George pitch=-2`, and `voice.list` tells all forty. Speak anew is for lines that were spoken before that.
+
+The + at Sounds in the Actions, and at Music in the Film, takes a file: `run file.sound path=door.wav start=48`, or `track=Film` for music, which goes on over the cuts. WAV files need nothing else, and MP3, OGG, FLAC and M4A need ffmpeg.
+Their blocks can be dragged, made shorter and removed with X; loudness and fading are in Properties. It is heard through PulseAudio or PipeWire, or else ALSA. `./run.sh sounding` tests all this.
+
+### Footsteps, bumps and music that makes room
+
+`./run.sh effects` opens a little film in which Mika walks over five floors and then things fall: Shift+Space plays it. Nobody put a sound there. Whoever walks, runs, sneaks or jumps is heard when a foot comes down, by what is under it, and things are heard when they fall on something, hit each other, break, or stop all at once. BeeModel makes these sounds itself, so they are free for any film.
+
+The names of a thing's material and of the thing itself tell what it sounds like: "Stone tiles" are stone, a "Glass vase" is glass, and what no word tells is wood. Sounds like, in Properties, Object, says it otherwise: one of eleven materials, a sound from a file, or None. Feet, at each character in Properties, Film, can be in shoes or boots, bare, or paws. Footsteps and Bumps there make all of them louder, or silent at 0. In the Actions thin lines below the sounds show when they come; those of things that fall appear once that was played.
+
+Music in the Film gets quieter while somebody speaks, and comes back after it. Makes room, among its values in Properties, says by how much: 0 is not at all, 0.6 is usual, and 1 is silent.
+
+In a script that is `run sound.effects steps=0.8 bumps=1.2`, `run sound.like name=Lawn as=Grass`, `run sound.like who=Mika as=Boots`, and `run sound.set id=3 room=0.5`. `./run.sh stepping` tests all this.
+
+### A film of it
+
+Render, Make a film… renders the shots in their order; its choice "Of" takes all frames of the scene instead. In a script that is `run render.film path=~/x.mp4`, with
+`of=Scene` for the frames.
+
+The shots go one after another, and the render page lists them under Shots. Each one is kept in a folder beside the film, `film.parts` for `film.mp4`, and at the end they are put together with the sound. Made again, only
+the shots that look otherwise than before are made anew, which BeeModel sees by itself. It works the same after a stop, or when the computer was turned off: finished frames stay. "Shots that look as before", or `fresh=true`, makes all of them again. The folder can be
+deleted at any time; the film doesn't need it. GIF films, numbered pictures and films of some frames (`start=`, `end=`) are made in one go, as before.
+
+Claude can have the film made as well, in the assistant or from outside: a line at the bottom of the window says what is asked, and nothing starts before you press Make film. `./run.sh filming` tests all this.
+
+### The cartoon look
+
+`./run.sh cartoon` opens the film about the cookie, drawn: flat colours in three steps, and lines of ink. Shift+Space plays it, F12 makes a picture.
+
+It belongs to a material. Properties, Material, Cartoon has Cartoon look, which gives three steps and a line; Steps, Darkest step, Ink line and Ink colour change that, and Like this for all gives all materials the same.
+Render, Cartoon look for all does that for a whole scene, and takes it away again. A line is as many pixels broad as Ink line says in a picture of 1080 lines, and at most a twelfth of the thing that it is on, so that eyes and what is
+far away don't turn black. The 3D view shows it in Material and Rendered. With Film on Standard in the settings of pictures, colours come out as they were chosen.
+
+In a script that is `run material.cartoon all=true steps=3 darkest=0.35 ink=4`, `run material.cartoon all=true off=true`, or for one thing `run object.set name=Cup steps=2 ink=6 ink_color=0.2,0,0`. `./run.sh drawing` tests all this.
+
+### Drafts
+
+`./run.sh draft` opens that drawn film with its pictures set to Draft: F12 makes one in about a second, and Render, Film… the whole film.
+
+Made as, in Properties, Render, Quality, is Draft or Final. Final follows every ray of light, as ever. A Draft is drawn without following any, by the processor and on every computer alike. A cartoon looks nearly the same in both, with its
+steps, shadows and lines of ink, and is there about ten times sooner; motion blur and a camera's lens are in it too. What isn't a cartoon gets simpler light: shadows have hard edges, nothing is lit by what is beside it, mirrors show only the sky, and glass is
+a thin pane. It is good enough to see how a film goes.
+
+The page for a film asks for it as well, for that film alone. The shots of a draft are kept in a folder of their own, `NAME.draft.parts`, so a final film doesn't have to be made again after a draft, nor the other way round. In a script that is
+`run render.set quality=Draft`, and `quality=Draft` or `Final` with `render.start`, `render.film` and `render.package` is for that one alone. `./run.sh drafting` tests all this.
+
+### In the background
+
+Made, on the page that Render, Make a film… opens, is In this window or In the background. In the background another program makes it, which goes on when you close BeeModel. It takes the scene as it is at that moment, so you can go on
+changing it. It uses what the computer has to spare, and several films go one after another. Properties, Render, In the background lists them and says how far they are: Stop keeps the finished pictures, Go on goes on from there, also after the computer was turned
+off, and Remove only takes the line away, never the film. The folder for YouTube has Make it in the background too. In a script that is `run render.leave path=~/x.mp4`, with the values of `render.film` and `youtube=true` for the folder;
+`render.left` lists them, and `render.left_stop`, `render.left_again` and `render.left_forget` take the number of one.
+
+A window isn't needed at all, nor a desktop or a graphics card:
+
+    ./run.sh make-film scene.bee film.mp4                  # also quality=Draft, device=CPU, start=1 end=50, youtube
+    ./run.sh make-film draft ~/cookie.mp4                  # one of the examples by its word
+
+It says how far it is. Ctrl+C keeps what is finished, and the same command goes on with it. It doesn't write over a film that is there, unless with `replace=true`.
+
+### With several computers
+
+Other computers can help with a film of shots, on the page, in the background or in the terminal. They need a folder that all of them see, by NFS, Samba or sshfs for example, and the same version of BeeModel. Start the film into that folder, and on each other computer:
+
+    ./run.sh help-film /shared/folder                      # the folder that the film goes into
+
+It waits for films there, makes some of their pictures and goes on with the next film, until Ctrl+C. The first computer divides nothing and waits for nobody: each takes a picture that nobody has begun, and what a computer leaves when it is turned off, another one makes. The scene goes
+along with its pictures, so a helper needs no files of yours. The film is the same as made by one. `./run.sh leaving` tests all this.
+
+### Ready for YouTube
+
+`./run.sh youtube` opens the film about the cookie with these two parts of Properties, Film, in sight.
+
+Where things come from lists the models, pictures, sounds and voices in the film, with their licences. What a file says of itself is filled in: GLB files, also those of Sketchfab, the tags of music, and the author in a Blender file.
+A click opens the others, to choose a licence and say who made it. Orange is something to look at, as no licence, or one that isn't for films that earn money, and red may not be published. In a script that is
+`run source.set of=Sound name=tune.mp3 by="Ann" licence="CC BY 4.0"`, `source.list` and `film.credits`. BeeModel only knows what files and you tell it; it is no legal advice.
+
+For YouTube makes the folder: Make the folder there, Folder for YouTube… in the menu Render, or `run render.package path=~/upload`. In it are the film, `thumbnail.jpg`, `subtitles.srt`, `title.txt`, `description.txt` with the credits
+below it, `credits.txt`, and `checklist.txt` with what to look at first and what YouTube will ask. Take this frame makes the frame that you look at the thumbnail. Uploading is up to you. `./run.sh publishing` tests all this.
 
 ## Bones
 
@@ -346,7 +577,7 @@ The same menu lets other AI programs of yours into the window: to look, to edit,
 command for Claude Code" gives the line that connects it. Any other program that knows MCP can start `build/beemodel --mcp`.
 
 What an AI makes itself it can change at once. What it would change or delete of anything else is a proposal: the views show it, and below them you accept or
-reject it. All that it does is one step to undo for each piece of work. It writes over no file that it didn't write itself, but for the one of the scene.
+reject it. It asks each time before it has a film made. All that it does is one step to undo for each piece of work. It writes over no file that it didn't write itself, but for the one of the scene.
 
 The packages are `BeeUi/mcp` (the protocol), `BeeUi/link` (the socket, and the program in the background), `BeeModel/ops` (`agent.blood`, `tools.blood`: what an AI may do) and
 `ai.blood` and `assistant.blood` in `BeeModel/app`. `./run.sh ai` tests them.

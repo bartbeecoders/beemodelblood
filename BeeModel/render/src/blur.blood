@@ -1,0 +1,159 @@
+/// Pictures with motion blur: while the shutter is open things move, so the rays of a picture are shared out among several moments of that time. That
+/// takes hardly longer than a sharp one, and all that there is gets blurred: bones, what falls, shadows, lines of ink.
+namespace bee_render
+
+/// So far something may move from one moment to the next, in pixels: then it isn't seen that they are several.
+const STRIDE: f32 = 1.5
+/// What moves less far than that in all is sharp.
+const STILL: f32 = 0.35
+const MOMENTS: u32 = 48
+/// With few rays for a pixel a picture with blur gets so many at least, if things move that far: else each moment would be seen.
+const FEWEST: u32 = 16
+/// Of each object so many points are looked at.
+const LOOKED_AT: u64 = 256
+/// When: not evenly, so that what turns fast isn't always at the same place then.
+const LOOKS: [f32; 4] = [0.0, 0.3, 0.65, 1.0]
+
+/// How a picture is made of several moments: in turns, one after another. Each has the scene as it is at one of them, and sends `rays` through each
+/// pixel for one half of the picture, or as many again for the other. All moments have had as many after every so many turns, `sweeps` times.
+@derive(Copy, Eq)
+pub struct Exposure { pub shutter: bee_scene.Shutter, pub moments: u32, pub rays: u32, pub twice: bool, pub sweeps: u32 }
+/// At which part of the time for which it is open; the rays of a pixel that it begins with, and ends before; those before `mid` are for the one half. `asks`:
+/// whether tiles are calm may be asked at its end.
+@derive(Copy, Eq)
+pub struct Turn { pub part: f32, pub from: u32, pub mid: u32, pub end: u32, pub asks: bool }
+
+priv fn Exposure.each(e: Exposure) -> u32 { e.rays * (if e.twice { 2 } else { 1 }) }
+pub fn Exposure.turns(e: Exposure) -> u32 { e.moments * e.sweeps }
+/// Rays for each pixel in all.
+pub fn Exposure.samples(e: Exposure) -> u32 { e.turns() * e.each() }
+/// The turn with this number, from 0.
+pub fn Exposure.turn(e: Exposure, i: u32) -> Turn {
+    let k = i % e.moments
+    let from = i * e.each()
+    // Each sweep looks a little later, so together they have more moments.
+    let late = ((i / e.moments).to_f32() + 0.5) / e.sweeps.to_f32()
+    let end = from + e.each()
+    Turn { part: (k.to_f32() + late) / e.moments.to_f32(), from, mid: if e.twice { from + e.rays } else if k % 2 == 0 { end } else { from }, end, asks: e.sweeps > 1 && k + 1 == e.moments }
+}
+/// `far`: how many pixels something moves while it is open. `samples`: how many rays a pixel would have without blur.
+fn Exposure.over(shutter: bee_scene.Shutter, far: f32, samples: u32, noise: f32) -> Option<Exposure> {
+    if !(far >= STILL) { return .None }
+    let want = std.num.clamp((far / STRIDE).ceil().min(1000.0).to_u32() + 1, 2, MOMENTS)
+    want += want % 2
+    let all = std.num.max(samples, std.num.min(want, FEWEST))
+    if all < want * 2 { return .Some(Exposure { shutter, moments: std.num.max(all / 2 * 2, 2), rays: 1, twice: false, sweeps: 1 }) }
+    // Only after a whole sweep it can be asked where there is no grain left: the more of those, the sooner.
+    let sweeps = if noise > 0.0 { std.num.clamp(all / (want * 2), 1, 4) } else { 1u32 }
+    let rays = all / (want * 2 * sweeps)
+    .Some(Exposure { shutter, moments: std.num.max(all / (rays * 2 * sweeps), want) / 2 * 2, rays, twice: true, sweeps })
+}
+/// What the picture of this frame needs, or `None` if nothing moves, or no blur is wanted: then it is made as ever.
+/// What falls has to be known up to `reaches` of its shutter. The scene is as before afterwards, but for what `take_stale` tells.
+pub fn Exposure.of(mut s: bee_scene.Scene, view_: bee_scene.Camera) -> Option<Exposure> {
+    let .Some(shutter) = s.shutter() else { return .None }
+    let looks: Vec<Glimpse> = []
+    for p in LOOKS {
+        s.expose_at(shutter, p)
+        looks.push(Glimpse.of(s, view_))
+    }
+    s.unexpose()
+    Exposure.over(shutter, farthest(looks, s.setup.width.to_f32(), s.setup.height.to_f32()), s.setup.samples, s.setup.noise)
+}
+/// The same for a mark: what a picture with it looks like. `plain`: the mark that the frame has without blur.
+pub fn Marker.blurred(mut k: Marker, mut s: bee_scene.Scene, view_: bee_scene.Camera, plain: str) -> str {
+    let .Some(e) = Exposure.of(mut s, view_) else { return plain.clone() }
+    let all = "$plain ${e.moments} ${e.rays} ${e.twice} ${e.sweeps}"
+    for p in LOOKS {
+        s.expose_at(e.shutter, p)
+        for m in s.take_stale() { k.renew(m) }
+        all.push(" ${k.of(s, view_)}")
+    }
+    s.unexpose()
+    for m in s.take_stale() { k.renew(m) }
+    short_mark(std.bytes.of_str(all))
+}
+
+/// Where some points of each thing are at a moment, and each lamp and where it looks.
+struct Glimpse { look: Lookout, points: Vec<(u64, u64, Vec<bee_scene.Vec3>)>, lamps: Vec<(bee_scene.Vec3, bee_scene.Vec3)> }
+priv fn Glimpse.of(s: bee_scene.Scene, view_: bee_scene.Camera) -> Glimpse {
+    let g = Glimpse { look: lookout_of(s, view_, Bounds.none()), points: [], lamps: [] }
+    for i in s.pictured() {
+        let p = s.meshes[s.objects[i].shown].places()
+        let step = p.len() / LOOKED_AT + 1
+        let to = s.objects[i].place
+        let l: Vec<bee_scene.Vec3> = []
+        let n: u64 = 0
+        while n < p.len() {
+            l.push(to.point(p[n]))
+            n += step
+        }
+        g.points.push((i, p.len(), l))
+    }
+    for i in s.visible() { if s.objects[i].light().is_some() {
+        let at = s.stand(i)
+        g.lamps.push((at.at, bee_scene.axes_of(at.turn).back))
+    } }
+    g
+}
+/// Through the camera of the scene, or else as the view looks. `all`: see `Lookout.of`.
+fn lookout_of(s: bee_scene.Scene, view_: bee_scene.Camera, all: Bounds) -> Lookout {
+    let aspect = s.setup.aspect()
+    if s.eye() is .Some(c) && s.objects[c].lens() is .Some(l) { Lookout.through(s.stand(c), l, aspect) } else { Lookout.of(view_, aspect, all) }
+}
+/// Where in the picture that is, from -1 to 1 each way. `None`: behind who looks.
+fn Lookout.sees(l: Lookout, p: bee_scene.Vec3) -> Option<(f32, f32)> {
+    let d = p.minus(l.eye)
+    if l.flat { return .Some((d.dot(l.right) / l.half.0, d.dot(l.up) / l.half.1)) }
+    let deep = -d.dot(l.right.cross(l.up))
+    if !(deep > 1.0e-4) { return .None }
+    .Some(((d.dot(l.right) / deep + l.back.dot(l.right)) / l.half.0, (d.dot(l.up) / deep + l.back.dot(l.up)) / l.half.1))
+}
+/// How far that is in the picture, in pixels; nothing if it is never to be seen.
+priv fn way_of(looks: Vec<Glimpse>, w: f32, h: f32, at: (u64) -> bee_scene.Vec3) -> f32 {
+    let sum: f32 = 0.0
+    let last: Option<(f32, f32)> = .None
+    for k in 0..looks.len() {
+        let .Some(p) = looks[k].look.sees(at(k)) else { return 0.0 }
+        if last is .Some(o) {
+            // A little more than the picture, for what reaches into it.
+            let out = (o.0 > 1.3 && p.0 > 1.3) || (o.0 < -1.3 && p.0 < -1.3) || (o.1 > 1.3 && p.1 > 1.3) || (o.1 < -1.3 && p.1 < -1.3)
+            let x = (p.0 - o.0) * w * 0.5
+            let y = (p.1 - o.1) * h * 0.5
+            if !out { sum += (x * x + y * y).sqrt() }
+        }
+        last = .Some(p)
+    }
+    sum
+}
+/// How far the farthest goes in the picture, in pixels.
+fn farthest(looks: Vec<Glimpse>, w: f32, h: f32) -> f32 {
+    let most: f32 = 0.0
+    // What is large, as the ground, may have no corner in sight: so places that the camera looks at count too, near and far.
+    let l = looks[0].look
+    for far in [l.focus.max(0.1), l.focus.max(0.1) * 10.0] { for y in [-0.9f32, 0.0, 0.9] { for x in [-0.9f32, 0.0, 0.9] {
+        let side = l.right.times(x * l.half.0).plus(l.up.times(y * l.half.1))
+        let p = if l.flat { l.eye.plus(side).minus(l.back.times(far)) } else { l.eye.plus(side.minus(l.back).times(far)) }
+        most = most.max(way_of(looks, w, h, { _ => p }))
+    } } }
+    for i in 0..looks[0].points.len() {
+        let id = looks[0].points[i].0
+        let n = looks[0].points[i].1
+        let places: Vec<u64> = [looks[k].points.find_index({ q => q.0 == id && q.1 == n }) ?? std.u64.MAX for k in 0..looks.len()]
+        // It isn't made of the same points: a liquid, or what is sprayed.
+        if places.contains(std.u64.MAX) {
+            most = most.max(STRIDE * 8.0)
+            continue
+        }
+        for j in 0..looks[0].points[i].2.len() { most = most.max(way_of(looks, w, h, { k => looks[k].points[places[k]].2[j] })) }
+    }
+    // Where a lamp goes shadows go, about as far as it seems to go from what is looked at.
+    let middle = l.eye.minus(l.back.times(l.focus))
+    let n = looks.len() - 1
+    if looks[n].lamps.len() == looks[0].lamps.len() { for i in 0..looks[0].lamps.len() {
+        let a = looks[0].lamps[i]
+        let b = looks[n].lamps[i]
+        most = most.max((b.0.minus(a.0).length() / a.0.minus(middle).length().max(0.1)).min(1.0) * w * 0.25).max(b.1.minus(a.1).length().min(1.0) * w * 0.25)
+    } }
+    most
+}

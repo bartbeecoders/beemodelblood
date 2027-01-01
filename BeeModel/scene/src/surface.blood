@@ -1,0 +1,159 @@
+/// Where things can stand: on top of something, beside it, or on the floor where there is room; and where a seat is that has a back.
+namespace bee_scene
+
+/// The broadest level of something that looks up: of a chair its seat and not the top of its back, of a stove its rings. With that, which way
+/// what rises above it is from the middle of it, if that is at one side.
+priv fn broad_level(s: Scene, i: u64, f: i32) -> Option<(Plot, Option<Vec3>)> {
+    let .Some(p) = plot_of(s, i, f) else { return .None }
+    let nth = if s.meshes[s.objects[i].shown].points.is_empty() { s.objects[i].mesh } else { s.objects[i].shown }
+    let m: view Mesh = s.meshes[nth]
+    let at = place_at(s, i, f)
+    let sign: f32 = if at.volume() < 0.0 { -0.5 } else { 0.5 }
+    // Each face that looks up: how high it is, and how much of it there is as seen from above.
+    let ups: Vec<(f32, f32, u64)> = []
+    for k in 0..m.count() {
+        let c = face(m, k)
+        let o = at.point(m.points[c[0].to_u64()])
+        let (sum, high) = (Vec3.zero(), o.z)
+        for n in 1..c.len() - 1 {
+            let (a, b) = (at.point(m.points[c[n].to_u64()]), at.point(m.points[c[n + 1].to_u64()]))
+            sum = sum.plus(a.minus(o).cross(b.minus(o)).times(sign))
+            high += a.z
+        }
+        high += at.point(m.points[c[c.len() - 1].to_u64()]).z
+        if sum.z > 0.8 * sum.length() && sum.z > 0.0 { ups.push((high / c.len().to_f32(), sum.z, k)) }
+    }
+    ups.sort_by({ (a: (f32, f32, u64), b: (f32, f32, u64)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.2.cmp(b.2) } })
+    let least = p.wide * p.deep * 4.0 * 0.33
+    let near = ((p.top - p.low) * 0.05).max(0.004).min(0.05)
+    for n in 0..ups.len() {
+        let all: f32 = 0.0
+        let end = n
+        while end < ups.len() && ups[n].0 - ups[end].0 <= near {
+            all += ups[end].1
+            end += 1
+        }
+        if all < least { continue }
+        let (x0, x1, y0, y1, top) = (1.0e30f32, -1.0e30f32, 1.0e30f32, -1.0e30f32, ups[n].0)
+        for k in n..end { for v in face(m, ups[k].2) {
+            let q = at.point(m.points[v.to_u64()]).minus(p.mid)
+            x0 = x0.min(q.dot(p.x))
+            x1 = x1.max(q.dot(p.x))
+            y0 = y0.min(q.dot(p.y))
+            y1 = y1.max(q.dot(p.y))
+        } }
+        let mid = p.mid.plus(p.x.times((x0 + x1) * 0.5)).plus(p.y.times((y0 + y1) * 0.5))
+        let out = Plot { mid, wide: (x1 - x0) * 0.5, deep: (y1 - y0) * 0.5, top, ..p }
+        // What is above it, and by how much of its size that is to one side.
+        let (sum, many) = (Vec3.zero(), 0u64)
+        for v in m.points {
+            let q = at.point(v)
+            if q.z > top + (p.top - p.low) * 0.15 {
+                sum = sum.plus(q.minus(mid))
+                many += 1
+            }
+        }
+        let back: Option<Vec3> = .None
+        if many > 0 {
+            let off = sum.times(1.0 / many.to_f32())
+            let (a, b) = (off.dot(p.x), off.dot(p.y))
+            let (ra, rb) = (a.abs() / out.wide.max(1.0e-4), b.abs() / out.deep.max(1.0e-4))
+            if ra.max(rb) > 0.45 { back = .Some(if ra > rb { p.x.times(if a < 0.0 { -1.0 } else { 1.0 }) } else { p.y.times(if b < 0.0 { -1.0 } else { 1.0 }) }) }
+        }
+        return .Some((out, back))
+    }
+    .None
+}
+/// The top of something on which others can be put: its broadest level, or if nothing of it is broad its very top.
+fn top_plot(s: Scene, i: u64, f: i32) -> Option<Plot> {
+    let .Some(p) = plot_of(s, i, f) else { return .None }
+    let .Some(l) = broad_level(s, i, f) else { return .Some(p) }
+    if p.top - l.0.top < 0.03 { .Some(p) } else { .Some(l.0) }
+}
+/// The seat of something: as `top_plot`, and which way its back is, if it has one.
+fn seat_plot(s: Scene, i: u64, f: i32) -> Option<(Plot, Option<Vec3>)> {
+    let .Some(p) = plot_of(s, i, f) else { return .None }
+    let .Some(l) = broad_level(s, i, f) else { return .Some((p, .None)) }
+    if p.top - l.0.top < 0.06 { .Some((p, .None)) } else { .Some(l) }
+}
+
+// ---- room for something
+/// The boxes around all that stands there, without what is as large as a floor, and what lies flat; `all`: but with a plate or a book.
+priv fn things_around(s: Scene, but: [u64], all: bool) -> Vec<(Vec3, Vec3)> {
+    let veil = s.veil()
+    let out: Vec<(Vec3, Vec3)> = []
+    for i in 0..s.objects.len() {
+        if !s.objects[i].shows(veil) || s.objects[i].what != .Mesh || but.any({ k => k == i }) { continue }
+        let .Some(b) = s.extent([i]) else { continue }
+        let long = b.1.minus(b.0)
+        if (long.z < 0.03 && !(all && long.x * long.y < 0.25)) || (long.x > 5.0 && long.y > 5.0) { continue }
+        out.push(b)
+    }
+    out
+}
+priv fn has_no_box(all: [(Vec3, Vec3)], low: Vec3, high: Vec3) -> bool { !all.any({ b => b.0.x < high.x && b.1.x > low.x && b.0.y < high.y && b.1.y > low.y && b.0.z < high.z && b.1.z > low.z }) }
+priv fn stands_clear(all: [(Vec3, Vec3)], at: Vec3, size: Vec3) -> bool { has_no_box(all, at3(at.x - size.x * 0.5, at.y - size.y * 0.5, at.z + size.z.min(0.05) * 0.5), at3(at.x + size.x * 0.5, at.y + size.y * 0.5, at.z + size.z)) }
+/// A free place on top of something for what is so wide, deep and high, as near to its middle as there is. Or why there is none.
+pub fn Scene.room_on(s: Scene, i: u64, size: Vec3) -> Result<Vec3, str> {
+    let name = s.objects[i].name.clone()
+    let .Some(p) = top_plot(s, i, s.now) else { return .Err("nothing can stand on $name") }
+    // As seen along the sides of the thing below.
+    let w = p.wide - (size.x * p.x.x.abs() + size.y * p.x.y.abs()) * 0.5
+    let d = p.deep - (size.x * p.y.x.abs() + size.y * p.y.y.abs()) * 0.5
+    if w < -size.x * 0.25 || d < -size.y * 0.25 { return .Err("$name is too small for it") }
+    let all = things_around(s, [i], true)
+    let places: Vec<(f32, Vec3)> = []
+    for a in 0..13 { for b in 0..13 {
+        let (u, v) = ((a.to_f32() - 6.0) / 6.0 * w.max(0.0), (b.to_f32() - 6.0) / 6.0 * d.max(0.0))
+        places.push((u * u + v * v, at3(p.mid.x, p.mid.y, p.top).plus(p.x.times(u)).plus(p.y.times(v))))
+    } }
+    places.sort_by({ (a: (f32, Vec3), b: (f32, Vec3)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    let half = at3(size.x * 0.5, size.y * 0.5, 0.0)
+    for q in places { if has_no_box(all, q.1.minus(half).plus(at3(0.0, 0.0, size.z.min(0.05) * 0.1)), q.1.plus(half).plus(at3(0.0, 0.0, size.z))) { return .Ok(q.1) } }
+    .Err("there is no room left on $name")
+}
+/// How high the floor is at a place: what is there not much above or below `z`.
+priv fn floor_at(g: Ground, x: f32, y: f32, z: f32) -> Option<f32> { if g.under(x, y, z + 0.3, 0.9) is .Some(h) { .Some(h.0) } else { .None } }
+/// A free place on the floor for what is so large, as near to `at` as there is.
+pub fn Scene.room_near(s: Scene, at: Vec3, size: Vec3) -> Vec3 {
+    let far = 7.0f32
+    let all = things_around(s, [], false)
+    let g = s.ground_in(at3(at.x - far, at.y - far, 0.0), at3(at.x + far, at.y + far, 0.0), 0.6)
+    // Where there is a floor at all, it has to be on that.
+    let floored = !g.is_none() && floor_at(g, at.x, at.y, at.z).is_some()
+    let step = size.x.min(size.y).max(0.15).min(0.6)
+    for ring in 0..(far * 0.9 / step).to_i32() {
+        let n = if ring == 0 { 1 } else { ring * 6 }
+        for k in 0..n {
+            let (a, b) = (std.f32.TAU * k.to_f32() / n.to_f32()).sin_cos()
+            let r = ring.to_f32() * step
+            let q = at3(at.x + b * r, at.y + a * r, at.z)
+            if floored { if floor_at(g, q.x, q.y, at.z) is .Some(z) { q.z = z } else { continue } }
+            if stands_clear(all, q, size) { return q }
+        }
+    }
+    at
+}
+/// The sides of something, as it sees them itself: it looks along its own -Y.
+pub const BESIDES: [str; 4] = ["Left", "Right", "Front", "Behind"]
+/// A free place beside these objects, which are one thing that is turned by `yaw`, for what is so large. `side`: one of `BESIDES`, or any.
+/// It stands on what they stand on.
+pub fn Scene.room_beside(s: Scene, ids: [u64], yaw: f32, side: Option<u64>, size: Vec3) -> Option<Vec3> {
+    let .Some(b) = s.extent(ids) else { return .None }
+    let mid = b.0.plus(b.1).times(0.5)
+    let half = b.1.minus(b.0).times(0.5)
+    let all = things_around(s, [], false)
+    let g = s.ground_in(b.0.minus(at3(5.0, 5.0, 0.0)), b.1.plus(at3(5.0, 5.0, 0.0)), 0.1)
+    let here = floor_at(g, mid.x, mid.y, b.0.z)
+    let sides: Vec<u64> = if side is .Some(k) { [k] } else { [0u64, 1, 3, 2] }
+    let gap = (size.x.max(size.y).min(half.x.max(half.y) * 2.0) * 0.15).max(0.01).min(0.12)
+    for more in 0..14 { for k in sides {
+        let way = about_z(match k { 0 => at3(1.0, 0.0, 0.0), 1 => at3(-1.0, 0.0, 0.0), 2 => at3(0.0, -1.0, 0.0), _ => at3(0.0, 1.0, 0.0) }, yaw)
+        // As far as both boxes reach that way.
+        let room = (half.x * way.x.abs() + half.y * way.y.abs()) + (size.x * way.x.abs() + size.y * way.y.abs()) * 0.5 + gap + more.to_f32() * size.x.max(size.y).max(0.05) * 0.25
+        let q = at3(mid.x + way.x * room, mid.y + way.y * room, b.0.z)
+        if here.is_some() { if floor_at(g, q.x, q.y, b.0.z) is .Some(z) && (z - b.0.z).abs() < 0.2 { q.z = z } else { continue } }
+        if stands_clear(all, q, size) { return .Some(q) }
+    } }
+    .None
+}

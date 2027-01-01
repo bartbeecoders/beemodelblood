@@ -1,0 +1,89 @@
+namespace bee_ops
+
+/// Mika before a camera in one shot, and a second shot of an empty floor.
+priv fn mika_twice(up: str) -> Editor {
+    let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+    for t in ["object.add kind=Plane name=Floor at=0,0,0", "object.set scale=5,5,1", "character.add like=Mika name=Mika at=0,0,$up", "object.add kind=Camera name=Eye at=0,-4,0.75 turn=88,0,0", "shot.add name=One camera=Eye start=1 end=24 about=\"Mika waits.\"", "object.add kind=Camera name=Down at=2,-2,2 turn=40,0,0", "shot.add name=Two camera=Down start=1 end=24 about=\"The floor.\" who=Mika", "select.none"] {
+        if e.run(t) is .Err(why) { dbg("$t: $why") }
+    }
+    e
+}
+/// What the commands say of a sample that is as it should be.
+priv fn clean(f: bee_files.File) -> bool {
+    let e = Editor.new(bee_scene.Scene.of(f))
+    let r = e.run("shot.check all=true")
+    if r is .Ok(t) && t.contains("Nothing wrong") { return true }
+    if r is .Ok(t) { dbg("$t") }
+    if r is .Err(why) { dbg("$why") }
+    false
+}
+
+test "shots are checked and repaired by commands, as one step" {
+    let e = mika_twice("-0.07")
+    let n = e.history.done.len()
+    assert e.run("shot.check all=true") is .Ok(t) && t.contains("wrong in 1 of 2 shots") && t.contains("Mika's feet are 7 cm in Floor") && t.contains("Two: fine")
+    assert e.history.done.len() == n && e.checks_told() == (2, 1)
+    assert e.run("shot.check name=Two") is .Ok(t) && t.contains("Nothing wrong") && !t.contains("One")
+    assert e.run("shot.repair all=true") is .Ok(t) && t.contains("Raised Mika by 7 cm") && t.contains("Two: nothing to repair")
+    assert e.history.done.len() == n + 1 && e.checks_told() == (0, 0)
+    assert e.run("shot.check all=true") is .Ok(t) && t.contains("Nothing wrong was found in 2 shots")
+    assert e.run("edit.undo").is_ok() && e.run("shot.check name=One") is .Ok(t) && t.contains("7 cm in Floor")
+    assert e.run("shot.check name=Three").is_err()
+    let none = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+    assert none.run("shot.check") is .Err(why) && why.contains("shots")
+}
+test "the window checks and repairs one shot after the other, and its marks go with a change" {
+    let e = mika_twice("0.06")
+    let ids: Vec<u32> = [k.id for k in e.scene.movie.shots]
+    e.begin_checks(ids)
+    assert e.checks_left() == 2
+    assert e.next_check()
+    assert e.checks_left() == 1 && e.check_of(ids[0]) is .Some(c) && c.found.len() == 1 && e.check_of(ids[1]).is_none()
+    // Selecting changes nothing of it; moving somebody does.
+    assert e.run("select.object name=Floor").is_ok() && e.check_of(ids[0]).is_some()
+    while e.next_check() {}
+    assert e.checks_told() == (2, 1)
+    let n = e.history.done.len()
+    e.begin_repairs(ids)
+    assert e.checks_left() == 2 && e.repairs_left() == 2
+    while e.next_check() {}
+    assert e.checks_told() == (2, 0) && e.history.done.len() == n + 1 && e.repaired() == 1 && e.repairs_of(ids[0]).any({ l => l.contains("Lowered Mika by 6 cm") }) && e.repairs_of(ids[1]).is_empty()
+    assert e.run("object.set name=Floor at=0,0,0.05").is_ok() && e.checks_told() == (0, 0) && e.check_of(ids[0]).is_none()
+    e.begin_checks(ids)
+    e.stop_checks()
+    assert e.checks_left() == 0 && !e.next_check()
+}
+test "an AI is told what is wrong, and repairs it as a proposal" {
+    let e = mika_twice("-0.07")
+    assert e.checks_asked(bee_mcp.Json.Null) is .Ok(l) && l.len() == 2
+    assert e.checks_asked(as_asked("{\"shots\":[\"Nope\"]}")) is .Err(why) && why.contains("One") && why.contains("Two")
+    let ids: Vec<u32> = if e.checks_asked(as_asked("{\"shots\":[\"Two\",\"One\"]}")) is .Ok(l) { l.clone() } else { [] }
+    assert ids.len() == 2
+    e.begin_checks([ids[1]])
+    while e.next_check() {}
+    let a = e.checks_answer(ids, e.checks_shown(ids, .None, 9))
+    // That which is wrong comes first in the picture; what wasn't looked at yet is said.
+    assert a.contains("7 cm in Floor") && a.contains("\"notYet\"") && a.contains("next row: One, frame ") && !a.contains("proposal")
+    let at = e.checks_shown(ids, .Some(500.0), 1)
+    assert at.len() == 1 && at[0] == (0u64, 24i32)
+    assert e.shot_seen(0, 10) is .Some(s) && s.0.boneless && s.1.eye().y < -2.0
+    assert asks_first(mut e, "Repair", one("", "shot.repair all=true")) && e.checks_answer(ids, []).contains("still waits")
+    assert e.act("Check", one("", "shot.check")).is_err()
+}
+test "the talking film has no mistakes" { assert clean(talked_file()) }
+test "the film of three shots has no mistakes" { assert clean(filmed_file()) }
+/// Scenes without shots get one that sees all.
+priv fn clean_from_here(f: bee_files.File) -> bool {
+    let e = Editor.new(bee_scene.Scene.of(f))
+    if e.run("shot.add name=All here=true") is .Err(why) { dbg("$why") }
+    clean(e.scene.to_file(bee_files.File {}, bee_scene.Camera.new()))
+}
+test "those who jump have no mistakes" { assert clean_from_here(squashed_file()) }
+test "those who hold things and go up stairs have no mistakes" { assert clean_from_here(handed_file()) }
+test "the film with mistakes has one in each shot but the first" {
+    let s = bee_scene.Scene.of(checked_file())
+    assert s.is_sound() && s.movie.shots.len() == 5
+    let has: Vec<str> = [std.text.join([s.told_wrong(t) for t in s.check_shot(k)], "; ") for k in 0..5u64]
+    for h in has { dbg("$h") }
+    assert has[0].is_empty() && has[1].contains("hidden behind Vase") && has[2].contains("cuts off") && has[3].contains("looks away") && has[4].contains("in Book") && has[4].contains("Pip's feet are 5 cm in Floor") && has[4].contains("Nib's feet are 9 cm above Floor")
+}

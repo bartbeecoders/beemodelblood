@@ -1,0 +1,513 @@
+/// The library: characters, sets and props with their pictures, to take into the film; and those of the user's own, which are files in folders.
+namespace beemodel
+
+/// How wide and high a picture is, and how many there are beside each other in the one that the GPU has of them all.
+priv const TILE: u32 = 208
+priv const TILE_HIGH: [u32; 3] = [240, 130, 190]
+priv const TILES: u32 = 6
+/// More pictures than this aren't made: the others only have a name.
+priv const PORTRAITS: u64 = 96
+priv const TILE_BACK: [f32; 3] = [0.17, 0.19, 0.22]
+
+/// The kinds that it has, and the words for one of each, for all, and for a command.
+const SHELVES: [(str, str, str); 3] = [("Characters", "character", "character"), ("Sets", "set", "set"), ("Props", "prop", "prop")]
+struct Library {
+    /// Which of them is shown: one of `bee_ops.OF_..`.
+    kind: u32 = 0
+    /// What is looked for among the props, and what the assistant is asked for.
+    priv find: str = ""
+    priv wish: str = ""
+    /// The colour that what is chosen comes with.
+    priv had: Option<[f32; 3]> = .None
+    /// Who was clicked last, and what they are going to be like: the name, how tall, and the parts that get another colour.
+    like: str = ""
+    name: str = ""
+    tall: f32 = 0.0
+    dyes: [Option<[f32; 3]>; 5] = [.None; 5]
+    /// What the pictures are of, in their order; all of them; and whether the GPU has them so.
+    priv made: Vec<(str, u64)> = []
+    priv dots: Vec<u8> = []
+    priv sent: bool = true
+    /// It is on the screen, and there are pictures to make.
+    priv wants: Vec<(str, u64)> = []
+    /// The folders of the user's own, one for each kind, or "" for none.
+    folders: [str; 3] = ["", "", ""]
+}
+
+// ---- the folder
+/// Where the user's own of a kind are. A script has none, unless BEE_CHARACTERS, BEE_SETS or BEE_PROPS says where.
+fn library_folder(kind: u32, scripted: bool) -> str needs { std.sys.Env } {
+    let (word, name) = match kind { bee_ops.OF_SETS => ("BEE_SETS", "sets"), bee_ops.OF_PROPS => ("BEE_PROPS", "props"), _ => ("BEE_CHARACTERS", "characters") }
+    if std.sys.Env.var(word) is .Some(d) && d.starts_with("/") { return d.clone() }
+    if scripted { return "" }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(d) && d.starts_with("/") { return "$d/beemodel-blood/$name" }
+    if std.sys.Env.var("HOME") is .Some(h) && h.starts_with("/") { return "$h/.local/share/beemodel-blood/$name" }
+    ""
+}
+/// All of a kind that is in its folder.
+fn read_library(folder: str, mut l: bee_ops.Shelf) needs { std.sys.Fs } {
+    if folder.is_empty() { return }
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return }
+    for e in all {
+        if !e.name.ends_with(".bee") || e.name.starts_with(".") { continue }
+        let name = e.name.clone()
+        let stem = name[..name.len() - 4].clone()
+        let .Ok(f) = bee_shell.read_file("$folder/$name") else { continue }
+        let .Some(k) = bee_ops.Kept.for_shelf(l.kind, stem, f.data.clone()) else { continue }
+        l.put(move k)
+    }
+}
+/// What was saved or taken out goes to the disk. A file that is taken out goes into a folder beside the others.
+fn keep_library(mut m: Model) needs { std.sys.Fs } {
+    keep_news(mut m, m.library.folders[0], move std.mem.take(mut m.doc.ed.shelf.news))
+    keep_news(mut m, m.library.folders[1], move std.mem.take(mut m.doc.ed.sets.news))
+    keep_news(mut m, m.library.folders[2], move std.mem.take(mut m.doc.ed.props.news))
+}
+priv fn keep_news(mut m: Model, folder: str, move news: Vec<bee_ops.News>) needs { std.sys.Fs } {
+    for n in news {
+        if folder.is_empty() { continue }
+        let path = "$folder/${n.name}.bee"
+        let bin = "$folder/taken out"
+        if n.data is .Some(d) {
+            let _ = try std.sys.Fs.make_dir_all(folder)
+            if write_picture(path, d, true) is .Err(why) { m.doc.ed.say("${n.name} is in the library only until BeeModel ends: $why", true) }
+        } else {
+            let _ = try std.sys.Fs.make_dir_all(bin)
+            if (try std.sys.Fs.rename(path, "$bin/${n.name}.bee")).is_err() { m.doc.ed.say("$path can't be taken away: it will be in the library again next time", true) }
+        }
+    }
+}
+
+/// The shelf that is shown.
+priv fn shelf_of(m: Model) -> view bee_ops.Shelf { if m.library.kind == bee_ops.OF_SETS { m.doc.ed.sets } else if m.library.kind == bee_ops.OF_PROPS { m.doc.ed.props } else { m.doc.ed.shelf } }
+/// Another kind is shown from now on.
+fn open_shelf(mut m: Model, kind: u32) {
+    if m.library.kind == kind { return }
+    m.library.kind = kind
+    m.library.like = ""
+    m.library.name = ""
+    m.library.find = ""
+    m.library.dyes = [.None; 5]
+    m.library.made.clear()
+    m.library.dots.clear()
+    m.library.wants.clear()
+}
+
+// ---- the pictures
+/// Another number whenever a picture has to be made anew.
+priv fn mark_for(m: Model, name: str) -> u64 {
+    let h: u64 = 7
+    if shelf_of(m).find(name) is .Some(i) { h = shelf_of(m).own[i].nth + 8 }
+    if name == m.library.like { for d in m.library.dyes { h = h.wrapping_mul(1_000_003)
+        if d is .Some(c) { for v in c { h = (h ^ v.to_bits().to_u64()).wrapping_mul(1_000_003) } } } }
+    h
+}
+priv fn tile_rows(l: Library) -> u32 { (l.made.len().to_u32() + TILES - 1) / TILES }
+/// Whether some of them are to be made now.
+fn Library.waits(l: Library) -> bool { !l.wants.is_empty() }
+/// A few of those that are still to be made, and the GPU gets what is new. Afterwards the views have to be shown again.
+fn take_portraits(mut m: Model) needs { bee_view.Shim, bee_window.Shim } {
+    let wants = std.mem.take(mut m.library.wants)
+    if m.blind || wants.is_empty() { return }
+    let high = TILE_HIGH[m.library.kind.to_u64()]
+    let line = (TILES * TILE * 3).to_u64()
+    // What the GPU has now: first the film, then what was pictured last.
+    let last: Option<bee_scene.Scene> = .None
+    for w in wants {
+        let dyes: [Option<[f32; 3]>; 5] = [.None; 5]
+        if w.0 == m.library.like { dyes = m.library.dyes }
+        let at = m.library.made.len()
+        if m.library.made.find_index({ p => p.0 == w.0 }) is .Some(k) { at = k }
+        if at == m.library.made.len() { m.library.made.push(w.clone()) } else { m.library.made[at] = w.clone() }
+        let bytes = line * (tile_rows(m.library) * high).to_u64()
+        if m.library.dots.len() < bytes { m.library.dots.append_copy(Vec.filled(bytes - m.library.dots.len(), 0u8)) }
+        let .Some((s, c)) = portrait_of(m, w.0, dyes) else { continue }
+        if last is .Some(was) { let _ = m.view.turn_to(was, s) } else {
+            let there: view bee_scene.Scene = if m.ai.seen.is_some() && m.doc.ed.proposal() is .Some(p) { p.scene } else { m.doc.ed.scene }
+            let _ = m.view.turn_to(there, s)
+        }
+        if m.view.picture(s, c, TILE, high, TILE_BACK) is .Some(rgb) {
+            let x = (at % TILES.to_u64()) * (TILE * 3).to_u64()
+            let y = at / TILES.to_u64() * high.to_u64()
+            let wide = (TILE * 3).to_u64()
+            for r in 0..high.to_u64() { for i in 0..wide { m.library.dots[(y + r) * line + x + i] = rgb[r * wide + i] } }
+        }
+        last = .Some(s)
+    }
+    if last is .Some(was) {
+        let there: view bee_scene.Scene = if m.ai.seen.is_some() && m.doc.ed.proposal() is .Some(p) { p.scene } else { m.doc.ed.scene }
+        let _ = m.view.turn_to(was, there)
+    }
+    m.library.sent = bee_window.image(2, m.library.dots, TILES * TILE, tile_rows(m.library) * high) == .Yes
+}
+/// What one of them is pictured of, and from where.
+priv fn portrait_of(m: Model, name: str, dyes: [Option<[f32; 3]>; 5]) -> Option<(bee_scene.Scene, bee_scene.Camera)> {
+    let kind = m.library.kind
+    let s = bee_scene.Scene.bare()
+    if kind == bee_ops.OF_SETS {
+        let .Ok(x) = m.doc.ed.sets.set_of(name) else { return .None }
+        s = x
+    } else if kind == bee_ops.OF_PROPS {
+        let .Ok(x) = m.doc.ed.props.prop_of(name, dyes[0]) else { return .None }
+        s = x.0.clone()
+    } else {
+        let .Ok(x) = m.doc.ed.shelf.scene_of(name, dyes) else { return .None }
+        s = x
+    }
+    if s.first_character() is .Some(f) {
+        s.stand_easy(f)
+        s.settle(true)
+    }
+    let .Some((low, high)) = s.extent([i for i in 0..s.objects.len() if s.is_there(i) && s.objects[i].what == .Mesh]) else { return .None }
+    let c = bee_scene.Camera.new()
+    let size = high.minus(low)
+    let mid = low.plus(high).times(0.5)
+    let tall = TILE_HIGH[kind.to_u64()]
+    if kind == bee_ops.OF_SETS {
+        // From the front, where it is open: as wide as it is there.
+        c.fov = 40.0
+        c.yaw = -84.0
+        c.pitch = 9.0
+        c.target = bee_scene.Vec3.new(mid.x, mid.y, low.z + size.z.min(size.x * 0.5) * 0.36)
+        c.distance = size.x.min(13.0) * 0.5 / (0.364 * TILE.to_f32() / tall.to_f32()) + size.y.min(10.0) * 0.36
+    } else if kind == bee_ops.OF_PROPS {
+        c.fov = 24.0
+        c.yaw = -62.0
+        c.pitch = 18.0
+        c.frame(mid, size.length() * 0.45, 1.0)
+    } else {
+        c.fov = 24.0
+        c.yaw = -72.0
+        c.pitch = 7.0
+        c.frame(mid, (size.z * 0.5).max(size.x * 0.58) * 0.96, 1.0)
+    }
+    .Some((move s, c))
+}
+
+// ---- the page
+/// The library beside the view. `name`: a character or a set of the film that is still to be made, or "".
+fn show_library(mut m: Model, kind: u32, name: str) {
+    open_shelf(mut m, kind)
+    m.library.name = name.clone()
+    // The script may have asked for one of them.
+    if shelf_of(m).names().contains(name) { choose_portrait(mut m, name) }
+    for a in m.desk.shown { if a.kind == LIBRARY { return } }
+    m.desk.arrange_as(.Library, width_of(m))
+}
+fn library_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    let all = inner(a)
+    u.draw.rect(all, 0.0, u.theme.panel)
+    u.cover(all)
+    let kind = m.library.kind
+    // What is chosen is below, if there is room for both.
+    let low = if m.library.like.is_empty() { 0.0f32 } else { (all.h * 0.55).min(if kind == bee_ops.OF_CHARACTERS { 256.0 } else if kind == bee_ops.OF_SETS { 190.0 } else { 236.0 }) }
+    let r = bee_ui.Rect.new(all.x, all.y, all.w, all.h - low)
+    u.panel("library${a.id}", r)
+    u.space(6.0)
+    let line = u.row(24.0)
+    for k in 0..SHELVES.len() {
+        let w = line.w / SHELVES.len().to_f32()
+        if u.choice_in(bee_ui.Rect.new(line.x + k.to_f32() * w, line.y, w - 2.0, line.h), SHELVES[k].0, kind.to_u64() == k) { open_shelf(mut m, k.to_u32()) }
+        u.tip(match k { 0 => "People, animals and a robot, with bones to move them", 1 => "Places where a film plays, with all that stands there and their light", _ => "Single things: furniture, food, toys, trees, cars" })
+    }
+    u.space(4.0)
+    if low == 0.0 && !m.library.name.is_empty() { u.explain(if kind == bee_ops.OF_SETS { "Where is ${m.library.name}? Choose a set for it." } else { "Who plays ${m.library.name}? Choose one, and give them other colours if you like." }) }
+    if m.library.kind == bee_ops.OF_PROPS {
+        let find = m.library.find.clone()
+        let f = u.row(u.theme.row)
+        if u.field_in(f, "Find a prop", mut find, "Find: chair, food, street…", true) { m.library.find = find }
+    }
+    portraits(mut m, mut u, r.w)
+    if m.library.kind != bee_ops.OF_CHARACTERS { asking_part(mut m, mut u) }
+    match m.library.kind {
+        bee_ops.OF_SETS => own_set(mut m, mut u)
+        bee_ops.OF_PROPS => own_prop(mut m, mut u)
+        _ => own_part(mut m, mut u)
+    }
+    u.space(12.0)
+    u.end_panel()
+    if low > 0.0 && !m.library.like.is_empty() {
+        u.panel("chosen${a.id}", bee_ui.Rect.new(all.x, all.y + all.h - low, all.w, low))
+        if kind == bee_ops.OF_CHARACTERS { chosen_part(mut m, mut u) } else if kind == bee_ops.OF_SETS { chosen_set(mut m, mut u) } else { chosen_prop(mut m, mut u) }
+        u.end_panel()
+        u.draw.rect(bee_ui.Rect.new(all.x, all.y + all.h - low, all.w, 1.0), 0.0, u.theme.outline)
+    }
+}
+priv fn portraits(mut m: Model, mut u: bee_ui.Ui, wide: f32) {
+    let names = shelf_of(m).names()
+    // Pictures of those who are gone make room.
+    if m.library.made.any({ p => !names.contains(p.0) }) {
+        m.library.made.clear()
+        m.library.dots.clear()
+    }
+    if m.library.kind != bee_ops.OF_PROPS {
+        tiles(mut m, mut u, names, wide)
+        return
+    }
+    // The user's own first, then by where they belong.
+    let words = std.text.lower(m.library.find.trim())
+    let any = false
+    let mine: Vec<str> = []
+    for n in names { if m.doc.ed.props.find(n).is_some() && fits(m, n, "", words) { mine.push(n.clone()) } }
+    if !mine.is_empty() {
+        any = true
+        u.heading("Your own props")
+        tiles(mut m, mut u, mine, wide)
+    }
+    for k in 0..bee_scene.PROP_KINDS.len() {
+        let kind = bee_scene.PROP_KINDS[k]
+        let some: Vec<str> = []
+        for p in bee_scene.READY_PROPS { if p.1 == k.to_u32() && m.doc.ed.props.find(p.0).is_none() && fits(m, p.0, kind, words) { some.push(p.0.clone()) } }
+        if some.is_empty() { continue }
+        any = true
+        u.heading(kind)
+        tiles(mut m, mut u, some, wide)
+    }
+    if !any { u.explain("Nothing like that is here. The assistant can build it: ask for it below.") }
+}
+/// Whether all words are in what it is called, what it is, or where it belongs.
+priv fn fits(m: Model, name: str, kind: str, words: str) -> bool {
+    let t = std.text.lower("$name ${m.doc.ed.props.about(name)} $kind")
+    for w in words.split(" ") { if !w.is_empty() && !t.contains(w) { return false } }
+    true
+}
+priv fn tiles(mut m: Model, mut u: bee_ui.Ui, names: [str], wide: f32) {
+    let room = (wide - 22.0).max(60.0)
+    let least: f32 = match m.library.kind { bee_ops.OF_SETS => 200.0, bee_ops.OF_PROPS => 96.0, _ => 128.0 }
+    let many = ((room + 8.0) / least).floor().max(if m.library.kind == bee_ops.OF_SETS { 1.0 } else { 2.0 })
+    let w = (room - (many - 1.0) * 8.0) / many
+    let h = (w * TILE_HIGH[m.library.kind.to_u64()].to_f32() / TILE.to_f32()).round()
+    let per = many.to_u64()
+    let k: u64 = 0
+    while k < names.len() {
+        let row = u.row(h + 26.0)
+        for n in 0..per {
+            if k + n >= names.len() { break }
+            let r = bee_ui.Rect.new((row.x + n.to_f32() * (w + 8.0)).round(), row.y, w.round(), h + 22.0)
+            portrait(mut m, mut u, r, names[k + n], h)
+        }
+        k += per
+    }
+}
+priv fn portrait(mut m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect, name: str, h: f32) {
+    let on = m.library.like == name
+    let its = u.line_in(r, bee_ui.Rect.new(r.x, r.y, 0.0, 0.0), name, on)
+    let at = bee_ui.Rect.new(r.x, r.y, r.w, h)
+    let mark = mark_for(m, name)
+    let nth = m.library.made.find_index({ p => p.0 == name })
+    let fresh = if nth is .Some(k) { m.library.made[k].1 == mark } else { false }
+    if !fresh && m.library.wants.len() < (if m.library.kind == bee_ops.OF_PROPS { 5 } else { 1 }) && !m.blind && !u.holds() && (nth.is_some() || m.library.made.len() + m.library.wants.len() < PORTRAITS) {
+        m.library.wants.push((name.clone(), mark))
+        u.again = true
+    }
+    if nth is .Some(k) && m.library.sent && !m.blind {
+        let rows = tile_rows(m.library).to_f32()
+        let cols = TILES.to_f32()
+        u.draw.image_part(2, at, bee_ui.Rect.new((k % TILES.to_u64()).to_f32() / cols, (k / TILES.to_u64()).to_f32() / rows, 1.0 / cols, 1.0 / rows))
+    } else {
+        u.draw.rect(at, u.theme.radius, u.theme.widget)
+        u.icon(at, if m.library.kind == bee_ops.OF_SETS { .Film } else if m.library.kind == bee_ops.OF_PROPS { .Cube } else { .Users }, u.theme.dim)
+    }
+    u.draw.border(at, 3.0, if on { 2.0 } else { 1.0 }, if on { u.theme.accent } else if its.hot { u.theme.text.fade(0.6) } else { u.theme.outline.fade(0.6) })
+    u.text_middle(bee_ui.Rect.new(r.x, r.y + h, r.w, 22.0), name, if on { u.theme.name } else { u.theme.text })
+    u.tip(shelf_of(m).about(name))
+    if its.clicked { choose_portrait(mut m, name) }
+}
+priv fn choose_portrait(mut m: Model, name: str) {
+    if m.library.like == name { return }
+    m.library.like = name.clone()
+    m.library.dyes = [.None; 5]
+    m.library.had = .None
+    if m.library.kind != bee_ops.OF_CHARACTERS {
+        m.library.tall = 0.0
+        if m.library.kind == bee_ops.OF_PROPS && m.doc.ed.props.prop_of(name, .None) is .Ok(p) { for i in 0..p.0.objects.len() { if p.0.objects[i].what == .Mesh && m.library.had.is_none() { m.library.had = .Some(p.0.objects[i].looks[0].color) } } }
+        return
+    }
+    m.library.tall = if m.doc.ed.shelf.find(name).is_none() && bee_scene.ready_named(name) is .Some(k) { bee_scene.CAST[k].2 } else { 0.0 }
+}
+/// Who is chosen: what they are to be called, how tall, in which colours; and into the film.
+priv fn chosen_part(mut m: Model, mut u: bee_ui.Ui) {
+    let like = m.library.like.clone()
+    let own = m.doc.ed.shelf.find(like).is_some()
+    if !m.doc.ed.shelf.names().contains(like) {
+        m.library.like = ""
+        return
+    }
+    u.heading(like)
+    u.explain(m.doc.ed.shelf.about(like))
+    let waits: Vec<str> = [m.doc.ed.scene.name_of_folder(f) for f in m.doc.ed.scene.roles(bee_scene.SOMEBODY) if m.doc.ed.scene.in_folder(f).is_empty()]
+    let name = m.library.name.clone()
+    let line = u.row(u.theme.row)
+    if u.field_in(line, "Called", mut name, like, true) { m.library.name = name.clone() }
+    u.tip("What it is called in this film. With the name of a character that is still to be made, it becomes that one")
+    let tall = m.library.tall
+    if u.number_to("Height", mut tall, 0.01, 0.0, 1000.0, 2) { m.library.tall = tall }
+    u.tip("In metres. 0: as it was saved")
+    if !waits.is_empty() {
+        u.explain("Still to be made in this film:")
+        u.split(std.num.min(waits.len(), 4))
+        for w in waits[..std.num.min(waits.len(), 4)] { if u.button("$w##waits") { m.library.name = w.clone() } }
+    }
+    if !own && bee_scene.ready_named(like) is .Some(k) {
+        // Five patches, each over what it is of.
+        let words: [str; 5] = match k { 0 | 1 | 2 => ["Skin", "Hair", "Top", "Trousers", "Shoes"], 6 => ["Shell", "Trim", "Lights", "Joints", "Feet"], _ => ["Fur", "Light parts", "Clothes", "Trousers", "Paws"] }
+        let had = bee_scene.ready_dyes(k)
+        let row = u.row(20.0)
+        let names = u.row(16.0)
+        let w = row.w / 5.0
+        for i in 0..5 {
+            let c = m.library.dyes[i] ?? had[i]
+            if u.color_in(bee_ui.Rect.new(row.x + i.to_f32() * w + 2.0, row.y, w - 4.0, row.h), "Colour of ${words[i]}", mut c) { m.library.dyes[i] = .Some(c) }
+            u.text_middle(bee_ui.Rect.new(names.x + i.to_f32() * w, names.y, w, names.h), words[i], u.theme.dim)
+        }
+    }
+    u.space(4.0)
+    if own { u.split(2) }
+    if u.button("Add to the film") { add_chosen(mut m, mut u) }
+    u.tip("Into the scene, with its bones and materials, as a character of the film")
+    if own {
+        if u.button("Take out of the library") { let _ = m.run(u, "character.forget name=${bee_commands.quoted(like)}") }
+        u.tip("Films that have it keep it. Its file goes into the folder \"taken out\"")
+    }
+}
+priv fn add_chosen(mut m: Model, mut u: bee_ui.Ui) {
+    let order = "character.add like=${bee_commands.quoted(m.library.like)}"
+    let name = m.library.name.trim().clone()
+    if !name.is_empty() { order = "$order name=${bee_commands.quoted(name)}" }
+    if m.library.tall > 0.0 { order = "$order height=${m.library.tall}" }
+    for i in 0..5 { if m.library.dyes[i] is .Some(c) { order = "$order ${bee_scene.DYES[i]}=${c[0]},${c[1]},${c[2]}" } }
+    if m.run(u, order).is_ok() { m.library.name = "" }
+}
+/// What is needed to have somebody of one's own in it.
+priv fn own_part(mut m: Model, mut u: bee_ui.Ui) {
+    u.heading("Your own")
+    let who = bee_ops.who_is_selected(m.doc.ed.scene)
+    if who is .Some(f) {
+        let name = m.doc.ed.scene.name_of_folder(f)
+        let there = m.doc.ed.shelf.find(name).is_some()
+        if u.button("${if there { "Save $name again" } else { "Save $name" }}##keep") { let _ = m.run(u, "character.save name=${bee_commands.quoted(name)}${if there { " replace=true" } else { "" }}") }
+        u.tip(if there { "In place of the one that the library has. To keep both, give its folder another name first" } else { "In the library, with its bones and materials, to use it in other films too" })
+        let missing = m.doc.ed.scene.missing_bones(f).len()
+        if missing > 0 { u.explain("$name has ${if missing == bee_scene.standard_bones().len() { "none" } else { "not all" }} of the standard bones, so ready movements won't fit it.") }
+    } else { u.explain("Select somebody of your film to save them here. Every character is a folder: one is made of what is selected under Film in Properties, or with the button below.") }
+    if u.button("Put bones in what is selected") { let _ = m.run(u, "character.bones") }
+    u.tip("The standard bones, for a figure of your own that stands upright with the arms stretched out and looks to the front. It becomes a character")
+    if u.button("Give a face") { let _ = m.run(u, "face.give") }
+    u.tip("A mouth, eyes and brows that move, on the head of what is selected. Also for characters that were made before faces moved")
+}
+
+// ---- sets
+priv fn chosen_set(mut m: Model, mut u: bee_ui.Ui) {
+    let like = m.library.like.clone()
+    u.heading(like)
+    u.explain(m.doc.ed.sets.about(like))
+    let name = m.library.name.clone()
+    if u.field_in(u.row(u.theme.row), "Called", mut name, like, true) { m.library.name = name.clone() }
+    u.tip("What the set is called in this film, as \"Grandma's kitchen\". With the name of a set that is still to be made, it becomes that one")
+    let waits: Vec<str> = [m.doc.ed.scene.name_of_folder(f) for f in m.doc.ed.scene.roles(bee_scene.PLACE) if m.doc.ed.scene.in_folder(f).is_empty()]
+    if !waits.is_empty() {
+        u.explain("Still to be made in this film:")
+        u.split(std.num.min(waits.len(), 4))
+        for w in waits[..std.num.min(waits.len(), 4)] { if u.button("$w##waits") { m.library.name = w.clone() } }
+    }
+    u.space(4.0)
+    let own = m.doc.ed.sets.find(like).is_some()
+    if own { u.split(2) }
+    if u.button("Add to the film") {
+        let order = "set.add like=${bee_commands.quoted(like)}"
+        if !m.library.name.trim().is_empty() { order = "$order name=${bee_commands.quoted(m.library.name.trim())}" }
+        if m.run(u, order).is_ok() {
+            m.library.name = ""
+            // It may have come to where nobody looks.
+            let _ = m.run(u, "view.selected")
+        }
+    }
+    u.tip("Into the scene, as a set of the film: beside what is there, as each shot shows only its own set. Everything in it can be moved, changed and deleted")
+    if own { take_out(mut m, mut u) }
+}
+priv fn take_out(mut m: Model, mut u: bee_ui.Ui) {
+    if u.button("Take out of the library") {
+        if m.run(u, "${SHELVES[m.library.kind.to_u64()].2}.forget name=${bee_commands.quoted(m.library.like)}").is_ok() && !shelf_of(m).names().contains(m.library.like) { m.library.like = "" }
+    }
+    u.tip("Films that have it keep it. Its file goes into the folder \"taken out\"")
+}
+priv fn own_set(mut m: Model, mut u: bee_ui.Ui) {
+    u.heading("Your own")
+    let sets = [f for f in m.doc.ed.scene.roles(bee_scene.PLACE) if !m.doc.ed.scene.in_folder(f).is_empty()]
+    if sets.is_empty() { u.explain("A set of your film can be saved here, to use it again in other films. A set is a folder: one is made of what is selected under Film in Properties.") }
+    for f in sets {
+        let name = m.doc.ed.scene.name_of_folder(f)
+        let there = m.doc.ed.sets.find(name).is_some()
+        if u.button("${if there { "Save $name again" } else { "Save $name" }}##keep$f") { let _ = m.run(u, "set.save name=${bee_commands.quoted(name)}${if there { " replace=true" } else { "" }}") }
+        u.tip(if there { "In place of the one that the library has. To keep both, give its folder another name first" } else { "In the library, with all that stands there and its light, to use it in other films too" })
+    }
+}
+
+// ---- props
+priv fn chosen_prop(mut m: Model, mut u: bee_ui.Ui) {
+    let like = m.library.like.clone()
+    u.heading(like)
+    u.explain(m.doc.ed.props.about(like))
+    let name = m.library.name.clone()
+    if u.field_in(u.row(u.theme.row), "Called", mut name, like, true) { m.library.name = name.clone() }
+    u.tip("What it is called in this film")
+    let tall = m.library.tall
+    if u.number_to("Height", mut tall, 0.01, 0.0, 1000.0, 2) { m.library.tall = tall }
+    u.tip("In metres. 0: as it usually is")
+    if m.library.had is .Some(had) {
+        let line = u.named("Colour")
+        let c = m.library.dyes[0] ?? had
+        if u.color_in(line, "Colour of it", mut c) { m.library.dyes[0] = .Some(c) }
+    }
+    u.space(4.0)
+    let on: Option<str> = if active_of(m) is .Some(i) { if m.doc.ed.scene.objects[i].what == .Mesh { .Some(m.doc.ed.scene.objects[i].name.clone()) } else { .None } } else { .None }
+    if on is .Some(n) {
+        u.split(2)
+        if u.button("Put it on $n") { add_prop(mut m, mut u, " on=${bee_commands.quoted(n)}") }
+        u.tip("On top of what is selected, where there is room")
+        if u.button("Put it beside $n") { add_prop(mut m, mut u, " beside=${bee_commands.quoted(n)}") }
+        u.tip("Next to what is selected, where there is room")
+    }
+    let own = m.doc.ed.props.find(like).is_some()
+    if own { u.split(2) }
+    if u.button("Add to the film") { add_prop(mut m, mut u, "") }
+    u.tip("On a free place in the middle of the set that is looked at, or of the scene. Select something first, to put it on or beside that")
+    if own { take_out(mut m, mut u) }
+}
+priv fn add_prop(mut m: Model, mut u: bee_ui.Ui, where: str) {
+    let order = "prop.add like=${bee_commands.quoted(m.library.like)}$where"
+    if !m.library.name.trim().is_empty() { order = "$order name=${bee_commands.quoted(m.library.name.trim())}" }
+    if m.library.tall > 0.0 { order = "$order height=${m.library.tall}" }
+    if m.library.dyes[0] is .Some(c) { order = "$order color=${c[0]},${c[1]},${c[2]}" }
+    if m.run(u, order).is_ok() { m.library.name = "" }
+}
+priv fn own_prop(mut m: Model, mut u: bee_ui.Ui) {
+    u.heading("Your own")
+    let .Some(i) = active_of(m) else {
+        u.explain("Select something of your film to save it here as a prop, with all that hangs on it.")
+        return
+    }
+    let o: view bee_scene.Object = m.doc.ed.scene.objects[i]
+    let name = if o.group.is_empty() { o.name.clone() } else { o.group.clone() }
+    let there = m.doc.ed.props.find(name).is_some()
+    let more = m.doc.ed.scene.tops(m.doc.ed.scene.selected()).len()
+    if u.button("${if there { "Save $name again" } else { "Save $name" }}${if more > 1 && o.group.is_empty() { " and ${more - 1} more" } else { "" }}##keep") { let _ = m.run(u, "prop.save name=${bee_commands.quoted(name)}${if there { " replace=true" } else { "" }}") }
+    u.tip("All that is selected, with all that hangs on it, as one prop. Its name is that of the last one that was selected, or of its group")
+}
+
+// ---- asking
+const STOCK_HOW: str = "The user asks in the library of sets and props for what is at the end. First `look`, also with \"film\", and see with `commands` what set.list, prop.list, set.add and prop.add take.\n- What is in the library comes from there: prop.list and set.list tell all. Say where a prop goes by what is there, with on, beside or in, and not with numbers. Give it another colour or height if that is asked.\n- What isn't there, you build: a thing of a few parts that are joined well, with its own \"group\", materials, and its foot on what it stands on. A set gets a folder by film.cast with \"kind\" Set and \"empty\" true, and everything goes in that folder: a floor, what stands there, its light, and ready props where they fit. It is open towards -Y, where the cameras stand, and has three objects of kind Empty on free places of its floor: \"NAME Middle\", \"NAME Left spot\" and \"NAME Right spot\".\n- Nothing floats, nothing is in something else: check with `picture`.\n- All of it has one step. Then say in one sentence what is where."
+/// The assistant gets what the library is asked for.
+fn ask_stock(mut m: Model, now: f64, wish: str) -> Result<str, str> {
+    if wish.trim().is_empty() { return .Err("say what you would like to have") }
+    let on = if active_of(m) is .Some(i) { "\nSelected is ${bee_commands.quoted(m.doc.ed.scene.objects[i].name)}: \"this\" and \"here\" mean that." } else { "" }
+    ask_from_page(mut m, now, wish.trim(), "$STOCK_HOW$on\nWhat the user would like:\n${wish.trim()}")
+}
+priv fn asking_part(mut m: Model, mut u: bee_ui.Ui) {
+    u.heading("Ask for something")
+    let wish = m.library.wish.clone()
+    let hint = if m.library.kind == bee_ops.OF_SETS { "A beach with palm trees…" } else { "Three cups on the table…" }
+    if u.field_in(u.row(u.theme.row), "What you would like", mut wish, hint, true) { m.library.wish = wish.clone() }
+    if u.button("Ask the assistant") && m.run(u, "library.ask text=${bee_commands.quoted(wish)} background=true").is_ok() { m.library.wish = "" }
+    u.tip("It takes what the library has, puts it where you say, and builds what isn't there yet")
+}

@@ -1,0 +1,242 @@
+/// Voices by commands: who has which, and having the lines spoken. Speaking takes a while and is done elsewhere: here is what has to be spoken
+/// (`Editor.unspoken`), and what is done with it once it is there.
+namespace bee_ops
+
+/// Silence before the first line of a shot, after each, and after the last one on top of that; in seconds.
+priv const BEFORE: f32 = 0.25
+priv const BETWEEN: f32 = 0.3
+priv const AFTER: f32 = 0.2
+
+/// What waits to be spoken: the lines of shots, or what single actions say. `by`: an AI asked for it, the assistant (`true`) or another one.
+pub struct Speech { pub shots: Vec<u32> = [], pub acts: Vec<(u32, u32)> = [], pub hands: bool = false, by: Option<bool> = .None, state: u64 = 0 }
+/// One thing to speak. `key`: how it is found again.
+pub struct Saying { pub voice: bee_files.Voice, pub words: str, pub key: str }
+
+// ---- how long lines take
+priv fn line_sound(s: bee_scene.Scene, l: bee_files.Line) -> Option<u64> { s.sound_made(bee_scene.voice_key(s.voice_of(l.who), l.words)) }
+/// In seconds, with the silence after it: as it was spoken, or by a guess.
+priv fn line_takes(s: bee_scene.Scene, l: bee_files.Line) -> f32 { if line_sound(s, l) is .Some(k) { bee_scene.sound_seconds(s.sounds[k]).to_f32() + BETWEEN } else { bee_scene.speaking(l.words) } }
+priv fn is_spoken(s: bee_scene.Scene, shot: bee_files.Shot) -> bool {
+    for l in shot.lines { if line_sound(s, l).is_some() { return true } }
+    false
+}
+/// How long it takes to say all lines of a shot.
+pub fn shot_takes(s: bee_scene.Scene, shot: bee_files.Shot) -> f32 {
+    if !is_spoken(s, shot) { return bee_scene.spoken(shot) }
+    let all = BEFORE + AFTER
+    for l in shot.lines { all += line_takes(s, l) }
+    all
+}
+/// How many frames a shot needs for its lines.
+pub fn frames_wanted(s: bee_scene.Scene, shot: bee_files.Shot) -> i32 { if is_spoken(s, shot) { std.num.max((shot_takes(s, shot) * s.film.rate).ceil().min(1.0e6).to_i32(), 1) } else { frames_to_say(shot, s.film.rate) } }
+
+// ---- by commands
+/// Who is meant: a character, or 0 for the narrator.
+priv fn voice_whose(s: bee_scene.Scene, g: bee_commands.Given) -> Result<u32, str> { if g.text("who") is .Some(n) && n.trim().lower() == NARRATOR.lower() { .Ok(0) } else { one_of_them(s, g, .None) } }
+priv fn voice_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "voice.set" => {
+            let f = match voice_whose(e.scene, g) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+            let v = e.scene.voice_of(f)
+            if g.text("name") is .Some(n) {
+                let .Some(k) = bee_scene.speaker_named(n) else { return .Err("no voice \"${n.trim()}\": there are ${std.text.join([o.name.clone() for o in bee_scene.SPEAKERS], ", ")}") }
+                v.name = bee_scene.SPEAKERS[k].name.clone()
+            }
+            v.pace = g.number("pace") ?? v.pace
+            v.pitch = g.number("pitch") ?? v.pitch
+            v.loud = g.number("loud") ?? v.loud
+            if !e.scene.set_voice(v) { return .Err("pace is from 0.5 to 2, pitch from -12 to 12 half tones, and loud from 0 to 4") }
+            .Ok("${voice_told(e.scene, f)}${if says_old(e.scene, f) { ". What was spoken already sounds as before: voice.speak says it anew" } else { "" }}")
+        }
+        "voice.list" => {
+            let out: Vec<str> = [voice_told(e.scene, 0)]
+            for f in e.scene.roles(bee_scene.SOMEBODY) { out.push(voice_told(e.scene, f)) }
+            out.push("Voices that there are:")
+            for v in bee_scene.SPEAKERS { out.push("${v.name}: ${v.about}") }
+            .Ok(std.text.join(out, "\n"))
+        }
+        _ => speak(mut e, g)
+    }
+}
+/// As arguments of `voice.set`.
+priv fn voice_told(s: bee_scene.Scene, folder: u32) -> str {
+    let v = s.voice_of(folder)
+    "who=${bee_commands.quoted(if folder == 0 { NARRATOR } else { folder_called(s, folder) })} name=${v.name} pace=${in_short(v.pace)} pitch=${in_short(v.pitch)} loud=${in_short(v.loud)}"
+}
+/// Something of theirs was spoken with another voice than the one that they have now.
+pub fn says_old(s: bee_scene.Scene, folder: u32) -> bool {
+    let v = s.voice_of(folder)
+    let had: Vec<(str, str)> = []
+    if folder == 0 { for c in s.movie.clips { if !c.words.is_empty() && c.sound.starts_with("$NARRATOR: ") { had.push((c.sound.clone(), c.words.clone())) } } } else { for p in s.movie.players { if p.folder == folder { for t in p.says { had.push((t.sound.clone(), t.words.clone())) } } } }
+    for h in had { if s.sound_named(h.0) is .Some(k) && !s.sounds[k].made.is_empty() && s.sounds[k].made != bee_scene.voice_key(v, h.1) { return true } }
+    false
+}
+pub const NO_VOICES: str = "the voices aren't on this computer yet: in a terminal ./run.sh get-voices brings them, for free"
+priv fn speak(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    e.scene.settle(true)
+    let w = Speech { hands: g.flag("hands") == .Some(true) }
+    let said = ""
+    if g.number("id").is_some() {
+        let (f, n) = match deed_asked(e.scene, g, e.deed) { .Ok(d) => d, .Err(why) => return .Err(why.clone()) }
+        if (e.scene.said_in(f, n) ?? bee_files.Said { id: n }).words.trim().is_empty() { return .Err("nothing is said there: action.set gives it words") }
+        w.acts = [(f, n)]
+        if act_saying(e.scene, f, n) is .None { let _ = say_act(mut e.scene, f, n) }
+    } else {
+        // Whoever has no face for it is heard all the same.
+        let which = match shots_meant(e.scene, g) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+        let n: u64 = 0
+        for k in which { for l in e.scene.movie.shots[k].lines { if !bee_scene.words_said(l.words).trim().is_empty() { n += 1 } } }
+        if n == 0 { return .Err("nobody says anything there: shot.set lines=\"Mika: Hello!\" gives a shot its lines") }
+        w.shots = [e.scene.movie.shots[k].id for k in which]
+        let faceless: Vec<str> = []
+        for k in which { match speak_shot(mut e.scene, k, w.hands, mut faceless) { .Ok(_) => {}, .Err(why) => return .Err(why.clone()) } }
+        said = "$n ${if n == 1 { "line" } else { "lines" }}"
+    }
+    let left = sayings(e.scene, w).len()
+    if left == 0 { return .Ok("${if said.is_empty() { "It" } else { said }} can be heard now") }
+    if !e.has_voices { return .Err(NO_VOICES) }
+    e.speech = .Some(move w)
+    .Ok("$left ${if left == 1 { "line is" } else { "lines are" }} being spoken: that takes some seconds for each")
+}
+priv fn shots_meant(s: bee_scene.Scene, g: bee_commands.Given) -> Result<Vec<u64>, str> { if g.flag("all") == .Some(true) || (g.text("name").is_none() && s.shot_now().is_none()) { .Ok([k for k in 0..s.movie.shots.len() if s.movie.shots[k].card.is_none()]) } else { match shot_asked(s, g) { .Ok(k) => if s.movie.shots[k].card is .Some(_) { .Err("${s.movie.shots[k].name} is a card: nothing of the scene is in it") } else { .Ok([k]) }, .Err(why) => .Err(why.clone()) } } }
+
+// ---- what waits
+priv fn add_saying(s: bee_scene.Scene, who: u32, words: str, mut out: Vec<Saying>) {
+    if bee_scene.words_said(words).trim().is_empty() { return }
+    let voice = s.voice_of(who)
+    let key = bee_scene.voice_key(voice, words)
+    if s.sound_made(key).is_some() || out.any({ o => o.key == key }) { return }
+    out.push(Saying { voice, words: bee_scene.words_said(words).trim().clone(), key })
+}
+priv fn act_saying(s: bee_scene.Scene, f: u32, n: u32) -> Option<Saying> {
+    let out: Vec<Saying> = []
+    if s.said_in(f, n) is .Some(t) { add_saying(s, f, t.words, mut out) }
+    if out.is_empty() { .None } else { .Some(out[0].clone()) }
+}
+priv fn sayings(s: bee_scene.Scene, w: Speech) -> Vec<Saying> {
+    let out: Vec<Saying> = []
+    for id in w.shots { if s.shot_at(id) is .Some(k) { for l in s.movie.shots[k].lines { add_saying(s, l.who, l.words, mut out) } } }
+    for a in w.acts { if act_saying(s, a.0, a.1) is .Some(t) && !out.any({ o => o.key == t.key }) { out.push(t.clone()) } }
+    out
+}
+/// Something is to be spoken.
+pub fn Editor.speaks(e: Editor) -> bool { e.speech.is_some() }
+/// What is still to be spoken, as the film is now: whoever changes a line in the meantime hears it as it is then.
+pub fn Editor.unspoken(e: Editor) -> Vec<Saying> { if e.speech is .Some(w) { sayings(e.scene, w) } else { [] } }
+/// It won't be, any more.
+pub fn Editor.hush(mut e: Editor) { e.speech = .None }
+/// One of them, as it was spoken.
+pub fn Editor.was_spoken(mut e: Editor, t: Saying, move sound: bee_files.Sound) {
+    let whose = if t.voice.folder == 0 { NARRATOR.clone() } else { folder_called(e.scene, t.voice.folder) }
+    let _ = e.scene.put_sound(bee_files.Sound { name: "$whose: ${shorter(on_a_line(t.words, 200), 40)}", made: t.key.clone(), ..sound })
+}
+/// All of them are there: the mouths and the shots follow them. `None`: the user is in the middle of something, so not yet.
+pub fn Editor.all_spoken(mut e: Editor) -> Option<Result<str, str>> {
+    if is_held(e) || e.is_editing() { return .None }
+    let .Some(w) = std.mem.take(mut e.speech) else { return .None }
+    e.end_open("Edit")
+    e.scene.settle(true)
+    let last = e.history.state()
+    let was = e.scene.movie.clone()
+    let faceless: Vec<str> = []
+    let r: Result<(), str> = .Ok(())
+    for id in w.shots { if r.is_ok() && e.scene.shot_at(id) is .Some(k) && speak_shot(mut e.scene, k, w.hands, mut faceless) is .Err(why) { r = .Err(why.clone()) } }
+    for a in w.acts { if r.is_ok() && e.scene.said_in(a.0, a.1).is_some() && say_act(mut e.scene, a.0, a.1) is .Err(why) { r = .Err(why.clone()) } }
+    if r is .Err(why) {
+        e.scene.roll_back()
+        return .Some(.Err(why.clone()))
+    }
+    e.follows = .Nothing
+    let kept = e.keep("Voices")
+    e.follows = .All
+    if kept is .Err(why) { return .Some(.Err(why.clone())) }
+    // One step with the command that asked for it.
+    let joins = w.state == last && e.history.state() != last
+    if joins { e.history.join() }
+    if w.by is .Some(own) {
+        let had = e.own
+        e.as_agent(own)
+        let f = films(e.scene, e.scene)
+        f.a = was
+        e.agent.film.keeps(f)
+        let n = e.agent.mine.len()
+        if joins && n > 0 && e.agent.mine[n - 1].0 == last { e.agent.mine[n - 1].0 = e.history.state() }
+        e.as_agent(had)
+    }
+    if e.scene.shot_now() is .Some(k) { go_in_shot(mut e, k) }
+    let dumb = if faceless.is_empty() { "" } else { ". ${few(faceless)} ${if faceless.len() == 1 { "has" } else { "have" }} no face that moves yet: face.give makes one" }
+    .Some(.Ok("The lines are spoken$dumb"))
+}
+
+// ---- in the scene
+priv fn pin_voice(mut s: bee_scene.Scene, folder: u32) {
+    // Whoever comes to the film later changes nothing for those that were heard already.
+    if !s.movie.voices.any({ v => v.folder == folder && !v.name.is_empty() }) { let _ = s.set_voice(s.voice_of(folder)) }
+}
+/// An action lasts as long as its words, as they were spoken.
+priv fn say_act(mut s: bee_scene.Scene, f: u32, n: u32) -> Result<(), str> {
+    let (.Some(a), .Some(t)) = (s.act_of(f, n), s.said_in(f, n)) else { return .Ok(()) }
+    let .Some(k) = s.sound_made(bee_scene.voice_key(s.voice_of(f), t.words)) else { return .Ok(()) }
+    pin_voice(mut s, f)
+    let long = heard_frames(s, k)
+    let said = bee_files.Said { id: n, words: t.words.clone(), sound: s.sounds[k].name.clone(), loud: bee_scene.loudness_of(s.sounds[k]).0 }
+    match s.put_act_saying(f, bee_files.Act { length: long, ..a }, .Some(said)) { .Ok(_) => .Ok(()), .Err(why) => .Err(why.clone()) }
+}
+priv fn heard_frames(s: bee_scene.Scene, k: u64) -> i32 { std.num.clamp((bee_scene.sound_seconds(s.sounds[k]).to_f32() * s.film.rate).ceil().to_i32(), 1, bee_scene.ACT_LASTS) }
+/// The lines of a shot are said in it, by who has them, one after the other: with their voices as far as they were spoken, and else as long as one would
+/// need for them. How many, and who has no face for it.
+priv fn speak_shot(mut s: bee_scene.Scene, k: u64, hands: bool, mut faceless: Vec<str>) -> Result<u64, str> {
+    let rate = s.film.rate
+    let heard = is_spoken(s, s.movie.shots[k])
+    // What was spoken needs its time: the shot gets longer, and all that comes later is later.
+    if heard {
+        let long = s.movie.shots[k].length
+        let more = frames_wanted(s, s.movie.shots[k]) - long
+        if more > 0 && (long < 2 || !s.insert_time(s.movie.shots[k].start + long - 1, more)) { return .Err("the film would be too long with that") }
+    }
+    let shot = s.movie.shots[k].clone()
+    let end = shot.start + shot.length
+    // What was said there before goes.
+    let folk: Vec<u32> = []
+    for l in shot.lines { if l.who != 0 && !folk.contains(l.who) { folk.push(l.who) } }
+    for f in folk { s.remove_acts(f, [a.id for a in s.acts_of(f) if (a.kind == bee_scene.SAY || (hands && a.kind == 17)) && a.start >= shot.start && a.start < end]) }
+    s.remove_clips([c.id for c in s.movie.clips if !c.words.is_empty() && c.track == bee_scene.IN_SCENE && c.start >= shot.start && c.start < end])
+    let all = shot_takes(s, shot) * rate
+    // A shot that is too short has them speak faster, as long as nobody hears it.
+    let pace = if !heard && all > shot.length.to_f32() { shot.length.to_f32() / all } else { 1.0 }
+    let at = shot.start.to_f32() + (if heard { BEFORE * rate } else { 0.0 })
+    let n: u64 = 0
+    for l in shot.lines {
+        let long = line_takes(s, l) * rate * pace
+        let from = at.round().to_i32()
+        at += long
+        let sound = line_sound(s, l)
+        if long <= 0.0 { continue }
+        if sound.is_some() { pin_voice(mut s, l.who) }
+        let mute = l.who != 0 && s.face_in(l.who).is_none()
+        if mute {
+            let name = folder_called(s, l.who)
+            if !faceless.contains(name) { faceless.push(name) }
+        }
+        if l.who == 0 || mute {
+            // A voice alone.
+            if sound is .Some(i) {
+                let c = bee_files.Clip { id: 0, sound: s.sounds[i].name.clone(), track: bee_scene.IN_SCENE, start: from, length: heard_frames(s, i), words: l.words.clone() }
+                if s.put_clip(c).is_none() { return .Err("there are too many sounds") }
+            }
+            continue
+        }
+        // A little silence is left before the next one speaks.
+        let a = bee_files.Act { id: 0, kind: bee_scene.SAY, start: from, length: std.num.max((long - 0.2 * rate * pace).round().to_i32(), 1), blend: 0 }
+        let said = bee_files.Said { id: 0, words: l.words.clone() }
+        if sound is .Some(i) {
+            a.length = heard_frames(s, i)
+            said.sound = s.sounds[i].name.clone()
+            said.loud = bee_scene.loudness_of(s.sounds[i]).0
+        }
+        match s.put_act_saying(l.who, a, .Some(said)) { .Ok(_) => {}, .Err(why) => return .Err(why.clone()) }
+        if hands { match s.put_act(l.who, bee_files.Act { kind: 17, blend: (rate / 3.0).round().to_i32(), much: 0.8, ..a }) { .Ok(_) => {}, .Err(_) => {} } }
+        n += 1
+    }
+    .Ok(n)
+}

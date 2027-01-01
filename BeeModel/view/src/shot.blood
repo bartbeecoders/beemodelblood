@@ -6,6 +6,10 @@ namespace bee_view
 const HELD: u64 = std.u64.MAX - 1
 struct Shot {
     scene: Option<bee_scene.Scene> = .None
+    /// With motion blur: of which moments it is made, at which turn of those it is, and how it is looked at without a camera.
+    blur: Option<bee_render.Exposure> = .None
+    at: u32 = 0
+    eye: bee_scene.Camera = bee_scene.Camera.new()
     desk: bee_render.Desk
     loaded: Vec<Loaded> = []
     /// Those that are cut in pieces.
@@ -21,14 +25,50 @@ const PORTION: u64 = 8388608
 /// Whether the GPU has such a scene still.
 pub fn View.has_shot(v: View) -> bool { v.shot.scene.is_some() }
 /// Begins one, in place of the one before. Gives whether the scene had to be lit; `None` if there is no room. `eye`: how to look if the scene
-/// has no camera. `keeps`: more of the same size follow, as in a film.
-pub fn View.shot_start(mut v: View, move scene: bee_scene.Scene, eye: bee_scene.Camera, keeps: bool) -> Option<bool> needs { Shim } {
+/// has no camera. `blur`: of which moments of it; then it needs a `shot_next` in each frame. `keeps`: more of the same size follow, as in a film.
+pub fn View.shot_start(mut v: View, move scene: bee_scene.Scene, eye: bee_scene.Camera, blur: Option<bee_render.Exposure>, keeps: bool) -> Option<bool> needs { Shim } {
     Shim.trace_keep(if keeps { 1 } else { 0 })
+    v.shot.blur = blur
+    v.shot.at = 0
+    v.shot.eye = eye
+    if blur is .Some(e) { scene.expose_at(e.shutter, e.turn(0).part) }
     if std.mem.take(mut v.shot.scene) is .Some(old) { let_go(mut v, old, scene) }
     let p = bee_render.Plan.of(scene, eye, mut v.shot.desk)
     let fits = v.traced.can && shot_sent(mut v, scene, p) && Shim.trace_picture(p.framed(scene, eye), scene.setup.width, scene.setup.height, if scene.setup.denoise { 1 } else { 0 }, scene.setup.noise) != 0
+    if fits && blur is .Some(e) { fits = turned(e.turn(0), p.framed(scene, eye)) }
+    let _ = scene.take_stale()
     v.shot.scene = .Some(move scene)
     if fits { .Some(p.lit) } else { .None }
+}
+priv fn turned(t: bee_render.Turn, from: [f32; 20]) -> bool needs { Shim } { Shim.trace_turn(from, t.from, t.mid, t.end, if t.asks { 1 } else { 0 }) != 0 }
+/// Of one with motion blur: shows the GPU the next moment, if it has sent all rays for the last one. `false`: there is no room.
+pub fn View.shot_next(mut v: View) -> bool needs { Shim } {
+    let .Some(e) = v.shot.blur else { return true }
+    let s: [u32; 5] = [0; 5]
+    Shim.trace_goes(mut s)
+    if v.shot.at + 1 >= e.turns() || s[0] < e.turn(v.shot.at).end || s[0] >= e.samples() { return true }
+    let .Some(scene) = std.mem.take(mut v.shot.scene) else { return true }
+    v.shot.at += 1
+    let t = e.turn(v.shot.at)
+    scene.expose_at(e.shutter, t.part)
+    let stale = scene.take_stale()
+    let left: Vec<Loaded> = []
+    for l in v.shot.loaded {
+        if stale.contains(l.mesh) {
+            Shim.drop(l.slot)
+            v.free.push(l.slot)
+        } else { left.push(l) }
+    }
+    v.shot.loaded = left
+    for m in stale {
+        v.shot.desk.renew(m)
+        let _ = v.shot.known.remove((m, false))
+        let _ = v.shot.known.remove((m, true))
+    }
+    let p = bee_render.Plan.of(scene, v.shot.eye, mut v.shot.desk)
+    let fits = shot_sent(mut v, scene, p) && turned(t, p.framed(scene, v.shot.eye))
+    v.shot.scene = .Some(move scene)
+    fits
 }
 /// Ends it, and gives its scene back.
 pub fn View.shot_end(mut v: View) -> Option<bee_scene.Scene> needs { Shim } {
@@ -45,7 +85,11 @@ pub fn View.shot_end(mut v: View) -> Option<bee_scene.Scene> needs { Shim } {
     }
     let s = std.mem.replace(mut v.shot, Shot { desk: bee_render.Desk.new() })
     let Shot { scene, .. } = move s
-    scene
+    if move scene is .Some(own) {
+        own.unexpose()
+        return .Some(move own)
+    }
+    .None
 }
 /// How many samples it has, and whether what was asked for is there; `None` if it ran out of room.
 pub fn View.shot_goes(v: View) -> Option<(u32, bool)> needs { Shim } {

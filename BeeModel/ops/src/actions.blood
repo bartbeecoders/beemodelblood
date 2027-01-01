@@ -1,0 +1,232 @@
+/// Ready actions by commands: who does what, when, and where to.
+namespace bee_ops
+
+
+priv fn one_of_them(s: bee_scene.Scene, g: bee_commands.Given, chosen: Option<(u32, u32)>) -> Result<u32, str> {
+    if g.text("who") is .Some(n) { return role_named(s, n, bee_scene.SOMEBODY) }
+    if chosen is .Some(c) { return .Ok(c.0) }
+    if who_is_selected(s) is .Some(f) { return .Ok(f) }
+    let all = s.roles(bee_scene.SOMEBODY)
+    if all.len() == 1 { return .Ok(all[0]) }
+    .Err(if all.is_empty() { "there is nobody in the film yet: character.add brings somebody" } else { "who? There are ${few([folder_called(s, f) for f in all])}" })
+}
+/// The one that is asked for: by its number, or else by what it is, if there is one alone like that; or the chosen one.
+priv fn deed_asked(s: bee_scene.Scene, g: bee_commands.Given, chosen: Option<(u32, u32)>) -> Result<(u32, u32), str> {
+    let named = g.text("who").is_some() || g.number("id").is_some()
+    if !named { return if chosen is .Some(c) && s.act_of(c.0, c.1).is_some() { .Ok(c) } else { .Err("which action? Say whose it is, and its id, as action.list has them") } }
+    let folder = match one_of_them(s, g, if chosen is .Some(c) && g.text("who").is_none() { .Some(c) } else { .None }) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+    let name = folder_called(s, folder)
+    let all = s.acts_of(folder)
+    if g.number("id") is .Some(v) {
+        let id = v.max(0.0).round().to_u32()
+        return if s.act_of(folder, id).is_some() { .Ok((folder, id)) } else { .Err("$name has no action with the id $id") }
+    }
+    if all.len() == 1 { .Ok((folder, all[0].id)) } else { .Err(if all.is_empty() { "$name does nothing yet: action.add has them do something" } else { "which one of $name's ${all.len()} actions? Give its id, as action.list has it" }) }
+}
+/// What an action is about: an object, or a character, which is its Root.
+priv fn aim_named(s: bee_scene.Scene, name: str, who: u32) -> Result<u32, str> {
+    let n = name.trim().clone()
+    if role_named(s, n, bee_scene.SOMEBODY) is .Ok(f) {
+        if f == who { return .Err("$n can't do that with themselves") }
+        if s.root_of(f) is .Some(r) { return .Ok(r.to_u32()) }
+        let tops = s.tops(s.in_folder(f))
+        return if tops.is_empty() { .Err("$n has nothing in it yet") } else { .Ok(tops[0].to_u32()) }
+    }
+    if s.named(n) is .Some(i) { return if s.somebody_of(i) == .Some(who) { .Err("$n is a part of ${folder_called(s, who)}") } else { .Ok(i.to_u32()) } }
+    let inside: Vec<u64> = if s.folder_named(n) is .Some(f) { s.in_folder(f) } else { [i for i in 0..s.objects.len() if s.is_there(i) && s.objects[i].group == n] }
+    .Err(if inside.is_empty() { "there is no character and no object called \"$n\"" } else { "$n is made of several objects, so name one of them: ${few([s.objects[i].name.clone() for i in inside])}" })
+}
+priv fn same_name(a: str, b: str) -> bool { a.trim().lower() == b.trim().lower() }
+/// What is said of an action, on top of what it is already.
+priv fn told_act(s: bee_scene.Scene, folder: u32, mut a: bee_files.Act, g: bee_commands.Given) -> Result<(), str> {
+    let rate = s.film.rate
+    if g.text("act") is .Some(n) { a.kind = match bee_scene.action_named(n) { .Some(k) => k, .None => return .Err("no action \"$n\": there are ${std.text.join([o.name.clone() for o in bee_scene.ACTIONS], ", ")}") } }
+    let name = bee_scene.action_name(a.kind)
+    if g.text("to") is .Some(t) {
+        if g.vector("at").is_some() && a.kind != bee_scene.HOLD { return .Err("give either to or at") }
+        a.at = .None
+        a.to = if t.trim().is_empty() { .None } else { match aim_named(s, t, folder) { .Ok(i) => .Some(i), .Err(why) => return .Err(why.clone()) } }
+    }
+    if g.vector("at") is .Some(v) {
+        // Of what is held it says where that is put.
+        if a.kind != bee_scene.HOLD { a.to = .None }
+        a.at = .Some(v)
+    }
+    if (a.to.is_some() || a.at.is_some()) && !bee_scene.takes_aim(a.kind) {
+        if g.text("to").is_some() || g.vector("at").is_some() { return .Err("$name isn't about anybody or any place: walk, turn, point or look first") }
+        a.to = .None
+        a.at = .None
+    }
+    if g.number("facing") is .Some(v) {
+        if a.kind != 4 && !bee_scene.may_face(a.kind) { return .Err("$name doesn't turn anybody: Turn does") }
+        a.facing = .Some(v)
+    }
+    if g.flag("free") == .Some(true) { a.facing = .None }
+    if g.text("side") is .Some(t) {
+        if !bee_scene.takes_hand(a.kind) && t != "Any" { return .Err("$name isn't done with one hand") }
+        a.side = if t == "Left" { 1 } else if t == "Right" { 2 } else if t == "Both" { 3 } else { 0 }
+    }
+    if g.number("much") is .Some(v) {
+        if !(v >= 0.1 && v <= 5.0) { return .Err("much is from 0.1 to 5, and 1 is the usual") }
+        a.much = v
+    }
+    if g.number("squash") is .Some(v) {
+        if !(v >= 0.0 && v <= bee_scene.SQUASHES) { return .Err(SQUASH_IS) }
+        if v > 0.0 && !bee_scene.takes_squash(a.kind) { return .Err("$name squashes nobody: Jump, Walk, Run, Sneak, Sit and Dance do") }
+        a.squash = v
+    }
+    if g.number("blend") is .Some(v) {
+        if !(v >= 0.0 && v <= 10.0) { return .Err("blend is from 0 to 10 seconds") }
+        a.blend = (v * rate).round().to_i32()
+    }
+    if a.kind == bee_scene.HOLD {
+        let .Some(i) = a.to else { return .Err("hold what? Give to, the name of a thing") }
+        if s.somebody_of(i.to_u64()) is .Some(o) { return .Err("${folder_called(s, o)} can't be held: Reach puts a hand on somebody") }
+    }
+    if a.kind == 4 && a.to.is_none() && a.at.is_none() && a.facing.is_none() { return .Err("turn to whom or what? Give to, at or facing") }
+    if g.number("start") is .Some(v) { a.start = frame_of(v) }
+    if a.start < 0 || a.start > 1_000_000 { return .Err("frames go from 0 to 1000000") }
+    if g.number("end").is_some() && g.number("seconds").is_some() { return .Err("give either end or seconds") }
+    if g.number("end") is .Some(v) { a.length = frame_of(v) - a.start + 1 }
+    if g.number("seconds") is .Some(v) { a.length = if v > 0.0 { std.num.max(frame_of(v.min(1.0e6) * rate), 1) } else { 0 } }
+    if a.length < 1 || a.length > bee_scene.ACT_LASTS { return .Err("an action lasts from 1 to ${bee_scene.ACT_LASTS} frames") }
+    .Ok(())
+}
+/// What is held is put on top of something, by its name: that is a place.
+priv fn told_onto(s: bee_scene.Scene, folder: u32, mut a: bee_files.Act, g: bee_commands.Given) -> Result<(), str> {
+    let .Some(t) = g.text("onto") else { return .Ok(()) }
+    if a.kind != bee_scene.HOLD { return .Err("onto says where Hold puts something: the other actions have to") }
+    if g.vector("at").is_some() { return .Err("give either onto or at") }
+    if t.trim().is_empty() {
+        a.at = .None
+        return .Ok(())
+    }
+    let on = match aim_named(s, t, folder) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+    if a.to == .Some(on) { return .Err("it can't be put on itself") }
+    let .Some(p) = s.top_near(on.to_u64(), folder, if a.to is .Some(i) { .Some(i.to_u64()) } else { .None }, bee_scene.act_end(a)) else { return .Err("nothing can be put on ${t.trim()}") }
+    a.at = .Some([p.x, p.y, p.z])
+    .Ok(())
+}
+/// What there is to say of a hand that takes something: when, and where that goes; or that it is too far away.
+priv fn held_told(s: bee_scene.Scene, folder: u32, a: bee_files.Act) -> str {
+    let .Some(h) = s.held_by(folder, a.id) else { return "" }
+    let aim = aim_told(s, a)
+    let it = if aim.is_empty() { "that place" } else { aim.clone() }
+    if h.far > 0.0 { return ". But $it is ${in_short((h.far * 100.0).round().max(1.0) / 100.0)} m out of reach at frame ${h.takes}, so the hand doesn't get there: have ${folder_called(s, folder)} walk to it first" }
+    if a.kind != bee_scene.HOLD { return "" }
+    ", takes it at frame ${h.takes}${if h.puts is .Some(p) { " and puts it down at ${in_short((p.x * 100.0).round() / 100.0)},${in_short((p.y * 100.0).round() / 100.0)},${in_short((p.z * 100.0).round() / 100.0)}" } else { " and hands it on" }}"
+}
+priv fn action_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    // What was made just now has its shape.
+    if id == "action.add" || id == "action.set" { e.scene.settle(true) }
+    match id {
+        "action.add" => add_act(mut e, g)
+        "action.set" => {
+            let (folder, n) = match deed_asked(e.scene, g, e.deed) { .Ok(d) => d, .Err(why) => return .Err(why.clone()) }
+            let .Some(a) = e.scene.act_of(folder, n) else { return .Err("it is gone") }
+            let was = a
+            if told_act(e.scene, folder, mut a, g) is .Err(why) { return .Err(why.clone()) }
+            // It takes as long as before for as far: another place needs another time.
+            let elsewhere = a.to != was.to || a.at != was.at || a.kind != was.kind
+            if elsewhere && g.number("end").is_none() && g.number("seconds").is_none() && (a.kind != was.kind || bee_scene.takes_time(a.kind)) { a.length = e.scene.act_wants(folder, a) }
+            if told_onto(e.scene, folder, mut a, g) is .Err(why) { return .Err(why.clone()) }
+            let said = match told_said(e.scene, folder, a, g) { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+            // Other words take another time, unless a voice says how long.
+            if said is .Some(t) && t.loud.is_empty() && g.number("end").is_none() && g.number("seconds").is_none() && (was.kind != a.kind || (e.scene.said_in(folder, n) ?? bee_files.Said { id: n }).words != t.words) { a.length = say_long(t.words, e.scene.film.rate) }
+            match e.scene.put_act_saying(folder, a, said) { .Ok(_) => {}, .Err(why) => return .Err(why.clone()) }
+            .Ok(deed_told(e.scene, folder, n))
+        }
+        "action.remove" => {
+            if g.text("who").is_some() && g.flag("all") == .Some(true) {
+                let folder = match one_of_them(e.scene, g, .None) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+                e.scene.remove_acts(folder, [a.id for a in e.scene.acts_of(folder)])
+                return .Ok("${folder_called(e.scene, folder)} does nothing any more")
+            }
+            let (folder, n) = match deed_asked(e.scene, g, e.deed) { .Ok(d) => d, .Err(why) => return .Err(why.clone()) }
+            e.scene.remove_acts(folder, [n])
+            .Ok("")
+        }
+        "action.home" => {
+            let folder = match one_of_them(e.scene, g, .None) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+            let name = folder_called(e.scene, folder)
+            let .Some(k) = e.scene.player_of(folder) else { return .Err("$name does nothing yet: move the bone $name Root") }
+            let p = e.scene.movie.players[k].clone()
+            let to = bee_scene.Vec3.of(g.vector("at") ?? p.at)
+            let _ = e.scene.set_home(folder, to, g.number("facing") ?? p.facing)
+            .Ok("")
+        }
+        "action.keys" => {
+            let folder = match one_of_them(e.scene, g, .None) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+            let name = folder_called(e.scene, folder)
+            if e.scene.player_of(folder).is_none() { return .Err("$name does nothing yet") }
+            e.scene.free_acts(folder)
+            .Ok("What $name does is ordinary keys now, to change one by one")
+        }
+        _ => {
+            let all: Vec<u32> = if g.text("who").is_some() { match one_of_them(e.scene, g, .None) { .Ok(f) => [f], .Err(why) => return .Err(why.clone()) } } else { [p.folder for p in e.scene.movie.players] }
+            let out: Vec<str> = []
+            for f in all { out.append_move(acts_listed(e.scene, f)) }
+            .Ok(if out.is_empty() { "nobody does anything yet: action.add" } else { std.text.join(out, "\n") })
+        }
+    }
+}
+priv fn add_act(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let folder = match one_of_them(e.scene, g, .None) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+    let rate = e.scene.film.rate
+    let a = bee_files.Act { id: 0, kind: 0, start: e.scene.film.first, length: 1, blend: (rate / 3.0).round().to_i32() }
+    // After all that they do already; or, for the face, all of that sort that it does.
+    let kind = bee_scene.action_named(g.text("act") ?? "") ?? 0
+    for o in e.scene.acts_of(folder) { if bee_scene.is_face(o.kind) == bee_scene.is_face(kind) && (o.kind == bee_scene.SAY) == (kind == bee_scene.SAY) && o.kind != bee_scene.BLINK { a.start = std.num.max(a.start, bee_scene.act_end(o)) } }
+    if kind == bee_scene.SAY { a.blend = 0 }
+    let timed = g.number("end").is_some() || g.number("seconds").is_some()
+    if told_act(e.scene, folder, mut a, g) is .Err(why) { return .Err(why.clone()) }
+    if !timed { a.length = e.scene.act_wants(folder, a) }
+    if told_onto(e.scene, folder, mut a, g) is .Err(why) { return .Err(why.clone()) }
+    let said = match told_said(e.scene, folder, a, g) { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+    if said is .Some(t) && !timed { a.length = say_long(t.words, rate) }
+    // Everybody blinks all the time.
+    if a.kind == bee_scene.BLINK && !timed && g.number("start").is_none() {
+        a.start = e.scene.film.first
+        a.length = std.num.min(e.scene.film.last - a.start + 1, bee_scene.ACT_LASTS)
+    }
+    let id = match e.scene.put_act_saying(folder, a, said) { .Ok(n) => n, .Err(why) => return .Err(why.clone()) }
+    e.deed = .Some((folder, id))
+    .Ok(deed_told(e.scene, folder, id))
+}
+/// The one that is worked on, as long as it is there.
+pub fn Editor.deed_now(e: Editor) -> Option<(u32, u32)> { if e.deed is .Some(d) && e.scene.act_of(d.0, d.1).is_some() { .Some(d) } else { .None } }
+pub fn Editor.choose_deed(mut e: Editor, d: Option<(u32, u32)>) { e.deed = d }
+/// What an action is about, by its name; "" if it is about nothing.
+pub fn aim_told(s: bee_scene.Scene, a: bee_files.Act) -> str {
+    let .Some(t) = a.to else { return "" }
+    let i = t.to_u64()
+    if !s.is_there(i) { return "" }
+    if s.somebody_of(i) is .Some(f) && s.root_of(f) == .Some(i) { folder_called(s, f) } else { s.objects[i].name.clone() }
+}
+/// "Bo walks to Door: frames 1 to 48, 2 s".
+priv fn deed_told(s: bee_scene.Scene, folder: u32, id: u32) -> str {
+    let .Some(a) = s.act_of(folder, id) else { return "" }
+    let aim = aim_told(s, a)
+    let last = bee_scene.act_end(a) - 1
+    let ends = if bee_scene.moves_away(a.kind) && s.acts_place(folder, last + 1) is .Some(p) { ", and is at ${in_short((p.at.x * 100.0).round() / 100.0)},${in_short((p.at.y * 100.0).round() / 100.0)},${in_short((p.at.z * 100.0).round() / 100.0)} then" } else { "" }
+    let words = if s.said_in(folder, id) is .Some(t) { " \"${shorter(t.words, 60)}\"${if t.sound.is_empty() { "" } else { " with the voice of ${t.sound}" }}" } else { "" }
+    "${folder_called(s, folder)}: ${bee_scene.action_name(a.kind)}$words${if aim.is_empty() { "" } else { " to $aim" }}, frames ${a.start} to $last, ${in_short((a.length.to_f32() / s.film.rate * 100.0).round() / 100.0)} s$ends (id $id)${held_told(s, folder, a)}"
+}
+/// Each action of somebody as arguments of action.set.
+pub fn acts_listed(s: bee_scene.Scene, folder: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in s.acts_of(folder) {
+        let l = "who=${bee_commands.quoted(folder_called(s, folder))} id=${a.id} act=${bee_scene.action_name(a.kind)} start=${a.start} end=${bee_scene.act_end(a) - 1}"
+        let aim = aim_told(s, a)
+        if !aim.is_empty() { l.push(" to=${bee_commands.quoted(aim)}") }
+        if a.at is .Some(v) { l.push(" at=${in_short(v[0])},${in_short(v[1])},${in_short(v[2])}") }
+        if a.facing is .Some(v) { l.push(" facing=${in_short(v)}") }
+        if a.side != 0 { l.push(" side=${["Any", "Left", "Right", "Both"][a.side.to_u64()]}") }
+        if a.much != 1.0 { l.push(" much=${in_short(a.much)}") }
+        if a.squash != 0.0 { l.push(" squash=${in_short(a.squash)}") }
+        if s.said_in(folder, a.id) is .Some(t) { l.push(" words=${bee_commands.quoted(t.words)}") }
+        l.push(" blend=${in_short((a.blend.to_f32() / s.film.rate * 100.0).round() / 100.0)}")
+        out.push(l)
+    }
+    out
+}

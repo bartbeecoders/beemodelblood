@@ -1,0 +1,144 @@
+/// Things that are drawn rather than lit as they are: their colour in flat steps, and lines of ink around them. A ray that comes to
+/// something with steps ends there. All of it is worked out without chance, so there is no grain in it. `toon` and `inked` of
+/// trace.comp are the same.
+namespace bee_render
+
+/// More lights than this aren't asked.
+const DRAWN_BY: u64 = 64
+/// How many places around one are looked at for a line.
+const AROUND: u64 = 8
+/// The cosine from which on a bend gets a line.
+const BENT: f32 = 0.5
+
+@inline priv fn most_in(v: bee_scene.Vec3) -> f32 { v.x.max(v.y).max(v.z) }
+/// Which part of the light a step has. `part`: how much of the light that is here gets to the surface, from 0 to 1.
+pub fn step_of(part: f32, steps: f32, dark: f32) -> f32 {
+    // By this the lit side is the larger one, as artists have it.
+    let k = (part.max(0.0).min(1.0).pow(0.6666667) * steps).floor().min(steps - 1.0)
+    dark + (1.0 - dark) * k / (steps - 1.0)
+}
+/// What is seen of something with steps: `color`, its own.
+fn Stage.toon(s: Stage, h: Spot, m: Matter, color: bee_scene.Vec3, mut room: Room) -> bee_scene.Vec3 {
+    s.toon_by(h, m, color, { (i: u64, w: Way, low: bool) -> f32 =>
+        let from = if low { h.round.plus(h.looks.times(h.slack * 4.0)) } else { h.round.plus(h.flat.times(h.slack * 4.0)) }
+        let less = h.round.minus(h.at).length()
+        let through = s.passes(from, w.dir, w.far * 0.9999 - h.slack * 8.0 - less, mut room)
+        if through > 0.0 && s.lamps[i].holes { through -= s.passes(from, w.dir, w.far * 1.0001 + h.slack * 8.0 + less, mut room) }
+        through
+    })
+}
+/// Towards a light whose middle stands for all of it: so a shadow has a sharp edge.
+@inline fn Stage.sample_middle(s: Stage, i: u64, from: bee_scene.Vec3) -> Option<Way> {
+    let wide = s.lamps[i].kind == .Area || !s.lamps[i].sums.is_empty()
+    s.sample_lamp(i, from, if wide { (0.5, 0.5) } else { (0.0, 0.0) })
+}
+/// `through`: how much of the light with that number gets there. `low`: over the edge of its triangle.
+@inline fn Stage.toon_by(s: Stage, h: Spot, m: Matter, color: bee_scene.Vec3, through: (u64, Way, bool) -> f32) -> bee_scene.Vec3 {
+    // The sky counts as a light from above.
+    let sky = if s.around is .Some(a) { grey(a.0.mean()) } else { s.sky }
+    let all = sky.times(PI)
+    let up = 0.5 + 0.5 * h.looks.z
+    let lit = all.times(up)
+    let most = bright(all)
+    let got = most * up
+    let start = h.at.plus(h.flat.times(h.slack * 4.0))
+    for i in 0..std.num.min(s.lamps.len(), DRAWN_BY) {
+        if s.lamps[i].around || s.lamps[i].rays & MATT == 0 { continue }
+        let .Some(w) = s.sample_middle(i, start) else { continue }
+        let there = if w.often > 0.0 { w.light.times(1.0 / w.often) } else { w.light }
+        let b = bright(there)
+        if !(b > 0.0 && b.is_finite()) { continue }
+        all = all.plus(there)
+        most = most.max(b)
+        let c = w.dir.dot(h.looks)
+        let above = w.dir.dot(h.flat) > 0.0
+        let low = h.curved && !above
+        if !(c > 0.0) || !(above || low) { continue }
+        let k = through(i, w, low)
+        if !(k > 0.0) { continue }
+        got += b * c * k
+        lit = lit.plus(there.times(c * k))
+    }
+    if !(most > 0.0) { return grey(0.0) }
+    // In what colour: mostly that of the light that gets here. How bright that is only counts where there is little.
+    let hue = all.times(0.3).plus(lit)
+    let k = step_of(got / most, m.steps, m.dark) * (most_in(all) / PI * m.gain).min(1.0) / (most_in(hue).max(1.0e-20) * m.gain)
+    mul(color, hue).times(k)
+}
+
+/// A place on the picture, from -1 to 1 across and up, and on the lens.
+@derive(Copy)
+struct Aim { u: f32, v: f32, x: f32, y: f32 }
+fn Lookout.aimed(l: Lookout, a: Aim) -> bee_scene.Ray {
+    let on = l.right.times(a.u * l.half.0).plus(l.up.times(a.v * l.half.1))
+    let from = if l.flat { l.eye.plus(on) } else { l.eye }
+    let dir = if l.flat { l.back.times(-1.0) } else { on.minus(l.back) }
+    if l.lens > 0.0 {
+        let off = l.right.times(a.x).plus(l.up.times(a.y))
+        from = from.plus(off)
+        dir = dir.times(l.focus).minus(off)
+    }
+    dir = dir.unit()
+    if l.near > 0.0 {
+        let k = -dir.dot(l.right.cross(l.up))
+        if k > 1.0e-3 { from = from.plus(dir.times(l.near / k)) }
+    }
+    bee_scene.Ray { from, dir }
+}
+/// The nearest that the camera sees there, without its nodes.
+priv fn Stage.glimpse(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, mut dice: Dice, mut room: Room) -> Option<Spot> {
+    let at = from
+    let gone: f32 = 0.0
+    for _ in 0..64u32 {
+        let .Some(k) = s.meet(at, dir, std.f32.INFINITY, CAMERA, mut room) else { return .None }
+        if k.alpha >= 1.0 || dice.one() < k.alpha {
+            k.far += gone
+            return .Some(k)
+        }
+        let next = k.at.minus(k.flat.times(k.slack * 4.0))
+        gone += next.minus(at).length()
+        at = next
+    }
+    .None
+}
+/// Whether a line goes over what a ray of the camera came to: near it, as far as the line is broad, something else begins, or it bends.
+/// A line is on what is nearer, so that what is behind it needs nothing.
+fn Stage.inked(s: Stage, h: Spot, m: Matter, aim: Aim, size: (u32, u32), dir: bee_scene.Vec3, mut dice: Dice, mut room: Room) -> bool {
+    let high = 2.0 * s.look.half.1 * (if s.look.flat { 1.0 } else { h.far })
+    let across = (high * m.ink).min(m.fine)
+    let wide = across / high * size.1.to_f32()
+    for n in 0..AROUND {
+        let (y, x) = ((n.to_f32() + 0.5) * 0.78539816).sin_cos()
+        let e = s.look.aimed(Aim { u: aim.u + 2.0 * wide * x / size.0.to_f32(), v: aim.v + 2.0 * wide * y / size.1.to_f32(), ..aim })
+        let .Some(q) = s.glimpse(e.from, e.dir, mut dice, mut room) else { return true }
+        if s.ends_at(h, q, across, dir) { return true }
+    }
+    false
+}
+/// Whether something ends there, or bends, at `q` beside `h`, so that `h` has the line: one that is so broad, in metres.
+fn Stage.ends_at(s: Stage, h: Spot, q: Spot, across: f32, dir: bee_scene.Vec3) -> bool {
+    let d = q.at.minus(h.at)
+    if d.dot(h.flat).abs().max(d.dot(q.flat).abs()) > across * 3.0 { return h.far < q.far }
+    // Where two with lines touch, one of them has it.
+    if q.matter != h.matter { return !(s.matters[q.matter].ink > 0.0) || h.matter < q.matter }
+    if h.looks.dot(q.looks) < BENT {
+        // At a bend the side that is seen best has it.
+        let a = -h.looks.dot(dir)
+        let b = -q.looks.dot(dir)
+        return a > b || (a == b && h.looks.z >= q.looks.z)
+    }
+    false
+}
+
+test "steps go from dark to all of the light, and the lit ones are larger" {
+    for n in [2.0f32, 3.0, 6.0] {
+        assert step_of(0.0, n, 0.3) == 0.3 && step_of(1.0, n, 0.3) == 1.0 && step_of(9.0, n, 0.3) == 1.0
+        let had: Vec<f32> = []
+        for i in 0..1001 {
+            let v = step_of(i.to_f32() / 1000.0, n, 0.3)
+            if had.is_empty() || had[had.len() - 1] != v { had.push(v) }
+        }
+        assert had.len().to_f32() == n
+    }
+    assert step_of(0.4, 2.0, 0.0) == 1.0
+}

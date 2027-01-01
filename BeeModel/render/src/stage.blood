@@ -48,10 +48,14 @@ pub struct Lookout {
 }
 pub struct Stage {
     bodies: Vec<Body>
+    /// Which mesh each of those is of, whether it is smooth, and which part of it.
+    keys: Vec<(u64, bool, Option<u16>)>
     items: Vec<Item>
     top: Tree
     matters: Vec<Matter>
     tables: Tables
+    /// How much each bends light that those are for.
+    iors: Vec<f32>
     /// Something lets light pass.
     thin: bool
     lamps: Vec<Lit>
@@ -121,8 +125,8 @@ fn Cone.on(c: Cone, far: f32, p: f32) -> Cone { Cone { wide: c.wide + far * c.sp
 pub struct Room { top: Vec<Later>, low: Vec<Later> }
 pub fn Room.new() -> Room { Room { top: Vec.with_capacity(128), low: Vec.with_capacity(128) } }
 
-/// `part`: only the faces of that slot, but as smooth as in the whole mesh.
-fn Body.of(m: bee_scene.Mesh, smooth: bool, part: Option<u16>, stop: Halt) -> Body needs { std.tasks.Tasks } {
+/// `part`: only the faces of that slot, but as smooth as in the whole mesh. `rays`: it gets a tree for them; else its triangles are in their own order.
+fn Body.of(m: bee_scene.Mesh, smooth: bool, part: Option<u16>, rays: bool, stop: Halt) -> Body needs { std.tasks.Tasks } {
     let p = m.places()
     let tris = m.triangles(part)
     let boxes: Vec<Bounds> = Vec.with_capacity(tris.len())
@@ -131,31 +135,34 @@ fn Body.of(m: bee_scene.Mesh, smooth: bool, part: Option<u16>, stop: Halt) -> Bo
         for i in t.0 { b.add(p[i.to_u64()]) }
         boxes.push(b)
     }
-    let tree = Tree.of(boxes, 4, stop)
+    let tree = if rays { Tree.of(boxes, 4, stop) } else {
+        let all = Bounds.none()
+        for b in boxes { all.join(b) }
+        Tree { nodes: [], order: [], all }
+    }
     let packs: Vec<Pack> = Vec.with_capacity(tris.len() / 3 + 1)
     for n in 0..tree.nodes.len() { for k in 0..8u64 {
         let count = tree.nodes[n].count[k].to_u64()
         if count == 0 { continue }
         let first = tree.nodes[n].to[k].to_u64()
-        let v: [[f32; 4]; 9] = [[0.0; 4]; 9]
         let id: [u32; 4] = [0; 4]
         // A tree that was stopped has leaves with more: nobody looks at that one.
-        for i in 0..std.num.min(count, 4) {
-            id[i] = tree.order[first + i]
-            let t = tris[id[i].to_u64()].0
-            let a = p[t[0].to_u64()]
-            let e = p[t[1].to_u64()].minus(a)
-            let g = p[t[2].to_u64()].minus(a)
-            let nine: [f32; 9] = [a.x, a.y, a.z, e.x, e.y, e.z, g.x, g.y, g.z]
-            for j in 0..9 { v[j][i] = nine[j] }
-        }
+        let some = std.num.min(count, 4)
+        for i in 0..some { id[i] = tree.order[first + i] }
         tree.nodes[n].to[k] = packs.len().to_u32()
-        packs.push(Pack { v: [
-            std.simd.f32x4.from_array(v[0]), std.simd.f32x4.from_array(v[1]), std.simd.f32x4.from_array(v[2]), std.simd.f32x4.from_array(v[3]), std.simd.f32x4.from_array(v[4]),
-            std.simd.f32x4.from_array(v[5]), std.simd.f32x4.from_array(v[6]), std.simd.f32x4.from_array(v[7]), std.simd.f32x4.from_array(v[8]),
-        ], id })
+        packs.push(Pack.of(p, tris, id, some))
     } }
     tree.order = []
+    if !rays {
+        let first: u64 = 0
+        while first < tris.len() {
+            let some = std.num.min(tris.len() - first, 4)
+            let id: [u32; 4] = [0; 4]
+            for i in 0..some { id[i] = (first + i).to_u32() }
+            packs.push(Pack.of(p, tris, id, some))
+            first += 4
+        }
+    }
     let body = Body { tree: move tree, packs, looks: [], round: [], map: [] }
     if m.is_mapped() { for t in tris { body.map.push([m.map_at(t.1[0].to_u64()), m.map_at(t.1[1].to_u64()), m.map_at(t.1[2].to_u64())]) } }
     if smooth {
@@ -165,6 +172,23 @@ fn Body.of(m: bee_scene.Mesh, smooth: bool, part: Option<u16>, stop: Halt) -> Bo
         for t in tris { body.round.push(if corners { t.1 } else { t.0 }) }
     }
     body
+}
+
+/// Of the first `some` of these triangles.
+priv fn Pack.of(p: [bee_scene.Vec3], tris: [([u32; 3], [u32; 3])], id: [u32; 4], some: u64) -> Pack {
+    let v: [[f32; 4]; 9] = [[0.0; 4]; 9]
+    for i in 0..some {
+        let t = tris[id[i].to_u64()].0
+        let a = p[t[0].to_u64()]
+        let e = p[t[1].to_u64()].minus(a)
+        let g = p[t[2].to_u64()].minus(a)
+        let nine: [f32; 9] = [a.x, a.y, a.z, e.x, e.y, e.z, g.x, g.y, g.z]
+        for j in 0..9 { v[j][i] = nine[j] }
+    }
+    Pack { v: [
+        std.simd.f32x4.from_array(v[0]), std.simd.f32x4.from_array(v[1]), std.simd.f32x4.from_array(v[2]), std.simd.f32x4.from_array(v[3]), std.simd.f32x4.from_array(v[4]),
+        std.simd.f32x4.from_array(v[5]), std.simd.f32x4.from_array(v[6]), std.simd.f32x4.from_array(v[7]), std.simd.f32x4.from_array(v[8]),
+    ], id }
 }
 
 /// Through a camera of the scene.
@@ -198,7 +222,25 @@ pub fn Lookout.of(view: bee_scene.Camera, aspect: f32, all: Bounds) -> Lookout {
 }
 
 /// `view`: how to look if there is no camera. `None` if it was stopped.
-pub fn Stage.of(s: bee_scene.Scene, view: bee_scene.Camera, stop: Halt) -> Option<Stage> needs { std.tasks.Tasks } {
+pub fn Stage.of(s: bee_scene.Scene, view: bee_scene.Camera, stop: Halt) -> Option<Stage> needs { std.tasks.Tasks } { Stage.after(.None, s, view, [], stop) }
+/// The same, for a scene that only moved since `old` was made of it: what stayed as it was is taken over. `stale`: the meshes that are others now.
+pub fn Stage.after(move old: Option<Stage>, s: bee_scene.Scene, view: bee_scene.Camera, stale: Vec<u64>, stop: Halt) -> Option<Stage> needs { std.tasks.Tasks } { stage_after(move old, s, view, stale, true, stop) }
+/// One for pictures that are drawn: no ray can be followed in it, so it is there sooner. `old` has to be one of those, too.
+pub fn Stage.bare_after(move old: Option<Stage>, s: bee_scene.Scene, view: bee_scene.Camera, stale: Vec<u64>, stop: Halt) -> Option<Stage> needs { std.tasks.Tasks } { stage_after(move old, s, view, stale, false, stop) }
+priv fn stage_after(move old: Option<Stage>, s: bee_scene.Scene, view: bee_scene.Camera, stale: Vec<u64>, rays: bool, stop: Halt) -> Option<Stage> needs { std.tasks.Tasks } {
+    let kept: Vec<Option<Body>> = []
+    let keys: Vec<(u64, bool, Option<u16>)> = []
+    let tabled: Option<(Vec<f32>, Tables)> = .None
+    let clad: Option<Vec<Option<bee_scene.Picture>>> = .None
+    let round: Option<(Around, bee_scene.Picture)> = .None
+    if move old is .Some(o) {
+        let Stage { bodies, keys: had, tables, iors, pictures, around, .. } = move o
+        for b in move bodies { kept.push(.Some(move b)) }
+        keys = had
+        tabled = .Some((move iors, move tables))
+        clad = .Some(move pictures)
+        round = around
+    }
     let worn = bee_scene.Worn.new()
     let props = Props.of(s, mut worn)
     // Those that share a mesh share all of this too.
@@ -213,8 +255,27 @@ pub fn Stage.of(s: bee_scene.Scene, view: bee_scene.Camera, stop: Halt) -> Optio
         items.push(Item { body, to: p.to, back: p.back, matter: p.matter, lamp: p.lamp, rays: p.rays, cover: p.cover, steps: p.steps, size: p.size, net: p.net, around: p.around })
     }
     let (tapes, inside) = tapes_of(s, worn)
-    let bodies = std.tasks.par_map_dynamic(need, 1, { n => Body.of(s.meshes[n.0], n.1, n.2, stop) })
+    // Where each comes from: the stage before, or made anew.
+    let from: Vec<Option<u64>> = []
+    let due: Vec<(u64, bool, Option<u16>)> = []
+    for n in need {
+        let k: Option<u64> = if stale.contains(n.0) { .None } else { keys.find_index({ q => q == n }) }
+        if k.is_none() { due.push(n) }
+        from.push(k)
+    }
+    let made: Vec<Option<Body>> = []
+    for b in move std.tasks.par_map_dynamic(due, 1, { n => Body.of(s.meshes[n.0], n.1, n.2, rays, stop) }) { made.push(.Some(move b)) }
     if stop.is_over() { return .None }
+    let bodies: Vec<Body> = []
+    let next: u64 = 0
+    for k in from {
+        let b: Option<Body> = .None
+        if k is .Some(i) { b = std.mem.take(mut kept[i]) } else {
+            b = std.mem.take(mut made[next])
+            next += 1
+        }
+        if move b is .Some(one) { bodies.push(move one) }
+    }
     let triangles: u64 = 0
     let boxes: Vec<Bounds> = []
     for i in items {
@@ -225,23 +286,25 @@ pub fn Stage.of(s: bee_scene.Scene, view: bee_scene.Camera, stop: Halt) -> Optio
         boxes.push(b)
     }
     let top = Tree.of(boxes, 1, stop)
-    let aspect = s.setup.aspect()
-    let look = Lookout.of(view, aspect, top.all)
-    if s.eye() is .Some(c) && s.objects[c].lens() is .Some(l) { look = Lookout.through(s.stand(c), l, aspect) }
+    let look = lookout_of(s, view, top.all)
     let lit = props.light(s.setup, look.back, top.all)
     if stop.is_over() { return .None }
-    let tables = Tables.new(props.iors())
+    let iors = props.iors()
+    let tables = if move tabled is .Some(t) && t.0 == iors { t.1 } else { Tables.new(iors) }
     let thin = props.thin(s)
     // The scene goes on being changed, so what is on something is copied.
-    let pictures: Vec<Option<bee_scene.Picture>> = [if used[i] { .Some(s.pictures[i].clone()) } else { .None } for i in 0..used.len()]
+    let pictures: Vec<Option<bee_scene.Picture>> = if move clad is .Some(l) { l } else { [] }
+    for i in 0..used.len() {
+        if i >= pictures.len() { pictures.push(.None) }
+        if used[i] && pictures[i].is_none() { pictures[i] = .Some(s.pictures[i].clone()) }
+    }
     let Props { matters, lamps, .. } = move props
     let around: Option<(Around, bee_scene.Picture)> = .None
     if s.setup.around is .Some(k) {
-        let a = Around.of(s.pictures[k], s.setup.turn, s.setup.strength)
-        if a.mean() > 0.0 { lamps.push(Lit.all_around(a.mean())) }
-        around = .Some((move a, s.pictures[k].clone()))
+        around = if round.is_some() { std.mem.take(mut round) } else { .Some((Around.of(s.pictures[k], s.setup.turn, s.setup.strength), s.pictures[k].clone())) }
+        if around is .Some(a) && a.0.mean() > 0.0 { lamps.push(Lit.all_around(a.0.mean())) }
     }
-    .Some(Stage { bodies, items, top, tables, thin, matters, lamps, pictures, tapes, inside, sky: bee_scene.lights(s.setup.sky).times(s.setup.strength), around, look, lit, triangles })
+    .Some(Stage { bodies, keys: need, items, top, tables, iors, thin, matters, lamps, pictures, tapes, inside, sky: bee_scene.lights(s.setup.sky).times(s.setup.strength), around, look, lit, triangles })
 }
 
 /// Towards one of its lights.
@@ -368,9 +431,12 @@ priv fn blocked_in(b: Body, p: bee_scene.Vec3, d: bee_scene.Vec3, far: f32, mut 
 /// Directions across a surface go with it by the way back, turned round.
 @inline priv fn across_by(m: [f32; 16], n: bee_scene.Vec3) -> bee_scene.Vec3 { vec(m[0] * n.x + m[1] * n.y + m[2] * n.z, m[4] * n.x + m[5] * n.y + m[6] * n.z, m[8] * n.x + m[9] * n.y + m[10] * n.z).unit() }
 /// The nearest surface before `far`.
-priv fn Stage.meet(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32, rays: u32, mut room: Room) -> Option<Spot> {
+fn Stage.meet(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32, rays: u32, mut room: Room) -> Option<Spot> {
     let best = s.nearest(from, dir, far, rays, mut room)
-    if best.item == NO_ITEM { return .None }
+    if best.item == NO_ITEM { .None } else { .Some(s.spot_of(best, dir)) }
+}
+/// What is known of the place that a ray met, which came that way.
+fn Stage.spot_of(s: Stage, best: Met, dir: bee_scene.Vec3) -> Spot {
     let item: view Item = s.items[best.item.to_u64()]
     let body: view Body = s.bodies[item.body]
     let pack: view Pack = body.packs[best.pack.to_u64()]
@@ -445,7 +511,7 @@ priv fn Stage.meet(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32
     // What a step in the object's space is here, for one that is far from its own middle.
     let m = item.to.m
     let big = most_of(vec(m[0], m[1], m[2])).max(most_of(vec(m[4], m[5], m[6]))).max(most_of(vec(m[8], m[9], m[10])))
-    .Some(Spot { at, flat, looks, round: at.plus(off), matter: item.matter, alpha, tint, lamp: item.lamp, out, curved: out && smooth, far: best.far, slack: (most_of(at) + (most_of(a) + most_of(e) + most_of(g)) * big) * 1.0e-6 + 1.0e-9, item: best.item.to_u64(), own: local, own_looks, map, lean })
+    Spot { at, flat, looks, round: at.plus(off), matter: item.matter, alpha, tint, lamp: item.lamp, out, curved: out && smooth, far: best.far, slack: (most_of(at) + (most_of(a) + most_of(e) + most_of(g)) * big) * 1.0e-6 + 1.0e-9, item: best.item.to_u64(), own: local, own_looks, map, lean }
 }
 @inline priv fn lifted(off: bee_scene.Vec3, at: bee_scene.Vec3, p: bee_scene.Vec3, n: bee_scene.Vec3, w: f32) -> bee_scene.Vec3 {
     let d = at.minus(p).dot(n)
@@ -454,7 +520,7 @@ priv fn Stage.meet(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32
 /// Along one of the object's axes in the world.
 @inline priv fn along_axis(m: [f32; 16], k: u64, v: f32, size: f32) -> bee_scene.Vec3 { if size > 0.0 { vec(m[k], m[k + 1], m[k + 2]).times(v / size) } else { grey(0.0) } }
 /// Works out the net of nodes of the place that a ray came to.
-priv fn Stage.feel_there(s: Stage, mut h: Spot, dir: bee_scene.Vec3, cone: Cone) {
+fn Stage.feel_there(s: Stage, mut h: Spot, dir: bee_scene.Vec3, cone: Cone) {
     let item: view Item = s.items[h.item]
     let .Some(k) = item.net else { return }
     let m = item.to.m

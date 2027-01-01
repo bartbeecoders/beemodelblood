@@ -1,0 +1,242 @@
+/// Films that are left to another process, which has no window: it goes on when this one is closed. Each has a folder of its own, with the scene as it was
+/// then, what is to be made, and how far it is; the window looks there now and then. What that process does is in `alone.blood`.
+namespace beemodel
+
+const LEAVING_COMMANDS: [bee_commands.Command; 5] = [
+    bee_commands.Command { id: "render.leave", label: "Make a film in the background", args: "path:text! start:number end:number of:Shots|Scene quality:Draft|Final device:GPU|CPU replace:flag fresh:flag youtube:flag", about: "as render.film, by a BeeModel without a window: this one can be closed meanwhile, and the scene can be changed. Several are made one after the other. youtube: the folder that render.package makes" },
+    bee_commands.Command { id: "render.left", label: "Films in the background", args: "", about: "which there are, and how far they are" },
+    bee_commands.Command { id: "render.left_stop", label: "Stop it", args: "id:text!", about: "what is done of it stays for the next time" },
+    bee_commands.Command { id: "render.left_again", label: "Go on with it", args: "id:text!", about: "one that was stopped, or cut off as when the computer was turned off, goes on from there" },
+    bee_commands.Command { id: "render.left_forget", label: "Take it off the list", args: "id:text!", about: "the film itself stays" },
+]
+/// Who makes a film: this window, and a script waits for it; the same, but it doesn't wait; or another process.
+@derive(Copy, Eq)
+enum Runs { Here, Unwaited, Away }
+
+/// One of them. `cut`: it isn't over, but nobody is at it any more.
+struct Left { id: str, path: str = "", stage: str = "", part: f32 = 0.0, said: str = "", helpers: str = "", since: i64 = 0, cut: bool = false }
+fn Left.runs(l: Left) -> bool { !l.cut && !l.is_over() }
+fn Left.is_over(l: Left) -> bool { l.stage == "done" || l.stage == "stopped" || l.stage == "failed" }
+fn Left.told(l: Left) -> str {
+    if l.cut { return "It was cut off. What is done of it is kept" }
+    if l.said.is_empty() { "Getting ready" } else if l.helpers.is_empty() || l.is_over() { l.said.clone() } else { "${l.said}, with ${l.helpers}" }
+}
+/// The same film, that far.
+fn Left.at(l: Left, stage: str, said: str, part: f32, helpers: str) -> Left { Left { id: l.id.clone(), path: l.path.clone(), stage: stage.clone(), said: said.clone(), part, helpers: helpers.clone(), since: l.since } }
+/// What goes in its folder.
+fn Left.write(l: Left) -> str { "path ${l.path}\nstage ${l.stage}\npart ${l.part}\nsince ${l.since}\nhelpers ${l.helpers}\nsaid ${bee_ops.on_a_line(l.said, 2000)}\n" }
+fn Left.read(id: str, text: str) -> Left {
+    let l = Left { id: id.clone() }
+    for line in text.lines() {
+        let (word, rest) = bee_commands.parted(line)
+        match word {
+            "path" => l.path = rest.clone()
+            "stage" => l.stage = rest.clone()
+            "part" => l.part = std.num.clamp(std.num.parse_f32(rest) ?? 0.0, 0.0, 1.0)
+            "since" => l.since = (try std.num.parse_i64(rest)).ok() ?? 0
+            "helpers" => l.helpers = rest.clone()
+            "said" => l.said = rest.clone()
+            _ => {}
+        }
+    }
+    l
+}
+/// A film on its way there. `order`: what is run on the scene.
+struct Leave { path: str, order: str, scene: Vec<u8> }
+enum LeftDeed { Stop, Again, Forget }
+struct Leaving {
+    all: Vec<Left> = []
+    starts: Vec<Leave> = []
+    deeds: Vec<(str, LeftDeed)> = []
+    /// Something of it is new; and when the folder was looked at last, by the clock.
+    news: bool = false
+    looked: Option<u64> = .None
+}
+fn Leaving.runs(l: Leaving) -> bool { l.all.any({ f => f.runs() }) || !l.starts.is_empty() }
+
+const LEFT_SCENE: str = "scene.bee"
+const LEFT_ORDER: str = "order.txt"
+const LEFT_STATE: str = "state.txt"
+const LEFT_LOCK: str = "lock"
+const LEFT_STOP: str = "stop"
+/// So long one may take to begin, in nanoseconds.
+const BEGINS_IN: i64 = 15_000_000_000
+
+fn leaving_order(mut m: Model, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = LEAVING_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match LEAVING_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    let path = g.text("path") ?? ""
+    let again = g.flag("replace") == .Some(true)
+    let fresh = g.flag("fresh") == .Some(true)
+    if id == "render.leave" {
+        if g.flag("youtube") == .Some(true) { return .Some(start_package(mut m, path, again, fresh, .Away, drafts(g.text("quality")), device_of(g.text("device")))) }
+        return .Some(start_film(mut m, path, if g.text("of") is .Some(t) { .Some(t == "Shots") } else { .None }, whole_frame(g.number("start")), whole_frame(g.number("end")), again, fresh, .Away, drafts(g.text("quality")), device_of(g.text("device"))))
+    }
+    if id == "render.left" {
+        if m.leaving.all.is_empty() { return .Some(.Ok("No film is in the background")) }
+        return .Some(.Ok(std.text.join(["${l.id} ${l.path}: ${l.told()}" for l in m.leaving.all], "\n")))
+    }
+    let which = g.text("id") ?? ""
+    let .Some(n) = m.leaving.all.find_index({ l => l.id == which }) else { return .Some(.Err("there is no film $which in the background")) }
+    let runs = m.leaving.all[n].runs()
+    let name = name_of(m.leaving.all[n].path)
+    .Some(match id {
+        "render.left_stop" => if runs {
+            m.leaving.deeds.push((which, .Stop))
+            .Ok("$name stops: what is done of it is kept")
+        } else { .Err("$name isn't being made") }
+        "render.left_again" => if runs { .Err("$name is being made already") } else if m.leaving.all[n].stage == "done" { .Err("$name is done") } else {
+            m.leaving.deeds.push((which, .Again))
+            .Ok("$name goes on in the background")
+        }
+        _ => if runs { .Err("$name is being made: stop it first") } else {
+            m.leaving.deeds.push((which, .Forget))
+            .Ok("")
+        }
+    })
+}
+/// Sends one on its way: from `start_film_with`, which has looked at what is asked for.
+fn leave_film(mut m: Model, path: str, order: str) -> Result<str, str> {
+    m.leaving.starts.push(Leave { path: path.clone(), order: order.clone(), scene: bee_shell.Document.write(mut m.doc, "") })
+    .Ok("${name_of(path)} is made in the background: BeeModel can be closed meanwhile")
+}
+
+// ---- between here and the disk
+fn films_folder(g: Ground) -> Option<str> { if g.state is .Some(s) { .Some("$s/films") } else { .None } }
+/// Starts and stops them, and looks how far they are: once a second while there is one, and else now and then, as another window may have begun some.
+fn carry_leaving(mut m: Model, g: Ground) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let starts = std.mem.replace(mut m.leaving.starts, [])
+    let deeds = std.mem.replace(mut m.leaving.deeds, [])
+    let .Some(folder) = films_folder(g) else {
+        if !starts.is_empty() { m.doc.ed.say("the film can't be left: there is no home folder", true) }
+        return
+    }
+    let now = std.sys.Clock.now()
+    let acts = !starts.is_empty() || !deeds.is_empty()
+    let wait: u64 = if m.leaving.runs() { 1_000_000_000 } else { 10_000_000_000 }
+    if !acts && m.leaving.looked is .Some(t) && now - t < wait { return }
+    for s in starts { if begin_leave(g, folder, s) is .Some(why) { m.doc.ed.say("the film can't be left: $why", true) } }
+    for d in deeds {
+        let at = "$folder/${d.0}"
+        match d.1 {
+            .Stop => { let _ = try std.sys.Fs.write("$at/$LEFT_STOP", []) }
+            .Again => if run_left(g, at) is .Some(why) { m.doc.ed.say("it can't go on: $why", true) }
+            .Forget => if is_left(d.0) { let _ = try std.sys.Fs.remove_tree(at) }
+        }
+    }
+    let all = look_left(folder)
+    for l in all {
+        // It ended while we looked on.
+        if m.leaving.all.any({ o => o.id == l.id && o.runs() }) && !l.runs() && l.stage != "stopped" { m.doc.ed.say(if l.cut { "${name_of(l.path)} was cut off: Render, in Properties, has it" } else { l.said.clone() }, l.cut || l.stage == "failed") }
+    }
+    if acts || [l.write() for l in all] != [l.write() for l in m.leaving.all] || all.len() != m.leaving.all.len() || [l.cut for l in all] != [l.cut for l in m.leaving.all] { m.leaving.news = true }
+    m.leaving.all = all
+    m.leaving.looked = .Some(now)
+}
+/// The names of their folders are when they were left.
+priv fn is_left(name: str) -> bool {
+    if name.is_empty() || name.len() > 20 { return false }
+    for c in name.chars() { if c < '0' || c > '9' { return false } }
+    true
+}
+/// The last one first.
+priv fn look_left(folder: str) -> Vec<Left> needs { std.sys.Clock, std.sys.Fs } {
+    let out: Vec<Left> = []
+    let .Some(all) = (try std.sys.Fs.list(folder)).ok() else { return out }
+    for e in all {
+        if e.kind != .Dir || !is_left(e.name) { continue }
+        let at = "$folder/${e.name}"
+        let .Some(text) = (try std.sys.Fs.read_text("$at/$LEFT_STATE")).ok() else { continue }
+        let l = Left.read(e.name, text)
+        // Who makes it holds its lock.
+        if !l.is_over() && std.sys.Clock.wall().ns - l.since > BEGINS_IN && !is_held("$at/$LEFT_LOCK") { l.cut = true }
+        out.push(l)
+    }
+    out.sort_by({ (a: Left, b: Left) -> Ordering => if a.id > b.id { .Less } else if a.id < b.id { .Greater } else { .Equal } })
+    out
+}
+priv fn is_held(lock: str) -> bool needs { std.sys.Fs } {
+    let .Ok(f) = move try std.sys.Fs.open(lock, .ReadWriteNoFollow) else { return false }
+    let free = (try std.sys.Fs.lock(f, .ExclusiveNonBlocking)).is_ok()
+    std.sys.Fs.close_quiet(move f)
+    !free
+}
+/// Gives why it can't.
+priv fn begin_leave(g: Ground, folder: str, s: Leave) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() { return .Some("$folder can't be made") }
+    let at = "$folder/${std.sys.Clock.wall().ns}"
+    if (try std.sys.Fs.create_dir(at)).is_err() { return .Some("$at can't be made") }
+    let good = (try std.sys.Fs.write("$at/$LEFT_SCENE", s.scene.clone())).is_ok() && (try std.sys.Fs.write("$at/$LEFT_ORDER", std.bytes.of_str("${s.path}\n${s.order}\n"))).is_ok()
+    let why: Option<str> = if good { run_left(g, at) } else { .Some("$at can't be written") }
+    if why.is_some() { let _ = try std.sys.Fs.remove_tree(at) }
+    why
+}
+/// A process of its own, which yields to all that the user does meanwhile.
+priv fn run_left(g: Ground, at: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let text = (try std.sys.Fs.read_text("$at/$LEFT_ORDER")).ok() ?? ""
+    let l = text.lines()
+    if l.len() < 2 { return .Some("its folder has gone") }
+    let _ = try std.sys.Fs.remove("$at/$LEFT_STOP")
+    write_state(at, Left { id: "", path: l[0].clone(), stage: "begins", since: std.sys.Clock.wall().ns })
+    if g.me.is_empty() { return .Some("this program doesn't know where it is") }
+    let yields = kind_of("/usr/bin/nice") == .Some(.File)
+    let c = std.sys.command(if yields { "/usr/bin/nice" } else { g.me.clone() })
+    if yields { for a in ["-n", "10", g.me.clone()] { std.sys.arg(mut c, a) } }
+    for a in ["--render-left", at.clone()] { std.sys.arg(mut c, a) }
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) { .Ok(k) => k, .Err(_) => return .Some("another BeeModel can't be started") }
+    let gone = (move child).detach()
+    match move gone {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: still, .. } = move e
+            (move still).abort()
+        }
+    }
+    .None
+}
+fn write_state(at: str, l: Left) needs { std.sys.Fs } {
+    // Nobody reads half of it.
+    if (try std.sys.Fs.write("$at/$LEFT_STATE.new", std.bytes.of_str(l.write()))).is_ok() { let _ = try std.sys.Fs.rename("$at/$LEFT_STATE.new", "$at/$LEFT_STATE") }
+}
+
+// ---- on the page of pictures, and in Properties
+fn left_films(mut m: Model, mut u: bee_ui.Ui) {
+    if m.leaving.all.is_empty() || !u.section("In the background") { return }
+    let order = ""
+    for l in m.leaving.all.clone() {
+        let name = name_of(l.path)
+        u.label(name)
+        u.tip(l.path)
+        if l.runs() {
+            let r = u.row(4.0)
+            u.draw.rect(r, 2.0, u.theme.dim.fade(0.3))
+            u.draw.rect(bee_ui.Rect.new(r.x, r.y, r.w * l.part, r.h), 2.0, u.theme.accent)
+        }
+        u.told(l.told())
+        if l.runs() {
+            if u.button("Stop $name##${l.id}") { order = "render.left_stop id=\"${l.id}\"" }
+            u.tip("What is done of it is kept, and it can go on later")
+        } else {
+            let goes = l.stage != "done"
+            if goes { u.split(2) }
+            if goes && u.button("Go on##${l.id}") { order = "render.left_again id=\"${l.id}\"" }
+            if goes { u.tip("From where it was. The scene is as it was when the film was left") }
+            if u.button("Remove##${l.id}") { order = "render.left_forget id=\"${l.id}\"" }
+            u.tip("Takes it off this list. The film stays")
+        }
+    }
+    if !order.is_empty() { let _ = m.run(u, order) }
+}
+
+test "how far a film is can be read again" {
+    let l = Left { id: "12", path: "/home/a b/film.mp4", stage: "works", part: 0.25, said: "Frame 3: 3 of 12", helpers: "attic", since: 77 }
+    let r = Left.read("12", l.write())
+    assert r.write() == l.write() && r.runs() && r.told() == "Frame 3: 3 of 12, with attic"
+    r.cut = true
+    assert !r.runs() && r.told().contains("cut off")
+    r.cut = false
+    r.stage = "done"
+    assert !r.runs() && r.told() == "Frame 3: 3 of 12"
+    assert is_left("1798780136") && !is_left("") && !is_left("..") && !is_left("12/3")
+}

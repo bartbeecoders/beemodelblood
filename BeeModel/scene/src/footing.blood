@@ -1,0 +1,105 @@
+/// Whether feet stand on the ground: how far each is in it, or above it, at each frame of a shot. Bones say where feet are, so no frame has to be shown
+/// for it; of those without the standard bones it is the lowest place of their shape.
+namespace bee_scene
+
+/// The two feet of somebody at one frame. `deep`: how far in the ground (above 0) or over it; and in or over what. `None`: there is no ground below.
+@derive(Copy)
+struct Footed { deep: [Option<f32>; 2], on: [u64; 2], seated: bool }
+/// Less than that isn't seen: for somebody who is so tall.
+fn foot_slack(tall: f32) -> f32 { (tall * 0.014).max(0.008) }
+/// Where heel and ball of a foot are at a frame, on the sole.
+fn Build.soles(b: Build, s: Scene, side: u64, f: i32) -> [Vec3; 2] {
+    let l = b.limbs[THIGH_L + 2 + side * OTHER_SIDE]
+    let m = place_at(s, l.i, f)
+    let back = l.rest.inverse() ?? Mat4.identity()
+    let at = start_of(l.rest)
+    [m.point(back.point(at3(at.x, at.y + 0.5 * b.ankle, 0.0))), m.point(back.point(at3(at.x, at.y - 1.5 * b.ankle, 0.0)))]
+}
+/// All ground that somebody may come to between two frames, as the shot has it.
+fn Build.ground_near(b: Build, s: Scene, first: i32, last: i32, veil: Set<u32>) -> Ground {
+    let low = place_at(s, b.limbs[HIP].i, first).point(Vec3.zero())
+    let high = low
+    let f = first
+    while true {
+        let p = place_at(s, b.limbs[HIP].i, f).point(Vec3.zero())
+        low = Vec3.new(low.x.min(p.x), low.y.min(p.y), 0.0)
+        high = Vec3.new(high.x.max(p.x), high.y.max(p.y), 0.0)
+        if f >= last { break }
+        f = std.num.min(f + 4, last)
+    }
+    let far = b.tall * b.k
+    s.ground_but(low.minus(at3(far, far, 0.0)), high.plus(at3(far, far, 0.0)), far * 0.12, veil)
+}
+/// Whether a way goes down through the ground.
+priv fn goes_down_in(g: Ground, a: Vec3, b: Vec3) -> bool {
+    let d = b.minus(a)
+    let long = d.length()
+    if g.is_none() || long < 1.0e-6 { return false }
+    let way = d.times(1.0 / long)
+    let todo: Vec<u64> = [0]
+    while todo.try_pop() is .Some(k) {
+        let c = g.woods.boxes[k]
+        if !passes_crate(c, a, way, long) { continue }
+        if c.first > 0 {
+            todo.push(c.first)
+            todo.push(c.first + 1)
+            continue
+        }
+        for i in c.from..c.to {
+            let t = g.woods.triangles[i]
+            if hits_triangle(g.points[t[0].to_u64()], g.points[t[1].to_u64()], g.points[t[2].to_u64()], a, way) is .Some(far) && far <= long { return true }
+        }
+    }
+    false
+}
+fn Build.treads(b: Build, s: Scene, g: Ground, f: i32) -> Footed {
+    let out = Footed { deep: [.None, .None], on: [0, 0], seated: false }
+    if g.is_none() { return out }
+    let leg = b.leg() * b.k
+    let head = place_at(s, b.limbs[HEAD_BONE].i, f).point(Vec3.zero())
+    let hip = place_at(s, b.limbs[HIP].i, f).point(Vec3.zero())
+    // On a chair, or with the hips on the ground, feet need not stand.
+    if g.under(hip.x, hip.y, hip.z + 0.1 * leg, 0.75 * leg) is .Some(_) { out.seated = true }
+    for side in 0..2u64 {
+        let knee = place_at(s, b.limbs[THIGH_L + 1 + side * OTHER_SIDE].i, f).point(Vec3.zero())
+        for p in b.soles(s, side, f) {
+            // From the last joint that is above it. What only stands beside the leg isn't what it is in.
+            let from: Option<f32> = if goes_down_in(g, head, hip) { .Some(head.z) } else if goes_down_in(g, hip, knee) { .Some(hip.z.max(knee.z)) } else if goes_down_in(g, knee, p) { .Some(knee.z.max(p.z)) } else { .None }
+            let h = g.part_under(p.x, p.y, from ?? (p.z + 1.0e-3 * leg), 1000.0 * leg)
+            let .Some(x) = h else { continue }
+            let deep = x.0 - p.z
+            if out.deep[side] is .Some(d) && d >= deep { continue }
+            out.deep[side] = .Some(deep)
+            out.on[side] = x.2
+        }
+    }
+    out
+}
+/// They needn't touch the ground at that frame because of what they do.
+fn Scene.leaps(s: Scene, who: u32, f: i32) -> bool {
+    for a in s.acts_of(who) { if (a.kind == JUMP || a.kind == SIT || a.kind == RUN || a.kind == DANCE) && a.start <= f && act_end(a) + a.blend >= f { return true } }
+    false
+}
+/// The lowest place of a shape that has no standard bones, at the frame that is shown: how deep it is in the ground, and in what. `at`: that place.
+fn Scene.sunk(s: Scene, who: u32, veil: Set<u32>) -> Option<(f32, u64, f32, Vec3)> {
+    let all = [i for i in s.in_folder(who) if s.objects[i].shows(veil) && s.objects[i].what == .Mesh]
+    let .Some(e) = s.extent(all) else { return .None }
+    let tall = e.1.z - e.0.z
+    if !(tall > 1.0e-4) { return .None }
+    let g = s.ground_but(e.0, e.1, tall * 0.12, veil)
+    if g.is_none() { return .None }
+    let best: Option<(f32, u64, f32, Vec3)> = .None
+    for i in all {
+        let m: view Mesh = s.meshes[s.objects[i].shown]
+        for p in m.points {
+            let q = s.objects[i].place.point(p)
+            // What is far up in it isn't in the ground, but behind or before something.
+            if q.z > e.0.z + tall * 0.3 { continue }
+            let .Some(h) = g.part_under(q.x, q.y, e.0.z + tall * 0.5, tall * 0.5) else { continue }
+            let deep = h.0 - q.z
+            if best is .Some(b) && b.0 >= deep { continue }
+            best = .Some((deep, h.2, tall, q))
+        }
+    }
+    best
+}

@@ -1,0 +1,210 @@
+/// Another place for the camera of a shot, from where the faces that belong in it are seen: the one that is nearest to where it is.
+namespace bee_scene
+
+/// What becomes of a camera: how far it goes around what it looks at, to the side and up in degrees; how far away it is then in metres; and whether it
+/// looks right at it, or a bit beside as before. `cost`: how much of a change that is.
+@derive(Copy)
+struct Reframed { turn: f32, rise: f32, far: f32, aims: bool, cost: f32 = 0.0 }
+priv const TURNS: [f32; 15] = [0.0, 8.0, -8.0, 16.0, -16.0, 26.0, -26.0, 40.0, -40.0, 60.0, -60.0, 90.0, -90.0, 135.0, 180.0]
+priv const RISES: [f32; 5] = [0.0, 8.0, -8.0, 18.0, 32.0]
+/// How much higher than the middle of the picture faces are.
+priv const EYES_AT: f32 = 0.08
+
+/// Around `mid`.
+priv fn Eye.gone(e: Eye, m: Reframed, mid: Vec3) -> Eye {
+    let turn = Mat4.turned(Vec3.axis(2), m.turn)
+    let right = turn.direction(e.axes.right)
+    let off = turn.direction(e.at.minus(mid))
+    let level = at3(-off.y, off.x, 0.0)
+    if m.rise != 0.0 && level.length() > 1.0e-4 { turn = Mat4.turned(level.unit(), -m.rise).times(turn) }
+    off = turn.direction(e.at.minus(mid))
+    let was = off.length()
+    let out = e
+    out.at = mid.plus(off.unit().times(m.far))
+    if m.aims || !(was > 1.0e-3) {
+        let back = out.at.minus(mid).unit()
+        let a = axes_of(turned_from(back))
+        // A camera whose picture lies to the side has it in the middle all the same.
+        let k = if e.flat { 1.0 } else { m.far }
+        let to = mid.minus(a.up.times((EYES_AT * 2.0 * e.half + e.moved.1) * k)).minus(a.right.times(e.moved.0 * k))
+        if e.flat {
+            out.axes = a
+            out.at = to.plus(back.times(m.far))
+        } else { out.axes = axes_of(turned_from(out.at.minus(to))) }
+    } else {
+        out.axes = Axes { right: turn.direction(e.axes.right), up: turn.direction(e.axes.up), back: turn.direction(e.axes.back) }
+    }
+    let _ = right
+    out
+}
+/// There is room for a camera, and something below if there was before.
+priv fn has_place(t: Thicket, at: Vec3, room: f32) -> bool {
+    for x in 0..3i32 { for y in 0..3i32 { for z in 0..3i32 {
+        if x == 1 && y == 1 && z == 1 { continue }
+        if t.hit(at, at3((x - 1).to_f32(), (y - 1).to_f32(), (z - 1).to_f32()).unit(), room, 0, 0.0).is_some() { return false }
+    } } }
+    true
+}
+priv fn is_over(t: Thicket, at: Vec3) -> bool { t.hit(at, at3(0.0, 0.0, -1.0), 1.0e6, 0, 0.0).is_some() }
+
+/// What the search found: the change, and around what at each frame if the camera moves, or around one place.
+struct Better { to: Reframed, mid: Option<Vec3>, folk: Vec<Headed> }
+
+priv fn mid_heads(g: Glimpse) -> Vec3 {
+    let m = Vec3.zero()
+    for h in g.heads { m = m.plus(h.mid) }
+    m.times(1.0 / std.num.max(g.heads.len(), 1).to_f32())
+}
+/// The frames that say most: the first, the last, some between, and one while each of them talks.
+priv fn telling_frames(shot: bee_files.Shot, folk: [Expected]) -> Vec<i32> {
+    let out = some_frames(shot, 4)
+    for e in folk { for x in e.says {
+        let a = std.num.max(x.0, shot.start)
+        let b = std.num.min(x.1, shot_end(shot))
+        if out.len() < 8 { out.push((a + b) / 2) }
+    } }
+    out.sort()
+    out.dedup()
+    out
+}
+/// How much is wrong: how many troubles, and how much is lost of the faces that are to be seen.
+priv fn how_wrong(all: [Glimpse], eyes: [Eye], folk: [Expected]) -> (u64, f32) {
+    let bad = faces_wrong(all, .Some(eyes), folk).len()
+    let lost: f32 = 0.0
+    if bad == 0 { for n in 0..all.len() { for p in 0..folk.len() { if folk[p].counts(all[n].f) { lost = lost.max(eyes[n].face(all[n].heads[p], all[n].woods).lost) } } } }
+    (bad, lost)
+}
+fn Scene.better_eye(s: Scene, k: u64, eye: u64, moves: bool) -> Option<Better> {
+    let shot = s.movie.shots[k].clone()
+    let c = s.for_shot(k)
+    let (folk, heads) = c.faces_expected(k)
+    if folk.is_empty() { return .None }
+    let all = c.glimpses(eye, telling_frames(shot, folk), heads, true)
+    if all.is_empty() { return .None }
+    let now = [g.eye for g in all]
+    let before = how_wrong(all, now, folk)
+    // Around all of them; or, if that doesn't do, around one.
+    let best: Option<(u64, f32, Better)> = .None
+    for only in 0..folk.len() + 1 {
+        if folk.len() == 1 && only == 1 { break }
+        let mids: Vec<Vec3> = [if only == 0 { mid_heads(g) } else { g.heads[only - 1].mid } for g in all]
+        let one = Vec3.zero()
+        for m in mids { one = one.plus(m.times(1.0 / mids.len().to_f32())) }
+        if !moves { for n in 0..mids.len() { mids[n] = one } }
+        for m in changes_for(all, mids, only) {
+            let eyes = [all[n].eye.gone(m, mids[n]) for n in 0..all.len()]
+            let (bad, lost) = how_wrong(all, eyes, folk)
+            // As good as can be, or at least better than anything yet.
+            let good = if bad > 0 { 1.0f32 } else if lost <= 0.1 { 0.0 } else { lost }
+            if bad >= before.0 { continue }
+            if best is .Some(b) && (b.0 < bad || (b.0 == bad && b.1 <= good)) { continue }
+            let free = true
+            for n in 0..all.len() { if !has_place(all[n].woods, eyes[n].at, (m.far * 0.15).min(0.18)) || (is_over(all[n].woods, now[n].at) && !is_over(all[n].woods, eyes[n].at)) { free = false } }
+            if !free { continue }
+            best = .Some((bad, good, Better { to: m, mid: if moves { .None } else { .Some(one) }, folk: if only == 0 { heads.clone() } else { [heads[only - 1]] } }))
+            if bad == 0 && good == 0.0 { break }
+        }
+        if best is .Some(b) && b.0 == 0 { break }
+    }
+    if best is .Some(b) { .Some(Better { to: b.2.to, mid: b.2.mid, folk: b.2.folk.clone() }) } else { .None }
+}
+/// All that is tried, what changes least first.
+priv fn changes_for(all: [Glimpse], mids: [Vec3], only: u64) -> Vec<Reframed> {
+    let e = all[0].eye
+    let far = e.at.minus(mids[0]).length().max(0.05)
+    // How far away faces have a usual size, and all of them fit in.
+    let r: f32 = 0.0
+    let wide: f32 = 0.0
+    for n in 0..all.len() { for p in 0..all[n].heads.len() {
+        let h = all[n].heads[p]
+        if only != 0 && p != only - 1 { continue }
+        r = r.max(h.r)
+        wide = wide.max(h.mid.minus(mids[n]).length() + h.r * 1.4)
+    } }
+    let fits = wide / (e.half * e.aspect.min(1.0) * 0.8)
+    let fars: Vec<f32> = [far, far * 0.8, far * 1.25, far * 0.62, far * 1.6, far * 2.2]
+    if !e.flat { for x in [r / (e.half * 0.32), r / (e.half * 0.2)] { fars.push(x.max(fits)) } }
+    let out: Vec<Reframed> = []
+    for turn in TURNS { for rise in RISES { for d in fars { for aims in [false, true] {
+        let m = Reframed { turn, rise, far: d, aims }
+        let to = e.gone(m, mids[0])
+        let swings = e.axes.back.dot(to.axes.back).max(-1.0).min(1.0).acos() * DEG
+        m.cost = turn.abs() / 25.0 + rise.abs() / 15.0 + (d / far).ln().abs() * 1.6 + swings / 30.0
+        out.push(m)
+    } } } }
+    out.sort_by({ (a: Reframed, b: Reframed) -> Ordering => if a.cost < b.cost { .Less } else if a.cost > b.cost { .Greater } else { .Equal } })
+    out
+}
+
+/// The camera of a shot goes to a better place, or the shot gets one of its own there. Says what was done, or why not.
+fn Scene.mend_camera(mut s: Scene, k: u64) -> Result<str, str> {
+    let .Some(eye) = s.shot_eye(k) else { return .Err("It needs a camera") }
+    let name = s.objects[eye].name.clone()
+    // One that was asked for what it shows is put there anew, and otherwise stays where it is put now.
+    if s.movie.shots[k].view.clone() is .Some(v) {
+        for w in [v.clone(), bee_files.View { side: 0, height: 0, ..v.clone() }] {
+            if s.show_view(k, w) is .Ok(r) && r.clear && !s.check_shot(k).any({ t => t.what is .Face(_) }) { return .Ok("Put the camera ${s.objects[r.camera].name} elsewhere for its view, ${long_told(r.far)} away now") }
+        }
+        s.movie.shots[k].view = .None
+        eye = s.shot_eye(k) ?? eye
+    }
+    for i in s.above(eye) { if s.is_led(i) { return .Err("$name goes along with ${s.objects[i].name}, so it has to be moved by hand") } }
+    let moves = s.is_led(eye)
+    let .Some(b) = s.better_eye(k, eye, moves) else { return .Err("No place near $name was found from where that is better: move somebody, or what is in the way") }
+    // Other shots go on with the one that they have.
+    let users: u64 = 0
+    for n in 0..s.movie.shots.len() { if n != k && s.shot_eye(n) == .Some(eye) { users += 1 } }
+    for t in s.movie.takes { if t.id != s.movie.shots[k].take && t.shot.camera == .Some(eye.to_u32()) { users += 1 } }
+    let i = eye
+    if users > 0 {
+        let had = s.selected()
+        let active = s.active
+        i = s.duplicate([eye], false)[0]
+        s.select_only(had)
+        s.set_active(active)
+        let to = s.movie.shots[k].clone()
+        to.camera = .Some(i.to_u32())
+        let _ = s.set_shot(k, move to)
+    }
+    let base = s.base(i) ?? Mat4.identity()
+    let .Some(back) = base.inverse() else { return .Err("$name can't be moved") }
+    if moves {
+        let m = s.objects[i].motion.clone()
+        let last = s.objects[i].turn
+        for f in s.key_frames([i]) {
+            let at = f.round().to_i32()
+            let .Some(e) = s.eye_at(i, at) else { continue }
+            let mid = Vec3.zero()
+            for h in b.folk { mid = mid.plus(s.head_at(h, at).mid.times(1.0 / b.folk.len().to_f32())) }
+            let to = back.times(e.gone(b.to, mid).place())
+            last = to.euler(last)
+            let p = start_of(to)
+            for a in 0..3u64 {
+                m.put(a.to_u32(), f, p.get(a), .None)
+                m.put(3 + a.to_u32(), f, last.get(a), .None)
+            }
+        }
+        let _ = s.set_motion(i, move m)
+    } else {
+        let .Some(e) = s.eye_at(i, s.now) else { return .Err("$name can't be moved") }
+        let to = back.times(e.gone(b.to, b.mid ?? Vec3.zero()).place())
+        let was = s.objects[i].own()
+        s.put_own(i, Stand { at: start_of(to), turn: tidy_turn(to.euler(was.turn)), scale: was.scale })
+    }
+    // What was sharp stays so.
+    if s.objects[i].lens() is .Some(l) && l.stop > 0.0 && s.objects[i].motion.of(LENS_LENGTH + 2).is_none() { s.set_lens(i, Optics { focus: b.to.far.max(0.001), ..l }) }
+    .Ok(if users > 0 { "Made a camera of its own, ${s.objects[i].name}, from where faces are seen, as others use $name too" } else { "Moved the camera $name${told_move(b.to)}" })
+}
+priv fn told_move(m: Reframed) -> str {
+    let l: Vec<str> = []
+    if m.turn != 0.0 { l.push("${m.turn.abs().to_i32()} degrees to the ${if m.turn > 0.0 { "right" } else { "left" }}") }
+    if m.rise != 0.0 { l.push("${m.rise.abs().to_i32()} degrees ${if m.rise > 0.0 { "up" } else { "down" }}") }
+    l.push("${(m.far * 100.0).round() / 100.0} m away now")
+    if m.aims { l.push("looking at the face") }
+    ": ${std.text.join(l, ", ")}"
+}
+/// As a camera stands there.
+fn Eye.place(e: Eye) -> Mat4 {
+    let a = e.axes
+    Mat4 { m: [a.right.x, a.right.y, a.right.z, 0.0, a.up.x, a.up.y, a.up.z, 0.0, a.back.x, a.back.y, a.back.z, 0.0, e.at.x, e.at.y, e.at.z, 1.0] }
+}

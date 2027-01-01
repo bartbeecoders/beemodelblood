@@ -1,0 +1,109 @@
+namespace bee_ops
+
+test "faces are set by words and by numbers" {
+    let e = acting_stage()
+    let i = e.scene.face_in(e.scene.folder_named("Bo") ?? 0) ?? 0
+    let n = e.history.done.len()
+    assert e.run("face.set who=Bo mood=Happy").is_ok() && e.history.done.len() == n + 1
+    assert e.scene.objects[i].dials() is .Some(d) && d[2] > 0.5
+    assert e.run("face.set who=Bo open=0.5 lids=0.25 brows=-1").is_ok()
+    assert e.scene.objects[i].dials() is .Some(d) && d[0] == 0.5 && d[5] == 0.25 && d[6] == 0.25 && d[7] == -1.0 && d[8] == -1.0 && d[2] > 0.5
+    // With keys it goes from one to the other.
+    assert e.run("time.go to=1").is_ok() && e.run("face.set who=Bo smile=0 key=true").is_ok() && e.run("time.go to=11").is_ok() && e.run("face.set who=Bo smile=1 key=true").is_ok()
+    let _ = e.scene.show_frame(6, std.u64.MAX)
+    assert e.scene.objects[i].dials() is .Some(d) && (d[2] - 0.5).abs() < 0.01
+    // Once an action has the face, this is how it looks between them.
+    assert e.run("action.add who=Mia act=Say words=\"Hello\" start=20").is_ok() && e.run("face.set who=Mia mood=Sad").is_ok()
+    let k = e.scene.face_in(e.scene.folder_named("Mia") ?? 0) ?? 0
+    let _ = e.scene.show_frame(200, std.u64.MAX)
+    assert e.scene.objects[k].dials() is .Some(d) && d[2] < -0.3
+    for t in [("face.set who=Bo", "give a mood"), ("face.set who=Bo mood=Hungry", "mood should be one of"), ("face.set who=Bo open=2", "open goes from 0 to 1"), ("face.set who=Ann open=1", "no character \"Ann\""), ("face.give who=Bo eyes=3", "how high"), ("face.give who=Bo parts=ears", "parts are")] {
+        let r = e.run(t.0)
+        dbg("${t.0}")
+        assert r is .Err(why) && why.contains(t.1)
+    }
+}
+test "what is said is in the list, and can be changed" {
+    let e = acting_stage()
+    assert e.run("action.add who=Bo act=Say start=10") is .Err(why) && why.contains("say what?")
+    assert e.run("action.add who=Bo act=Nod words=Yes") is .Err(why) && why.contains("only Say has words")
+    assert e.run("action.add who=Bo act=Say start=10 words=\"Hello, \\\"you\\\"!\"").is_ok()
+    let f = e.scene.folder_named("Bo") ?? 0
+    let short = e.scene.acts_of(f)[0].length
+    let .Ok(list) = e.run("action.list who=Bo") else { assert false; return }
+    assert list.contains("act=Say") && list.contains("words=\"Hello, \\\"you\\\"!\"")
+    assert e.run("action.set $list").is_ok() && e.scene.said_in(f, 1) is .Some(w) && w.words == "Hello, \"you\"!"
+    // More words take longer.
+    assert e.run("action.set who=Bo id=1 words=\"Hello, you there! Have you seen my bicycle? It was red.\"").is_ok()
+    assert e.scene.acts_of(f)[0].length > short
+    assert e.run("edit.undo").is_ok() && e.scene.said_in(f, 1) is .Some(w) && w.words == "Hello, \"you\"!" && e.scene.acts_of(f)[0].length == short
+    // Another action in its place says nothing.
+    assert e.run("action.set who=Bo id=1 act=Nod").is_ok() && e.scene.said_in(f, 1).is_none()
+}
+test "the lines of the script are said in their shots" {
+    let e = acting_stage()
+    assert e.run("shot.speak all=true").is_err()
+    assert e.run("shot.add name=One start=1 end=100 lines=\"Bo: Who are you?\nMia: I am Mia.\nNarrator: They meet.\nBo: Oh!\"").is_ok()
+    assert e.run("shot.add name=Two start=101 end=130 lines=\"Mia: (laughs) This is a very long line for so short a shot, isn't it?\"").is_ok()
+    assert e.run("shot.speak all=true").is_ok()
+    let (bo, mia) = (e.scene.folder_named("Bo") ?? 0, e.scene.folder_named("Mia") ?? 0)
+    let (a, b) = (e.scene.acts_of(bo), e.scene.acts_of(mia))
+    assert a.len() == 2 && b.len() == 2
+    assert a[0].start >= 1 && bee_scene.act_end(a[0]) <= b[0].start && bee_scene.act_end(b[0]) <= a[1].start && bee_scene.act_end(a[1]) <= 101
+    assert b[1].start >= 101 && bee_scene.act_end(b[1]) <= 131
+    // Again it takes the place of what was there.
+    assert e.run("shot.set name=One lines=\"Bo: Hm.\"").is_ok() && e.run("shot.speak name=One").is_ok()
+    assert e.scene.acts_of(bo).len() == 1 && e.scene.said_in(bo, e.scene.acts_of(bo)[0].id) is .Some(w) && w.words == "Hm."
+}
+priv fn voiced(t: str) -> bee_commands.Given {
+    let c = bee_commands.Command { id: "file.voice", label: "", args: "path:text who:text id:number start:number words:text", about: "" }
+    let r = c.read(t)
+    assert r.is_ok()
+    if r is .Ok(g) { g.clone() } else { voiced("") }
+}
+test "a voice from a file says how long it lasts" {
+    let e = acting_stage()
+    // Half a second of a square wave, at 8000 a second.
+    let d: Vec<u8> = []
+    d.push_str("RIFF")
+    d.push_u32_le(4036)
+    d.push_str("WAVEfmt ")
+    d.push_u32_le(16)
+    d.push_u32_le(0x10001)
+    d.push_u32_le(8000)
+    d.push_u32_le(8000)
+    d.push_u32_le(0x80001)
+    d.push_str("data")
+    d.push_u32_le(4000)
+    for i in 0..4000 { d.push(if i / 20 % 2 == 0 { 40 } else { 210 }) }
+    assert e.give_voice(voiced("who=Bo start=30 words=Ha"), "ha.wav", d).is_ok()
+    let f = e.scene.folder_named("Bo") ?? 0
+    let a = e.scene.acts_of(f)[0]
+    dbg("${a.start} ${a.length}")
+    assert a.start == 30 && a.length >= 12 && a.length <= 14 && e.scene.said_in(f, a.id) is .Some(w) && w.sound == "ha.wav" && w.loud.len() == 50 && w.words == "Ha"
+    assert e.give_voice(voiced("who=Bo id=1"), "ha.tsv", std.bytes.of_str("0.0 X\n0.2 D\n1.0 X\n")).is_ok()
+    assert e.scene.said_in(f, 1) is .Some(w) && w.cues.len() == 3 && w.words == "Ha"
+    let n = e.history.done.len()
+    assert e.give_voice(voiced("who=Bo"), "no.wav", [1u8, 2, 3]).is_err() && e.history.done.len() == n && e.scene.acts_of(f).len() == 1
+}
+test "the film of the last cookie is whole" {
+    let s = bee_scene.Scene.of(talked_file())
+    assert s.movie.shots.len() == 5 && s.movie.players.len() == 3 && s.is_sound() && s.film.last == 384
+    for p in s.movie.players { assert !p.says.is_empty() }
+}
+test "a copy of somebody has a face of its own" {
+    let e = acting_stage()
+    assert e.run("select.folder name=Bo").is_ok() && e.run("object.duplicate by=1,0,0").is_ok()
+    let (a, b) = (e.scene.named("Bo Expression") ?? 0, e.scene.named("Bo Expression.001") ?? 0)
+    assert a != b && b != 0
+    let n = e.scene.parts_of_face(a).len()
+    dbg("$n ${e.scene.parts_of_face(b).len()}")
+    assert n >= 5 && e.scene.parts_of_face(b).len() == n
+    assert e.run("face.set who=\"Bo Expression.001\" open=1").is_ok()
+    assert e.scene.objects[a].dials() is .Some(d) && d[0] == 0.0
+    assert e.scene.objects[b].dials() is .Some(d) && d[0] == 1.0
+    // Without its Expression a face stays as it was made.
+    assert e.run("select.object name=\"Bo Expression\"").is_ok() && e.run("object.delete").is_ok() && e.scene.is_sound()
+    e.scene.settle(true)
+    assert e.scene.parts_of_face(b).len() == n
+}

@@ -92,6 +92,9 @@ struct Run {
     hangs: Vec<u64> = []
     /// Where each that falls is, frame by frame.
     frames: Vec<Vec<Lying>> = []
+    /// Which object each number in the world stands for, and what hit what so far.
+    who: Map<u64, u64> = Map.new()
+    bumps: Vec<Bump> = []
     /// And all that bends, sprays or pours. Its first moment isn't there before the world has warmed up.
     reel: Reel = Reel {}
     /// All that it goes by: a change of anything else changes nothing here.
@@ -402,6 +405,7 @@ priv fn put_body(mut s: Scene, mut run: Run, i: u64, mut bodies: Map<u64, u64>) 
             let shape = own_shape(s, k)
             let .Some(f) = form_first(mut s, k, p, shape, 0) else { continue }
             let n = run.world.add(thing_as(r, p, f))
+            run.who.insert(n, k)
             if s.is_led(k) { run.led.push(Faller { i: k, n, from: p }) }
             if !bodies.contains(i) { bodies.insert(i, n) }
         }
@@ -410,6 +414,7 @@ priv fn put_body(mut s: Scene, mut run: Run, i: u64, mut bodies: Map<u64, u64>) 
     let .Some(f) = whole_form(mut s, i, r, m) else { return }
     let n = run.world.add(thing_as(r, m, f))
     bodies.insert(i, n)
+    run.who.insert(n, i)
     if !r.falls {
         if s.is_led(i) { run.led.push(Faller { i, n, from: m }) }
         return
@@ -433,10 +438,12 @@ priv fn put_brittle(mut s: Scene, mut run: Run, i: u64, r: Rigid, m: Mat4, mut b
     let .Some(all) = run.world.glue(thing_as(r, m, .Many([])), pieces, if r.breaks > 0.0 { r.breaks } else { 1.0e30 }) else { return }
     let n = all.0
     bodies.insert(i, n)
+    run.who.insert(n, i)
     if r.falls { run.falling.push(Faller { i, n, from: m }) } else if s.is_led(i) { run.led.push(Faller { i, n, from: m }) }
     let shards: Vec<u64> = []
     for k in 0..from.len() {
         shards.push(run.falling.len())
+        run.who.insert(all.1[k], from[k].0)
         run.falling.push(Faller { i: from[k].0, n: all.1[k], from: from[k].1 })
     }
     run.brittle.push(Brittle { i, n, burst: r.burst, shards })
@@ -727,11 +734,20 @@ priv fn go_on(s: Scene, mut run: Run, work: (mut bee_physics.World, f32, [bee_ph
     for l in run.late { if f - 1 == l.1 { run.world.free(l.0) } }
     for b in run.brittle { if b.burst > 0.0 && ((f.to_f32() > b.burst && (f - 1).to_f32() <= b.burst) || (f - 1 == s.film.first && b.burst <= s.film.first.to_f32())) { run.world.burst(b.n) } }
     let _ = work(mut run.world, step, led)
+    let at = (f - 1).to_f64() / s.film.rate.to_f64()
+    run.hears(at)
     for k in 0..run.brittle.len() {
         if run.brittle[k].since.is_some() { continue }
         let any = false
         for l in run.brittle[k].shards { if run.world.is_away(run.falling[l].n) { any = true } }
-        if any { run.brittle[k].since = .Some(run.frames.len()) }
+        if !any { continue }
+        run.brittle[k].since = .Some(run.frames.len())
+        let large = run.world.reach_of(run.brittle[k].n)
+        // It came apart when it was hit.
+        let hit = at
+        let whole = run.brittle[k].i
+        for b in run.bumps { if b.at > hit && (b.a == whole || b.b == whole) { hit = b.at } }
+        run.bumps.push(Bump { at: hit, a: run.brittle[k].i, b: run.brittle[k].i, speed: 0.0, large: [large, large], breaks: true })
     }
     run.frames.push(lying_now(run))
     if !run.reel.is_empty() { run.reel.keep(mut run.world) }
@@ -743,6 +759,7 @@ priv fn go_on(s: Scene, mut run: Run, work: (mut bee_physics.World, f32, [bee_ph
 }
 /// Everything is where it is without falling, and what is known of how it falls counts no more.
 fn Scene.fall_anew(mut s: Scene) {
+    unspring(mut s)
     s.plays = false
     s.falls.run = .None
     s.falls.now = 0
@@ -750,6 +767,7 @@ fn Scene.fall_anew(mut s: Scene) {
 }
 /// Everything is where it is without falling, until `show_frame` or `catch_up` is asked.
 pub fn Scene.hold_still(mut s: Scene) {
+    unspring(mut s)
     s.falls.now = 0
     put_back(mut s)
     let flat = unfold_all(mut s)
@@ -771,11 +789,16 @@ pub fn Scene.fallen_to(s: Scene) -> i32 { s.film.first + s.falls.now.to_i32() }
 /// What falls isn't shown yet where it is at this frame, and `catch_up` can bring it nearer.
 pub fn Scene.is_behind(s: Scene) -> bool {
     if s.is_open() || s.editing.is_some() { return false }
-    let first = s.fallen_to() >= std.num.min(s.now, s.film.last)
-    if first && !(s.falls.now == 0 && s.falls.shaped.is_none() && sprays_early(s)) { return false }
+    let first = s.fallen_to() >= std.num.min(s.held ?? s.now, s.film.last)
+    if first && !(s.falls.now == 0 && s.falls.shaped.is_none() && sprays_early(s)) && !lacks_next(s) { return false }
     if !s.has_falls() { return false }
     if first { return true }
     if s.falls.run is .Some(r) { !has_no_room(r) || s.falls.now + 1 < r.frames.len() } else { true }
+}
+/// Something is squashed, and where that goes next isn't known yet.
+priv fn lacks_next(s: Scene) -> bool {
+    if s.falls.now == 0 || s.falls.now.to_i64() >= (s.film.last - s.film.first).to_i64() || !any_springy(s) { return false }
+    if s.falls.run is .Some(r) { r.frames.len() <= s.falls.now + 1 && !has_no_room(r) } else { false }
 }
 priv fn has_no_room(r: Run) -> bool { r.frames.len() * r.falling.len() * 7 >= MOST_PLACES || r.reel.size >= FOLDED }
 /// Shows this frame: what has keys at once, and what falls as far as it gets in about so many nanoseconds. `true` if that is
@@ -785,6 +808,8 @@ pub fn Scene.show_frame(mut s: Scene, frame: i32, most: u64) -> bool { s.show_fr
 /// seconds, or, if that is 0, does some of what comes before the first frame, and says whether that is done.
 pub fn Scene.show_frame_by(mut s: Scene, frame: i32, most: u64, work: (mut bee_physics.World, f32, [bee_physics.Led]) -> bool) -> bool {
     if s.is_open() { return true }
+    unspring(mut s)
+    s.held = .None
     s.now = std.num.clamp(frame, s.film.first, s.film.last)
     pose(mut s)
     s.catch_up_by(most, work)
@@ -804,42 +829,94 @@ pub fn step_together(mut w: bee_physics.World, seconds: f32, led: [bee_physics.L
 pub fn Scene.catch_up(mut s: Scene, most: u64) -> bool { s.catch_up_by(most, { mut w, seconds, led => step_alone(mut w, seconds, led) }) }
 pub fn Scene.catch_up_by(mut s: Scene, most: u64, work: (mut bee_physics.World, f32, [bee_physics.Led]) -> bool) -> bool {
     if s.is_open() { return true }
-    let want = (std.num.clamp(s.now, s.film.first, s.film.last) - s.film.first).to_u64()
+    unspring(mut s)
+    let there = fall_on(mut s, most, work)
+    spring(mut s)
+    there
+}
+priv fn fall_on(mut s: Scene, most: u64, work: (mut bee_physics.World, f32, [bee_physics.Led]) -> bool) -> bool {
+    let want = (std.num.clamp(s.held ?? s.now, s.film.first, s.film.last) - s.film.first).to_u64()
     if s.editing.is_some() || !s.has_falls() || (want == 0 && !sprays_early(s)) {
         s.hold_still()
         return true
     }
     let from = std.perf.now_ns()
     let run = if std.mem.take(mut s.falls.run) is .Some(r) { move r } else { begin(mut s) }
-    // What sprays before the film begins does that first.
-    while run.reel.moments.is_empty() && !run.reel.is_empty() {
-        if work(mut run.world, 0.0, []) { run.reel.keep(mut run.world) } else if std.perf.now_ns() - from > most {
-            s.falls.now = 0
-            s.falls.run = .Some(run)
-            return false
-        }
+    if !warmed(mut run, from, most, work) {
+        s.falls.now = 0
+        s.falls.run = .Some(run)
+        return false
     }
-    while run.frames.len() <= want && !has_no_room(run) {
+    // What is squashed has to know where it goes next.
+    let ahead = if want.to_i64() < (s.film.last - s.film.first).to_i64() && any_springy(s) { want + 1 } else { want }
+    while run.frames.len() <= ahead && !has_no_room(run) {
         go_on(s, mut run, work)
         if std.perf.now_ns() - from > most { break }
     }
-    let there = run.frames.len() > want
+    let there = run.frames.len() > ahead || (run.frames.len() > want && has_no_room(run))
     s.falls.now = std.num.min(want, run.frames.len() - 1)
     show_run(mut s, run)
     show_reel(mut s, run)
     s.falls.run = .Some(run)
     there
 }
+/// What sprays before the film begins does that first. `true` once that is done.
+priv fn warmed(mut run: Run, from: u64, most: u64, work: (mut bee_physics.World, f32, [bee_physics.Led]) -> bool) -> bool {
+    while run.reel.moments.is_empty() && !run.reel.is_empty() {
+        if work(mut run.world, 0.0, []) { run.reel.keep(mut run.world) } else if std.perf.now_ns() - from > most { return false }
+    }
+    true
+}
+/// Works out how things fall up to this frame, for about so many nanoseconds, and shows nothing of it: what is heard has to be known before it is seen.
+/// `true` if that is known.
+pub fn Scene.fall_ahead_by(mut s: Scene, frame: i32, most: u64, work: (mut bee_physics.World, f32, [bee_physics.Led]) -> bool) -> bool {
+    if s.is_open() || s.editing.is_some() || !s.has_falls() { return true }
+    let ahead = (std.num.clamp(frame, s.film.first, s.film.last) - s.film.first).to_u64()
+    if s.falls.run is .Some(r) && (r.frames.len() > ahead || has_no_room(r)) { return true }
+    let from = std.perf.now_ns()
+    unspring(mut s)
+    let run = if std.mem.take(mut s.falls.run) is .Some(r) { move r } else { begin(mut s) }
+    if warmed(mut run, from, most, work) { while run.frames.len() <= ahead && !has_no_room(run) {
+        go_on(s, mut run, work)
+        if std.perf.now_ns() - from > most { break }
+    } }
+    let there = run.frames.len() > ahead || has_no_room(run)
+    s.falls.run = .Some(run)
+    spring(mut s)
+    there
+}
+pub fn Scene.fall_ahead(mut s: Scene, frame: i32, most: u64) -> bool { s.fall_ahead_by(frame, most, { mut w, seconds, led => step_alone(mut w, seconds, led) }) }
+/// The kept frames before and after a moment that is `part` of a frame after `at`.
+priv fn near_then(r: Reel, at: u64, part: f32, grains: bool) -> (u64, u64) {
+    let (a, b) = r.near(at, grains)
+    if part <= 0.0 || b > a { (a, b) } else { (a, r.near(at + 1, grains).1) }
+}
 /// All that bends, sprays or pours as it is at the frame that is shown of what falls.
 priv fn show_reel(mut s: Scene, run: Run) {
     let at = s.falls.now
     if run.reel.is_empty() || s.falls.shaped == .Some(at) { return }
     s.falls.shaped = .Some(at)
+    let part: f32 = if at + 1 < run.reel.moments.len() { part_fallen(s, run) } else { 0.0 }
     let due: Vec<u64> = []
     for k in 0..run.reel.bent.len() {
         let i = run.reel.bent[k].i
         let surface = run.reel.moments[at].bent[k]
         let place = s.objects[i].place
+        if part > 0.0 {
+            let next = run.reel.moments[at + 1].bent[k]
+            if next != surface && run.reel.surfaces[next].len() == run.reel.surfaces[surface].len() && place.inverse() is .Some(back) {
+                let points: Vec<Vec3> = Vec.with_capacity(run.reel.surfaces[surface].len())
+                for j in 0..run.reel.surfaces[surface].len() {
+                    let a = run.reel.surfaces[surface][j]
+                    let p = a.plus(run.reel.surfaces[next][j].minus(a).times(part))
+                    points.push(back.point(Vec3.new(p.x, p.y, p.z)))
+                }
+                // It is none of those that are kept.
+                s.falls.folds.insert(i, Fold { surface: std.u64.MAX, place, points })
+                due.push(i)
+                continue
+            }
+        }
         if at == 0 {
             if s.falls.folds.remove(i).is_some() { due.push(i) }
             continue
@@ -852,8 +929,8 @@ priv fn show_reel(mut s: Scene, run: Run) {
         due.push(i)
     }
     let rate = s.film.rate
-    let time = at.to_f32()
-    let (a, b) = run.reel.near(at, false)
+    let time = at.to_f32() + part
+    let (a, b) = near_then(run.reel, at, part, false)
     // Between two frames each goes on from the nearer one: they needn't have the same points.
     let near = if b > a && time - a.to_f32() > (b - a).to_f32() * 0.5 { b } else { a }
     for p in run.reel.pours {
@@ -864,12 +941,12 @@ priv fn show_reel(mut s: Scene, run: Run) {
         s.falls.clouds.insert(p.i, Cloud { place: s.objects[p.i].place, sea })
         due.push(p.i)
     }
-    let (c, d) = run.reel.near(at, true)
-    let part: f32 = if d > c { (time - c.to_f32()) / (d - c).to_f32() } else { 0.0 }
+    let (c, d) = near_then(run.reel, at, part, true)
+    let between: f32 = if d > c { (time - c.to_f32()) / (d - c).to_f32() } else { 0.0 }
     for k in 0..run.reel.sprays.len() {
         let p = run.reel.sprays[k]
-        let next = if part > 0.0 { run.reel.grains_at(d, k) } else { [] }
-        let motes = motes_at(run.world.source(p.n), run.reel.grains_at(c, k), next, part, time / rate, std.num.max(d - c, 1).to_f32() / rate)
+        let next = if between > 0.0 { run.reel.grains_at(d, k) } else { [] }
+        let motes = motes_at(run.world.source(p.n), run.reel.grains_at(c, k), next, between, time / rate, std.num.max(d - c, 1).to_f32() / rate)
         s.falls.clouds.insert(p.i, Cloud { place: s.objects[p.i].place, motes })
         due.push(p.i)
     }
@@ -883,9 +960,18 @@ priv fn has_trouble(r: Reel, p: Pourer) -> bool {
 }
 priv fn show_run(mut s: Scene, run: Run) {
     put_back(mut s)
-    if s.falls.now == 0 { return }
+    if s.falls.now == 0 && s.exposing.is_none() { return }
     let frame = s.fallen_to()
-    let now = run.frames[s.falls.now]
+    let part = part_fallen(s, run)
+    let now = run.frames[s.falls.now].clone()
+    if part > 0.0 {
+        for k in 0..now.len() {
+            // What comes apart before the next frame lies nowhere at that one.
+            let n = run.falling[k].n
+            if run.brittle.any({ b => b.n == n && b.since == .Some(s.falls.now + 1) }) { continue }
+            now[k] = lying_between(now[k], run.frames[s.falls.now + 1][k], part)
+        }
+    }
     let went: Set<u64> = Set.new()
     // As long as it holds its parts go along with it, as all that hangs on something.
     let held: Set<u64> = Set.new()

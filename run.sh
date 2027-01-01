@@ -3,6 +3,27 @@
 #
 #   ./run.sh                    BeeModel, in a window, with a few shapes
 #   ./run.sh FILE.bee           the same with a file; a .3dm, .blend, .glb, .gltf, .obj, .stl or .step file is imported
+#   ./run.sh actions            three friends who walk, wave, sit, jump and dance, all by ready actions: Space plays it
+#   ./run.sh hands              up some steps to a cup, which goes from hand to hand, while somebody comes over a hill: Space plays it
+#   ./run.sh squash             two who jump and two balls, as usual and as in a drawn cartoon, on every second frame: Space plays it
+#   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
+#   ./run.sh mistakes           a little film with a mistake in each shot but the first: Check, in the Film, finds them, and Repair puts them right
+#   ./run.sh versions           one shot in three versions side by side, playing in step: Use takes one, Keep only drops the others, and Another version begins the next
+#   ./run.sh camera             the same film with a camera for each shot by its name: a close-up, over a shoulder, a pan, one that follows; the menu Camera, in the Film, changes it
+#   ./run.sh faces            a little film of three who talk, with moving mouths, moods and blinking: Shift+Space plays it
+#   ./run.sh voices             the same film to be heard: spoken lines, somebody who tells it, and music; Shift+Space plays it
+#   ./run.sh effects            a little film of footsteps on five floors and of things that fall, heard by themselves, with music that makes room: Shift+Space plays it
+#   ./run.sh make-film FILE.bee FILM.mp4 [quality=Draft]   make the film of that scene here in the terminal, without a window; a word as draft or film, in place of the file, takes that example
+#   ./run.sh help-film FOLDER   on another computer: make some of the pictures of a film, in a folder that both computers see
+#   ./run.sh cartoon            the same film, drawn: flat colours and lines of ink; Properties, Material, Cartoon changes that
+#   ./run.sh draft              that drawn film again, as a draft: F12 makes a picture in about a second, and Render, Film… the whole film many times sooner
+#   ./run.sh youtube            the same film, with Properties at the folder for YouTube: Make the folder makes it, with all that goes with it
+#   ./run.sh titles             that film with a title, balloons, subtitles and credits in its pictures
+#   ./run.sh get-voices [small] fetch the program and the voices that speak new lines, 0.4 GB, into your home (tools/voices.sh)
+#   ./run.sh film               a small film of a bee: four shots, two sets, two characters; Shift+Space plays it
+#   ./run.sh script             the same film with its script beside the view: change it, or let the assistant write one from an idea
+#   ./run.sh characters         the characters of the library, all with the same bones and the same movements: Space plays it
+#   ./run.sh sets               a film through a kitchen, a street and a forest of the library, which is beside it, with sets and props to add: Shift+Space plays it
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh cloth              a cloth over a table, a curtain and a net: Space plays it, here and in the next ones
@@ -38,6 +59,23 @@
 #   ./run.sh editing            test selecting, moving, edit mode and undo in BeeModel, without a window (tools/test_editing.sh)
 #   ./run.sh areas              test dividing the window, several views, and the Outliner, without a window (tools/test_areas.sh)
 #   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
+#   ./run.sh filming            test shots, the Film and films made of shots, without a window (tools/test_film.sh)
+#   ./run.sh casting            test the library of characters, without a window (tools/test_characters.sh)
+#   ./run.sh staging            test the library of sets and props, without a window (tools/test_sets.sh)
+#   ./run.sh acting             test ready actions and their blocks in time, without a window (tools/test_actions.sh)
+#   ./run.sh reaching           test hands that take, hold and reach, feet on steps and eyes that follow, without a window (tools/test_hands.sh)
+#   ./run.sh squashing          test squash and stretch, and drawings that stay for some frames, without a window (tools/test_squash.sh)
+#   ./run.sh blurring           test motion blur in pictures and films, without a window (tools/test_blur.sh)
+#   ./run.sh checking           test the check and the repair of shots, by hand and by an AI, without a window (tools/test_checks.sh)
+#   ./run.sh titling            test titles, balloons, subtitles and credits, without a window (tools/test_titles.sh)
+#   ./run.sh talking            test faces, spoken lines and voices, without a window (tools/test_faces.sh)
+#   ./run.sh sounding           test voices, sounds and films with sound, without a window (tools/test_sound.sh)
+#   ./run.sh comparing          test versions of a shot, side by side, by commands and by an AI, without a window (tools/test_versions.sh)
+#   ./run.sh stepping           test footsteps, bumps and music that makes room, without a window (tools/test_effects.sh)
+#   ./run.sh drawing            test the cartoon look, without a window (tools/test_cartoon.sh)
+#   ./run.sh drafting           test drafts in pictures and films, and compare them with what rays make, without a window (tools/test_draft.sh)
+#   ./run.sh leaving            test films that are made in the background, and by several computers, without a window (tools/test_leaving.sh)
+#   ./run.sh publishing         test where things come from, credits and the folder for YouTube, without a window (tools/test_youtube.sh)
 #   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
 #   ./run.sh boning             test bones in BeeModel, without a window (tools/test_bones.sh)
 #   ./run.sh uv                 test unwrapping and the UV editor in BeeModel, without a window (tools/test_uv.sh)
@@ -62,6 +100,8 @@
 set -euo pipefail
 from="$PWD"
 cd "$(dirname "$0")"
+# That needs nothing of what follows.
+if [[ "${1:-}" == get-voices ]]; then shift; exec tools/voices.sh "$@"; fi
 # Where Blood's installer puts it, if the shell doesn't know that yet.
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
 # The C has #embed, which clang knows from 19 on.
@@ -98,8 +138,10 @@ build_model() { blood build beemodel.main -o build/beemodel; }
 case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
+    make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
+    help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    falling | breaking | cloth | soft | wind | rain | water | float | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    versions | titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -112,6 +154,24 @@ case "$what" in
     editing) build_model; tools/test_editing.sh ;;
     areas) build_model; tools/test_areas.sh ;;
     timeline) build_model; tools/test_timeline.sh ;;
+    filming) build_model; tools/test_film.sh ;;
+    casting) build_model; tools/test_characters.sh ;;
+    staging) build_model; tools/test_sets.sh ;;
+    sounding) build_model; tools/test_sound.sh ;;
+    stepping) build_model; tools/test_effects.sh ;;
+    blurring) build_model; tools/test_blur.sh ;;
+    publishing) build_model; tools/test_youtube.sh ;;
+    reaching) build_model; tools/test_hands.sh ;;
+    squashing) build_model; tools/test_squash.sh ;;
+    checking) build_model; tools/test_checks.sh "$@" ;;
+    comparing) build_model; tools/test_versions.sh ;;
+    shooting) build_model; tools/test_camera.sh ;;
+    titling) build_model; tools/test_titles.sh "$@" ;;
+    drafting) build_model; tools/test_draft.sh ;;
+    leaving) build_model; tools/test_leaving.sh ;;
+    drawing) build_model; tools/test_cartoon.sh ;;
+    talking) build_model; tools/test_faces.sh ;;
+    acting) build_model; tools/test_actions.sh ;;
     bending) build_model; tools/test_bending.sh ;;
     boning) build_model; tools/test_bones.sh ;;
     uv) build_model; tools/test_uv.sh ;;

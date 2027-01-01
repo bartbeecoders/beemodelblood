@@ -1,0 +1,237 @@
+/// Shots are looked through before they are made, by `shot.check`, the Film or an AI: what was found is kept until something changes.
+namespace bee_ops
+
+/// One thing that is wrong: what, in a sentence, and at which frame of the scene it is seen best.
+pub struct Found { pub told: str, pub at: i32 }
+/// A shot that was looked through, by its number. Without anything in `found` it is fine.
+pub struct Checked { pub id: u32, pub found: Vec<Found> = [] }
+/// `on`: the state of the document in which that was. `todo`: shots that are still to be looked through.
+/// `mends`: those that are still to be repaired, and `after`: the step that the repairs so far are, and `did` what they did to which shot.
+struct Checks { on: u64 = 0, all: Vec<Checked> = [], todo: Vec<u32> = [], mends: Vec<u32> = [], after: Option<u64> = .None, did: Vec<(u32, str)> = [] }
+
+/// All of them, or only some, one with each `next_check`.
+pub fn Editor.begin_checks(mut e: Editor, shots: [u32]) {
+    forget_old(mut e)
+    e.checks.todo = [id for id in shots if e.scene.shot_at(id).is_some()]
+    e.checks.all.retain({ c => !shots.any({ i => i == c.id }) })
+}
+/// Repairs the next shot, or looks it through, which takes about a second. `false`: there is none any more, or something is being changed.
+pub fn Editor.next_check(mut e: Editor) -> bool {
+    if e.scene.is_open() || e.transform.is_some() || (e.checks.todo.is_empty() && e.checks.mends.is_empty()) { return false }
+    if !e.checks.mends.is_empty() {
+        next_repair(mut e)
+        return true
+    }
+    if e.checks.on != e.history.state() {
+        // What was changed meanwhile has another look, and those before it too.
+        for c in e.checks.all { e.checks.todo.push(c.id) }
+        forget_old(mut e)
+    }
+    let .Ok(id) = try e.checks.todo.remove(0) else { return false }
+    if e.scene.shot_at(id) is .Some(k) {
+        let c = look_through_shot(e.scene, k)
+        e.checks.all.retain({ o => o.id != id })
+        e.checks.all.push(move c)
+    }
+    true
+}
+pub fn Editor.stop_checks(mut e: Editor) {
+    e.checks.todo.clear()
+    e.checks.mends.clear()
+}
+/// How many are still to be looked through.
+pub fn Editor.checks_left(e: Editor) -> u64 { e.checks.todo.len() + e.checks.mends.len() }
+/// What was found in a shot, if nothing has changed since then.
+pub fn Editor.check_of(e: Editor, id: u32) -> Option<Checked> {
+    if e.checks.on != e.history.state() { return .None }
+    if e.checks.all.find_index({ c => c.id == id }) is .Some(k) { .Some(e.checks.all[k].clone()) } else { .None }
+}
+/// How many shots were looked through, and how many of them have something wrong.
+pub fn Editor.checks_told(e: Editor) -> (u64, u64) {
+    if e.checks.on != e.history.state() { return (0, 0) }
+    let bad: u64 = 0
+    for c in e.checks.all { if !c.found.is_empty() { bad += 1 } }
+    (e.checks.all.len(), bad)
+}
+priv fn forget_old(mut e: Editor) {
+    let now = e.history.state()
+    if e.checks.on == now { return }
+    e.checks.on = now
+    e.checks.all.clear()
+}
+priv fn look_through_shot(s: bee_scene.Scene, k: u64) -> Checked { Checked { id: s.movie.shots[k].id, found: [Found { told: s.told_wrong(t), at: t.at } for t in s.check_shot(k)] } }
+
+priv fn check_order(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    if e.scene.movie.shots.is_empty() { return .Err(NO_SHOTS) }
+    let l = match shots_meant(e.scene, g) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    e.begin_checks([e.scene.movie.shots[k].id for k in l])
+    while e.next_check() {}
+    let out: Vec<str> = []
+    let bad: u64 = 0
+    for k in l {
+        let c = e.check_of(e.scene.movie.shots[k].id) ?? Checked { id: 0 }
+        if !c.found.is_empty() { bad += 1 }
+        out.push(check_told(e.scene.movie.shots[k].name, c.found))
+    }
+    let head = if bad == 0 { if l.len() == 1 { "Nothing wrong was found" } else { "Nothing wrong was found in ${l.len()} shots" } } else { "Something is wrong in $bad of ${l.len()} ${if l.len() == 1 { "shot" } else { "shots" }}" }
+    .Ok("$head\n${std.text.join(out, "\n")}")
+}
+/// The name of a shot, and below it what is wrong there.
+fn check_told(name: str, found: [Found]) -> str { if found.is_empty() { "$name: fine" } else { "$name:\n${std.text.join(["  - ${f.told}" for f in found], "\n")}" } }
+priv fn repair_order(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    if e.scene.movie.shots.is_empty() { return .Err(NO_SHOTS) }
+    let l = match shots_meant(e.scene, g) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let out: Vec<str> = []
+    for k in l { out.push(repair_shot(mut e.scene, k).1.clone()) }
+    .Ok(std.text.join(out, "\n"))
+}
+/// Whether anything was changed, and what there is to tell of it.
+priv fn repair_shot(mut s: bee_scene.Scene, k: u64) -> (bool, str) {
+    let name = s.movie.shots[k].name.clone()
+    let done: Vec<str> = []
+    let left: Vec<str> = []
+    let still = s.check_shot(k)
+    if still.is_empty() { return (false, "$name: nothing to repair") }
+    // Whoever is raised may be cut off by the picture then, so it is looked at twice.
+    for _ in 0..2 {
+        let m = s.mend_shot(k, still)
+        left = m.left.clone()
+        if m.done.is_empty() { break }
+        for d in m.done { done.push(d.clone()) }
+        still = s.check_shot(k)
+        if still.is_empty() { break }
+    }
+    let lines: Vec<str> = ["  + $d" for d in done]
+    for t in still { lines.push("  - Still: ${s.told_wrong(t)}") }
+    if !still.is_empty() { for w in left { lines.push("    $w") } }
+    (!done.is_empty(), "$name:\n${std.text.join(lines, "\n")}")
+}
+/// Repairs these shots, one with each `next_check`, as one step to undo; and looks them through again.
+pub fn Editor.begin_repairs(mut e: Editor, shots: [u32]) {
+    e.checks.mends = [id for id in shots if e.scene.shot_at(id).is_some()]
+    e.checks.after = .None
+    e.checks.did = []
+}
+/// What the last repairs did to this shot, line by line.
+pub fn Editor.repairs_of(e: Editor, shot: u32) -> Vec<str> {
+    for d in e.checks.did { if d.0 == shot { return [l.trim().clone() for l in d.1.split("\n")] } }
+    []
+}
+pub fn Editor.repaired(e: Editor) -> u64 { e.checks.did.len() }
+pub fn Editor.repairs_left(e: Editor) -> u64 { e.checks.mends.len() }
+priv fn next_repair(mut e: Editor) {
+    let .Ok(id) = try e.checks.mends.remove(0) else { return }
+    if e.scene.shot_at(id) is .Some(k) {
+        let (any, told) = repair_shot(mut e.scene, k)
+        if any {
+            e.checks.did.push((id, told))
+            let was = e.history.now()
+            e.follows = .Nothing
+            let r = e.keep("Repair the shots")
+            e.follows = .All
+            if r is .Err(why) { e.say(why, true) } else if e.history.now() != was {
+                // What was done to the shot before it belongs to it.
+                if e.checks.after == .Some(was) { e.history.join() }
+                e.checks.after = .Some(e.history.now())
+            }
+            e.follow()
+        }
+    }
+    // The camera may be another one now.
+    if e.checks.mends.is_empty() {
+        if e.scene.shot_now() is .Some(k) { e.see_shot(k) }
+        // What was moved may be in another shot, too.
+        let all: Vec<u32> = [k.id for k in e.scene.movie.shots]
+        e.begin_checks(all)
+    }
+}
+
+// ---- for an AI
+/// The shots that it asks about, by their numbers: those that it names, or all.
+pub fn Editor.checks_asked(e: Editor, given: bee_mcp.Json) -> Result<Vec<u32>, str> {
+    if e.scene.movie.shots.is_empty() { return .Err("There are no shots yet: shot.add makes one.") }
+    let names = names_given(given, "shots")
+    if names.is_empty() { return .Ok([k.id for k in e.scene.movie.shots]) }
+    let out: Vec<u32> = []
+    for n in names { match known_shot(e.scene, n) { .Ok(k) => out.push(e.scene.movie.shots[k].id), .Err(why) => return .Err(why.clone()) } }
+    .Ok(out)
+}
+/// Which frame of each shot a picture for an AI shows: that where something is worst, or its middle; those with something wrong first, and no more than
+/// `most`. `at`: the frame that it asks for.
+pub fn Editor.checks_shown(e: Editor, shots: [u32], at: Option<f64>, most: u64) -> Vec<(u64, i32)> {
+    let out: Vec<(u64, i32)> = []
+    for bad in [true, false] { for id in shots {
+        let .Some(k) = e.scene.shot_at(id) else { continue }
+        let found: Vec<Found> = if e.check_of(id) is .Some(c) { [f.clone() for f in c.found] } else { [] }
+        if found.is_empty() == bad || out.len() >= most { continue }
+        let shot: view bee_files.Shot = e.scene.movie.shots[k]
+        let f = if !found.is_empty() { found[0].at } else { shot.start + shot.length / 2 }
+        if at is .Some(v) { f = std.num.clamp(v.max(0.0).min(1.0e6).round().to_i32(), shot.start, bee_scene.shot_end(shot) - 1) }
+        out.push((k, f))
+    } }
+    out
+}
+/// The answer: what is wrong in each, and what the picture has. `shown`: as `checks_shown` gives it, or empty without a picture.
+pub fn Editor.checks_answer(mut e: Editor, shots: [u32], shown: [(u64, i32)]) -> str {
+    let l: Vec<bee_mcp.Json> = []
+    let later: Vec<str> = []
+    for id in shots {
+        let .Some(k) = e.scene.shot_at(id) else { continue }
+        let shot: view bee_files.Shot = e.scene.movie.shots[k]
+        let .Some(c) = e.check_of(id) else {
+            later.push(shot.name.clone())
+            continue
+        }
+        l.push(bee_mcp.Json.map([("shot", text_json(shot.name)), ("frames", text_json("${shot.start} to ${bee_scene.shot_end(shot) - 1}")), ("wrong", .List([text_json(f.told) for f in c.found]))]))
+    }
+    let m: Vec<(str, bee_mcp.Json)> = [("shots", .List(l))]
+    if !later.is_empty() { m.push(("notYet", text_json("These weren't looked through yet, as that takes a while. Call this again for them: ${std.text.join(later, ", ")}"))) }
+    if !shown.is_empty() { m.push(("picture", text_json("Through the camera of each shot, from left to right and then the next row: ${std.text.join(["${e.scene.movie.shots[x.0].name}, frame ${x.1}" for x in shown], "; ")}"))) }
+    if e.has_proposal() { m.push(("proposal", text_json("Your proposal still waits for the user's answer. What is here is the film without it."))) }
+    e.agent_saw()
+    bee_mcp.Json.Map(m).write()
+}
+/// The versions of the shot that an AI wants to compare: where the shot is, and the number of each.
+pub fn Editor.versions_asked(e: Editor, given: bee_mcp.Json) -> Result<(u64, Vec<u32>), str> {
+    let name = names_given(given, "versions")
+    if name.len() != 1 { return .Err("versions: the name of one shot") }
+    let k = match known_shot(e.scene, name[0]) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) }
+    let all: Vec<u32> = [e.scene.movie.takes[n].id for n in e.scene.takes_of(k)]
+    if all.is_empty() { return .Err("${e.scene.movie.shots[k].name} has only one version: version.add makes another, which begins as a copy of it") }
+    .Ok((k, all))
+}
+/// The answer to that: what each version is, and what is wrong in it. `shown`: so many of them are in the picture.
+pub fn Editor.versions_answer(mut e: Editor, k: u64, all: [u32], shown: u64) -> str {
+    let told = versions_listed(e.scene, k)
+    let l: Vec<bee_mcp.Json> = []
+    for i in 0..all.len() {
+        let wrong: Vec<str> = []
+        if e.in_version(all[i]) is .Some(c) && c.shot_of_take(all[i]) is .Some(n) { wrong = [f.told.clone() for f in look_through_shot(c, n).found] }
+        l.push(bee_mcp.Json.map([("version", text_json(version_name(e.scene, all[i]))), ("is", text_json(told[i])), ("wrong", .List([text_json(w) for w in wrong]))]))
+    }
+    let m: Vec<(str, bee_mcp.Json)> = [("shot", text_json(e.scene.movie.shots[k].name)), ("versions", .List(l))]
+    if shown > 0 { m.push(("picture", text_json("A row for each version, from above: ${std.text.join([version_name(e.scene, all[i]) for i in 0..shown], ", ")}. From left to right: how it begins, its middle, and how it ends"))) }
+    if shown > 0 && shown < all.len() { m.push(("notShown", text_json("The picture has no room for more. To see another one, use it (version.use) and check the shot."))) }
+    e.agent_saw()
+    bee_mcp.Json.Map(m).write()
+}
+/// The scene as one frame of a shot is seen, without what isn't in the film, and from where.
+pub fn Editor.shot_seen(e: Editor, k: u64, f: i32) -> Option<(bee_scene.Scene, bee_scene.Camera)> {
+    let c = e.scene.clone()
+    if c.is_open() { return .None }
+    let .Some(eye) = seen_from(mut c, k, f) else { return .None }
+    .Some((move c, eye))
+}
+priv fn seen_from(mut c: bee_scene.Scene, k: u64, f: i32) -> Option<bee_scene.Camera> {
+    c.plays = false
+    c.shot = c.movie.shots[k].id
+    c.boneless = true
+    let _ = c.show_frame(f, std.u64.MAX)
+    let .Some(i) = c.eye() else { return .None }
+    let .Some(eye) = c.through(i, 5.0, 1.0) else { return .None }
+    for n in 0..c.objects.len() {
+        c.objects[n].selected = false
+        if c.objects[n].lens().is_some() { c.objects[n].visible = false }
+    }
+    .Some(eye)
+}

@@ -1,0 +1,660 @@
+/// Hands that go to where something is: they touch it, or take it, carry it along, bring it to the mouth and put it down.
+///
+/// Whoever does that gets it done first, as all actions, by `grasps`. Then the thing gets keys that keep it where the hand is, by `carry`: from the
+/// frame at which it is taken to the one at which it is put down. Before that it is where it was, and after that where it was put.
+namespace bee_scene
+
+/// Something in the hand. All lengths are those of the scene.
+@derive(Copy)
+struct Hands {
+    act: bee_files.Act
+    thing: u64
+    /// Which hands have it, left and right.
+    sides: [bool; 2]
+    /// Its middle in its own space; and from there how far a palm is aside, how far it reaches to the front, how high it is, and how much higher the hand is.
+    mid: Vec3
+    wide: f32
+    deep: f32
+    high: f32
+    up: f32
+    /// How much nearer than its middle they have it: both hands take something deep by its near half.
+    near: f32
+    /// The frames at which it is taken and let go.
+    takes: f32
+    gives: f32
+    /// Where its middle is when it is taken, and where it is put; `far`: how much is missing to reach it.
+    from: Vec3
+    put: Option<Vec3> = .None
+    far: f32 = 0.0
+    /// Where it is held out to somebody who takes it from this hand, and from when on they reach for it.
+    next: Option<Vec3> = .None
+    asks: f32 = 0.0
+}
+/// Which hands touch something in an action.
+@derive(Copy)
+struct Feels { act: u32, sides: [bool; 2] }
+/// Where a hand goes: the wrist, and which way the hand points from there. `leans`: the body helps if the arm is too short.
+@derive(Copy)
+priv struct Goal { act: u32, side: u64, wrist: Vec3, dir: Vec3, w: f32, leans: bool, look: Option<Vec3> = .None }
+
+// ---- arms
+/// How far the middle of the hand is from the wrist, and how thick a hand is.
+priv fn Build.palm(b: Build) -> f32 { b.hand * 0.52 * b.k }
+priv fn Build.thick(b: Build) -> f32 { b.hand * 0.3 * b.k }
+priv fn Build.long_arm(b: Build) -> f32 { b.arm + b.fore }
+/// Where a shoulder is, seen from Root, and how the chest is turned.
+priv fn Build.shoulder(b: Build, f: Figure, side: u64) -> (Vec3, Mat4) {
+    let (hip, chest, _, _) = trunk_turns(f)
+    (b.hip_joint(f, hip, CHEST).plus(chest.direction(b.joint(ARM_L + side * OTHER_SIDE).minus(b.joint(CHEST)))), chest)
+}
+/// A place that is seen from Root, in the scene.
+priv fn Build.placed(b: Build, f: Figure, p: Vec3) -> Vec3 { f.at.plus(about_z(p.times(b.k), f.yaw)) }
+/// The directions of an arm whose wrist is at a place in the scene, with the hand along `dir`.
+priv fn Build.arm_to_place(b: Build, f: Figure, side: u64, wrist: Vec3, dir: Vec3) -> [Vec3; 3] {
+    let (from, chest) = b.shoulder(f, side)
+    let m: f32 = if side == 0 { 1.0 } else { -1.0 }
+    let (p, q) = bend_to(from, b.seen(f, wrist), b.arm, b.fore, chest.direction(at3(m * 0.7, 0.45, -1.0)))
+    [unturn(chest, p), unturn(chest, q), unturn(chest, about_z(dir, -f.yaw))]
+}
+/// Bent so far, from 0 to 1, towards a place that is seen from Root.
+priv fn Build.bent(b: Build, f: Figure, to: Vec3, by: f32) -> Figure {
+    let out = f
+    let sh = b.joint(ARM_L)
+    // The knees help for what is low.
+    let low = ((sh.z - to.z) / b.long_arm() - 0.7).max(0.0).min(1.0) * (1.0 - f.seated)
+    let aside = (to.x.atan2(-to.y) * DEG).max(-75.0).min(75.0)
+    out.hip.x += 58.0 * by
+    // Turned to what is aside, so that they bend towards it.
+    out.hip.z += aside * 0.4 * by * (1.0 - f.seated)
+    out.chest.x += 22.0 * by
+    out.chest.z += aside * 0.45 * by
+    out.head.x -= 30.0 * by
+    out.lift.z -= 0.5 * b.leg() * by * low
+    out.lift.y += 0.12 * b.leg() * by * (1.0 - f.seated)
+    out
+}
+/// How much is missing for these wrists.
+priv fn Build.lacks(b: Build, f: Figure, all: [(u64, Vec3)]) -> f32 {
+    let most: f32 = 0.0
+    let g = f
+    b.reaches(mut g)
+    for w in all { most = most.max(b.seen(g, w.1).minus(b.shoulder(g, w.0).0).length() - b.long_arm() * 0.985) }
+    most
+}
+/// How far the body has to bend for them, and what is missing then all the same, in the scene.
+priv fn Build.bend_for(b: Build, f: Figure, all: [(u64, Vec3)]) -> (f32, f32) {
+    let to = Vec3.zero()
+    for w in all { to = to.plus(b.seen(f, w.1).times(1.0 / all.len().to_f32())) }
+    let best: (f32, f32) = (0.0, b.lacks(f, all))
+    if best.1 <= 0.0 { return best }
+    let before: f32 = 0.0
+    for i in 1..13 {
+        let by = i.to_f32() / 12.0
+        let left = b.lacks(b.bent(f, to, by), all)
+        if left <= 0.0 {
+            // As little as it takes.
+            let (low, high) = (before, by)
+            for _ in 0..8 {
+                let mid = (low + high) * 0.5
+                if b.lacks(b.bent(f, to, mid), all) <= 0.0 { high = mid } else { low = mid }
+            }
+            return (high, 0.0)
+        }
+        if left < best.1 { best = (by, left) }
+        before = by
+    }
+    (best.0, best.1 * b.k)
+}
+
+// ---- what is held
+/// The frame at which something is taken: it takes a moment to get there.
+priv fn takes_at(a: bee_files.Act, rate: f32) -> f32 { a.start.to_f32() + (rate * 0.8).min(a.length.to_f32() * 0.35).round().max(1.0) }
+/// All who hold something in their time, each with what they do, in the order in which they take it.
+priv fn holders(s: Scene, thing: u64) -> Vec<(u32, bee_files.Act)> {
+    let rate = s.film.rate
+    let out: Vec<(u32, bee_files.Act)> = []
+    for p in s.movie.players { for a in p.acts { if a.kind == HOLD && a.to == .Some(thing.to_u32()) { out.push((p.folder, a)) } } }
+    out.sort_by({ (x: (u32, bee_files.Act), y: (u32, bee_files.Act)) -> Ordering => if x.1.start != y.1.start { x.1.start.cmp(y.1.start) } else { x.0.cmp(y.0) } })
+    out.retain({ x => takes_at(x.1, rate) < act_end(x.1).to_f32() })
+    out
+}
+/// Who has it after this one, if they reach for it before this one has put it down.
+priv fn next_holder(all: [(u32, bee_files.Act)], folder: u32, a: bee_files.Act, rate: f32) -> Option<(u32, bee_files.Act)> {
+    let mine = takes_at(a, rate)
+    for x in all {
+        if x.0 == folder && x.1.id == a.id { continue }
+        let t = takes_at(x.1, rate)
+        if t > mine && x.1.start < act_end(a) { return .Some(x) }
+    }
+    .None
+}
+/// What hands hold at some time; and nothing that is a part of somebody.
+fn Scene.held_things(s: Scene) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in s.movie.players { for a in p.acts { if a.kind == HOLD && a.to is .Some(t) && !out.contains(t.to_u64()) { out.push(t.to_u64()) } } }
+    out
+}
+/// Where it is held out to somebody: not farther than half of the way, and up to who is taller. `high`: where the other's hands are.
+priv fn Hands.held_out(g: Hands, b: Build, f: Figure, there: Vec3, high: f32) -> Vec3 {
+    let way = at3(there.x - f.at.x, there.y - f.at.y, 0.0)
+    let far = (way.length() * 0.5).min(b.long_arm() * 0.9 * b.k + b.palm())
+    let sh = f.at.z + b.joint(ARM_L).z * b.k
+    let arm = b.long_arm() * b.k
+    let z = ((sh - 0.25 * arm + high) * 0.5).max(sh - 0.6 * arm).min(sh + 0.1 * arm)
+    at3(f.at.x, f.at.y, z - g.up).plus(way.unit().times(far))
+}
+/// Who takes it out of this hand, at which frame and where: if they get there. Otherwise it is put down as if nobody came.
+priv fn hands_on(s: Scene, p: Part, home: Stance, g: Hands, all: [(u32, bee_files.Act)]) -> Option<(bee_files.Act, Vec3)> {
+    let .Some(x) = next_holder(all, p.b.folder, g.act, p.rate) else { return .None }
+    let t = takes_at(x.1, p.rate)
+    if x.0 == p.b.folder { return .None }
+    let .Some(k) = s.player_of(x.0) else { return .None }
+    let .Ok(made) = moves_of_player(s, s.movie.players[k]) else { return .None }
+    let (other, start) = move made
+    let fig = other.body(other.moves.len(), start, t)
+    let mid = g.held_out(p.b, p.body(p.moves.len(), home, t), fig.at, fig.at.z + (other.b.joint(ARM_L).z - 0.25 * other.b.long_arm()) * other.b.k)
+    let .Some(o) = grip_of(s, other.b, x.1, fig.at, fig.yaw, .Some(mid)) else { return .None }
+    if other.b.bend_for(fig, o.wrists(other.b, fig, mid)).1 > reach_slack(other.b) { return .None }
+    .Some((x.1, mid))
+}
+/// How somebody who is there would hold it, at the frame at which they take it: from where it is then, or from a hand that holds it out there.
+priv fn grip_of(s: Scene, b: Build, a: bee_files.Act, at: Vec3, yaw: f32, held: Option<Vec3>) -> Option<Hands> {
+    let .Some(i) = aim_of(s, a) else { return .None }
+    if s.somebody_of(i).is_some() { return .None }
+    let takes = takes_at(a, s.film.rate)
+    let f = takes.to_i32()
+    let from = place_at(s, i, f)
+    let g = Hands { act: a, thing: i, sides: [false, false], mid: Vec3.zero(), wide: b.thick(), deep: 0.0, high: 0.0, up: 0.0, near: 0.0, takes, gives: act_end(a).to_f32(), from: from.point(Vec3.zero()) }
+    let left = about_z(Vec3.axis(0), yaw)
+    if plot_of(s, i, f) is .Some(p) {
+        // A round thing has no corners, whichever way it is turned.
+        let most = p.wide.max(p.deep) * 1.12
+        g.wide = ((p.x.dot(left)).abs() * p.wide + (p.y.dot(left)).abs() * p.deep).min(most)
+        g.deep = ((p.x.dot(way_ahead(yaw))).abs() * p.wide + (p.y.dot(way_ahead(yaw))).abs() * p.deep).min(most)
+        g.high = (p.top - p.low) * 0.5
+        g.from = p.mid
+        if from.inverse() is .Some(back) { g.mid = back.point(p.mid) }
+        // Something tall is taken where the hands are.
+        let tall = b.tall * b.k
+        if g.high > tall * 0.17 { g.up = (at.z + 0.42 * tall - p.mid.z).max(-g.high * 0.7).min(g.high * 0.7) }
+    }
+    if held is .Some(v) { g.from = v }
+    let big = g.wide > b.tall * b.k * 0.1
+    let side: u64 = if g.from.minus(at).dot(left) > b.tall * b.k * 0.02 { 0 } else { 1 }
+    g.sides = if a.side == 3 || (a.side == 0 && big) { [true, true] } else { [arm_for(a, side) == 0, arm_for(a, side) == 1] }
+    if g.sides[0] && g.sides[1] { g.near = (g.deep - b.palm()).max(0.0) * 0.7 }
+    g.wide += b.thick()
+    .Some(g)
+}
+/// The wrist of a hand that has it, with its middle at `mid`.
+priv fn Hands.wrist(g: Hands, b: Build, side: u64, mid: Vec3, yaw: f32, dir: Vec3) -> Vec3 {
+    let m: f32 = if side == 0 { 1.0 } else { -1.0 }
+    mid.plus(about_z(at3(m * g.wide, g.near, 0.0), yaw)).plus(at3(0.0, 0.0, g.up)).minus(dir.times(b.palm()))
+}
+priv fn Hands.wrists(g: Hands, b: Build, f: Figure, mid: Vec3) -> Vec<(u64, Vec3)> { [(side, g.wrist(b, side, mid, f.yaw, way_ahead(f.yaw))) for side in 0..2u64 if g.sides[side]] }
+/// Where the middle of a thing is that somebody carries before them.
+priv fn Hands.carried(g: Hands, b: Build, f: Figure) -> Vec3 {
+    let arm = b.long_arm()
+    let two = g.sides[0] && g.sides[1]
+    let sh = b.joint(ARM_L)
+    let m: f32 = if two { 0.0 } else if g.sides[0] { 1.0 } else { -1.0 }
+    let x = m * (sh.x * 1.15 - g.wide / b.k).max(0.0)
+    let y = -(arm * 0.42 + b.palm() / b.k).max(b.tall * 0.11 + g.deep / b.k)
+    b.placed(f, at3(x, y, sh.z - arm * 0.6 - g.up / b.k).plus(f.lift))
+}
+priv fn Hands.is_taken(g: Hands, b: Build) -> bool { g.far <= reach_slack(b) }
+/// So much may be missing, and it is taken all the same.
+priv fn reach_slack(b: Build) -> f32 { b.tall * b.k * 0.06 }
+/// The arm of who carries something in one hand, before other actions of that arm.
+fn Hands.carries(g: Hands, b: Build, mut f: Figure, t: f32, rate: f32) {
+    if !g.is_taken(b) || t < g.takes || t > g.gives || (g.sides[0] && g.sides[1]) { return }
+    let mid = g.carried(b, f)
+    let dir = way_ahead(f.yaw)
+    for side in 0..2u64 { if g.sides[side] { f.arm_to(side, b.arm_to_place(f, side, g.wrist(b, side, mid, f.yaw, dir), dir), smooth((t - g.takes) / (rate * 0.5))) } }
+}
+/// Which hands, when and where: known before anything is worked out frame by frame.
+fn find_grips(s: Scene, mut p: Part, home: Stance) {
+    let n = p.moves.len()
+    let rate = p.rate
+    for a in p.signs {
+        if a.kind == REACH {
+            let f = std.num.min(a.start + a.blend, act_end(a))
+            let sides: [bool; 2] = if a.side == 3 { [true, true] } else {
+                let fig = p.body(n, home, f.to_f32())
+                let side = if sight_of(s, a, f) is .Some(to) { arm_for(a, if p.b.seen(fig, to).x > 0.0 { 0 } else { 1 }) } else { arm_for(a, 1) }
+                [side == 0, side == 1]
+            }
+            p.touches.push(Feels { act: a.id, sides })
+        }
+        if a.kind != HOLD || takes_at(a, rate) >= act_end(a).to_f32() { continue }
+        let at = p.spot_at(n, home, takes_at(a, rate))
+        let .Some(g) = grip_of(s, p.b, a, at.at, at.yaw, .None) else { continue }
+        let fig = p.body(n, home, g.takes)
+        g.far = p.b.bend_for(fig, g.wrists(p.b, fig, g.from)).1
+        if !g.is_taken(p.b) {} else if hands_on(s, p, home, g, holders(s, g.thing)) is .Some(x) {
+            g.next = .Some(x.1)
+            g.asks = x.0.start.to_f32().max(g.takes)
+            g.gives = takes_at(x.0, rate)
+        } else {
+            let end = p.body(n, home, g.gives)
+            g.put = .Some(put_place(p.b, p.ground, g, end))
+        }
+        p.grips.push(g)
+    }
+}
+/// Where it is put: where that was asked for, or back to where it was, or down to what is before them.
+priv fn put_place(b: Build, ground: Ground, g: Hands, f: Figure) -> Vec3 {
+    if g.act.at is .Some(v) { return Vec3.of(v).plus(at3(0.0, 0.0, g.high)) }
+    if b.bend_for(f, g.wrists(b, f, g.from)).1 <= reach_slack(b) * 0.5 && b.seen(f, g.from).y < 0.0 { return g.from }
+    let two = g.sides[0] && g.sides[1]
+    let m: f32 = if two { 0.0 } else if g.sides[0] { 1.0 } else { -1.0 }
+    let p = b.placed(f, at3(m * b.joint(ARM_L).x * 0.8, -(b.tall * 0.2 + g.deep / b.k), 0.0))
+    at3(p.x, p.y, rests_on(b, ground, p, f.at.z + b.joint(ARM_L).z * b.k, f.at.z) + g.high)
+}
+/// How high something lies below a place, or on the floor that somebody stands on.
+priv fn rests_on(b: Build, ground: Ground, p: Vec3, from: f32, floor: f32) -> f32 { if ground.under(p.x, p.y, from, b.tall * b.k * 1.6) is .Some(h) { h.0 } else { floor } }
+
+/// All that hands do which has to be at a place in the scene: the last thing before the bones are laid, because the body moves them too.
+fn grasps(s: Scene, p: Part, mut f: Figure, at: i32) {
+    let b: view Build = p.b
+    let t = at.to_f32()
+    let goals: Vec<Goal> = []
+    for g in p.grips { holding(s, p, g, f, at, mut goals) }
+    for a in p.signs { if a.kind == REACH && a.start <= at && act_end(a) + a.blend >= at { feels(s, p, a, f, at, mut goals) } }
+    if !goals.is_empty() {
+        let done: Vec<u32> = []
+        for g in goals {
+            if g.look is .Some(v) { looks_at(b, mut f, v, 0.55 * g.w) }
+            if !g.leans || done.contains(g.act) { continue }
+            done.push(g.act)
+            let all = [(o.side, o.wrist) for o in goals if o.act == g.act && o.leans]
+            let by = b.bend_for(f, all).0
+            let to = b.seen(f, all[0].1)
+            if by > 0.0 { f = b.bent(f, if all.len() > 1 { to.plus(b.seen(f, all[1].1)).times(0.5) } else { to }, by * g.w) }
+        }
+        b.reaches(mut f)
+        for g in goals { f.arm_to(g.side, b.arm_to_place(f, g.side, g.wrist, g.dir), g.w) }
+    }
+    for a in p.signs { if a.kind == DRINK && a.start <= at && act_end(a) + a.blend >= at { drinks(p, a, mut f, t) } }
+}
+/// Towards something, and yet to the front.
+priv fn Build.points_to(b: Build, f: Figure, side: u64, to: Vec3) -> Vec3 { way_ahead(f.yaw).plus(to.minus(b.placed(f, b.shoulder(f, side).0)).unit().times(0.8)).unit() }
+priv fn holding(s: Scene, p: Part, g: Hands, f: Figure, at: i32, mut out: Vec<Goal>) {
+    let b: view Build = p.b
+    let t = at.to_f32()
+    let after = p.rate * 0.5
+    let fades = g.act.blend.to_f32().max(1.0)
+    if t < g.act.start.to_f32() || t > g.gives + fades { return }
+    let dir = way_ahead(f.yaw)
+    let taken = g.is_taken(b)
+    if taken && g.sides[0] && g.sides[1] && t >= g.takes && t <= g.gives {
+        let mid = g.carried(b, f)
+        for side in 0..2u64 { out.push(Goal { act: g.act.id, side, wrist: g.wrist(b, side, mid, f.yaw, dir), dir, w: smooth((t - g.takes) / after), leans: false }) }
+    }
+    let to: Option<(Vec3, f32)> = .None
+    let back = (p.rate * 0.8).min((g.gives - g.takes) * 0.45)
+    if t < g.takes + after {
+        // It may move until it is taken.
+        to = .Some(if t < g.takes { (place_at(s, g.thing, at).point(g.mid), smooth((t - g.act.start.to_f32()) / (g.takes - g.act.start.to_f32()))) } else { (g.from, 1.0 - smooth((t - g.takes) / after)) })
+        g_goals(b, g, f, to ?? (g.from, 0.0), mut out)
+    }
+    if !taken { return }
+    let left = 1.0 - smooth((t - g.gives) / fades)
+    if g.put is .Some(v) { if t > g.gives - back { g_goals(b, g, f, (v, if t <= g.gives { smooth((t - g.gives + back) / (back * 0.85)) } else { left }), mut out) } }
+    if g.next is .Some(mid) { if t >= g.asks { g_goals(b, g, f, (mid, if t <= g.gives { smooth((t - g.asks) / ((g.gives - g.asks) * 0.7).max(1.0)) } else { left }), mut out) } }
+}
+priv fn g_goals(b: Build, g: Hands, f: Figure, to: (Vec3, f32), mut out: Vec<Goal>) {
+    if to.1 <= 0.0 { return }
+    for side in 0..2u64 { if g.sides[side] {
+        let dir = b.points_to(f, side, to.0)
+        out.push(Goal { act: g.act.id, side, wrist: g.wrist(b, side, to.0, f.yaw, dir), dir, w: to.1, leans: true, look: .Some(to.0) })
+    } }
+}
+/// Where a hand lies on something: a place in the scene, and whether it lies flat on it.
+priv fn touched_at(s: Scene, b: Build, a: bee_files.Act, sh: Vec3, f: i32) -> Option<(Vec3, bool)> {
+    if aim_of(s, a) is .Some(i) {
+        if person_at(s, i) is .Some(who) && s.build_of(who) is .Ok(o) {
+            // On the shoulder that is nearer.
+            let best: Option<Vec3> = .None
+            for side in 0..2u64 {
+                let m: f32 = if side == 0 { 1.0 } else { -1.0 }
+                // The arm's own Y goes along it; a little inwards, and on the cloth.
+                let q = place_at(s, o.limbs[ARM_L + side * OTHER_SIDE].i, f).point(Vec3.zero()).plus(at3(0.0, 0.0, o.tall * o.k * 0.045))
+                let _ = m
+                if best is .Some(v) && v.minus(sh).length() <= q.minus(sh).length() { continue }
+                best = .Some(q)
+            }
+            return if best is .Some(v) { .Some((v, true)) } else { .None }
+        }
+        let .Some(p) = plot_of(s, i, f) else { return .Some((place_at(s, i, f).point(Vec3.zero()), false)) }
+        let off = sh.minus(p.mid)
+        let inset = if sh.z > p.top { b.palm() * 1.4 } else { 0.0 }
+        let x = off.dot(p.x)
+        let y = off.dot(p.y)
+        let (w, d) = ((p.wide - inset).max(0.0), (p.deep - inset).max(0.0))
+        let at = p.mid.plus(p.x.times(x.max(-w).min(w))).plus(p.y.times(y.max(-d).min(d)))
+        return .Some((at3(at.x, at.y, sh.z.max(p.low).min(p.top)), sh.z > p.top))
+    }
+    if a.at is .Some(v) { .Some((Vec3.of(v), false)) } else { .None }
+}
+priv fn feels(s: Scene, p: Part, a: bee_files.Act, f: Figure, at: i32, mut out: Vec<Goal>) {
+    let b: view Build = p.b
+    let t = at.to_f32()
+    let w = comes(a, t) * remains(a, t)
+    let .Some(k) = p.touches.find_index({ o => o.act == a.id }) else { return }
+    for side in 0..2u64 {
+        if !p.touches[k].sides[side] { continue }
+        let sh = b.placed(f, b.shoulder(f, side).0)
+        // Straight on, if nobody says to what.
+        let (to, flat) = touched_at(s, b, a, sh, at) ?? (sh.plus(way_ahead(f.yaw).times(b.long_arm() * b.k * 1.05)), false)
+        let way = to.minus(sh)
+        let dir = if flat { at3(way.x, way.y, -0.25 * at3(way.x, way.y, 0.0).length()).unit() } else { way.unit() }
+        if dir.length() < 0.5 { continue }
+        let wrist = to.minus(dir.times(b.palm() * (if flat { 1.0 } else { 1.6 }))).plus(at3(0.0, 0.0, if flat { b.thick() } else { 0.0 }))
+        out.push(Goal { act: a.id, side, wrist, dir, w, leans: true, look: if a.to.is_some() || a.at.is_some() { .Some(to) } else { .None } })
+    }
+}
+
+// ---- drinking
+/// How far what is held leans over at a frame, in degrees: towards who drinks.
+priv fn tips(a: bee_files.Act, t: f32) -> f32 {
+    let u = (t - a.start.to_f32()) / a.length.to_f32().max(1.0)
+    58.0 * smooth(u * 2.6 - 0.75) * remains(a, t) * a.much.min(1.5)
+}
+/// Where the mouth is while all bones rest, seen from Root.
+fn Scene.mouth_of(s: Scene, b: Build) -> Vec3 {
+    let head = b.limbs[HEAD_BONE]
+    if s.face_in(b.folder) is .Some(face) { for i in s.parts_of_face(face) {
+        for m in s.objects[i].modifiers { if m.kind == FACE && m.values[0].round() == MOUTH_PART.to_f32() && place_now(s, head.i).to_other(place_now(s, i)) is .Some(to) { return head.rest.point(to.point(Vec3.zero())) } }
+    } }
+    let at = start_of(head.rest)
+    at.plus(at3(0.0, -(b.tall - at.z) * 0.42, (b.tall - at.z) * 0.25))
+}
+priv fn drinks(p: Part, a: bee_files.Act, mut f: Figure, t: f32) {
+    let b: view Build = p.b
+    let g: Option<Hands> = .None
+    for o in p.grips { if o.is_taken(b) && a.start.to_f32() < o.gives && act_end(a).to_f32() > o.takes { g = .Some(o) } }
+    let w = comes(a, t) * remains(a, t)
+    f.head.x = mix_of(f.head.x, -9.0 * smooth(tips(a, t) / 50.0), w)
+    f.head.z = mix_of(f.head.z, 0.0, w)
+    let side: u64 = if g is .Some(o) { if o.sides[1] { 1 } else { 0 } } else { arm_for(a, 1) }
+    let had = g ?? Hands { act: a, thing: 0, sides: [side == 0, side == 1], mid: Vec3.zero(), wide: b.thick() * 1.6, deep: b.thick(), high: b.thick(), up: 0.0, near: 0.0, takes: 0.0, gives: 0.0, from: Vec3.zero() }
+    // The rim comes to the lips, whichever way it leans.
+    let (hip, chest, neck, head) = trunk_turns(f)
+    let neck_at = b.hip_joint(f, hip, CHEST).plus(chest.direction(b.joint(NECK).minus(b.joint(CHEST))))
+    let head_at = neck_at.plus(neck.direction(b.joint(HEAD_BONE).minus(b.joint(NECK))))
+    let lips = head_at.plus(head.direction(p.mouth.minus(b.joint(HEAD_BONE)))).plus(at3(0.0, -0.008 * b.tall, 0.0))
+    let rim = Mat4.turned(Vec3.axis(0), -tips(a, t)).direction(at3(0.0, had.deep * 0.9, had.high)).times(1.0 / b.k)
+    let mid = b.placed(f, lips.minus(rim))
+    for k in 0..2u64 { if had.sides[k] {
+        let m: f32 = if k == 0 { -1.0 } else { 1.0 }
+        let dir = about_z(at3(m * 0.55, -0.45, 0.6), f.yaw).unit()
+        f.arm_to(k, b.arm_to_place(f, k, had.wrist(b, k, mid, f.yaw, dir), dir), w)
+    } }
+}
+
+// ---- the things
+/// What something was like that hands hold: where it was before, and at which frames it has keys because of them.
+struct Carried { thing: u64, rest: Stand, spans: Vec<(i32, i32)> = [] }
+fn carried_before(s: Scene, old: [bee_files.Player]) -> Vec<Carried> {
+    let out: Vec<Carried> = []
+    let first: Vec<i32> = []
+    for p in old { for a in p.acts {
+        if a.kind != HOLD { continue }
+        let .Some(t) = a.to else { continue }
+        let i = t.to_u64()
+        if i >= s.objects.len() { continue }
+        let from = takes_at(a, s.film.rate).to_i32()
+        let k = out.len()
+        for n in 0..out.len() { if out[n].thing == i { k = n } }
+        if k == out.len() {
+            out.push(Carried { thing: i, rest: own_at(s.objects[i], from) })
+            first.push(from)
+        } else if from < first[k] {
+            out[k].rest = own_at(s.objects[i], from)
+            first[k] = from
+        }
+        // Until somebody else has it, that is later than its end.
+        let end = act_end(a)
+        for o in old { for x in o.acts { if x.kind == HOLD && x.to == a.to && x.start < act_end(a) { end = std.num.max(end, takes_at(x, s.film.rate).to_i32()) } } }
+        out[k].spans.push((from, end))
+    } }
+    out
+}
+/// Gives a thing its keys for all who hold it, but for `but`. `true`: it goes otherwise than before.
+fn carry(mut s: Scene, mut all: Vec<Carried>, thing: u64, but: Option<u32>) -> bool {
+    let holds = holders(s, thing)
+    if but is .Some(o) { holds.retain({ h => h.0 != o }) }
+    let rate = s.film.rate
+    let k = all.len()
+    for n in 0..all.len() { if all[n].thing == thing { k = n } }
+    if k == all.len() {
+        if holds.is_empty() { return false }
+        all.push(Carried { thing, rest: own_at(s.objects[thing], takes_at(holds[0].1, rate).to_i32()) })
+    }
+    let was = s.objects[thing].motion.clone()
+    // Without them it is where it was.
+    let m = was.clone()
+    let spans = all[k].spans.clone()
+    if !spans.is_empty() {
+        m.keep({ (p: u32, q: Key) -> bool => p >= 6 || !in_spans(spans, q.at) })
+        let _ = s.set_motion(thing, move m)
+        if !s.objects[thing].motion.has(0, 6) && s.objects[thing].own() != all[k].rest { s.put_own(thing, all[k].rest) }
+    }
+    all[k].spans = []
+    for h in holds {
+        let end = act_end(h.1).to_f32()
+        let given = false
+        if grip_in(s, h.0, h.1.id) is .Some(g) {
+            end = g.gives
+            given = g.next.is_some()
+        }
+        let .Some(keys) = held_keys(s, h.0, h.1, end.to_i32(), given) else { continue }
+        let span = (takes_at(h.1, rate).to_i32(), end.to_i32())
+        let m = s.objects[thing].motion.clone()
+        for p in 0..6u32 {
+            let t = Track { prop: p }
+            if m.of(p) is .Some(j) { t = m.tracks[j].clone() }
+            t.keys.retain({ q => !in_spans([span], q.at) })
+            for q in keys[p.to_u64()] { t.keys.push(q) }
+            put_in_order(mut t)
+            m.tracks.retain({ o => o.prop != p })
+            m.tracks.push(move t)
+        }
+        m.tracks.sort_by({ (a: Track, b: Track) -> Ordering => a.prop.cmp(b.prop) })
+        let _ = s.set_motion(thing, move m)
+        all[k].spans.push(span)
+    }
+    s.objects[thing].motion != was
+}
+priv fn grip_in(s: Scene, folder: u32, id: u32) -> Option<Hands> {
+    let .Some(k) = s.player_of(folder) else { return .None }
+    let .Ok(made) = part_of_player(s, s.movie.players[k]) else { return .None }
+    let (part, _) = move made
+    for g in part.grips { if g.act.id == id { return .Some(g) } }
+    .None
+}
+/// Somebody holds something that one of these holds too.
+fn shares_any(p: bee_files.Player, all: [bee_files.Player], who: [u32]) -> bool {
+    for a in p.acts { if a.kind == HOLD && a.to is .Some(t) {
+        for o in all { if o.folder != p.folder && who.any({ w => w == o.folder }) { for x in o.acts { if x.kind == HOLD && x.to is .Some(q) && q == t { return true } } } }
+    } }
+    false
+}
+/// Where the middle of what they hold is by where their hands are.
+priv fn in_hands(s: Scene, b: Build, g: Hands, f: i32) -> (Vec3, f32) {
+    let yaw = own_at(s.objects[b.limbs[0].i], f).turn.z
+    let sum = Vec3.zero()
+    let n: f32 = 0.0
+    for side in 0..2u64 { if g.sides[side] {
+        let m: f32 = if side == 0 { 1.0 } else { -1.0 }
+        let hand = place_at(s, b.limbs[ARM_L + 2 + side * OTHER_SIDE].i, f)
+        sum = sum.plus(hand.point(Vec3.zero())).plus(hand.direction(Vec3.axis(1)).unit().times(b.palm())).minus(about_z(at3(m * g.wide, g.near, 0.0), yaw)).minus(at3(0.0, 0.0, g.up))
+        n += 1.0
+    } }
+    (sum.times(1.0 / n.max(1.0)), yaw)
+}
+/// The keys of something while somebody holds it, for its place and its turn. `None`: they can't reach it.
+priv fn held_keys(s: Scene, folder: u32, a: bee_files.Act, end: i32, given: bool) -> Option<Vec<Vec<Key>>> {
+    let .Ok(b) = s.build_of(folder) else { return .None }
+    let .Some(root) = s.root_of(folder) else { return .None }
+    let rate = s.film.rate
+    let first = takes_at(a, rate).to_i32()
+    let from = place_at(s, root, first).point(Vec3.zero())
+    let .Some(g) = grip_of(s, b, a, from, own_at(s.objects[root], first).turn.z, .None) else { return .None }
+    let (start, turned) = in_hands(s, b, g, first)
+    let off = g.from.minus(start)
+    if off.length() > reach_slack(b) * 1.6 { return .None }
+    let (stops, _) = in_hands(s, b, g, end)
+    // Where it comes to lie: what was asked for if the hand is there, or what is below it.
+    let near = reach_slack(b) * 1.6
+    let asked: Option<Vec3> = if a.at is .Some(v) { .Some(Vec3.of(v).plus(at3(0.0, 0.0, g.high))) } else { .None }
+    let puts = stops
+    let home = false
+    if !given {
+        if asked is .Some(v) && v.minus(stops).length() < near { puts = v } else if asked.is_none() && g.from.minus(stops).length() < near {
+            puts = g.from
+            home = true
+        } else {
+            let far = b.tall * b.k
+            let ground = s.ground_in(stops.minus(at3(far, far, 0.0)), stops.plus(at3(far, far, 0.0)), far * 0.12)
+            puts.z = rests_on(b, ground, stops, stops.z + g.high * 0.5, place_at(s, root, end).point(Vec3.zero()).z) + g.high
+        }
+    }
+    let on = place_at(s, g.thing, first)
+    let ease = (rate * 0.3).min((end - first).to_f32() * 0.4).max(1.0)
+    let sips = [o for o in s.acts_of(folder) if o.kind == DRINK]
+    let all: Vec<Vec<f32>> = [[] for _ in 0..6]
+    let last = own_at(s.objects[g.thing], first)
+    for f in first..end + 1 {
+        let (at, yaw) = in_hands(s, b, g, f)
+        let t = f.to_f32()
+        let comes = 1.0 - smooth((t - first.to_f32()) / ease)
+        let goes = if given { 0.0 } else { smooth((t - end.to_f32()) / ease + 1.0) }
+        let mid = at.plus(off.times(comes)).plus(puts.minus(stops).times(goes))
+        let by = yaw - turned
+        if home { by = by - turn_between(turned, own_at(s.objects[root], end).turn.z) * goes }
+        let tip: f32 = 0.0
+        for o in sips { if o.start <= f && act_end(o) + o.blend >= f { tip = tip.max(tips(o, t) * comes_in(o, t)) } }
+        let turn = Mat4.turned(Vec3.axis(2), by)
+        if tip > 0.0 { turn = Mat4.turned(about_z(Vec3.axis(0), yaw), -tip * (1.0 - goes)).times(turn) }
+        let m = turn.times(on)
+        let c = m.point(g.mid)
+        m.m[12] += mid.x - c.x
+        m.m[13] += mid.y - c.y
+        m.m[14] += mid.z - c.z
+        let own = m
+        if s.objects[g.thing].hung is .Some(h) && h.to < s.objects.len() {
+            let .Some(o) = place_at(s, h.to, f).times(h.fix).to_other(m) else { return .None }
+            own = o
+        }
+        last = own.parted(last.turn)
+        for k in 0..3 {
+            all[k].push(last.at.get(k))
+            all[k + 3].push(last.turn.get(k))
+        }
+    }
+    .Some([thinned(first, all[k], if k < 3 { 3.0e-4 * b.tall * b.k } else { 0.1 }) for k in 0..6])
+}
+priv fn comes_in(a: bee_files.Act, t: f32) -> f32 { comes(a, t) }
+
+/// Something that hands hold was moved by hand, too: before they take it, it begins there; and after they put it down, that is where they put it.
+/// Gives those that went.
+fn moved_held(mut s: Scene, touched: Set<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let rate = s.film.rate
+    for i in s.held_things() {
+        if !touched.contains(i) || !s.is_there(i) || !s.objects[i].motion.has(0, 6) { continue }
+        let now = s.objects[i].own()
+        let was = own_at(s.objects[i], s.now)
+        if now.at.minus(was.at).length() < 1.0e-5 && now.turn.minus(was.turn).length() < 1.0e-3 { continue }
+        let all = holders(s, i)
+        if all.is_empty() { continue }
+        let first = takes_at(all[0].1, rate)
+        let last = all[0]
+        for h in all { if act_end(h.1) > act_end(last.1) { last = h } }
+        out.push(i)
+        if s.now.to_f32() <= first {
+            let m = s.objects[i].motion.clone()
+            for t in mut m.tracks {
+                if t.prop >= 6 { continue }
+                let k = (t.prop % 3).to_u64()
+                let by = if t.prop < 3 { now.at.get(k) - was.at.get(k) } else { now.turn.get(k) - was.turn.get(k) }
+                for n in 0..t.keys.len() { if t.keys[n].at <= first + 0.01 { t.keys[n].value += by } }
+            }
+            let _ = s.set_motion(i, move m)
+        } else if s.now >= act_end(last.1) && s.player_of(last.0) is .Some(k) {
+            let low: f32 = 0.0
+            let m = place_now(s, i)
+            let at = m.point(Vec3.zero())
+            if plot_of(s, i, s.now) is .Some(p) {
+                // The plot is where its keys have it; it went from there.
+                let by = at.minus(place_at(s, i, s.now).point(Vec3.zero()))
+                at = p.mid.plus(by)
+                low = p.top - p.mid.z
+            }
+            let id = last.1.id
+            s.touch_movie()
+            if s.movie.players[k].acts.find_index({ a => a.id == id }) is .Some(n) { s.movie.players[k].acts[n].at = .Some([at.x, at.y, at.z - low]) }
+        }
+    }
+    out
+}
+
+/// What becomes of holding something: the frame at which it is taken, how far away it is if it can't be, and where it is put.
+pub struct Held { pub takes: i32, pub far: f32, pub puts: Option<Vec3> }
+pub fn Scene.held_by(s: Scene, folder: u32, id: u32) -> Option<Held> {
+    let .Some(k) = s.player_of(folder) else { return .None }
+    let .Ok(made) = part_of_player(s, s.movie.players[k]) else { return .None }
+    let (part, home) = move made
+    for g in part.grips { if g.act.id == id { return .Some(Held { takes: g.takes.to_i32(), far: if g.is_taken(part.b) { 0.0 } else { g.far }, puts: if g.put is .Some(v) { .Some(at3(v.x, v.y, v.z - g.high)) } else { .None } }) } }
+    if s.act_of(folder, id) is .Some(a) && a.kind == REACH && (a.to.is_some() || a.at.is_some()) {
+        let f = std.num.min(a.start + a.blend, act_end(a))
+        let fig = part.body(part.moves.len(), home, f.to_f32())
+        let goals: Vec<Goal> = []
+        feels(s, part, a, fig, f, mut goals)
+        let far: f32 = 0.0
+        for g in goals { far = far.max(part.b.bend_for(fig, [(g.side, g.wrist)]).1) }
+        return .Some(Held { takes: f, far: if far <= reach_slack(part.b) { 0.0 } else { far }, puts: .None })
+    }
+    .None
+}
+
+// ---- the eyes
+/// The head, and which way its front, its left side and its top are in its own space.
+@derive(Copy)
+struct Eyes { head: u64, high: f32, front: Vec3, left: Vec3, top: Vec3 }
+fn eyes_of(s: Scene, folder: u32) -> Option<Eyes> {
+    let .Ok(b) = s.build_of(folder) else { return .None }
+    let h = b.limbs[HEAD_BONE]
+    let long = if s.objects[h.i].bone() is .Some(o) { o.long } else { 0.0 }
+    .Some(Eyes { head: h.i, high: long * 0.45, front: unturn(h.rest, at3(0.0, -1.0, 0.0)), left: unturn(h.rest, Vec3.axis(0)), top: unturn(h.rest, Vec3.axis(2)) })
+}
+/// The dials for looking somewhere: aside and up. The head does its part; the eyes do what is left.
+fn Eyes.toward(e: Eyes, s: Scene, f: i32, to: Vec3) -> (f32, f32) {
+    let m = place_at(s, e.head, f)
+    let way = to.minus(m.point(at3(0.0, e.high, 0.0)))
+    let (x, y, z) = (way.dot(m.direction(e.left).unit()), way.dot(m.direction(e.front).unit()), way.dot(m.direction(e.top).unit()))
+    let level = (x * x + y * y).sqrt()
+    if level < 1.0e-5 { return (0.0, if z > 0.0 { 1.0 } else { -1.0 }) }
+    ((x.atan2(y) * DEG / 32.0).max(-1.0).min(1.0), (z.atan2(level) * DEG / 28.0).max(-1.0).min(1.0))
+}
+/// How much the eyes are there at a frame: they are quicker than the head. Of something that is held only when it is taken and put down.
+fn sees_so_much(a: bee_files.Act, t: f32, rate: f32) -> f32 {
+    let quick = rate * 0.14
+    if a.kind != HOLD { return smooth((t - a.start.to_f32()) / quick) * (1.0 - smooth((t - act_end(a).to_f32()) / quick)) }
+    let takes = takes_at(a, rate)
+    let back = act_end(a).to_f32() - (rate * 0.8).min((act_end(a).to_f32() - takes) * 0.45)
+    (smooth((t - a.start.to_f32()) / quick) * (1.0 - smooth((t - takes - quick) / quick))).max(smooth((t - back) / quick) * (1.0 - smooth((t - act_end(a).to_f32()) / quick)))
+}
+/// The place on top of something that is nearest to where somebody is at a frame, with room for what they put there.
+pub fn Scene.top_near(s: Scene, on: u64, folder: u32, thing: Option<u64>, f: i32) -> Option<Vec3> {
+    let .Some(p) = top_plot(s, on, f) else { return .None }
+    let from = if s.acts_place(folder, f) is .Some(at) { at.at } else if s.root_of(folder) is .Some(r) { place_at(s, r, f).point(Vec3.zero()) } else { return .None }
+    let room: f32 = 0.0
+    if thing is .Some(i) && plot_of(s, i, f) is .Some(q) { room = q.wide.max(q.deep) * 1.3 }
+    let off = from.minus(p.mid)
+    let (w, d) = ((p.wide - room).max(0.0), (p.deep - room).max(0.0))
+    let at = p.mid.plus(p.x.times(off.dot(p.x).max(-w).min(w))).plus(p.y.times(off.dot(p.y).max(-d).min(d)))
+    .Some(at3(at.x, at.y, p.top))
+}

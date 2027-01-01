@@ -1,0 +1,249 @@
+/// How somebody with the standard bones stands, told in few numbers: where the hips are, how the back bends, which way the arms go and where
+/// the feet are. `Build.lay` makes turns of the bones of it; the legs bend by themselves so that the feet are where they should be.
+namespace bee_scene
+
+/// One of the bones: which object, on which other one of the list it hangs, where it rests as seen from Root, and from there back to its own space.
+@derive(Copy)
+priv struct Joint3 { i: u64, up: u64, rest: Mat4, back: Mat4, own: Stand }
+/// Somebody's size. The numbers in it are as seen from Root, which is `k` times larger in the scene.
+struct Build {
+    folder: u32
+    /// In the order of `standard_bones`.
+    limbs: Vec<Joint3>
+    k: f32
+    /// How far it is from the hip to the knee, and from there to the ankle; from the shoulder to the elbow, and to the wrist.
+    thigh: f32
+    shin: f32
+    arm: f32
+    fore: f32
+    /// How high it all is, and the ankles.
+    tall: f32
+    ankle: f32
+    /// How long a hand is.
+    hand: f32
+}
+/// Their places among `standard_bones`. Those of the right side come after all of the left.
+const HIP: u64 = 1
+const CHEST: u64 = 2
+const NECK: u64 = 3
+const HEAD_BONE: u64 = 4
+const ARM_L: u64 = 5
+const THIGH_L: u64 = 8
+/// From a bone at the left to the one at the right.
+const OTHER_SIDE: u64 = 6
+
+/// How somebody stands. Turns are in degrees: X forwards, Y to the left side down, Z to the left. Those of the chest are seen from the hips, and the
+/// head's from the chest. An arm's three directions are seen from the chest. Feet are where the ankles are in the scene; `toes`: how far the toes point down.
+@derive(Copy)
+struct Figure {
+    at: Vec3
+    yaw: f32
+    lift: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    hip: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    chest: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    head: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    arms: [[Vec3; 3]; 2]
+    feet: [Vec3; 2]
+    toes: [f32; 2] = [0.0, 0.0]
+    aims: [f32; 2]
+    /// How much of them is on a seat: then the hips stay there.
+    seated: f32 = 0.0
+    /// How many times as high as usual, and so much thinner: see `squash.blood`.
+    stretch: f32 = 1.0
+}
+
+fn smooth(x: f32) -> f32 {
+    let t = x.max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+fn between_places(a: Vec3, b: Vec3, w: f32) -> Vec3 { a.plus(b.minus(a).times(w)) }
+/// As even as a turn: nearly opposite ones are turned to each other, and don't flip.
+fn between_ways(a: Vec3, b: Vec3, w: f32) -> Vec3 {
+    let p = a.unit()
+    let q = b.unit()
+    let axis = p.cross(q)
+    let angle = axis.length().atan2(p.dot(q))
+    if axis.length() < 1.0e-3 {
+        if angle < 1.0 { return q }
+        axis = Vec3.axis(0)
+    }
+    Mat4.turned(axis.unit(), angle * DEG * w).direction(p).unit()
+}
+/// The shortest way from one direction to another, in degrees.
+fn turn_between(from: f32, to: f32) -> f32 {
+    let d = (to - from) % 360.0
+    if d > 180.0 { d - 360.0 } else if d < -180.0 { d + 360.0 } else { d }
+}
+/// Where somebody who is turned so looks to, and how one has to be turned to look along `way`.
+fn way_ahead(yaw: f32) -> Vec3 { at3((yaw * RAD).sin(), -(yaw * RAD).cos(), 0.0) }
+fn heading_of(way: Vec3) -> f32 { way.x.atan2(-way.y) * DEG }
+fn about_z(v: Vec3, degrees: f32) -> Vec3 {
+    let (s, c) = (degrees * RAD).sin_cos()
+    at3(v.x * c - v.y * s, v.x * s + v.y * c, v.z)
+}
+priv fn turned_by(v: Vec3) -> Mat4 { Mat4.turned(Vec3.axis(2), v.z).times(Mat4.turned(Vec3.axis(0), v.x)).times(Mat4.turned(Vec3.axis(1), v.y)) }
+/// A turn the other way round.
+priv fn unturn(m: Mat4, v: Vec3) -> Vec3 { at3(m.m[0] * v.x + m.m[1] * v.y + m.m[2] * v.z, m.m[4] * v.x + m.m[5] * v.y + m.m[6] * v.z, m.m[8] * v.x + m.m[9] * v.y + m.m[10] * v.z) }
+priv fn mirrored(m: Mat4) -> Mat4 { Mat4 { m: [m.m[0], m.m[4], m.m[8], 0.0, m.m[1], m.m[5], m.m[9], 0.0, m.m[2], m.m[6], m.m[10], 0.0, 0.0, 0.0, 0.0, 1.0] } }
+/// The shortest turn from one direction to another.
+priv fn arc_of(from: Vec3, to: Vec3) -> Mat4 {
+    let a = from.unit()
+    let b = to.unit()
+    let axis = a.cross(b)
+    if axis.length() < 1.0e-5 { return Mat4.identity() }
+    Mat4.turned(axis.unit(), axis.length().atan2(a.dot(b)) * DEG)
+}
+priv fn start_of(m: Mat4) -> Vec3 { at3(m.m[12], m.m[13], m.m[14]) }
+/// Two bones that are so long, from a place to another: which way each goes. They bend to `knee`, and reach as far as they can.
+fn bend_to(from: Vec3, to: Vec3, a: f32, b: f32, knee: Vec3) -> (Vec3, Vec3) {
+    let way = to.minus(from)
+    let far = way.length().max((a - b).abs() + 1.0e-4 * a).min((a + b) * 0.9999)
+    let on = if way.length() > 1.0e-6 { way.unit() } else { at3(0.0, 0.0, -1.0) }
+    let off = knee.minus(on.times(knee.dot(on)))
+    if off.length() < 1.0e-4 { off = on.cross(Vec3.axis(0)) }
+    let c = ((a * a + far * far - b * b) / (2.0 * a * far)).max(-1.0).min(1.0)
+    let first = on.times(c).plus(off.unit().times((1.0 - c * c).sqrt()))
+    (first, on.times(far).minus(first.times(a)).unit())
+}
+
+priv fn bone_gap(l: [Joint3], a: u64, b: u64) -> f32 { start_of(l[a].rest).minus(start_of(l[b].rest)).length() }
+/// Somebody who can do ready actions; or why not.
+fn Scene.build_of(s: Scene, folder: u32) -> Result<Build, str> {
+    let name = s.name_of_folder(folder)
+    let bones = s.skeleton_in(folder)
+    let lacks = s.missing_bones(folder)
+    if bones.is_empty() { return .Err("$name has no bones yet: Put bones in gives them") }
+    if !lacks.is_empty() { return .Err("$name can't move by actions, without a bone called ${std.text.join(lacks, ", ")}") }
+    let limbs: Vec<Joint3> = []
+    let names = standard_bones()
+    for part in names {
+        let i: u64 = 0
+        for b in bones { if b.0 == part { i = b.1 } }
+        let own = s.objects[i].own()
+        if limbs.is_empty() {
+            own.scale = s.size_of(folder, i)
+            limbs.push(Joint3 { i, up: 0, rest: Mat4.identity(), back: Mat4.identity(), own })
+            continue
+        }
+        let up: Option<u64> = .None
+        if s.objects[i].hung is .Some(h) { up = limbs.find_index({ l => l.i == h.to }) }
+        let .Some(u) = up else { return .Err("the bone ${s.objects[i].name} doesn't hang where it should") }
+        let .Some(b) = s.objects[i].bone() else { return .Err("${s.objects[i].name} isn't a bone") }
+        let .Some(rest) = b.rest else { return .Err("bind the shape of $name to its bones first") }
+        let fix = if s.objects[i].hung is .Some(h) { h.fix } else { Mat4.identity() }
+        let .Some(back) = limbs[u].rest.times(fix).inverse() else { return .Err("the bones of $name are flat") }
+        limbs.push(Joint3 { i, up: u, rest, back, own })
+    }
+    let scale = limbs[0].own.scale
+    let top = start_of(limbs[HEAD_BONE].rest).z + (if s.objects[limbs[HEAD_BONE].i].bone() is .Some(b) { b.long } else { 0.0 })
+    let out = Build { folder, k: (scale.x.abs() + scale.y.abs() + scale.z.abs()) / 3.0, thigh: bone_gap(limbs, THIGH_L, THIGH_L + 1), shin: bone_gap(limbs, THIGH_L + 1, THIGH_L + 2), arm: bone_gap(limbs, ARM_L, ARM_L + 1), fore: bone_gap(limbs, ARM_L + 1, ARM_L + 2), tall: top, ankle: start_of(limbs[THIGH_L + 2].rest).z, hand: if s.objects[limbs[ARM_L + 2].i].bone() is .Some(b) { b.long } else { 0.0 }, limbs }
+    if !(out.k > 1.0e-5 && out.thigh > 1.0e-4 && out.shin > 1.0e-4 && out.arm > 1.0e-4 && out.fore > 1.0e-4 && out.tall > out.ankle) { return .Err("the bones of $name are too small") }
+    .Ok(out)
+}
+fn Build.leg(b: Build) -> f32 { b.thigh + b.shin }
+fn Build.joint(b: Build, n: u64) -> Vec3 { start_of(b.limbs[n].rest) }
+/// Where a foot is of somebody who just stands there. `side`: 0 left, 1 right.
+fn Build.foot_at(b: Build, at: Vec3, yaw: f32, side: u64) -> Vec3 { at.plus(about_z(b.joint(THIGH_L + 2 + side * OTHER_SIDE).times(b.k), yaw)) }
+/// A place in the scene, as seen from Root.
+fn Build.seen(b: Build, f: Figure, p: Vec3) -> Vec3 { about_z(p.minus(f.at), -f.yaw).times(1.0 / b.k) }
+fn both_arms(a: [Vec3; 3]) -> [[Vec3; 3]; 2] { [a, [at3(-a[0].x, a[0].y, a[0].z), at3(-a[1].x, a[1].y, a[1].z), at3(-a[2].x, a[2].y, a[2].z)]] }
+/// Upright, with the arms down.
+fn Build.stands(b: Build, at: Vec3, yaw: f32) -> Figure {
+    let low = at3(0.32, -0.29, -0.9)
+    Figure { at, yaw, arms: both_arms([at3(0.36, 0.0, -1.0), low, low]), feet: [b.foot_at(at, yaw, 0), b.foot_at(at, yaw, 1)], aims: [yaw, yaw] }
+}
+/// Where the ankle of a foot goes that stands there and points its toes down, or its heel: it turns about the ball, or about the heel.
+fn Build.tipped(b: Build, foot: Vec3, yaw: f32, toes: f32) -> Vec3 {
+    let a = b.ankle * b.k
+    let rolls = if toes > 0.0 { at3(0.0, -1.5 * a, -a) } else { at3(0.0, 0.5 * a, -a) }
+    foot.plus(about_z(rolls, yaw)).minus(about_z(Mat4.turned(Vec3.axis(0), toes).direction(rolls), yaw))
+}
+/// The one becomes the other, but for where they are, and the feet.
+fn Figure.toward(mut f: Figure, g: Figure, w: f32) {
+    f.lift = between_places(f.lift, g.lift, w)
+    f.hip = between_places(f.hip, g.hip, w)
+    f.chest = between_places(f.chest, g.chest, w)
+    f.head = between_places(f.head, g.head, w)
+    f.seated = mix_of(f.seated, g.seated, w)
+    f.stretch = mix_of(f.stretch, g.stretch, w)
+    for i in 0..2 { f.arm_to(i, g.arms[i], w) }
+}
+fn Figure.arm_to(mut f: Figure, side: u64, a: [Vec3; 3], w: f32) { for k in 0..3 { f.arms[side][k] = between_ways(f.arms[side][k], a[k], w) } }
+
+/// The turns of the trunk, seen from Root: of the hips, the chest and the head.
+priv fn trunk_turns(f: Figure) -> (Mat4, Mat4, Mat4, Mat4) {
+    let hip = turned_by(f.hip)
+    let chest = hip.times(turned_by(f.chest))
+    let neck = chest.times(turned_by(f.head.times(0.4)))
+    (hip, chest, neck, neck.times(turned_by(f.head.times(0.6))))
+}
+fn Build.hip_joint(b: Build, f: Figure, hip: Mat4, n: u64) -> Vec3 { b.joint(HIP).plus(f.lift).plus(hip.direction(b.joint(n).minus(b.joint(HIP)))) }
+/// Where a joint of the upper body is, seen from Root; and which way something is from there, seen from the chest.
+fn Build.way_from(b: Build, f: Figure, n: u64, to: Vec3) -> Vec3 {
+    let (hip, chest, _, _) = trunk_turns(f)
+    let from = b.hip_joint(f, hip, CHEST).plus(chest.direction(b.joint(n).minus(b.joint(CHEST))))
+    unturn(chest, b.seen(f, to).minus(from))
+}
+/// The directions of an arm whose wrist is at a place that is seen from the chest, as if the chest rested, in parts of the whole height. The elbow goes to `elbow`.
+fn Build.arm_at(b: Build, side: u64, wrist: Vec3, elbow: Vec3) -> [Vec3; 3] {
+    let m: f32 = if side == 0 { 1.0 } else { -1.0 }
+    let from = b.joint(ARM_L + side * OTHER_SIDE)
+    let to = b.joint(CHEST).plus(at3(wrist.x * m, wrist.y, wrist.z).times(b.tall))
+    let (p, q) = bend_to(from, to, b.arm, b.fore, at3(elbow.x * m, elbow.y, elbow.z))
+    [p, q, q]
+}
+/// The hips go down as far as the feet need it.
+fn Build.reaches(b: Build, mut f: Figure) {
+    let hip = turned_by(f.hip)
+    let most = b.leg() * 0.9995
+    let low: f32 = 0.0
+    for side in 0..2u64 {
+        let from = b.hip_joint(f, hip, THIGH_L + side * OTHER_SIDE)
+        let to = b.seen(f, f.feet[side])
+        let off = at3(to.x - from.x, to.y - from.y, 0.0).length().min(most * 0.85)
+        low = low.max(from.z - to.z - (most * most - off * off).sqrt())
+    }
+    f.lift.z -= low.min(b.leg() * 0.6)
+}
+/// What each bone's own place and turn are, in the order of `standard_bones`. `last`: as they were at the frame before.
+fn Build.lay(b: Build, f: Figure, last: [Stand]) -> Vec<Stand> {
+    let from = b.pivot(f)
+    let f = b.footed(f, from)
+    let (hip, chest, neck, head) = trunk_turns(f)
+    let turns: Vec<Mat4> = [Mat4.identity(); 17].to_vec()
+    turns[HIP] = hip
+    turns[CHEST] = chest
+    turns[NECK] = neck
+    turns[HEAD_BONE] = head
+    for side in 0..2u64 {
+        let a = ARM_L + side * OTHER_SIDE
+        let t = Mat4.identity()
+        for k in 0..3u64 {
+            t = t.times(arc_of(b.limbs[a + k].rest.direction(Vec3.axis(1)), unturn(t, f.arms[side][k])))
+            turns[a + k] = chest.times(t)
+        }
+        let l = THIGH_L + side * OTHER_SIDE
+        let from = b.hip_joint(f, hip, l)
+        let aim = turn_between(f.yaw, f.aims[side])
+        let out: f32 = if side == 0 { 0.12 } else { -0.12 }
+        let (p, q) = bend_to(from, b.seen(f, f.feet[side]), b.thigh, b.shin, way_ahead(aim * 0.5).plus(at3(out, 0.0, 0.0)))
+        turns[l] = hip.times(arc_of(b.limbs[l].rest.direction(Vec3.axis(1)), unturn(hip, p)))
+        turns[l + 1] = turns[l].times(arc_of(b.limbs[l + 1].rest.direction(Vec3.axis(1)), unturn(turns[l], q)))
+        turns[l + 2] = Mat4.turned(Vec3.axis(2), aim).times(Mat4.turned(Vec3.axis(0), f.toes[side]))
+    }
+    let root = b.limbs[0].own
+    let thin = 1.0 / f.stretch.sqrt()
+    let out: Vec<Stand> = [Stand { at: f.at.plus(at3(0.0, 0.0, from * (1.0 - f.stretch) * b.k)), turn: at3(root.turn.x, root.turn.y, f.yaw), scale: at3(root.scale.x * thin, root.scale.y * thin, root.scale.z * f.stretch) }]
+    for n in 1..17u64 {
+        let l = b.limbs[n]
+        let new = mirrored(turns[l.up]).times(turns[n]).times(l.rest)
+        let at = start_of(l.rest)
+        if n == HIP { at = at.plus(f.lift) }
+        new.m[12] = at.x
+        new.m[13] = at.y
+        new.m[14] = at.z
+        let p = l.back.times(new).parted(last[n].turn)
+        out.push(Stand { at: if n == HIP { p.at } else { l.own.at }, turn: p.turn, scale: l.own.scale })
+    }
+    out
+}

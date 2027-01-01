@@ -15,6 +15,7 @@ extern service Shim {
     fn picture(slot: u32, w: u32, h: u32, rgba: [u8]) -> i32 = "bee_view_picture"
     fn picture_parts(slot: u32, at: [u32], rgba: [u8]) -> i32 = "bee_view_picture_parts"
     fn picture_drop(slot: u32) -> () = "bee_view_picture_drop"
+    fn letters(which: u32, mut out: [u8]) -> std.ffi.CSize = "bee_view_letters"
     fn trace_can() -> i32 = "bee_trace_can"
     fn trace_scene(which: u32, things: [u32], matters: [f32], lamps: [f32], numbers: [f32], nets: [u32], how: [f32]) -> i32 = "bee_trace_scene"
     fn trace_sky(which: u32, dots: [u8], w: u32, h: u32, light: i32, parts: [f32], rows: [f32]) -> i32 = "bee_trace_sky"
@@ -22,10 +23,19 @@ extern service Shim {
     fn trace_state(mut out: [u32]) -> () = "bee_trace_state"
     fn trace_owes() -> u32 = "bee_trace_owes"
     fn trace_picture(camera: [f32], w: u32, h: u32, clean: u32, noise: f32) -> i32 = "bee_trace_picture"
+    fn trace_turn(camera: [f32], from: u32, mid: u32, end: u32, asks: u32) -> i32 = "bee_trace_turn"
     fn trace_keep(on: u32) -> () = "bee_trace_keep"
     fn trace_goes(mut out: [u32]) -> () = "bee_trace_goes"
     fn trace_ask() -> () = "bee_trace_ask"
     fn trace_read(mut out: [f32], from: u64, mut samples: [u32]) -> i32 = "bee_trace_read"
+}
+
+/// A font that comes with BeeModel for what is written in films: 0 the fat one, 1 the round one.
+pub fn font(which: u32) -> Vec<u8> needs { Shim } {
+    let nothing: Vec<u8> = []
+    let out: Vec<u8> = Vec.filled(Shim.letters(which, mut nothing).to_u64(), 0)
+    let _ = Shim.letters(which, mut out)
+    out
 }
 
 /// A view: its camera, and where it is in the window, in pixels. `inside`: the camera of the scene that it looks through.
@@ -470,9 +480,10 @@ priv fn covered(mut v: View, s: bee_scene.Scene, o: bee_scene.Object, l: bee_sce
 priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     let list: Vec<Drawn> = []
     let edges = s.cutters()
+    let veil = s.veil()
     for i in 0..s.objects.len() {
         let o = s.objects[i]
-        if !o.is_there() || !o.visible || o.what != .Mesh || o.shown >= s.meshes.len() || o.looks.is_empty() { continue }
+        if !o.shows(veil) || o.what != .Mesh || o.shown >= s.meshes.len() || o.looks.is_empty() { continue }
         // The one in edit mode has its edges and faces drawn over it: a line around it would hide them.
         let edited = s.editing == .Some(i)
         let how = (if o.selected && !edited { 1u32 } else { 0u32 }) | (if edges[i] && !edited { 2u32 } else { 0u32 })
@@ -502,7 +513,8 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         let o: view bee_scene.Object = s.objects[d.object]
         let wear = if tinted { 0u32 } else { v.worn.wear(s, o.looks[d.look], o.mesh, s.meshes[o.shown].is_mapped()) }
         let look = if tinted { bee_scene.Look { color: [1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.8 } } else { o.looks[d.look] }
-        push_object(o, d, look, s.active == .Some(d.object), cover, wear, mut objects)
+        let fine: f32 = if look.toon.ink > 0.0 { s.broadest_line(d.object) } else { 0.0 }
+        push_object(o, d, look, s.active == .Some(d.object), cover, wear, fine, mut objects)
         if i > 0 && list[i - 1].slot == d.slot && list[i - 1].how == d.how {
             let n = runs.len()
             runs[n - 2] += 1
@@ -521,7 +533,7 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     Shim.scene(objects, runs, balls, nets) != 0
 }
 /// 28 floats, as `common.glsl` reads them.
-priv fn push_object(o: bee_scene.Object, d: Drawn, l: bee_scene.Look, active: bool, cover: [f32; 4], wear: u32, mut out: Vec<f32>) {
+priv fn push_object(o: bee_scene.Object, d: Drawn, l: bee_scene.Look, active: bool, cover: [f32; 4], wear: u32, fine: f32, mut out: Vec<f32>) {
     let m = o.place.m
     // With which object it is, for the line around all of its parts; and that line's colour.
     let line: u32 = if d.how & 1 == 0 { 0 } else if active { 2 } else { 1 }
@@ -530,9 +542,16 @@ priv fn push_object(o: bee_scene.Object, d: Drawn, l: bee_scene.Look, active: bo
         m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14],
         l.color[0], l.color[1], l.color[2], state,
         l.metallic, l.roughness, std.f32.from_bits(glow(l)), l.glass + (1.0 - l.glass) * (1.0 - l.alpha),
-        cover[0], cover[1], cover[2], cover[3], std.f32.from_bits(wear), 0.0, 0.0, 0.0,
+        cover[0], cover[1], cover[2], cover[3], std.f32.from_bits(wear), std.f32.from_bits(drawn_as(l.toon)), std.f32.from_bits(ink_as(l.toon)), fine,
     ]
     for f in all { out.push(f) }
+}
+/// How something is drawn, as `toon_of` in `common.glsl` reads it: its steps, the darkest of them, and how broad its line is.
+fn drawn_as(t: bee_scene.Toon) -> u32 { t.steps | (t.dark * 1023.0).round().to_u32() << 3 | (t.ink * 1024.0).round().to_u32() << 16 }
+/// Ten bits for each colour of its ink, as the screen has them.
+fn ink_as(t: bee_scene.Toon) -> u32 {
+    let k = t.ink_color
+    (k[0] * 1023.0).round().to_u32() | (k[1] * 1023.0).round().to_u32() << 10 | (k[2] * 1023.0).round().to_u32() << 20
 }
 /// Ten bits for each colour, up to three times as bright as white paper.
 priv fn glow(l: bee_scene.Look) -> u32 {

@@ -9,7 +9,7 @@
 
 #define FRAMES BEE_FRAMES
 #define THING 44u // words, as in plan.rt and trace.glsl
-#define MATTER 16u
+#define MATTER 24u
 #define LAMP 24u
 #define CAMERA 20u
 #define JOBS 8u
@@ -53,6 +53,9 @@ static Scene live, still_life; // what the views show; and what a picture is mad
 static double paths_of[FRAMES];
 static Job job[JOBS], shot; static uint32_t jobs; static BeeBuf bath; // how light becomes a picture, as bath.rt has it in numbers
 #define BATH (8u + 4u * 65u + 13u + 6u + 4u * (5u + 1025u))
+// With motion blur: the scene is as it is at one moment, and the samples up to `end` are for that; those before `mid` go into the first half of
+// the picture, the others into the second. Then the next moment is waited for. `asks`: which tiles are calm is asked only at its end.
+static struct { bool on, asks; uint32_t from, mid, end; } turn;
 static uint32_t rounds, done_a, done_b; // of the picture: passes over it; and samples in each of its halves
 static struct { BeeBuf b; bool asked, there; uint32_t frame, a, b_, form /* 0 all of both halves; 1 the light alone, and that without its grain; 2 the light alone */; } back; // on its way to the processor
 // The grain goes out of a picture on the GPU too, where that can do it: tidy.comp and fit.comp, which do what clean.rt does.
@@ -204,7 +207,7 @@ int32_t bee_trace_picture(const float *v, size_t n, uint32_t w, uint32_t h, uint
     // The GPU may still be at the last one: but what it does, it does in the order in which it was told.
     if (shot.room.b && keeps) { forget(); kept.room = shot.room; kept.back = back.b; kept.sheet = neat.sheet; kept.spare = neat.spare; kept.out = neat.out; kept.w = shot.w; kept.h = shot.h; kept.whole = neat.want; shot.room = (Room){}; back.b = (BeeBuf){}; memset(&neat, 0, sizeof neat); }
     scrap();
-    back.asked = back.there = false; back.form = 0; rounds = done_a = done_b = 0;
+    back.asked = back.there = false; back.form = 0; rounds = done_a = done_b = 0; memset(&turn, 0, sizeof turn);
     if (!n) return 1;
     if (!rays || n != CAMERA || !w || !h || w > 32768 || h > 32768) return 0;
     const VkDeviceSize half = (VkDeviceSize)w * h * GRAIN;
@@ -231,6 +234,13 @@ int32_t bee_trace_picture(const float *v, size_t n, uint32_t w, uint32_t h, uint
     forget();
     // No tile is calm yet. The marks are new for each picture: the GPU may still be writing those of the last one.
     if (noise > 0 && calm_pipe && bee_buf_new(&calm.marks, (VkDeviceSize)((w + 31) / 32) * ((h + 31) / 32) * 4 + 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true)) { memset(calm.marks.p, 0, calm.marks.size); calm.at = address(calm.marks.b); calm.noise = noise; } else calm.marks = (BeeBuf){};
+    return 1;
+}
+// The scene that was given last shows the next moment of that picture, seen from there: its samples from `from` to `end` are of that. 1 fine; 0 that can't be.
+int32_t bee_trace_turn(const float *v, size_t n, uint32_t from, uint32_t mid, uint32_t end, uint32_t asks) {
+    if (!shot.room.b || n != CAMERA || from != shot.done || shot.row || mid < from || end < mid || end == from) return 0;
+    memcpy(shot.camera, v, sizeof shot.camera);
+    turn.on = true; turn.asks = asks != 0; turn.from = from; turn.mid = mid; turn.end = end;
     return 1;
 }
 // How many samples are done, and of how many; whether it can't go on.
@@ -457,9 +467,10 @@ static void develop(VkCommandBuffer c, unsigned f, double *paths) {
     // how many rays its tiles have had that these weren't all.
     uint32_t left = 0; if (marked) for (uint32_t ty = 0; ty < down; ty++) left += live[ty];
     if (marked && !left && !j->row && done_a && done_b && j->done < x->samples) { const uint32_t rest = x->samples - j->done; j->done += rest; done_a += rest / 2; done_b += rest - rest / 2; }
-    while (*paths > 0 && j->done < x->samples) {
-        uint32_t count = j->done < 1 ? 1 : j->done > 16 ? 16 : j->done; if (count > x->samples - j->done) count = x->samples - j->done;
-        const uint32_t half = rounds & 1; const Level *l = &j->level[half];
+    const uint32_t until = turn.on && turn.end < x->samples ? turn.end : x->samples;
+    while (*paths > 0 && j->done < until) {
+        uint32_t count = j->done < 1 ? 1 : j->done > 16 ? 16 : j->done; const uint32_t half = turn.on ? j->done >= turn.mid : rounds & 1, to = turn.on && !half && turn.mid < until ? turn.mid : until; if (count > to - j->done) count = to - j->done;
+        const Level *l = &j->level[half];
         // As many rows as there is time for, eight at a time, and eight at least.
         uint32_t rows = 0; double did = 0, idle = 0;
         while (j->row + rows < l->h) {
@@ -476,7 +487,7 @@ static void develop(VkCommandBuffer c, unsigned f, double *paths) {
         if (pass) { j->row = 0; j->done += count; *(half ? &done_b : &done_a) += count; rounds++; }
         wait_for(c, CS_STAGE, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, CS_STAGE | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
         // Which tiles are calm now: asked after every pass, as film.rt does it, so that it is the same picture however fast it goes.
-        if (pass && calm.noise > 0 && done_a && done_b && j->done >= 32 && j->done < x->samples) {
+        if (pass && calm.noise > 0 && done_a && done_b && j->done >= 32 && j->done < x->samples && (!turn.on || (turn.asks && j->done == turn.end))) {
             const struct { uint64_t grains, marks; uint32_t wide, high, across; float noise; } say = {j->room.at, calm.at, j->w, j->h, across, calm.noise};
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, calm_pipe);
             vkCmdPushConstants(c, layout, push_stages, 0, sizeof say, &say);
@@ -531,14 +542,14 @@ void bee_trace_record(VkCommandBuffer c, unsigned f) {
         paths_of[f] = fits_of[f] = idle_of[f] = 0; fit_more[f] = false;
     }
     // A picture first: the views wait for it.
-    const bool picture = shot.room.b && still_life.things && (shot.done < still_life.samples || back.asked || (neat.want && neat.stage < 3 && done_a && done_b));
+    const bool picture = shot.room.b && still_life.things && ((shot.done < still_life.samples && !(turn.on && shot.done >= turn.end)) || back.asked || (neat.want && neat.stage < 3 && done_a && done_b));
     const bool can = !live.full || live.full != live.version;
     bool more = false; for (uint32_t i = 0; i < jobs && can; i++) more = more || (job[i].room.b && (job[i].fresh || job[i].done < live.samples));
     // But for one that has nothing to show yet, which gets every other frame then: both go on while something moves.
-    static bool turn = false; turn = !turn;
+    static bool other = false; other = !other;
     bool blank = false; for (uint32_t i = 0; i < jobs; i++) blank = blank || (job[i].room.b && (job[i].fresh || !job[i].shown));
     if (!picture && !(more && jobs && live.things)) return;
-    const bool views = more && jobs && live.things && (!picture || (blank && turn));
+    const bool views = more && jobs && live.things && (!picture || (blank && other));
     Scene *x = views ? &live : &still_life;
     bool full = false;
     if (!made(c, f, x, &full)) {

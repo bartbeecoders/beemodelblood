@@ -1,0 +1,163 @@
+/// What is underfoot: the tops of all that stands still near somebody who does ready actions, so that feet stand on steps and hills, and what a
+/// hand puts down lies on something.
+namespace bee_scene
+
+/// The triangles that look up, in the scene, and boxes to find them by.
+/// `parts`: from which point on they are those of which object.
+struct Ground { points: Vec<Vec3> = [], woods: Woods = Woods { triangles: [], boxes: [] }, parts: Vec<(u32, u64)> = [] }
+/// Steeper than this nobody stands: how much of the way up is in the direction that a side looks to.
+priv const STEEP: f32 = 0.55
+/// So much of a leg can somebody step up at once, and down.
+const STEP_UP: f32 = 0.55
+const STEP_DOWN: f32 = 0.65
+
+/// Somebody can stand on it: it belongs to nobody, and nothing moves it.
+priv fn is_firm_ground(s: Scene, i: u64, edges: [bool], held: Vec<u64>) -> bool {
+    let o = s.objects[i]
+    o.is_there() && o.what == .Mesh && o.visible && !o.absent && !edges[i] && !held.contains(i) && s.somebody_of(i).is_none() && !s.is_led(i) && !falls_itself(s, i)
+}
+/// All of it that is within `low` and `high`, as seen from above. What is smaller than `least` both ways is stepped over.
+fn Scene.ground_in(s: Scene, low: Vec3, high: Vec3, least: f32) -> Ground { s.ground_but(low, high, least, Set.new()) }
+/// The same without what is in these folders.
+fn Scene.ground_but(s: Scene, low: Vec3, high: Vec3, least: f32, veil: Set<u32>) -> Ground {
+    let out = Ground {}
+    let edges = s.cutters()
+    let held = s.held_things()
+    let l: Vec<[u32; 3]> = []
+    let cut: Vec<[u32; 3]> = []
+    for i in 0..s.objects.len() {
+        if !is_firm_ground(s, i, edges, held) || veil.contains(s.objects[i].folder) { continue }
+        let nth = if s.meshes[s.objects[i].shown].points.is_empty() { s.objects[i].mesh } else { s.objects[i].shown }
+        let m: view Mesh = s.meshes[nth]
+        if m.points.is_empty() { continue }
+        let to = place_now(s, i)
+        let a = to.point(m.points[0])
+        let b = a
+        let all: Vec<Vec3> = Vec.with_capacity(m.points.len())
+        for p in m.points {
+            let q = to.point(p)
+            a = Vec3.new(a.x.min(q.x), a.y.min(q.y), a.z.min(q.z))
+            b = Vec3.new(b.x.max(q.x), b.y.max(q.y), b.z.max(q.z))
+            all.push(q)
+        }
+        if a.x > high.x || b.x < low.x || a.y > high.y || b.y < low.y || b.x - a.x < least || b.y - a.y < least { continue }
+        // A thing that is turned inside out by its scale still has its top above.
+        let sign: f32 = if to.volume() < 0.0 { -1.0 } else { 1.0 }
+        let first = out.points.len().to_u32()
+        let any = false
+        for f in 0..m.count() {
+            let c = face(m, f)
+            let _ = m.cut(f, mut cut)
+            for t in cut {
+                let k: [u32; 3] = [c[t[0].to_u64()], c[t[1].to_u64()], c[t[2].to_u64()]]
+                let (p, q, r) = (all[k[0].to_u64()], all[k[1].to_u64()], all[k[2].to_u64()])
+                if p.x.max(q.x).max(r.x) < low.x || p.x.min(q.x).min(r.x) > high.x || p.y.max(q.y).max(r.y) < low.y || p.y.min(q.y).min(r.y) > high.y { continue }
+                let n = q.minus(p).cross(r.minus(p))
+                if !(n.z * sign > STEEP * n.length()) { continue }
+                l.push([first + k[0], first + k[1], first + k[2]])
+                any = true
+            }
+        }
+        if any {
+            out.points.append_copy(all)
+            out.parts.push((first, i))
+        }
+    }
+    if !l.is_empty() { out.woods = in_boxes(out.points, move l) }
+    out
+}
+fn Ground.is_none(g: Ground) -> bool { g.woods.boxes.is_empty() }
+/// The highest place on it below `from` and not deeper than `down` below that: how high, and which way it looks.
+fn Ground.under(g: Ground, x: f32, y: f32, from: f32, down: f32) -> Option<(f32, Vec3)> { if g.part_under(x, y, from, down) is .Some(h) { .Some((h.0, h.1)) } else { .None } }
+/// The same, and which object that is.
+fn Ground.part_under(g: Ground, x: f32, y: f32, from: f32, down: f32) -> Option<(f32, Vec3, u64)> {
+    if g.woods.boxes.is_empty() { return .None }
+    let best: Option<(f32, Vec3, u32)> = .None
+    let floor = from - down
+    let todo: Vec<u64> = [0]
+    while todo.try_pop() is .Some(k) {
+        let b = g.woods.boxes[k]
+        if x < b.low.x || x > b.high.x || y < b.low.y || y > b.high.y || b.low.z > from || b.high.z < floor { continue }
+        if b.first > 0 {
+            todo.push(b.first)
+            todo.push(b.first + 1)
+            continue
+        }
+        for i in b.from..b.to {
+            let t = g.woods.triangles[i]
+            let (p, q, r) = (g.points[t[0].to_u64()], g.points[t[1].to_u64()], g.points[t[2].to_u64()])
+            let e = q.minus(p)
+            let f = r.minus(p)
+            let det = e.x * f.y - e.y * f.x
+            if det.abs() < 1.0e-12 { continue }
+            let (dx, dy) = (x - p.x, y - p.y)
+            let u = (dx * f.y - dy * f.x) / det
+            let v = (e.x * dy - e.y * dx) / det
+            // A hair more, so that nobody falls through where two meet.
+            if u < -1.0e-4 || v < -1.0e-4 || u + v > 1.0001 { continue }
+            let z = p.z + e.z * u + f.z * v
+            if z > from || z < floor { continue }
+            floor = z
+            let n = e.cross(f).unit()
+            best = .Some((z, if n.z < 0.0 { n.times(-1.0) } else { n }, t[0]))
+        }
+    }
+    let .Some(b) = best else { return .None }
+    .Some((b.0, b.1, part_with(g.parts, b.2)))
+}
+/// Which object a point is of.
+fn part_with(parts: [(u32, u64)], point: u32) -> u64 {
+    let k = parts.len()
+    while k > 1 && parts[k - 1].0 > point { k -= 1 }
+    if k == 0 { 0 } else { parts[k - 1].1 }
+}
+
+/// How high the ground is along a way, at each half step; empty if that doesn't matter. `asked`: the end was said as a place.
+fn heights_along(b: Build, g: Ground, way: [Stretch], asked: bool) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if g.is_none() || way.is_empty() { return out }
+    let leg = b.leg() * b.k
+    let from = way[0].from.at.z
+    let to = way[way.len() - 1].to.at.z
+    let n = (steps_in(way) * 2.0).ceil().to_u64()
+    let was = from
+    let last = from
+    for i in 0..n + 1 {
+        let p = spot_after(way, (i.to_f32() * 0.5).min(steps_in(way))).at
+        // Where there is none it goes as it was asked to.
+        let base = was + p.z - last
+        last = p.z
+        was = if g.under(p.x, p.y, was + STEP_UP * leg, (STEP_UP + STEP_DOWN) * leg) is .Some(h) { h.0 } else { base }
+        out.push(was)
+    }
+    // Somebody who shall go up into the air does; but nobody goes to where the ground is above them.
+    if asked && to > was + 0.3 * leg { return [] }
+    out
+}
+priv fn high_at(high: [f32], x: f32) -> f32 {
+    let n = high.len() - 1
+    let u = (x * 2.0).max(0.0).min(n.to_f32())
+    let i = std.num.min(u.to_u64(), n)
+    mix_of(high[i], high[std.num.min(i + 1, n)], u - i.to_f32())
+}
+/// So high is the body after so many steps: evened out, as somebody on stairs goes up.
+fn height_after(high: [f32], x: f32) -> f32 {
+    let e = (x * 2.0).min((high.len() - 1).to_f32() - x * 2.0).max(0.0).min(1.0)
+    mix_of(high_at(high, x), (high_at(high, x - 0.5) + high_at(high, x) + high_at(high, x + 0.5)) / 3.0, e)
+}
+/// Where an ankle is over the ground there, and how far the toes point down on it. `z`: how high somebody is who stands there.
+fn Build.on_ground(b: Build, g: Ground, foot: Vec3, z: f32, yaw: f32) -> (Vec3, f32) {
+    let leg = b.leg() * b.k
+    let .Some(h) = g.under(foot.x, foot.y, z + STEP_UP * leg, (STEP_UP + STEP_DOWN) * leg) else { return (foot, 0.0) }
+    let rise = -h.1.dot(way_ahead(yaw)) / h.1.z.max(0.3)
+    (at3(foot.x, foot.y, h.0 + foot.z - z), -(rise.atan2(1.0) * DEG).max(-35.0).min(35.0))
+}
+/// Both feet of somebody who stands there come down on the ground.
+fn Build.plants(b: Build, g: Ground, mut f: Figure, w: f32) {
+    if g.is_none() { return }
+    for side in 0..2u64 {
+        let (p, toes) = b.on_ground(g, f.feet[side], f.at.z, f.aims[side])
+        f.feet[side].z = mix_of(f.feet[side].z, p.z, w)
+        f.toes[side] += toes * w
+    }
+}

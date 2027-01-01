@@ -16,6 +16,8 @@ pub struct Look {
     pub ior: f32 = 1.5
     pub coat: f32 = 0.0
     pub coat_roughness: f32 = 0.03
+    /// Drawn rather than real: see `toon.blood`.
+    pub toon: Toon = Toon {}
     pub cover: Option<Cover> = .None
     /// What works out its colour, metallic and roughness for each place, where a line goes to those: its place among the
     /// scene's nets.
@@ -73,6 +75,12 @@ pub struct Object {
     priv posed: Option<i32> = .None
     /// The number of the folder that it is in, or 0.
     pub folder: u32 = 0
+    /// The number of the film's source that it comes from, or 0: see `sources.blood`.
+    pub source: u32 = 0
+    /// How much it is squashed when it hits something, and stretched when it is fast: see `spring.blood`.
+    pub squash: f32 = 0.0
+    /// How it sounds when something hits it: see `ringing.blood`.
+    pub sounds: str = ""
     /// "" for none. A group is there as long as something is in it.
     pub group: str = ""
     pub modifiers: Vec<Modifier> = []
@@ -109,11 +117,20 @@ pub struct Scene {
     /// See `folder.blood`; and how they were before the open transaction, if it changed them.
     pub folders: Vec<bee_files.Folder> = []
     priv folders_were: Option<Vec<bee_files.Folder>> = .None
+    /// The film that is made of it: see `shots.blood`; how that was before the open transaction, if it changed it; and the number of the
+    /// shot that is looked at, or 0.
+    pub movie: bee_files.Movie = bee_files.Movie {}
+    priv movie_were: Option<bee_files.Movie> = .None
+    pub shot: u32 = 0
+    /// Bones aren't shown, and a click doesn't find them. No file says so.
+    pub boneless: bool = false
     /// Those that lie on surfaces.
     pub pictures: Vec<Picture> = []
     /// What the open transaction painted of them; and see `Scene.strokes`.
     priv paints_were: Vec<Repainting> = []
     priv strokes: u64 = 0
+    /// What the film sounds of. They are only added, and found by their names: see `hearing.blood`.
+    pub sounds: Vec<bee_files.Sound> = []
     /// Of nodes, for materials; and which one of the file each is. Those are only added too, but see `put_net`.
     pub nets: Vec<NodeNet> = []
     priv net_origins: Vec<Option<u32>> = []
@@ -131,7 +148,15 @@ pub struct Scene {
     priv film_was: Option<Span> = .None
     /// The frame that is shown.
     priv now: i32 = 1
+    /// While it plays and a drawing stays for some frames: the one that all but the cameras shows. See `timing.blood`.
+    priv held: Option<i32> = .None
+    /// While a picture with motion blur is made: see `blur.blood`.
+    priv exposing: Option<Exposing> = .None
     priv falls: Falls = Falls {}
+    /// Those that are squashed or stretched now: where they would be without that, and where they are.
+    priv sprung: Vec<(u64, Mat4, Mat4)> = []
+    /// What is heard of what happens in it: see `happening.blood`. Never saved.
+    priv ears: Ears = Ears {}
     /// What the file has and isn't shown yet.
     pub missing: Vec<str>
     /// Places among the meshes whose mesh is another one than it was.
@@ -158,6 +183,8 @@ pub struct Scene {
     /// Of what bones bend: how those were then, and how much each has of each point, one for each modifier. Never saved.
     priv rigs: Map<u64, Vec<Option<Result<Rig, str>>>> = Map.new()
     priv fleshes: Map<u64, Vec<Option<Flesh>>> = Map.new()
+    /// Of what is a part of a face: how that looked then, one for each modifier. Never saved.
+    priv faces: Map<u64, Vec<Option<[f32; 12]>>> = Map.new()
     /// Edges that were rounded in what an object shows. Never saved.
     priv blends: Map<u64, Vec<bee_exact.Patch>> = Map.new()
     /// How pictures of it are made: see `set_up`. And how that was before the open transaction, if it changed it.
@@ -170,6 +197,11 @@ const SWIFT: u64 = 60_000
 
 /// Works out what follows from what was changed: where objects are, and what they show. `all`: also what takes long.
 pub fn Scene.settle(mut s: Scene, all: bool) {
+    unspring(mut s)
+    settle_places(mut s, all)
+    spring(mut s)
+}
+priv fn settle_places(mut s: Scene, all: bool) {
     let moved = std.mem.take(mut s.moved)
     let remade = std.mem.take(mut s.remade)
     if moved.is_empty() && remade.is_empty() && !(all && !s.late.is_empty()) { return }
@@ -199,6 +231,7 @@ priv fn bring_along(mut s: Scene, moved: [u64], remade: [u64], all: bool) {
         for m in s.objects[k].modifiers { if shape_from(m) is .Some(o) && o < n && (went[k] || went[o]) { due[k] = true } }
     }
     bend_along(mut s, went, mut due)
+    faces_along(s, mut due)
     let more = true
     while more {
         more = false
@@ -348,6 +381,7 @@ priv fn work_out(mut s: Scene, i: u64, waits: [bool]) {
             s.free.push(had)
         }
     }
+    let _ = s.faces.remove(i)
     if !any || s.objects[i].gone || s.objects[i].what != .Mesh || !s.objects[i].modifiers.any({ m => m.on && m.kind == SKELETON }) {
         let _ = s.rigs.remove(i)
         let _ = s.fleshes.remove(i)
@@ -362,6 +396,8 @@ priv fn work_out(mut s: Scene, i: u64, waits: [bool]) {
     } }
     let others: Vec<Option<Other>> = []
     for m in s.objects[i].modifiers { others.push(other_of(s, i, m)) }
+    let looks = faces_of(s, i)
+    if !looks.is_empty() { s.faces.insert(i, looks) }
     let rigs = rigs_of(s, i, .None)
     let fleshes = s.fleshes.remove(i) ?? []
     let told = told_by(s, i, s.objects[i].modifiers)
@@ -455,6 +491,12 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
     s.setup = move setup
     s.folders = mended(f.folders)
     s.film = film_of(f)
+    s.movie = movie_of(f, s.folders, f.things.len())
+    s.sounds = sounds_of_file(f)
+    for k in s.movie.shots {
+        s.film.first = std.num.min(s.film.first, k.start)
+        s.film.last = std.num.max(s.film.last, shot_end(k) - 1)
+    }
     let broken: u64 = 0
     for shape in f.shapes {
         if Mesh.from_shape(shape) is .Some(m) { s.meshes.push(move m) } else {
@@ -475,6 +517,7 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
         if s.setup.around.is_none() { s.missing.push("the photograph all around (it is no HDR, EXR, PNG or JPEG, or damaged)") }
     }
     let worn = worn_in(s, f)
+    let toons = toons_in(f)
     let bare: u64 = 0
     let strange: Set<u32> = Set.new()
     let unable: Vec<u64> = Vec.filled(KINDS.len() + 1, 0)
@@ -486,7 +529,7 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             let m = t.modifiers[k]
             if known_of(t, k) is .Some(got) { modifiers.push(got) } else if m.on { unable[std.num.min(m.kind.to_u64(), KINDS.len())] += 1 }
         }
-        let (looks, called) = made_in(t, i, pictures, worn)
+        let (looks, called) = made_in(t, i, pictures, worn, toons)
         for l in looks {
             if l.odd.is_some() { bare += 1 }
             if l.odd_net is .Some(k) { let _ = strange.insert(k) }
@@ -497,7 +540,7 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
             name: t.name.clone(), what: if t.lamp.is_some() { .Other } else { .Mesh }, origin: .Some(i), lamp: t.lamp.clone(), mesh, share: mesh, shown: mesh,
             at: Vec3.of(t.at), turn: Vec3.of(t.turn), scale: Vec3.of(t.scale), hung: if t.parent is .Some(p) { .Some(Hung { to: p.thing.to_u64(), fix: Mat4.of_rows(p.fix) }) } else { .None },
             selected: t.selected, locked: t.locked, visible: t.visible, smooth: t.smooth, folder: if s.folder(t.folder).is_some() { t.folder } else { 0 }, group, modifiers, rigid: Rigid.of(t.rigid), joint: if t.joint is .Some(j) { j.values.clone() } else { [] }, field: Field.of(t.field), links: links_of(t), pullers: [if l is .Some(k) { .Some(k.to_u64()) } else { .None } for l in t.pullers], looks, called, place: Mat4.identity(),
-            absent: t.absent, unseen: t.unseen, shadowless: t.shadowless, kept_from: t.kept_from.to_u32(),
+            absent: t.absent, unseen: t.unseen, shadowless: t.shadowless, kept_from: t.kept_from.to_u32(), source: if s.source_at(t.source) is .Some(k) && s.movie.sources[k].kind == OF_MODEL { t.source } else { 0 }, squash: if t.squash >= 0.0 && t.squash <= SQUASHES { t.squash } else { 0.0 }, sounds: plain_line(t.sounds),
         })
     }
     let (motions, odd_tracks) = motions_in(f.tracks)

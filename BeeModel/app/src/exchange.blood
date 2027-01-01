@@ -5,10 +5,10 @@ namespace beemodel
 struct Job { id: u64, path: str, what: Wanted }
 /// What the page for choosing is there for. `Glance`: a picture for the assistant.
 @derive(Copy, Eq)
-enum For { Import, Export, Picture, Film, Glance }
-enum Wanted { Model(bee_ops.Form, bee_ops.How), Picture, Glance, Export(Parcel) }
+enum For { Import, Export, Picture, Film, Glance, Voice, Sound }
+enum Wanted { Model(bee_ops.Form, bee_ops.How), Picture, Glance, Voice(str), Sound(str, str), Export(Parcel) }
 struct Done { id: u64, path: str, got: Result<Got, str> }
-enum Got { Model(bee_ops.Incoming), Picture(bee_scene.Picture), Glance(Glimpse), Exported(str, Vec<str>) }
+enum Got { Model(bee_ops.Incoming), Picture(bee_scene.Picture), Glance(Glimpse), Voice(str, Vec<u8>), Sound(str, bee_files.Sound, bee_files.Source), Exported(str, Vec<str>) }
 /// The scene as it was when that was asked for, and the pictures of its file. `replace`: a file that is there may go.
 struct Parcel { scene: bee_scene.Scene, had: Vec<bee_files.Picture>, form: bee_ops.Form, how: bee_ops.How, selected: bool, replace: bool }
 /// One that waits for a disk that never answers must not hold up the next import.
@@ -26,14 +26,14 @@ struct Pier { jobs: view std.sync.Channel<Job>, done: view std.sync.Channel<Done
 fn Dock.pier(d: Dock) -> Pier { Pier { jobs: d.jobs, done: d.done } }
 
 /// Reads what is asked for until `Pier.jobs` is closed.
-fn read_jobs(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+fn read_jobs(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     scope {
         let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..READERS { hands.push_linear(fork { read_some(p, d) }) }
         Vec.drain_with(move hands, { move t => std.tasks.Task.join_ok(move t) })
     }
 }
-priv fn read_some(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs } {
+priv fn read_some(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     while (try p.jobs.recv()).ok() is .Some(j) {
         let Job { id, path, what } = move j
         let got: Result<Got, str> = match move what {
@@ -43,6 +43,8 @@ priv fn read_some(p: Pier, d: bee_shell.Desk) needs { bee_window.Waker, std.sys.
                 .Err(why) => .Err(why)
             }
             .Glance => match move bee_shell.read_file(path) { .Ok(l) => match move glimpse(name_of(path), l.data.clone()) { .Ok(g) => .Ok(.Glance(g)), .Err(why) => .Err(why) }, .Err(why) => .Err(why) }
+            .Voice(order) => match move bee_shell.read_file(path) { .Ok(l) => .Ok(.Voice(order, l.data.clone())), .Err(why) => .Err(why) }
+            .Sound(order, programs) => match move bee_shell.read_file(path) { .Ok(l) => match move sound_of_file(path, l.data, programs) { .Ok(s) => .Ok(.Sound(order, move s, told_by_file(path, programs))), .Err(why) => .Err(why) }, .Err(why) => .Err(why) }
             .Model(form, how) => read_one(id, path, form, how, d)
         }
         // Whoever stopped waiting wants no answer either, but the shell counts it.
@@ -183,6 +185,8 @@ struct Trade {
     reach: [Option<bee_scene.Vec3>; 2] = [.None, .None]
     shelf: Option<str> = .None
     skin: Option<Skin> = .None
+    /// What was said with `file.voice`.
+    voice: str = ""
     /// The picture that is read is for the assistant.
     glances: bool = false
     /// A file that the program was started with.
@@ -323,6 +327,14 @@ fn chosen_file(mut m: Model, mut u: bee_ui.Ui, path: str) {
         if begin_glance(mut m, mut u, path) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
         return
     }
+    if m.trade.asks == .Voice {
+        if begin_voice(mut m, mut u, path) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
+        return
+    }
+    if m.trade.asks == .Sound {
+        if begin_sound(mut m, mut u, path) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
+        return
+    }
     if m.trade.asks == .Picture {
         if begin_picture(mut m, mut u, path) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
         return
@@ -372,6 +384,8 @@ fn hear_import(mut m: Model, mut u: bee_ui.Ui) {
                 }
             }
             .Err(why) => .Err("$name can't be ${if m.trade.skin.is_some() || m.trade.glances { "shown" } else { "imported" }}: $why")
+            .Ok(.Voice(order, data)) => hear_voice(mut m, order, name, data)
+            .Ok(.Sound(order, s, told)) => hear_sound(mut m, order, move s, told)
             .Ok(.Picture(p)) => hear_picture(mut m, move p)
             .Ok(.Glance(g)) => .Ok(hear_glance(mut m, move g))
             .Ok(.Model(all)) => {

@@ -1,13 +1,14 @@
 /// The picture that is made of the scene: starting it, looking at it while it grows, how it is to be, and saving it.
 namespace beemodel
 
-const RENDER_COMMANDS: [bee_commands.Command; 8] = [
-    bee_commands.Command { id: "render.start", label: "Render picture", args: "device:GPU|CPU", about: "makes a picture of the scene as it is now, through its camera, or else as the view shows it" },
+const RENDER_COMMANDS: [bee_commands.Command; 9] = [
+    bee_commands.Command { id: "render.start", label: "Render picture", args: "quality:Draft|Final device:GPU|CPU", about: "makes a picture of the scene as it is now, through its camera, or else as the view shows it. quality: this once, see render.set" },
     bee_commands.Command { id: "render.stop", label: "Stop rendering", args: "", about: "what there is of the picture stays" },
     bee_commands.Command { id: "render.show", label: "Show picture", args: "", about: "the last picture, or the scene again" },
     bee_commands.Command { id: "render.fit", label: "Whole picture", args: "", about: "all of it in sight" },
     bee_commands.Command { id: "render.save", label: "Save picture", args: "path:text! replace:flag", about: "writes it to a PNG file" },
-    bee_commands.Command { id: "render.film", label: "Make a film…", args: "path:text! start:number end:number device:GPU|CPU replace:flag background:flag", about: "a picture of each frame, and a film of those: .mp4, .mkv, .webm or .gif by how its name ends; .png: a folder of numbered pictures. replace: pictures that are there are made again, and a film is written over; background: a script doesn't wait for it" },
+    bee_commands.Command { id: "render.film", label: "Make a film…", args: "path:text! start:number end:number of:Shots|Scene quality:Draft|Final device:GPU|CPU replace:flag fresh:flag background:flag", about: "a picture of each frame, and a film of those: .mp4, .mkv, .webm or .gif by how its name ends; .png: a folder of numbered pictures; .wav: only the sound. What is heard in the film is in it, but not in a .gif, and beside numbered pictures as a .wav. quality: Draft makes a cartoon many times sooner, see render.set; without it as the scene is set to. Shots of both kinds are kept apart, so neither has to be made again for the other. replace: pictures that are there are made again, and a film is written over; fresh: a whole film is made of new pictures, also in shots that look as they did the last time; background: a script doesn't wait for it. See render.leave too" },
+    bee_commands.Command { id: "render.package", label: "Folder for YouTube", args: "path:text quality:Draft|Final device:GPU|CPU replace:flag fresh:flag background:flag", about: "makes the film, and puts it in a folder with all that YouTube asks for: the video, a thumbnail, subtitles, the title, the description with the credits, all sources and a list of what to look at first. Nothing is uploaded. path: the folder; without it, one beside the scene. replace: what is in it already is written over; the rest is as for render.film" },
     bee_commands.Command { id: "render.device", label: "Render with", args: "use:Automatic|GPU|CPU!", about: "who makes pictures from now on: the GPU, if it follows rays, or the processor; Automatic: whichever is faster" },
     bee_commands.Command { id: "render.told", label: "About the picture", args: "", about: "for scripts" },
 ]
@@ -53,11 +54,17 @@ struct Render {
     films: bool = false
     behind: bool = false
     leaves: u32 = 0
+    /// The shots of that film: which are done.
+    queue: Vec<Batch> = []
+    /// Other computers that made pictures for it.
+    helpers: Vec<str> = []
     /// Where ffmpeg can be, and whether it was there at the start; and what is remembered of the last film.
     programs: str = ""
     has_ffmpeg: bool = false
     folder: Option<str> = .None
     form: u64 = 0
+    /// The last one was made in this window (0), or left to another process.
+    away: u64 = 0
     /// Who makes pictures; `None`: whichever is faster.
     device: Option<bool> = .None
     /// Why the GPU didn't make one, until that is said.
@@ -106,7 +113,11 @@ fn Render.carry(mut r: Render, t: Tray, nth: u64, setup: bee_scene.Setup) -> Opt
         r.orders.push(Order.Develop { turn: r.turn, tone: r.tone.clone(), clean: r.clean })
     }
     for o in move std.mem.replace(mut r.orders, []) { let _ = t.orders.send(move o) }
-    let (now, turned, picture, saved) = t.board.with { mut b => (b.now, b.turn, std.mem.take(mut b.picture), std.mem.take(mut b.saved)) }
+    let (now, turned, picture, saved, queue, helpers) = t.board.with { mut b => (b.now, b.turn, std.mem.take(mut b.picture), std.mem.take(mut b.saved), if r.films { b.queue.clone() } else { [] }, if r.films { b.helpers.clone() } else { [] }) }
+    if r.films && now.id == r.id {
+        r.queue = queue
+        r.helpers = helpers
+    }
     let (sitting, risen, taken, note) = t.board.with { mut b => (std.mem.take(mut b.sitting), b.risen, b.taken, std.mem.replace(mut b.note, "")) }
     if sitting.is_some() { r.sitting = sitting }
     r.risen = risen
@@ -128,6 +139,8 @@ fn Render.told(r: Render) -> str {
     let p = r.now
     if p.id == r.id && p.reel is .Some(l) { return "${l.told()}    ${p.rays} of ${p.of} samples" }
     if p.id != r.id || p.stage == .Begins { return "Getting ready" }
+    // Of a film the shots say how it went.
+    if !r.queue.is_empty() { return "${r.whole[0]} × ${r.whole[1]}" }
     let time = if p.seconds < 60.0 { "${std.text.fmt_f32_fixed_ties_even(p.seconds, 1)} s" } else { "${p.seconds.to_u32() / 60} min ${p.seconds.to_u32() % 60} s" }
     let how = match p.stage { .Cleans => ", taking out the grain", .Stopped => ", stopped", _ => "" }
     "${r.whole[0]} × ${r.whole[1]}    ${p.rays} of ${p.of} samples, $time${if p.gpu { " on the graphics card" } else { "" }}$how${if p.lit { "    No lights in the scene: lit as in a studio" } else { "" }}"
@@ -139,7 +152,7 @@ fn Render.trace(mut r: Render, mut v: bee_view.View) needs { bee_view.Shim } {
     let films = r.films && r.works()
     if std.mem.take(mut r.sitting) is .Some(s) {
         r.feed = .None
-        let Sitting { nth, id, scene, eye, gpu, keeps } = move s
+        let Sitting { nth, id, scene, eye, blur, gpu, keeps } = move s
         if id <= r.ended { return }
         if !v.traced.can || (gpu.is_none() && !v.traced.fast) {
             r.orders.push(Order.Refused { nth, scene, eye, why: if gpu.is_none() { "" } else { "This GPU can't follow rays: the processor makes the picture" } })
@@ -147,7 +160,7 @@ fn Render.trace(mut r: Render, mut v: bee_view.View) needs { bee_view.Shim } {
         }
         let size = scene.setup.width.to_u64() * scene.setup.height.to_u64()
         let of = scene.setup.samples
-        let begun = v.shot_start(move scene, eye, keeps)
+        let begun = v.shot_start(move scene, eye, blur, keeps)
         let .Some(lit) = begun else {
             refuse(mut r, mut v, nth, eye)
             return
@@ -163,6 +176,10 @@ fn Render.trace(mut r: Render, mut v: bee_view.View) needs { bee_view.Shim } {
     }
     if f.nth <= r.risen || r.id <= r.ended {
         if !films { let _ = v.shot_end() }
+        return
+    }
+    if !v.shot_next() {
+        refuse(mut r, mut v, f.nth, f.eye)
         return
     }
     let .Some(goes) = v.shot_goes() else {
@@ -240,11 +257,12 @@ fn render_order(mut m: Model, order: str) -> Option<Result<str, str>> {
     let .Some(k) = RENDER_COMMANDS.find_index({ c => c.id == id }) else { return .None }
     let g = match RENDER_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
     let r: Result<str, str> = match id {
-        "render.start" => if m.render.films && m.render.works() { .Err("a film is being made: stop it first") } else { start_picture(mut m, device_of(g.text("device"))) }
-        "render.film" => start_film(mut m, g.text("path") ?? "", whole_frame(g.number("start")), whole_frame(g.number("end")), g.flag("replace") == .Some(true), g.flag("background") == .Some(true), device_of(g.text("device")))
+        "render.start" => if m.render.films && m.render.works() { .Err("a film is being made: stop it first") } else { start_picture(mut m, drafts(g.text("quality")), device_of(g.text("device"))) }
+        "render.film" => start_film(mut m, g.text("path") ?? "", if g.text("of") is .Some(t) { .Some(t == "Shots") } else { .None }, whole_frame(g.number("start")), whole_frame(g.number("end")), g.flag("replace") == .Some(true), g.flag("fresh") == .Some(true), if g.flag("background") == .Some(true) { .Unwaited } else { .Here }, drafts(g.text("quality")), device_of(g.text("device")))
+        "render.package" => start_package(mut m, g.text("path") ?? "", g.flag("replace") == .Some(true), g.flag("fresh") == .Some(true), if g.flag("background") == .Some(true) { .Unwaited } else { .Here }, drafts(g.text("quality")), device_of(g.text("device")))
         "render.stop" => if m.render.works() {
             m.render.ended = m.render.id
-            .Ok(if m.render.films { "The film stops: what there is of it stays" } else { "Stopped: what there is of it can be saved" })
+            .Ok(if m.render.films { if m.render.queue.is_empty() { "The film stops: what there is of it stays" } else { "The film stops: the next time it goes on from there" } } else { "Stopped: what there is of it can be saved" })
         } else { .Err("nothing is being rendered") }
         "render.show" => {
             m.render.open = !m.render.open
@@ -263,52 +281,90 @@ fn render_order(mut m: Model, order: str) -> Option<Result<str, str>> {
     }
     .Some(r)
 }
-priv fn device_of(name: Option<str>) -> Option<bool> { if name is .Some(n) { match n { "GPU" => .Some(true), "CPU" => .Some(false), _ => .None } } else { .None } }
-priv fn start_picture(mut m: Model, device: Option<bool>) -> Result<str, str> {
+fn device_of(name: Option<str>) -> Option<bool> { if name is .Some(n) { match n { "GPU" => .Some(true), "CPU" => .Some(false), _ => .None } } else { .None } }
+/// Whether it is to be a draft; `None`: as the scene says.
+fn drafts(quality: Option<str>) -> Option<bool> { if quality is .Some(q) { .Some(q == "Draft") } else { .None } }
+/// The scene for the thread that makes pictures.
+priv fn scene_for(m: Model, quick: Option<bool>) -> bee_scene.Scene {
+    let s = m.doc.ed.scene.clone()
+    s.setup.quick = quick ?? s.setup.quick
+    s
+}
+priv fn start_picture(mut m: Model, quick: Option<bool>, device: Option<bool>) -> Result<str, str> {
     m.end_all()
     // What falls is on its way to this frame after a change: the picture is of where it gets to.
     let _ = m.doc.ed.scene.catch_up(std.u64.MAX)
     begin_picture_page(mut m)
-    m.render.orders.push(Order.Make { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera, gpu: if device.is_some() { device } else { m.render.device } })
-    let s = m.doc.ed.scene.setup.clone()
+    let scene = scene_for(m, quick)
+    let s = scene.setup.clone()
+    m.render.orders.push(Order.Make { id: m.render.id, scene, eye: m.doc.ed.camera, gpu: if device.is_some() { device } else { m.render.device } })
+    if s.quick { return .Ok("Drawing ${s.width} × ${s.height} as a draft, as ${s.tone.film.name()}") }
     .Ok("Rendering ${s.width} × ${s.height} with up to ${s.samples} samples, as ${s.tone.film.name()}")
 }
-priv fn whole_frame(n: Option<f32>) -> Option<i32> { if n is .Some(v) { .Some(v.max(-1.0e6).min(2.0e6).to_i32()) } else { .None } }
+fn whole_frame(n: Option<f32>) -> Option<i32> { if n is .Some(v) { .Some(v.max(-1.0e6).min(2.0e6).to_i32()) } else { .None } }
 /// Where a file is that was asked for in words.
-priv fn from_home(m: Model, path: str) -> str {
+fn from_home(m: Model, path: str) -> str {
     let p = path.trim()
     if p == "~" || p.starts_with("~/") { "${m.home}${p[1..]}" } else { p.clone() }
 }
 /// `path`: how its name ends says what is made. The thread that makes it looks for what is in the way.
-fn start_film(mut m: Model, path: str, first: Option<i32>, last: Option<i32>, again: bool, behind: bool, device: Option<bool>) -> Result<str, str> {
-    if m.render.films && m.render.works() { return .Err("a film is being made already: stop it first") }
+fn start_film(mut m: Model, path: str, of: Option<bool>, first: Option<i32>, last: Option<i32>, again: bool, fresh: bool, who: Runs, quick: Option<bool>, device: Option<bool>) -> Result<str, str> { start_film_with(mut m, path, of, first, last, again, fresh, who, quick, device, "", .None) }
+/// `parts`: the folder where its shots are kept, or "" for the one beside it; `pack`: what else goes into a folder with it.
+fn start_film_with(mut m: Model, path: str, of: Option<bool>, first: Option<i32>, last: Option<i32>, again: bool, fresh: bool, who: Runs, quick: Option<bool>, device: Option<bool>, parts: str, pack: Option<Pack>) -> Result<str, str> {
+    if who != .Away && m.render.films && m.render.works() { return .Err("a film is being made already: stop it first") }
     let p = from_home(m, path)
     if p.is_empty() { return .Err("say to which file") }
-    let .Some(kind) = Kind.of(p) else { return .Err("its name has to end with .mp4, .mkv, .webm, .gif, or with .png for a folder of pictures") }
+    let .Some(kind) = Kind.of(p) else { return .Err("its name has to end with .mp4, .mkv, .webm, .gif, with .png for a folder of pictures, or with .wav for the sound alone") }
+    // With shots it is the film that they make, unless only frames of the scene were asked for.
+    let some = !m.doc.ed.scene.movie.shots.is_empty()
+    let shots = of ?? some
+    if shots && !some { return .Err("there are no shots yet: shot.add makes one, and of=Scene takes the frames of the scene") }
     let film = m.doc.ed.scene.film
+    if shots {
+        film.first = 1
+        film.last = std.num.min(m.doc.ed.scene.film_frames(), 1_000_001).to_i32()
+    }
     let from = first ?? film.first
     let to = last ?? film.last
     if to < from { return .Err("the last frame comes before the first") }
-    if from < film.first { return .Err("the scene begins at frame ${film.first}") }
+    if from < film.first { return .Err("the ${if shots { "film" } else { "scene" }} begins at frame ${film.first}") }
+    if shots && to > film.last { return .Err("the film ends with frame ${film.last}") }
     if to > 1_000_000 { return .Err("that are too many frames") }
     m.end_all()
+    let whole = shots && first.is_none() && last.is_none() && (kind == .Mp4 || kind == .Mkv || kind == .Webm)
+    let card = if device.is_some() { device } else { m.render.device }
+    if who == .Away {
+        if !m.render.has_ffmpeg && kind != .Pictures && kind != .Wave { return .Err(NO_FFMPEG) }
+        let order = "replace=$again fresh=$fresh quality=${if quick ?? m.doc.ed.scene.setup.quick { "Draft" } else { "Final" }}${if card is .Some(g) { " device=${if g { "GPU" } else { "CPU" }}" } else { "" }}"
+        if pack is .Some(k) { return leave_film(mut m, k.folder, "render.package path=${bee_commands.quoted(k.folder)} $order") }
+        return leave_film(mut m, p, "render.film path=${bee_commands.quoted(p)} of=${if shots { "Shots" } else { "Scene" }}${if whole { "" } else { " start=$from end=$to" }} $order")
+    }
+    // Other computers may help with one of shots.
+    let data: Vec<u8> = if whole { bee_shell.Document.write(mut m.doc, "") } else { [] }
+    // Of a sound there is nothing to see.
+    let stays = kind == .Wave && !m.render.open
     begin_picture_page(mut m)
+    if stays { m.render.open = false }
     m.render.films = true
-    m.render.behind = behind
+    m.render.behind = who == .Unwaited
     m.render.leaves = 0
-    m.render.orders.push(Order.Film { id: m.render.id, scene: m.doc.ed.scene.clone(), eye: m.doc.ed.camera, wish: Wish { path: p, kind, first: from, last: to, again, programs: m.render.programs.clone() }, gpu: if device.is_some() { device } else { m.render.device } })
-    .Ok("Making a film of ${to - from + 1} frames")
+    m.render.orders.push(Order.Film { id: m.render.id, scene: scene_for(m, quick), eye: m.doc.ed.camera, wish: Wish { path: p, kind, first: from, last: to, shots, again, programs: m.render.programs.clone(), whole, fresh, parts: parts.clone(), pack: pack.clone(), file: data }, gpu: card })
+    if kind == .Wave { return .Ok("Mixing the sound of ${to - from + 1} frames") }
+    .Ok("Making a film of ${to - from + 1} frames${if shots { ", shot by shot" } else { "" }}${if quick ?? m.doc.ed.scene.setup.quick { ", as a draft" } else { "" }}")
 }
 /// The page for choosing where a film goes.
 fn ask_film(mut m: Model, mut u: bee_ui.Ui) {
-    if m.render.films && m.render.works() {
-        m.doc.ed.say("a film is being made already: stop it first", true)
-        return
-    }
     let only: Vec<u64> = [3]
+    let choices: Vec<bee_shell.Choice> = [bee_shell.Choice { label: "Pictures that are there", values: ["Keep", "Make again"], at: 0, about: "Keep: goes on where it was stopped. The pictures come in a folder with this name", forms: only }]
+    choices.push(bee_shell.Choice { label: "Quality", values: ["Draft", "Final"], at: if m.doc.ed.scene.setup.quick { 0 } else { 1 }, about: "Draft: drawn without following rays, so a cartoon is there many times sooner and looks nearly the same. Other things get simpler light. Final: as Render makes it", forms: [0, 1, 2, 3] })
+    choices.push(bee_shell.Choice { label: "Made", values: ["In this window", "In the background"], at: m.render.away, about: "In the background: by a BeeModel without a window. You can go on with the scene, or close this window. Render, in Properties, shows how far it is, and stops it", forms: [0, 1, 2, 3] })
+    if !m.doc.ed.scene.movie.shots.is_empty() {
+        choices.push(bee_shell.Choice { label: "Of", values: ["The shots", "All frames of the scene"], at: 0, about: "The shots: one after the other as in the Film, each through its camera", forms: [] })
+        choices.push(bee_shell.Choice { label: "Shots that look as before", values: ["Keep", "Make again"], at: 0, about: "Keep: only what is new or looks otherwise is made, and a film that was stopped goes on. The shots are in a folder beside the film, whose name ends with .parts", forms: [0, 1] })
+    }
     let asks = bee_shell.Asks {
-        verb: "Make film", what: "film", name: "film", ends: [".mp4", ".webm", ".gif", ".png"], saving: true, backups: false, forms: ["MP4", "WebM", "GIF", "Pictures"], form: if m.render.has_ffmpeg { m.render.form } else { 3 },
-        choices: [bee_shell.Choice { label: "Pictures that are there", values: ["Keep", "Make again"], at: 0, about: "Keep: goes on where it was stopped. The pictures come in a folder with this name", forms: only }],
+        verb: "Make film", what: "film", name: "film", ends: [".mp4", ".webm", ".gif", ".png", ".wav"], saving: true, backups: false, forms: ["MP4", "WebM", "GIF", "Pictures", "Only the sound"], form: if m.render.has_ffmpeg { m.render.form } else { 3 },
+        choices,
     }
     m.trade.asks = .Film
     m.files.ask(mut u, mut m.doc, asks, m.render.folder.clone())
@@ -320,13 +376,19 @@ fn chosen_film(mut m: Model, path: str) {
     m.render.form = m.files.browser.form()
     m.render.folder = .Some((try std.path.parent(path)).ok() ?? "/")
     // Pictures aren't asked about there: those that are there stay, unless they are to be made again.
-    if start_film(mut m, path, .None, .None, Kind.of(path) != .Some(.Pictures) || (at.len() == 1 && at[0] == 1), false, .None) is .Err(why) { m.doc.ed.say(why, true) }
+    let wave = Kind.of(path) == .Some(.Wave)
+    if at.len() > 2 && !wave { m.render.away = at[2] }
+    let who: Runs = if at.len() > 2 && at[2] == 1 && !wave { .Away } else { .Here }
+    match start_film(mut m, path, if at.len() > 3 { .Some(at[3] == 0) } else { .None }, .None, .None, Kind.of(path) != .Some(.Pictures) || (!at.is_empty() && at[0] == 1), at.len() > 4 && at[4] == 1, who, if at.len() > 1 { .Some(at[1] == 0) } else { .None }, .None) {
+        .Ok(t) => if who == .Away { m.doc.ed.say(t, false) }
+        .Err(why) => m.doc.ed.say(why, true)
+    }
 }
 /// Someone wants to close the app while a film is made: asked twice, it does. What there is of the film is made whole then.
 fn film_holds(mut m: Model) -> bool {
     if !(m.render.films && m.render.works()) || m.render.leaves > 0 { return false }
     m.render.leaves = 1
-    m.doc.ed.say("A film is being made. Close again to stop it: what there is of it stays", true)
+    m.doc.ed.say(if m.render.queue.is_empty() { "A film is being made. Close again to stop it: what there is of it stays" } else { "A film is being made. Close again to stop it: the next time it goes on from there" }, true)
     true
 }
 priv fn begin_picture_page(mut m: Model) {
@@ -335,6 +397,8 @@ priv fn begin_picture_page(mut m: Model) {
     m.render.ended = m.render.id
     m.render.id += 1
     m.render.films = false
+    m.render.queue = []
+    m.render.helpers = []
     m.render.whole = [s.width, s.height]
     m.render.tone = s.tone.clone()
     m.render.clean = s.denoise
@@ -365,6 +429,7 @@ fn hear_saved(mut m: Model, r: Result<str, str>) {
         }
         .Err(why) => {
             m.render.said = why.clone()
+            if why.ends_with(IS_FULL) { m.publish.there = m.publish.folder.clone() }
             if why.ends_with("is there already") { m.render.there = m.render.path.clone() }
             m.doc.ed.say(why, true)
         }
@@ -400,6 +465,12 @@ fn render_page(mut m: Model, mut u: bee_ui.Ui, all: bee_ui.Rect) {
     u.text_fit(bee_ui.Rect.new(x, 0.0, (all.w - x - 8.0).max(0.0), BAR), line, if m.doc.ed.bad { u.theme.accent } else { u.theme.dim })
     u.end_panel()
     u.panel("picture side", bee_ui.Rect.new(r.w, BAR, wide, r.h))
+    if !m.render.queue.is_empty() && u.section("Shots") { 
+        for b in m.render.queue.clone() { u.fact(b.name, b.told()) }
+        if !m.render.helpers.is_empty() { u.fact("Helped by", std.text.join(m.render.helpers, ", ")) }
+    }
+    left_films(mut m, mut u)
+    if !m.publish.there.is_empty() && u.section("For YouTube") { folder_button(mut m, mut u) }
     picture_settings(mut m, mut u)
     if u.section("Save") {
         if m.render.path.is_empty() { m.render.path = "${if m.files.path is .Some(p) { if p.ends_with(".bee") { p[..p.len() - 4].clone() } else { p.clone() } } else { "${m.home}/Untitled" }}.png" }
@@ -439,6 +510,13 @@ priv fn picture_settings(mut m: Model, mut u: bee_ui.Ui) {
         }
     }
     if u.section("Quality") {
+        if u.named_chooser("Made as", if s.quick { "Draft" } else { "Final" }) {
+            if u.item_if("Draft", "", true, s.quick) { s.quick = true }
+            if u.item_if("Final", "", true, !s.quick) { s.quick = false }
+            u.end_menu()
+        }
+        u.tip("Draft: drawn without following rays, so a cartoon is there many times sooner and looks nearly the same. Other things get simpler light, and mirror only the sky. Final: every ray is followed")
+        if s.quick { u.told("A draft is made by the processor, from at most ${bee_render.DRAFT} samples. The rest here is for Final.") }
         let names = ["Whichever is faster", "Graphics card", "Processor"]
         let now: u64 = if m.render.device is .Some(g) { if g { 1 } else { 2 } } else { 0 }
         if u.named_chooser("Made by", names[now]) {

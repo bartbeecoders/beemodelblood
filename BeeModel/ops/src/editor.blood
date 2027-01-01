@@ -45,6 +45,22 @@ pub struct Editor {
     priv weighs_bone: Option<u64> = .None
     /// Drawing on a sketch: see `drafting.blood`.
     pub drafting: Drafting
+    /// The library of characters.
+    pub shelf: Shelf = Shelf {}
+    /// And those of sets and props.
+    pub sets: Shelf = Shelf { kind: OF_SETS }
+    pub props: Shelf = Shelf { kind: OF_PROPS }
+    /// The ready action that is worked on.
+    priv deed: Option<(u32, u32)> = .None
+    /// The sound that is worked on, by the number of its clip.
+    priv clip: Option<u32> = .None
+    /// As of which state it is known what is heard of what happens in the scene.
+    listened: Option<u64> = .None
+    /// The voices are on this computer; and what one is to speak: see `speech.blood`.
+    pub has_voices: bool = false
+    speech: Option<Speech> = .None
+    /// What was found when shots were looked through: see `checks.blood`.
+    checks: Checks = Checks {}
     /// In edit mode: what is behind other parts is shown and selected too.
     pub through: bool = false
     /// In edit mode: what is near goes along with what is moved, turned or scaled, and how near that is, in metres.
@@ -77,6 +93,8 @@ pub struct Editor {
     priv warns: Option<str> = .None
     /// When its first frame was shown, as long as it plays.
     priv since: Option<f64> = .None
+    /// All shots of the film play, one after the other, and not only the one that is looked at.
+    pub reel: bool = false
     /// How many nanoseconds a command may take to follow what falls to the frame that it shows.
     pub most: u64 = 0xffff_ffff_ffff_ffff
     /// What an AI did: the one that is at it now, and the other. `own`: the first one is the assistant in the window, and not a program
@@ -95,6 +113,7 @@ pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
     turn_others(mut e)
     e.scene = scene
     e.history.anew()
+    e.reel = false
     e.transform = .None
     e.painting = .None
     e.skin = .None
@@ -103,6 +122,9 @@ pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
     e.masked += 1
     e.weighing = .None
     e.weighs_bone = .None
+    e.deed = .None
+    e.clip = .None
+    e.speech = .None
     e.drafting = no_drafting()
     e.net_of = (0, 0)
     e.chart = .None
@@ -123,7 +145,11 @@ pub fn Editor.keep(mut e: Editor, name: str) -> Result<bool, str> {
         e.scene.roll_back()
         return .Err("that is too large or too far away: nothing was changed")
     }
-    if e.scene.is_open() && e.follows != .Nothing { e.warns = follow_keys(mut e, e.follows == .All) }
+    // Whoever goes to what was moved goes there now, and needs no keys for that.
+    let acted = e.scene.act_along()
+    for i in e.scene.views_along() { acted.push(i) }
+    if e.scene.is_open() && e.follows != .Nothing { e.warns = follow_keys(mut e, e.follows == .All, acted) }
+    e.scene.takes_along()
     let c = e.scene.commit(name)
     let any = c.is_some()
     e.history.push(move c)
@@ -146,8 +172,8 @@ pub fn Editor.run(mut e: Editor, order: str) -> Result<str, str> {
     e.warns = .None
     e.follows = .Moving
     for p in MOVES { if order.starts_with(p) { e.follows = .All } }
-    for p in ["key.", "time.", "material.", "select.", "folder.", "edit.", "uv.", "node.", "paint.", "sculpt.", "weight.", "sketch."] { if order.starts_with(p) { e.follows = .Nothing } }
-    let drawn: Vec<u64> = if ["sketch.", "edit.", "view.", "time."].any({ p => order.starts_with(p) }) { [] } else { [i for i in 0..e.scene.objects.len() if e.scene.is_there(i) && e.scene.objects[i].sketch.is_some()] }
+    for p in ["key.", "time.", "material.", "select.", "folder.", "edit.", "uv.", "node.", "paint.", "sculpt.", "weight.", "sketch.", "shot.", "film.", "character.", "set.", "prop.", "action.", "voice.", "sound.", "source.", "version."] { if order.starts_with(p) { e.follows = .Nothing } }
+    let drawn: Vec<u64> = if ["sketch.", "edit.", "view.", "time.", "shot.", "film.", "version."].any({ p => order.starts_with(p) }) { [] } else { [i for i in 0..e.scene.objects.len() if e.scene.is_there(i) && e.scene.objects[i].sketch.is_some()] }
     let r = run_order(mut e, order)
     e.follows = .All
     e.draft_fresh()
@@ -251,6 +277,65 @@ priv fn run_now(mut e: Editor, order: str) -> Result<str, str> {
         if r.is_ok() && id == "camera.here" { e.look_through() }
         return r
     }
+    if id.starts_with("shot.") || id.starts_with("film.") || id.starts_with("text.") {
+        if e.is_editing() && !["text.list", "film.set", "film.credits", "film.script", "shot.list", "shot.check"].any({ n => n == id }) { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let was = e.scene.shot
+        let r = if id.starts_with("shot.") { shot_order(mut e, id, g) } else if id.starts_with("text.") { writing_order(mut e, id, g) } else { movie_order(mut e, id, g) }
+        if r.is_err() {
+            e.scene.roll_back()
+            e.scene.shot = was
+        } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) } else if ["text.add", "shot.add", "shot.set", "shot.cut", "shot.remove", "shot.repair", "shot.camera"].any({ n => n == id }) && e.scene.shot_now() is .Some(at) {
+            // While something is being changed no other frame is shown.
+            go_in_shot(mut e, at)
+        }
+        return r
+    }
+    if id.starts_with("version.") {
+        if e.is_editing() && id != "version.list" { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let r = version_order(mut e, id, g)
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) } else if id != "version.list" && id != "version.set" && shot_asked(e.scene, g) is .Ok(at) { e.see_shot(at) }
+        return r
+    }
+    if id.starts_with("source.") {
+        let r = source_order(mut e, id, g)
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
+    if id.starts_with("action.") {
+        if e.is_editing() && id != "action.list" { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let r = action_order(mut e, id, g)
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
+    if id.starts_with("voice.") || id.starts_with("sound.") {
+        if e.is_editing() && !id.ends_with(".list") { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let had = e.speech.clone()
+        let r = if id.starts_with("voice.") { voice_order(mut e, id, g) } else { sound_order(mut e, id, g) }
+        if r.is_err() {
+            e.scene.roll_back()
+            e.speech = had
+        } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        if id == "voice.speak" && r.is_ok() && e.speech is .Some(w) { e.speech = .Some(Speech { state: e.history.state(), ..w.clone() }) }
+        return r
+    }
+    if id.starts_with("character.") {
+        if e.is_editing() && id != "character.list" { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let r = character_order(mut e, id, g)
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
+    if id.starts_with("set.") || id.starts_with("prop.") {
+        if e.is_editing() && !id.ends_with(".list") { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let r = stock_order(mut e, id, g)
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
+    if id.starts_with("face.") {
+        if e.is_editing() { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let r = face_order(mut e, id, g)
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
     if id.starts_with("render.") {
         let r = render(mut e.scene, id, g)
         if r.is_ok() && e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
@@ -292,8 +377,9 @@ priv fn run_now(mut e: Editor, order: str) -> Result<str, str> {
         "tool.sculpt" => take_tool(mut e, .Sculpt)
         "tool.weigh" => take_weights(mut e)
         "time.play" => {
-            if !e.scene.plays && !e.scene.has_film() { return .Err("nothing moves yet: I puts a key for what is selected at this frame, and physics.add makes it fall") }
+            if !e.scene.plays && !e.scene.has_film() && e.scene.shot_now().is_none() { return .Err("nothing moves yet: I puts a key for what is selected at this frame, and physics.add makes it fall") }
             e.scene.plays = !e.scene.plays
+            e.reel = false
             e.since = .None
             .Ok("")
         }
@@ -305,11 +391,11 @@ priv fn run_now(mut e: Editor, order: str) -> Result<str, str> {
         "time.next" => to_key(mut e, true)
         "time.previous" => to_key(mut e, false)
         "time.first" => {
-            let f = e.scene.film.first
+            let f = playing(e.scene).first
             go_to(mut e, f)
         }
         "time.last" => {
-            let f = e.scene.film.last
+            let f = playing(e.scene).last
             go_to(mut e, f)
         }
         "scene.list" => .Ok(listed(e.scene))
@@ -324,7 +410,7 @@ priv fn look(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> 
             if e.inside.is_some() { e.leave() } else if e.scene.eye().is_none() { return .Err("there is no camera: the menu Add has one, or ${hint("camera.here")} makes one here") } else { e.look_through() }
             return .Ok("")
         }
-        "view.wireframe" | "view.shading" | "view.grid" => {}
+        "view.wireframe" | "view.shading" | "view.grid" | "view.bones" => {}
         _ => e.leave()
     }
     match id {
@@ -350,6 +436,7 @@ priv fn look(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> 
         "view.wireframe" => e.shading = if e.shading == .Wireframe { .Material } else { .Wireframe }
         "view.shading" => e.shading = match g.text("kind") ?? "" { "Wireframe" => .Wireframe, "Solid" => .Solid, "Rendered" => .Rendered, _ => .Material }
         "view.grid" => e.grid = !e.grid
+        "view.bones" => e.scene.boneless = !e.scene.boneless
         // 0.4 degrees for each point.
         "view.step" => match way { "Left" => e.camera.orbit(37.5, 0.0), "Right" => e.camera.orbit(-37.5, 0.0), "Up" => e.camera.orbit(0.0, 37.5), _ => e.camera.orbit(0.0, -37.5) }
         "view.pan" => match way { "Left" => e.camera.pan(e.h * 0.1, 0.0, e.h), "Right" => e.camera.pan(-e.h * 0.1, 0.0, e.h), "Up" => e.camera.pan(0.0, e.h * 0.1, e.h), _ => e.camera.pan(0.0, -e.h * 0.1, e.h) }

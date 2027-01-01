@@ -1,0 +1,149 @@
+/// Squash and stretch of things: flat where they hit something, long when they are fast. It follows from how they move, by keys or by falling,
+/// and nothing has to be set but how much of it there is. No key and no number of theirs knows of it: only where they are shown.
+namespace bee_scene
+
+/// For so many seconds something still trembles after it was hit.
+const TREMBLES: f32 = 0.4
+
+priv fn is_springy(s: Scene, i: u64) -> bool { s.objects[i].squash > 0.0 && s.is_there(i) && s.objects[i].what == .Mesh && !s.bends(i) }
+priv fn any_springy(s: Scene) -> bool {
+    for o in s.objects { if o.squash > 0.0 && !o.gone { return true } }
+    false
+}
+/// Everything is where it would be without this.
+priv fn unspring(mut s: Scene) {
+    if s.sprung.is_empty() { return }
+    // What went elsewhere meanwhile is right already.
+    for x in std.mem.take(mut s.sprung) { if x.0 < s.objects.len() && s.objects[x.0].place == x.2 { s.objects[x.0].place = x.1 } }
+}
+/// As it is at the frame that is shown.
+priv fn spring(mut s: Scene) {
+    if !any_springy(s) || s.editing.is_some() { return }
+    let new: Vec<(u64, Mat4, Mat4)> = []
+    let ids = [i for i in 0..s.objects.len() if is_springy(s, i)]
+    for i in ids {
+        // It goes along with what it hangs on, also in this.
+        if s.above(i).any({ k => is_springy(s, k) }) { continue }
+        let (now, part) = springs_at(s, i)
+        let m = sprung_by(s, i, now) ?? Mat4.identity()
+        // Between two frames it is between what it is at those.
+        if part > 0.0 { m = between_forms(m, sprung_by(s, i, now + 1) ?? Mat4.identity(), part) }
+        if m == Mat4.identity() { continue }
+        for k in s.with_children([i]) {
+            let was = s.objects[k].place
+            new.push((k, was, m.times(was)))
+        }
+    }
+    for x in new { s.objects[x.0].place = x.2 }
+    s.sprung = new
+}
+/// Where the middle of something is at a frame. `None`: what falls hasn't come so far yet.
+priv fn mid_then(s: Scene, i: u64, mid: Vec3, f: i32) -> Option<Vec3> {
+    if s.falls.run is .Some(run) { for k in 0..run.falling.len() {
+        let one = run.falling[k]
+        if one.i != i || until_of(run, one.n) >= f { continue }
+        if f <= s.film.first { break }
+        let n = (f - s.film.first).to_u64()
+        if n >= run.frames.len() { return .None }
+        return .Some(gone_with(one.from, run.frames[n][k].at, run.frames[n][k].q).point(mid))
+    } }
+    .Some(place_at(s, i, f).point(mid))
+}
+/// The frame that it is shown at, and how far it is from there to the next one.
+priv fn springs_at(s: Scene, i: u64) -> (i32, f32) {
+    if s.falls.run is .Some(run) && run.falling.any({ k => k.i == i }) { return (s.fallen_to(), part_fallen(s, run)) }
+    drawn_at(s)
+}
+priv fn between_forms(a: Mat4, b: Mat4, t: f32) -> Mat4 {
+    let m = a
+    for k in 0..16u64 { m.m[k] = a.m[k] + (b.m[k] - a.m[k]) * t }
+    m
+}
+/// What becomes of it: a matrix in the scene. `None`: nothing.
+priv fn sprung_by(s: Scene, i: u64, now: i32) -> Option<Mat4> {
+    let mesh: view Mesh = s.meshes[s.objects[i].shown]
+    if mesh.points.is_empty() { return .None }
+    let place = s.objects[i].place
+    let (mid, _) = mesh.bounds()
+    let c = place.point(mid)
+    let size: f32 = 0.0
+    for p in mesh.points { size = size.max(place.point(p).minus(c).length()) }
+    if !(size > 1.0e-5) { return .None }
+    let falls = if s.falls.run is .Some(run) { run.falling.any({ k => k.i == i }) } else { false }
+    let rate = s.film.rate
+    let back = (TREMBLES * rate).ceil().to_i32()
+    // Where it is at these frames; what is missing at the end stays where it was.
+    let from = std.num.max(now - back - 1, s.film.first)
+    let all: Vec<Vec3> = []
+    for f in from..now + 2 { if mid_then(s, i, mid, if f > s.film.last && falls { s.film.last } else { f }) is .Some(v) { all.push(v) } else if !all.is_empty() { all.push(all[all.len() - 1]) } }
+    let here = (now - from).to_u64()
+    if all.len() < here + 2 { return .None }
+    // Speeds are told by how fast something as large gets by falling as far as it is high; by falling alone nothing is squashed.
+    let unit = rate / (9.81 * size * 2.0).sqrt()
+    let quiet = 2.0 * 9.81 / rate / (9.81 * size * 2.0).sqrt()
+    let hit: Option<(u64, Vec3, f32)> = .None
+    let most: f32 = 0.0
+    for g in 1..here + 1 {
+        let by = all[g + 1].minus(all[g]).minus(all[g].minus(all[g - 1]))
+        // Farther than that in a frame nothing moves: it was put elsewhere.
+        if all[g + 1].minus(all[g]).length().max(all[g].minus(all[g - 1]).length()) > size * 16.0 { continue }
+        let a = 0.5 * (1.0 - (-0.4 * (by.length() * unit - quiet).max(0.0)).exp())
+        let left = a * (-9.0 * (here - g).to_f32() / rate).exp()
+        if left > most {
+            most = left
+            hit = .Some((g, by.unit(), a))
+        }
+    }
+    let much = s.objects[i].squash
+    let m = Mat4.identity()
+    let v = all[here + 1].minus(if here > 0 { all[here - 1] } else { all[here] }).times(if here > 0 { 0.5 } else { 1.0 })
+    let jumps = all[here + 1].minus(all[here]).length() > size * 16.0 || (here > 0 && all[here].minus(all[here - 1]).length() > size * 16.0)
+    let fast = if jumps { 0.0 } else { 0.42 * (1.0 - (-0.25 * (v.length() * unit - 1.5).max(0.0)).exp()) * much }
+    if fast > 1.0e-3 { m = longer(v.unit(), fast.min(0.65).exp()) }
+    let put = Vec3.zero()
+    if hit is .Some(h) && most > 1.0e-3 {
+        let t = (here - h.0).to_f32() / rate
+        let e = (-h.2 * much * (-9.0 * t).exp() * (t * 4.5 * 2.0 * std.f32.PI).cos()).max(-0.95).min(0.65)
+        m = longer(h.1, e.exp()).times(m)
+        // As long as it lies against what it hit it stays there with that side.
+        let off = all[here].minus(all[h.0]).dot(h.1)
+        let near = 1.0 - (off / (0.5 * size)).max(0.0).min(1.0)
+        if near > 0.0 {
+            let (was, new) = (0.0f32, 0.0f32)
+            for p in mesh.points {
+                let d = place.point(p).minus(c)
+                was = was.max(-d.dot(h.1))
+                new = new.max(-m.direction(d).dot(h.1))
+            }
+            put = h.1.times((new - was) * near)
+        }
+    }
+    if m == Mat4.identity() { return .None }
+    let at = c.plus(put).minus(m.direction(c))
+    m.m[12] = at.x
+    m.m[13] = at.y
+    m.m[14] = at.z
+    if m.is_finite() { .Some(m) } else { .None }
+}
+/// So many times as long in one direction, and so much thinner that it stays as large.
+priv fn longer(n: Vec3, e: f32) -> Mat4 {
+    let thin = 1.0 / e.sqrt()
+    let m = Mat4.identity()
+    for k in 0..3u64 {
+        let v = Vec3.axis(k).times(thin).plus(n.times((e - thin) * n.get(k)))
+        for l in 0..3u64 { m.m[k * 4 + l] = v.get(l) }
+    }
+    m
+}
+/// How much of it there is, from 0 on.
+pub fn Scene.set_squash(mut s: Scene, i: u64, much: f32) {
+    let v = if much > 0.0 { much.min(SQUASHES) } else { 0.0 }
+    if s.objects[i].squash == v { return }
+    s.touch(i)
+    s.objects[i].squash = v
+}
+/// It moves by keys of its own or falls, so it can be squashed; and it isn't a part of somebody.
+pub fn Scene.may_squash(s: Scene, i: u64) -> bool {
+    if !s.is_there(i) || s.objects[i].what != .Mesh || s.bends(i) || s.somebody_of(i).is_some() { return false }
+    s.objects[i].motion.has(0, 3) || (s.objects[i].rigid is .Some(r) && r.falls)
+}

@@ -1,0 +1,208 @@
+/// A field for a text of many lines, as a script: it is as high as its text, and the panel around it scrolls.
+namespace bee_ui
+
+/// More than this isn't taken.
+const LONGEST_PASSAGE: u64 = 200_000
+
+/// Where the lines of a text begin and end in so much width: broken after a space, or in a word that is wider than that.
+/// A space at the end of a line may stand over.
+priv fn passage_lines(u: Ui, text: str, width: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let w: f32 = 0.0
+    // After the last space of this line, and how wide it is up to there.
+    let space: u64 = 0
+    let before: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if d.c == '\n' {
+            out.push((start, at))
+            at += d.len
+            start = at
+            space = at
+            w = 0.0
+            before = 0.0
+            continue
+        }
+        let a = u.atlas.advance(u.atlas.glyph(d.c), u.theme.size)
+        if w + a > width && at > start && d.c != ' ' {
+            let to = if space > start { space } else { at }
+            out.push((start, to))
+            w = if space > start { w - before } else { 0.0 }
+            start = to
+            space = to
+            before = 0.0
+        }
+        w += a
+        at += d.len
+        if d.c == ' ' {
+            space = at
+            before = w
+        }
+    }
+    out.push((start, text.len()))
+    out
+}
+/// Which line a place in the text is on. Where one is broken, it is the start of the next one.
+priv fn passage_line(lines: [(u64, u64)], at: u64) -> u64 {
+    let k: u64 = 0
+    while k + 1 < lines.len() && lines[k + 1].0 <= at { k += 1 }
+    k
+}
+/// The place on that line that is nearest to `x` points from its start.
+priv fn passage_at(u: Ui, text: str, line: (u64, u64), next: Option<u64>, x: f32) -> u64 {
+    let best = x.abs()
+    let at = line.0
+    let w: f32 = 0.0
+    let to = line.0
+    while to < line.1 {
+        let d = std.text.decode_char(text, to)
+        to += d.len
+        // Behind a space at which it is broken is the next line.
+        if next == .Some(to) { break }
+        w += u.atlas.advance(u.atlas.glyph(d.c), u.theme.size)
+        if (x - w).abs() < best {
+            best = (x - w).abs()
+            at = to
+        }
+    }
+    at
+}
+priv fn after_line(lines: [(u64, u64)], k: u64) -> Option<u64> { if k + 1 < lines.len() { .Some(lines[k + 1].0) } else { .None } }
+/// Up, Down, Home and End go by lines here. `true` if the key was one of them.
+priv fn passage_key(mut u: Ui, lines: [(u64, u64)]) -> bool {
+    let key = u.input.key
+    if key != UP && key != DOWN && key != HOME && key != END { return false }
+    let shift = u.input.shift
+    let at = u.typing.at
+    let k = passage_line(lines, at)
+    let text = u.typing.text.clone()
+    let to: u64 = 0
+    if key == HOME { to = if u.input.ctrl { 0 } else { lines[k].0 } }
+    else if key == END { to = if u.input.ctrl { text.len() } else { passage_at(u, text, lines[k], after_line(lines, k), 1.0e5) } }
+    else if key == UP && k == 0 { to = 0 }
+    else if key == DOWN && k + 1 == lines.len() { to = text.len() }
+    else {
+        let x = u.text_width(text[lines[k].0..at])
+        let l = if key == UP { k - 1 } else { k + 1 }
+        to = passage_at(u, text, lines[l], after_line(lines, l), x)
+    }
+    caret_to(mut u.typing, to, shift)
+    u.input.key = 0
+    true
+}
+/// It takes at least `rows` lines. `true` when the text changed, at Tab, Ctrl+Enter, Escape or a press elsewhere: Enter begins
+/// a new line, and what was typed is never dropped. `hint` is shown while it is empty.
+pub fn Ui.passage(mut u: Ui, label: str, mut value: str, hint: str, rows: u64) -> bool { u.passage_after(label, mut value, hint, rows, 0.0).0 }
+/// The same, with so much room before it for something else: gives where that is, too.
+pub fn Ui.passage_after(mut u: Ui, label: str, mut value: str, hint: str, rows: u64, before: f32) -> (bool, Rect) {
+    if u.columns.is_empty() { return (false, nowhere()) }
+    let id = id_of(u, label)
+    let h = u.line_height()
+    let wide = u.columns[top(u)].rect.w - before
+    let inside = (wide - 16.0).max(20.0)
+    let typing = is_typing(u, id)
+    let lines = passage_lines(u, if typing { u.typing.text } else { value }, inside)
+    let all = u.row(h * std.num.max(lines.len(), rows).to_f32() + 10.0)
+    let r = Rect.new(all.x + before, all.y, (all.w - before).max(0.0), all.h)
+    let its = touch(mut u, id, r)
+    if its.hot || its.held { u.cursor = 2 }
+    let pressed = its.hot && u.input.pressed[0]
+    if wants(mut u, id) || pressed && !typing {
+        start_typing(mut u, id, value, r)
+        u.typing.many = true
+        // It stays under the pointer, or what is pressed would be somewhere else.
+        if pressed { u.columns[top(u)].jump = 0.0 }
+        typing = true
+    }
+    let moved = false
+    if typing {
+        u.typing_at = out_of_lens(u, r)
+        if its.held && !u.input.y.is_nan() {
+            let k = std.num.min(((u.input.y - r.y - 5.0) / h).floor().max(0.0).to_u64(), lines.len() - 1)
+            let text = u.typing.text.clone()
+            let to = passage_at(u, text, lines[k], after_line(lines, k), u.input.x - r.x - 8.0)
+            if pressed && twice_at(u, id) {
+                select_word(mut u.typing, to)
+                u.held = 0
+            } else { caret_to(mut u.typing, to, !pressed || u.input.shift) }
+        }
+        moved = passage_key(mut u, lines)
+    }
+    let had = value.clone()
+    let was = u.typing.at
+    if type_in(mut u, id) is .Some(did) {
+        match did {
+            .Drop | .Keep | .Next | .Before => {
+                value = u.typing.text.clone()
+                leave_field(mut u, if did == .Drop { .Keep } else { did })
+            }
+            .Changed => {
+                // It may need more room now, or less.
+                lines = passage_lines(u, u.typing.text, inside)
+                u.again = true
+                moved = true
+            }
+            _ => { if u.typing.at != was { moved = true } }
+        }
+    }
+    note(mut u, "field", label, value, r)
+    let t = u.theme
+    if is_typing(u, id) { draw_passage(mut u, r, lines, hint, moved) } else {
+        u.draw.rect(r, t.radius, if its.hot { t.widget } else { t.field })
+        u.draw.border(r, t.radius, 1.0, t.outline.fade(0.6))
+        if value.is_empty() { u.text_fit(Rect.new(r.x + 8.0, r.y + 5.0, r.w - 16.0, h), hint, t.dim.fade(0.8)) }
+        else { passage_text(mut u, r, value, passage_lines(u, value, inside), t.text) }
+    }
+    passed_field(mut u, id)
+    (value != had, Rect.new(all.x, all.y, before, all.h))
+}
+/// Only the lines that are in view.
+priv fn passage_text(mut u: Ui, r: Rect, text: str, lines: Vec<(u64, u64)>, c: Color) {
+    let h = u.line_height()
+    let clip = u.draw.clip()
+    let first = std.num.min(((clip.y - r.y - 5.0) / h).floor().max(0.0).to_u64(), lines.len())
+    for k in first..lines.len() {
+        let y = r.y + 5.0 + h * k.to_f32()
+        if y > clip.y + clip.h { break }
+        u.text(Rect.new(r.x + 8.0, y, r.w - 16.0, h), text[lines[k].0..lines[k].1], c)
+    }
+}
+priv fn draw_passage(mut u: Ui, r: Rect, lines: Vec<(u64, u64)>, hint: str, moved: bool) {
+    let t = u.theme
+    let h = u.line_height()
+    u.draw.rect(r, t.radius, t.field)
+    u.draw.border(r, t.radius, 1.0, t.accent)
+    let text = u.typing.text.clone()
+    let mark = u.typing.mark.clone()
+    let at = u.typing.at
+    let chosen = range_of(u.typing)
+    if chosen.0 != chosen.1 {
+        for k in 0..lines.len() {
+            let a = std.num.max(chosen.0, lines[k].0)
+            let b = std.num.min(chosen.1, lines[k].1)
+            if a > b || (a == b && lines[k].0 != lines[k].1) { continue }
+            let x = u.text_width(text[lines[k].0..a])
+            let w = u.text_width(text[a..b]).max(4.0)
+            u.draw.rect(Rect.new(r.x + 8.0 + x, r.y + 5.0 + h * k.to_f32(), w, h), 2.0, t.accent.fade(0.7))
+        }
+    }
+    if text.is_empty() && mark.is_empty() { u.text_fit(Rect.new(r.x + 8.0, r.y + 5.0, r.w - 16.0, h), hint, t.dim.fade(0.8)) }
+    passage_text(mut u, r, text, lines, t.text)
+    let k = passage_line(lines, at)
+    let x = r.x + 8.0 + u.text_width(text[lines[k].0..at])
+    let y = r.y + 5.0 + h * k.to_f32()
+    // What an input method shows stands over the text until it is given.
+    if !mark.is_empty() {
+        let w = u.text_width(mark)
+        u.draw.rect(Rect.new(x, y, w + 2.0, h), 0.0, t.field)
+        u.text(Rect.new(x, y, w, h), mark, t.text)
+        u.draw.rect(Rect.new(x, y + h - 2.0, w, 1.0), 0.0, t.text)
+        x += w
+    }
+    let line = Rect.new(x, y + 1.0, 1.0, h - 2.0)
+    u.caret_at = out_of_lens(u, line)
+    u.draw.rect(line, 0.0, t.text)
+    if moved { u.bring_into_view(Rect.new(x, y, 1.0, h)) }
+}

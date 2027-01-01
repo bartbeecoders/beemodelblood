@@ -1,0 +1,185 @@
+namespace bee_scene
+
+/// So many seconds of one tone.
+fn tone(name: str, rate: u32, ways: u32, seconds: f32, pitch: f32, loud: f32) -> bee_files.Sound {
+    let n = (seconds * rate.to_f32()).round().to_u64()
+    let v: Vec<f32> = []
+    for i in 0..n { for _ in 0..ways { v.push((i.to_f32() / rate.to_f32() * pitch * 6.2831853).sin() * loud) } }
+    bee_files.Sound { name: name.clone(), rate, ways, data: as_samples(v) }
+}
+/// How strong it is from one second to another, at one ear.
+fn power(s: bee_files.Sound, from: f64, to: f64, way: u64) -> f32 {
+    let a = (from * s.rate.to_f64()).to_i64()
+    let b = (to * s.rate.to_f64()).to_i64()
+    let sum: f32 = 0.0
+    for i in a..b {
+        let v = sample_at(s, i, way, sound_frames(s).to_i64(), false)
+        sum += v * v
+    }
+    (sum / (b - a).to_f32()).sqrt()
+}
+fn close(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+/// Three shots of two seconds, of which the last shows the frames of the first; the second goes on from the first.
+fn reel() -> Scene {
+    let s = Scene.of(bee_files.File {})
+    let _ = s.set_film(Span { first: 1, last: 144, rate: 24.0, ..s.film })
+    for x in [1i32, 49, 1] { let _ = s.add_shot(bee_files.Shot { id: 0, name: "", start: x, length: 48 }, 100) }
+    let _ = s.commit("Shots")
+    s
+}
+
+test "a sound is heard at its time, as strong as it is, however many samples it has" {
+    for t in [(24_000u32, 1u32), (48_000, 2), (44_100, 2), (30_240, 1)] {
+        let s = reel()
+        let name = s.put_sound(tone("Beep", t.0, t.1, 0.5, 440.0, 0.5))
+        let _ = s.put_clip(bee_files.Clip { id: 0, sound: name, start: 24, length: s.frames_heard("Beep", 0.0) })
+        assert s.movie.clips[0].length == 12
+        // Frame 24 is a second after the zero of the scene.
+        let m = s.mixed(false, 0.0, 2.0)
+        assert m.rate == 48_000 && m.ways == 2 && sound_frames(m) == 96_000
+        for way in 0..2u64 { assert power(m, 0.0, 0.999, way) == 0.0 && close(power(m, 1.05, 1.45, way), 0.3536, 0.004) && power(m, 1.51, 2.0, way) == 0.0 }
+    }
+}
+test "the tone stays the same when its samples are made anew" {
+    // Beside the tone nothing is heard: what is left without it is a thousandth of it.
+    let s = reel()
+    let _ = s.put_sound(tone("Beep", 24_000, 1, 1.0, 3000.0, 0.5))
+    let _ = s.put_clip(bee_files.Clip { id: 0, sound: "Beep", start: 0, length: 24 })
+    let m = s.mixed(false, 0.0, 1.0)
+    let (a, b): (f64, f64) = (0.0, 0.0)
+    let n = 9600i64
+    for i in 0..n {
+        let v = sample_at(m, 9600 + i, 0, 48_000, false).to_f64()
+        let w = (9600 + i).to_f64() / 48_000.0 * 3000.0 * 6.283185307179586
+        a += v * w.sin() * 2.0 / n.to_f64()
+        b += v * w.cos() * 2.0 / n.to_f64()
+    }
+    let off: f64 = 0.0
+    for i in 0..n {
+        let w = (9600 + i).to_f64() / 48_000.0 * 3000.0 * 6.283185307179586
+        let d = sample_at(m, 9600 + i, 0, 48_000, false).to_f64() - a * w.sin() - b * w.cos()
+        off += d * d
+    }
+    assert (a - 0.5).abs() < 0.005 && b.abs() < 0.005 && (off / n.to_f64()).sqrt() < 0.001
+}
+test "shots take their sounds along, and music goes on over the cuts" {
+    let s = reel()
+    let _ = s.put_sound(tone("Beep", 24_000, 1, 1.0, 440.0, 0.5))
+    let _ = s.put_sound(tone("Music", 48_000, 2, 1.0, 200.0, 0.1))
+    // From a second and a half on, over the cut to the second shot, which goes on there.
+    let _ = s.put_clip(bee_files.Clip { id: 0, sound: "Beep", start: 37, length: 24 })
+    let film = s.pieces_in_film()
+    // In the third shot it is there again, and rings on a little after it.
+    assert film.len() == 2 && (film[0].at - 1.5).abs() < 1.0e-9 && (film[0].long - 1.0).abs() < 1.0e-9 && film[0].fall == 0.0
+    assert (film[1].at - 5.5).abs() < 1.0e-9 && (film[1].long - 1.0).abs() < 1.0e-9
+    let _ = s.put_clip(bee_files.Clip { id: 0, sound: "Music", track: IN_FILM, start: 1, length: 1000, loud: 0.5, fall: 1.0 })
+    let m = s.mixed(true, 0.0, s.film_seconds())
+    assert (s.film_seconds() - 6.0).abs() < 1.0e-6 && sound_frames(m) == 288_000
+    // It begins again every second, up to the end of the film, and fades there.
+    assert close(power(m, 0.5, 0.9, 1), 0.0354, 0.002) && close(power(m, 4.1, 4.4, 1), 0.0354, 0.002) && power(m, 5.0, 5.3, 1) > 0.02 && power(m, 5.95, 6.0, 0) < 0.36
+    assert power(m, 1.6, 2.4, 0) > 0.34 && close(power(m, 2.6, 3.0, 0), 0.0354, 0.002)
+    // One that begins before a shot is heard from where it is then.
+    let t = reel()
+    let _ = t.put_sound(tone("Beep", 24_000, 1, 1.0, 440.0, 0.5))
+    let _ = t.set_shot(0, bee_files.Shot { id: 0, name: "", start: 13, length: 12 })
+    let _ = t.put_clip(bee_files.Clip { id: 0, sound: "Beep", start: 1, length: 24 })
+    let p = t.pieces_in_film()
+    assert p[0].at == 0.0 && (p[0].skip - 0.5).abs() < 1.0e-9 && (p[0].long - 0.5).abs() < 1.0e-9
+}
+test "what is too loud is bent and never turns over" {
+    let v = as_samples([0.5, 1.0, 3.0, -3.0, -0.5])
+    let s = bee_files.Sound { name: "", rate: 48_000, ways: 1, data: v }
+    let all = [sample_at(s, i, 0, 5, false) for i in 0..5i64]
+    assert close(all[0], 0.5, 1.0e-4) && all[1] > 0.85 && all[1] < all[2] && all[2] <= 1.0 && close(all[3], -all[2], 1.0e-4) && close(all[4], -0.5, 1.0e-4)
+}
+test "a quiet voice becomes as loud as another one" {
+    let a = levelled(tone("a", 24_000, 1, 0.5, 300.0, 0.02))
+    let b = levelled(tone("b", 24_000, 1, 0.5, 300.0, 0.6))
+    assert close(power(a, 0.0, 0.5, 0), 0.1, 0.004) && close(power(b, 0.0, 0.5, 0), 0.1, 0.004)
+    let c = levelled(bee_files.Sound { name: "c", rate: 24_000, data: Vec.filled(4000, 0) })
+    assert c.data == Vec.filled(4000, 0u8)
+}
+test "a sound goes into a WAV file and comes back the same" {
+    let s = tone("Beep", 22_050, 2, 0.3, 500.0, 0.6)
+    if sound_from("Beep", wav_of(s)) is .Ok(t) { for i in 0..s.data.len() / 2 { assert (sample_at(s, i.to_i64() / 2, i % 2, 6615, false) - sample_at(t, i.to_i64() / 2, i % 2, 6615, false)).abs() < 1.0e-4 }
+        assert t.rate == 22_050 && t.ways == 2 } else { assert false }
+    assert sound_from("x", [1, 2, 3]).is_err() && sound_from("x", wav_of(bee_files.Sound { name: "", rate: 8000, data: [] })).is_err()
+    let (loud, long) = loudness_of(s)
+    assert loud.len() >= 30 && close(long, 0.3, 1.0e-4) && loud[10] > 250
+}
+test "sounds have names of their own, and the same one is there only once" {
+    let s = reel()
+    let a = tone("Beep", 24_000, 1, 0.2, 440.0, 0.5)
+    assert s.put_sound(a.clone()) == "Beep" && s.put_sound(a.clone()) == "Beep" && s.put_sound(tone("Beep", 24_000, 1, 0.2, 300.0, 0.5)) == "Beep 2" && s.sounds.len() == 2
+    assert !s.is_loud()
+    // A file has only what is used, and gives all of it back.
+    let id = s.put_clip(bee_files.Clip { id: 0, sound: "Beep 2", track: IN_FILM, start: 5, length: 10, skip: 0.05, loud: 0.7, rise: 0.2, fall: 0.1, words: "Once upon" }) ?? 0
+    let _ = s.set_voice(bee_files.Voice { folder: 0, name: "George", pace: 1.2, pitch: -2.0, loud: 0.8 })
+    let _ = s.commit("Sounds")
+    let f = s.to_file(bee_files.File {}, Camera.new())
+    assert f.sounds.len() == 1
+    if (try bee_files.read(bee_files.write(f))) is .Ok(g) {
+        assert g.sounds == f.sounds && g.movie == f.movie && g.lost.is_empty()
+        let t = Scene.of(g)
+        assert t.is_loud() && t.movie.clips == s.movie.clips && t.voice_of(0).name == "George" && t.movie.clips[0].id == id
+    } else { assert false }
+    s.remove_clips([id])
+    let _ = s.commit("Remove")
+    assert s.to_file(f, Camera.new()).sounds.is_empty() && s.sounds.len() == 2
+}
+test "what a file says wrong about sounds is put right" {
+    let c = bee_files.Clip { id: 3, sound: "x", start: -5, length: 0, skip: std.f32.NAN, loud: 99.0, rise: -1.0, fall: std.f32.INFINITY }
+    let s = Scene.of(bee_files.File { movie: bee_files.Movie { clips: [c.clone(), c.clone(), bee_files.Clip { id: 9, sound: "x", track: 7 }], voices: [bee_files.Voice { folder: 5, name: "Heart" }, bee_files.Voice { folder: 0, name: "Heart", pace: 50.0 }] } })
+    assert s.movie.clips.len() == 2 && s.movie.clips[0].id != s.movie.clips[1].id && s.movie.voices.is_empty()
+    let k = s.movie.clips[0].clone()
+    assert k.start == 0 && k.length == 1 && k.skip == 0.0 && k.loud == LOUDEST && k.rise == 0.0 && k.fall == 0.0
+}
+test "everybody has a voice that fits, and no two the same" {
+    let s = Scene.of(bee_files.File {})
+    let all: Vec<u32> = []
+    for t in [("Mika", ""), ("Anna", "a little girl"), ("Bruno", "a big man with a beard"), ("Carla", "a woman"), ("Zork", ""), ("Pip 2", "")] {
+        let f = s.add_folder(t.0, 0, 0) ?? 0
+        let _ = s.give_role(f, SOMEBODY, .Some(t.1.clone()))
+        all.push(f)
+    }
+    let v = [s.voice_of(f) for f in all]
+    for i in 0..v.len() { assert speaker_named(v[i].name).is_some()
+        for k in 0..i { assert v[i].name != v[k].name } }
+    assert v[0].name == "Sarah" && v[1].pitch == 3.0 && v[2].pitch < 0.0 && v[5].name == "Aoede" && v[5].pitch == 7.0
+    assert MEN.any({ n => n == v[2].name }) && WOMEN.any({ n => n == v[3].name }) && s.voice_of(0).name == "Fable"
+    // Once it is chosen it stays.
+    assert s.set_voice(bee_files.Voice { folder: all[4], name: "Kore" }) && s.voice_of(all[4]).name == "Kore"
+    assert !s.set_voice(bee_files.Voice { folder: 999, name: "Kore" }) && !s.set_voice(bee_files.Voice { folder: 0, name: "Kore", pace: 9.0 })
+    for i in 0..SPEAKERS.len() { for k in 0..i { assert SPEAKERS[i].name != SPEAKERS[k].name && SPEAKERS[i].number != SPEAKERS[k].number } }
+    // It says how the words were spoken: other words or another voice are to be spoken anew, and what stands in brackets isn't said.
+    let k = s.voice_of(0)
+    assert voice_key(k, "(sighs) Oh  no\n!") == voice_key(k, "Oh no !") && voice_key(k, "Oh") != voice_key(bee_files.Voice { pitch: 1.0, ..k.clone() }, "Oh")
+}
+test "time that is put in moves all that comes later, and makes longer what goes on" {
+    let s = Scene.of(bee_files.File {})
+    let _ = s.set_film(Span { first: 1, last: 144, rate: 24.0, ..s.film })
+    let i = s.add("Cube", "Box", Vec3.zero())
+    let _ = s.commit("Box")
+    s.touch(i)
+    let m = Motion {}
+    for k in [(1.0f32, 0.0f32), (48.0, 1.0), (49.0, 2.0), (100.0, 3.0)] { m.put(0, k.0, k.1, .None) }
+    let _ = s.set_motion(i, m)
+    for x in [1i32, 49, 97] { let _ = s.add_shot(bee_files.Shot { id: 0, name: "", start: x, length: 48 }, 100) }
+    for c in [(IN_SCENE, 20i32), (IN_SCENE, 60), (IN_FILM, 1), (IN_FILM, 60)] { let _ = s.put_clip(bee_files.Clip { id: 0, sound: "x", track: c.0, start: c.1, length: 5 }) }
+    assert s.insert_time(49, 12)
+    // The second shot begins later, and the first one is as long as it was.
+    assert [k.start for k in s.movie.shots] == [1, 61, 109] && [k.length for k in s.movie.shots] == [48, 48, 48] && s.film.last == 156
+    assert [k.at for k in s.objects[i].motion.tracks[0].keys] == [1.0, 48.0, 61.0, 112.0]
+    assert [c.start for c in s.movie.clips] == [20, 72, 1, 60]
+    // In the middle of a shot that is longer then, and so is the film.
+    assert s.insert_time(80, 10) && s.movie.shots[1].length == 58 && s.movie.shots[2].start == 119 && [c.start for c in s.movie.clips] == [20, 72, 1, 60]
+    assert s.insert_time(70, 10) && s.movie.clips[1].start == 82 && s.movie.clips[3].start == 70
+    s.roll_back()
+    assert s.film.last == 144 && s.movie.clips.is_empty()
+}
+test "the silence around a voice goes" {
+    let s = bee_files.Sound { name: "a", rate: 1000, ways: 1, data: [] }
+    for i in 0..3000u64 { s.data.push_u16_le(if i >= 1000 && i < 1500 { 9000 } else { 3 }) }
+    let t = trimmed(move s)
+    assert sound_frames(t) == 600 && sample_at(t, 50, 0, 600, false) > 0.2 && sample_at(t, 49, 0, 600, false) < 0.01
+}

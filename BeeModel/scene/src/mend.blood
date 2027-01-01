@@ -1,0 +1,233 @@
+/// Puts right what `check.blood` finds in a shot: who stands in the floor is raised, one foot by bending its leg, and a camera that doesn't see a
+/// face goes to the nearest place from where it does. All of it is a part of the open transaction.
+namespace bee_scene
+
+/// `done`: what was changed, and `left`: what couldn't be, and why; a sentence each.
+pub struct Mended { pub done: Vec<str> = [], pub left: Vec<str> = [] }
+
+pub fn Scene.mend_shot(mut s: Scene, k: u64, all: [Trouble]) -> Mended {
+    let out = Mended {}
+    // Feet first: where the heads are depends on it.
+    let had: Vec<u32> = []
+    for t in all {
+        if (t.what != .Sinks && t.what != .Floats) || had.contains(t.who) { continue }
+        had.push(t.who)
+        s.mend_feet(k, t.who, [x for x in all if x.who == t.who && (x.what == .Sinks || x.what == .Floats)], mut out)
+    }
+    if all.any({ t => t.what is .Face(_) }) { match s.mend_camera(k) { .Ok(d) => out.done.push(d.clone()), .Err(why) => out.left.push(why.clone()) } }
+    for t in all { match t.what {
+        .NoCamera => out.left.push("It needs a camera: shot.set camera=.. or here=true")
+        .Blocked => out.left.push("Nobody is said to be in it, so where its camera should go isn't known")
+        .Empty => out.left.push("Nothing is where its camera looks, and nobody is said to be in it")
+        _ => {}
+    } }
+    out
+}
+
+// ---- feet
+/// How somebody stands at each frame of a shot, from its first on.
+priv fn stands_in(s: Scene, b: Build, shot: bee_files.Shot, veil: Set<u32>) -> Vec<Footed> {
+    let last = shot_end(shot) - 1
+    let g = b.ground_near(s, shot.start, last, veil)
+    [b.treads(s, g, f) for f in shot.start..last + 1]
+}
+/// How far both feet are in the ground, or, below 0, the lower one above it.
+priv fn both_deep(x: Footed) -> Option<f32> {
+    let .Some(a) = x.deep[0] else { return x.deep[1] }
+    let .Some(b) = x.deep[1] else { return .Some(a) }
+    .Some(if a > 0.0 && b > 0.0 { a.min(b) } else { a.max(b).min(0.0) })
+}
+priv fn Scene.mend_feet(mut s: Scene, k: u64, who: u32, all: [Trouble], mut out: Mended) {
+    let name = s.name_of_folder(who)
+    let shot = s.movie.shots[k].clone()
+    let b = match move s.build_of(who) {
+        .Ok(b) => move b
+        .Err(_) => {
+            // One shape without bones goes up as it is.
+            if s.raise_all(s.tops(s.in_folder(who)), all[0].much) { out.done.push("Raised $name by ${long_told(all[0].much)}") } else { out.left.push("$name goes along with something else, so it has to be raised by hand") }
+            return
+        }
+    }
+    let veil = s.for_shot(k).veil()
+    let slack = foot_slack(b.tall * b.k)
+    let root = b.limbs[0].i
+    let l = stands_in(s, b, shot, veil)
+    // As long as somebody stands there all the time as deep, or as high, all of them goes up or down.
+    let least: f32 = 1.0e9
+    let most: f32 = -1.0e9
+    for n in 0..l.len() {
+        if l[n].seated || s.leaps(who, shot.start + n.to_i32()) { continue }
+        if both_deep(l[n]) is .Some(d) {
+            least = least.min(d)
+            most = most.max(d)
+        }
+    }
+    let floats = all.any({ t => t.what == .Floats })
+    if most >= least && (floats || (least > slack && most - least < slack * 3.0)) {
+        let by = if floats { most } else { most.max(least) }
+        if s.raise_somebody(who, root, by) { out.done.push("${if by > 0.0 { "Raised" } else { "Lowered" }} $name by ${long_told(by.abs())}") } else { out.left.push("$name goes along with something else, so it has to be raised by hand") }
+        l = stands_in(s, b, shot, veil)
+    }
+    // For a while both are in it: up as far as that goes, and down again.
+    if s.base(root).is_none() {
+        let up: Vec<f32> = [(both_deep(x) ?? 0.0).max(0.0) for x in l]
+        let raised: Option<(i32, i32)> = .None
+        for r in runs_over(up, slack) {
+            let v: Vec<f32> = [place_at(s, root, shot.start + n.to_i32()).m[14] + up[n] for n in r.0..r.1]
+            s.put_values(root, 2, shot.start + r.0.to_i32(), v, 3.0e-4 * b.tall * b.k)
+            raised = .Some((if raised is .Some(x) { x.0 } else { shot.start + r.0.to_i32() }, shot.start + r.1.to_i32() - 1))
+        }
+        if raised is .Some(r) {
+            out.done.push("Raised $name out of the ground from frame ${r.0} to ${r.1}")
+            l = stands_in(s, b, shot, veil)
+        }
+    }
+    // What is left is one foot.
+    let bent: [Option<(i32, i32)>; 2] = [.None, .None]
+    for _ in 0..3 {
+        let any = false
+        for side in 0..2u64 {
+            let up: Vec<f32> = [(x.deep[side] ?? 0.0).max(0.0) for x in l]
+            for r in runs_over(up, slack) {
+                any = true
+                let from = shot.start + r.0.to_i32()
+                s.bend_leg(b, side, from, [up[n] for n in r.0..r.1])
+                let was = bent[side] ?? (from, from)
+                bent[side] = .Some((std.num.min(was.0, from), std.num.max(was.1, shot.start + r.1.to_i32() - 1)))
+            }
+        }
+        if !any { break }
+        l = stands_in(s, b, shot, veil)
+    }
+    for side in 0..2u64 { if bent[side] is .Some(r) { out.done.push("Bent $name's ${if side == 0 { "left" } else { "right" }} leg so that the foot stands on it, from frame ${r.0} to ${r.1}") } }
+    let still: f32 = 0.0
+    for x in l { for d in x.deep { still = still.max(d ?? 0.0) } }
+    if still > slack { out.left.push("A foot of $name is still ${long_told(still)} in the ground: the leg can't be bent that far") }
+}
+/// The parts of a list in which something is more than `least` somewhere, as far as it is more than nothing: from which place, and up to which.
+priv fn runs_over(v: [f32], least: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < v.len() {
+        if !(v[i] > 1.0e-5) {
+            i += 1
+            continue
+        }
+        let from = i
+        let most: f32 = 0.0
+        while i < v.len() && v[i] > 1.0e-5 {
+            most = most.max(v[i])
+            i += 1
+        }
+        if most > least { out.push((from, i)) }
+    }
+    out
+}
+/// Higher at every frame, by its own numbers and its keys. `false`: they hang on something, so where up is for them isn't known.
+fn Scene.raise_all(mut s: Scene, ids: [u64], by: f32) -> bool {
+    for i in ids { if s.base(i).is_some() { return false } }
+    for i in ids {
+        s.touch_place(i)
+        s.objects[i].at = s.objects[i].at.plus(at3(0.0, 0.0, by))
+        if s.objects[i].motion.of(2) is .Some(n) { for k in 0..s.objects[i].motion.tracks[n].keys.len() { s.objects[i].motion.tracks[n].keys[k].value += by } }
+    }
+    !ids.is_empty()
+}
+priv fn Scene.raise_somebody(mut s: Scene, who: u32, root: u64, by: f32) -> bool {
+    if !s.raise_all([root], by) { return false }
+    // Their actions begin there, and end so much higher.
+    let .Some(p) = s.player_of(who) else { return true }
+    let old = s.movie.players.clone()
+    s.touch_movie()
+    s.movie.players[p].at[2] += by
+    for n in 0..s.movie.players[p].acts.len() {
+        let a = s.movie.players[p].acts[n]
+        if travels(a.kind) && a.at is .Some(v) { s.movie.players[p].acts[n].at = .Some([v[0], v[1], v[2] + by]) }
+    }
+    let _ = s.act_out(old, [who])
+    true
+}
+/// One of its numbers has these values from a frame on, and the ones that it had before and after that.
+fn Scene.put_values(mut s: Scene, i: u64, prop: u32, first: i32, v: [f32], near: f32) {
+    let end = first + v.len().to_i32()
+    let m = s.objects[i].motion.clone()
+    let t = if m.of(prop) is .Some(k) { m.tracks[k].clone() } else { Track { prop, keys: [Key { at: first.to_f32(), value: s.objects[i].value(prop) ?? 0.0 }] } }
+    let new: Vec<Key> = []
+    if first > 0 && t.find((first - 1).to_f32()).is_none() { new.push(Key { at: (first - 1).to_f32(), value: t.at((first - 1).to_f32()), between: .Linear }) }
+    // It goes on from there as it did.
+    let next = Key { at: end.to_f32(), value: t.at(end.to_f32()) }
+    if t.find(end.to_f32()).is_none() {
+        let n = after_frame(t.keys, end.to_f32())
+        next.between = if n > 0 { t.keys[n - 1].between } else { .Linear }
+        new.push(next)
+    }
+    t.keys.retain({ q => q.at < first.to_f32() - SAME_FRAME || q.at > end.to_f32() - 1.0 + SAME_FRAME })
+    for q in new { t.keys.push(q) }
+    for q in thinned(first, v, near) { t.keys.push(q) }
+    put_in_order(mut t)
+    m.tracks.retain({ o => o.prop != prop })
+    m.tracks.push(move t)
+    m.tracks.sort_by({ (a: Track, b: Track) -> Ordering => a.prop.cmp(b.prop) })
+    let _ = s.set_motion(i, move m)
+}
+/// The ankle of a leg goes up by so much at each frame from `first` on; the foot stays turned as it is.
+priv fn Scene.bend_leg(mut s: Scene, b: Build, side: u64, first: i32, up: [f32]) {
+    let n = THIGH_L + side * OTHER_SIDE
+    let ids: [u64; 3] = [b.limbs[n].i, b.limbs[n + 1].i, b.limbs[n + 2].i]
+    let turns: Vec<Vec<Vec3>> = [[] for _ in 0..3]
+    let last: Vec<Vec3> = [own_at(s.objects[i], first).turn for i in ids]
+    for k in 0..up.len() {
+        let f = first + k.to_i32()
+        let new = leg_bent(s, ids, f, up[k])
+        for j in 0..3 {
+            let base = if j == 0 { place_at(s, b.limbs[HIP].i, f) } else { new[j - 1] }
+            let fix = if s.objects[ids[j]].hung is .Some(h) { h.fix } else { Mat4.identity() }
+            last[j] = if base.times(fix).inverse() is .Some(back) { back.times(new[j]).parted(last[j]).turn } else { own_at(s.objects[ids[j]], f).turn }
+            turns[j].push(last[j])
+        }
+    }
+    // Who stands there without any keys gets none.
+    if !s.is_led(ids[2]) {
+        for j in 0..3 {
+            let was = s.objects[ids[j]].own()
+            s.put_own(ids[j], Stand { turn: turns[j][0], ..was })
+        }
+        return
+    }
+    for j in 0..3 { for a in 0..3u64 { s.put_values(ids[j], 3 + a.to_u32(), first, [t.get(a) for t in turns[j]], 0.12) } }
+}
+/// Where thigh, shin and foot are in the scene then.
+priv fn leg_bent(s: Scene, ids: [u64; 3], f: i32, up: f32) -> [Mat4; 3] {
+    let was: [Mat4; 3] = [place_at(s, ids[0], f), place_at(s, ids[1], f), place_at(s, ids[2], f)]
+    let hip = start_of(was[0])
+    let knee = start_of(was[1])
+    let ankle = start_of(was[2])
+    let to = ankle.plus(at3(0.0, 0.0, up))
+    // The knee goes on to where it is bent to already; a straight leg bends to where the toes are.
+    let ahead = knee.minus(hip.plus(ankle).times(0.5))
+    if ahead.length() < 0.02 * ankle.minus(hip).length() { ahead = toes_of(s, ids[2], was[2]) }
+    let (p, q) = bend_to(hip, to, knee.minus(hip).length(), ankle.minus(knee).length(), ahead)
+    let first = arc_of(knee.minus(hip), p)
+    let thigh = swung(first, hip, was[0])
+    let shin = swung(first, hip, was[1])
+    let at = start_of(shin)
+    let shank = swung(arc_of(first.direction(ankle.minus(knee)), q), at, shin)
+    let foot = was[2]
+    let end = at.plus(q.times(ankle.minus(knee).length()))
+    foot.m[12] = end.x
+    foot.m[13] = end.y
+    foot.m[14] = end.z
+    [thigh, shank, foot]
+}
+priv fn toes_of(s: Scene, foot: u64, m: Mat4) -> Vec3 {
+    if s.objects[foot].bone() is .Some(b) && b.rest is .Some(r) && r.inverse() is .Some(back) { m.direction(back.direction(at3(0.0, -1.0, 0.0))) } else { at3(0.0, -1.0, 0.0) }
+}
+/// Turned about a place.
+priv fn swung(turn: Mat4, at: Vec3, m: Mat4) -> Mat4 {
+    let out = turn.times(m)
+    let p = at.plus(turn.direction(start_of(m).minus(at)))
+    out.m[12] = p.x
+    out.m[13] = p.y
+    out.m[14] = p.z
+    out
+}

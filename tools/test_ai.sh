@@ -2,14 +2,14 @@
 # Lets an AI into BeeModel's window, by scripts and without a real one: a program from outside, by `beemodel --mcp`, and a stand-in for
 # Claude Code (tools/fake_claude.py) that the assistant starts. The parts work at the same time, each in a folder of its own.
 #
-#   tools/test_ai.sh [PART...]    outside, limits, files, assistant, trouble
+#   tools/test_ai.sh [PART...]    outside, limits, files, film, assistant, script, trouble
 set -euo pipefail
 cd "$(dirname "$0")/.."
 top="$PWD"; model="$PWD/build/beemodel"
 fail() { head -c 5000 <<<"FAIL: ${part:-}: $*" >&2; exit 1; }
 if (($# != 1)); then
     here="$(mktemp -d)"; trap 'rm -rf "$here"' EXIT
-    (($#)) && parts=("$@") || parts=(outside limits files assistant trouble)
+    (($#)) && parts=("$@") || parts=(outside limits files film assistant script trouble)
     pids=()
     for p in "${parts[@]}"; do "$0" "$p" >"$here/$p" 2>&1 & pids+=($!); done
     bad=0
@@ -163,6 +163,35 @@ file {\"do\":\"sing\"}" --do "run app.ai may=Edit files=true; run app.ai_wait co
     good 1 again.obj; bad 2 "changed since"; [[ "$(tail -1 again.obj)" == changed ]] || fail "it wrote over it"
     echo "ok: files are saved, opened, imported and exported without a question, and only its own are written over"
     ;;
+film)
+    # It asks for the film each time, and the user says yes or no in the window. A film of two short shots.
+    small='run render.set width=64 height=36 samples=1 bounces=1 noise=0; run shot.add name=One start=1 end=6 here=true; run shot.add name=Two start=1 end=4 here=true'
+    start='film {"do":"start","path":"~/its.mp4"}'
+    both "film {\"do\":\"start\",\"path\":\"its.mp4\"}
+film {\"do\":\"start\",\"path\":\"~/its.gif\"}
+film {\"do\":\"wait\"}
+$start
+film {\"do\":\"wait\"}
+film {\"do\":\"start\",\"path\":\"~/its.mp4\",\"quality\":\"Draft\"}
+film {\"do\":\"stop\"}" --do "$small; run app.ai may=Edit; run app.ai_wait count=4 proposal=true; dump; try app.ai_accept; run app.ai_wait count=6 proposal=true; dump; click No; run app.ai_wait count=7; dump"
+    bad 1 "whole path"; bad 2 "has to end with .mp4"; bad 3 "No film of yours"; good 4 "The user agreed, and the film is being made to $HOME/its.mp4"; good 5 "The film is ready: $HOME/its.mp4 with 10 frames"; good 6 "doesn't want the film"; bad 7 "No film of yours"
+    has 'label "AI asks to make the film: 2 shots, 0:00.4, 64 × 36, to ~/its.mp4"'; has 'in place of the file ~/its.mp4"'; has 'AI asks to make the film as a quick draft: 2 shots'; has 'fact "One" done'
+    [[ -s its.mp4 ]] || fail "no film: $(ls)"
+    # The folder for YouTube, asked for in the same way.
+    both 'film {"do":"start","youtube":true,"path":"~/up.mp4"}
+film {"do":"start","youtube":true,"path":"~/up"}
+film {"do":"wait"}' --do "$small; run app.ai may=Edit; run app.ai_wait count=2 proposal=true; dump; try app.ai_accept; run app.ai_wait count=3"
+    bad 1 "is a folder"; good 2 "The user agreed"; good 3 "up"; has "in the folder ~/up, for YouTube"
+    [[ -s up/film.mp4 && -s up/thumbnail.jpg && -s up/checklist.txt ]] || fail "no folder: $(ls . up)"
+    # Who may only look can't ask, and the question goes when that is taken back.
+    both "$start" --do "$small; run app.ai may=Look; run app.ai_wait count=1"; bad 1 "The user lets you look"
+    both "$start" --do "$small; run app.ai may=Edit; run app.ai_wait count=1 proposal=true; run app.ai may=Look; dump; try app.ai_accept; run app.ai_wait"; bad 1 "No film of yours"; hasnt "asks to make the film"
+    # The assistant, whose question stands while a picture is looked at, too.
+    said="$(do_it --do "$small; run app.assistant; run assistant.say text=\"film {\\\"do\\\":\\\"start\\\"}\" background=true; run app.ai_wait proposal=true; dump; key F11; wait 1; dump; click Make film; run assistant.wait; key Escape; dump")" || fail "$said"
+    has "Asks to make the film"; has "Waits for your answer: Make film or No, below"; [[ "$(grep -c '^main "Make film"\|^button "Make film"' <<<"$said")" == 2 && -s Film.mp4 ]] || fail "the assistant's film: $said"
+    told "The user agreed"
+    echo "ok: an AI has the film made, once the user says yes"
+    ;;
 assistant)
     python3 -I - <<'P'
 import struct, zlib
@@ -193,6 +222,34 @@ P
     told "accepted your proposal"; told "interrupted"; [[ -s its.bee ]] || fail "it saved nothing"
     has 'menu "AI" '
     echo "ok: it changes, proposes, saves and stops, as far as it may"
+    ;;
+script)
+    # From an idea to a script, by the buttons of the page; and a change to it, which is asked for since the user changed a shot.
+    export FAKE_SCRIPT="$HOME/orders"
+    cat >first <<'L'
+look {"film":true}
+change {"step":"Script","commands":[{"do":"film.set","title":"Wheels","story":"A snail wins."},{"do":"film.cast","name":"Lente","empty":true,"about":"Slow"},{"do":"film.cast","name":"Road","kind":"Set","empty":true},{"do":"shot.add","name":"Start","scene":"Morning","set":"Road","who":"Lente","camera":"","about":"Lente waits.","lines":"Lente: (sighs) Ready.\nNarrator: She was not."},{"do":"shot.add","name":"Finish","scene":"Noon","camera":"","seconds":2}]}
+A snail with wheels.
+L
+    cat >second <<'L'
+change {"step":"Script 2","commands":[{"do":"shot.set","name":"Start","lines":"Lente: Now!"},{"do":"shot.remove","name":"Finish"}]}
+proposal
+It is shorter.
+L
+    cp first orders
+    said="$(do_it --do "run app.layout kind=Script; click Write the script; try script.write; click Film idea; type A snail; key Enter; type wins; click Seconds wanted; type 20; key Enter; click Write the script; run assistant.wait; wait 1; dump; run film.script; run shot.list; reveal What happens in Start; click What happens in Start; type She waits.; key Escape; key ctrl+s; type ~/snail; key Enter; key ctrl+z; key ctrl+z; dump")" || fail "$said"
+    has "write first what the film is about"; has 'text "" I heard: A snail with wheels.'; has 'field "Film title" Wheels'; has "    LENTE: (sighs) Ready."; has "    NARRATOR: She was not."; has "SCENE 2. Noon"; has 'camera=none set="Road" who="Lente"'
+    told "asks on the script page"; told 'Wanted: 20 seconds.\nThe idea:\nA snail\nwins"'
+    [[ "$(grep -c '^choice "Look at Start"' <<<"$said")" == 1 ]] || fail "all of it isn't one step to undo: $said"
+    cp second orders
+    said="$(do_it snail.bee --do "run app.layout kind=Script; click Look at Start; click Change it; type quicker; key Enter; run app.ai_wait seconds=1.5; wait 1; dump; click Before; dump; click Accept; run assistant.wait; wait 1; dump; run film.script")" || fail "$said"
+    has "This is what an AI proposes"; has 'text "" Lente: Now!'; has "Taken out: Finish"; has 'field "What happens in Start" Lente waits.She waits.'; has "    LENTE: Now!"; has 'text "" I heard: It is shorter.'
+    told 'The user looks at the shot \"Start\" now'; told 'The change:\nquicker"'; told "accepted your proposal"
+    [[ "$(tail -4 <<<"$said")" != *Finish* ]] || fail "the shot stays: $said"
+    # It may only look; and without Claude Code the page says why nothing comes.
+    said="$(do_it snail.bee --do "run app.layout kind=Script; run assistant.set may=Look; try script.ask text=quicker")"; has "may only look now"
+    said="$(BEEMODEL_CLAUDE=/nothing/there do_it snail.bee --do "run app.layout kind=Script; run script.write; wait 1; dump")"; has "Claude Code can't be started"
+    echo "ok: a script comes from an idea, and changes when asked, after a look at what is different"
     ;;
 trouble)
     say='run app.assistant; click Say; type Do it; key Enter; run assistant.wait; dump'

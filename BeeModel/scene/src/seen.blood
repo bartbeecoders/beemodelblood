@@ -1,0 +1,291 @@
+/// What the camera of a shot sees of those who play in it: whose face is in the picture, how large, and what is before it. No picture is made
+/// for that; so it can be asked for many frames, and for cameras that aren't there yet.
+namespace bee_scene
+
+// ---- a camera, at some frame
+/// Where it is, which way it looks, and how large its picture is one metre away: from the middle to the top, and how much wider than high.
+@derive(Copy)
+struct Eye { at: Vec3, axes: Axes, half: f32, aspect: f32, moved: (f32, f32), flat: bool, near: f32 }
+/// The camera `i` as its keys have it at a frame.
+fn Scene.eye_at(s: Scene, i: u64, f: i32) -> Option<Eye> {
+    let o = s.objects[i]
+    let .Some(l) = o.lens() else { return .None }
+    if o.motion.of(LENS_LENGTH) is .Some(k) { l.length = o.motion.tracks[k].at(f.to_f32()).max(1.0).min(5000.0) }
+    let m = place_at(s, i, f)
+    let a = s.setup.aspect().max(0.01)
+    .Some(Eye { at: start_of(m), axes: axes_of(m.parted(o.turn).turn), half: l.half(a), aspect: a, moved: l.moved(a), flat: l.wide > 0.0, near: l.near })
+}
+const LENS_LENGTH: u32 = 18
+/// Where a place is in its picture, from the left and from the top, from 0 to 1 each if it is in it, and how far before the camera. `None` behind it.
+fn Eye.sees(e: Eye, p: Vec3) -> Option<(f32, f32, f32)> {
+    let d = p.minus(e.at)
+    let deep = -d.dot(e.axes.back)
+    if !(deep > 1.0e-4) { return .None }
+    let k = if e.flat { 1.0 } else { 1.0 / deep }
+    .Some((0.5 + (d.dot(e.axes.right) * k - e.moved.0) / (2.0 * e.half * e.aspect), 0.5 - (d.dot(e.axes.up) * k - e.moved.1) / (2.0 * e.half), deep))
+}
+/// How much of the height of its picture something takes that is so long there.
+fn Eye.part(e: Eye, long: f32, deep: f32) -> f32 { long / (2.0 * e.half * (if e.flat { 1.0 } else { deep })) }
+/// From where a ray goes that ends at `p`, and its way, which is one long, and how far that is.
+fn Eye.ray_to(e: Eye, p: Vec3) -> (Vec3, Vec3, f32) {
+    let deep = -p.minus(e.at).dot(e.axes.back)
+    let from = if e.flat { p.plus(e.axes.back.times(deep - e.near)) } else { e.at.plus(p.minus(e.at).times((e.near / deep.max(1.0e-4)).min(1.0))) }
+    let way = p.minus(from)
+    (from, way.unit(), way.length())
+}
+
+// ---- heads
+/// Somebody's head as a ball, and where the face looks to, if that is known.
+@derive(Copy)
+struct Head3 { who: u32, mid: Vec3, r: f32, front: Option<Vec3>, up: Vec3 }
+/// How to find somebody's head at any frame: an object, what is the middle in its own space, and the way of the face there.
+@derive(Copy)
+struct Headed { who: u32, i: u64, mid: Vec3, r: f32, front: Option<Vec3>, up: Vec3 }
+/// `None`: it has nothing that could be seen.
+fn Scene.headed(s: Scene, who: u32) -> Option<Headed> {
+    for b in s.skeleton_in(who) { if b.0 == "Head" && s.objects[b.1].bone() is .Some(bone) {
+        let ahead: Option<Vec3> = .None
+        let up = Vec3.axis(1)
+        // As it looked when it was bound: along -Y.
+        if bone.rest is .Some(r) && r.inverse() is .Some(back) {
+            ahead = .Some(back.direction(at3(0.0, -1.0, 0.0)).unit())
+            up = back.direction(Vec3.axis(2)).unit()
+        }
+        return .Some(Headed { who, i: b.1, mid: at3(0.0, bone.long * 0.5, 0.0), r: bone.long * 0.5, front: ahead, up })
+    } }
+    // Without such bones: what is called a head, or else all of it.
+    let best: Option<(u64, f32)> = .None
+    let all = [i for i in s.in_folder(who) if s.is_there(i) && s.objects[i].what == .Mesh && s.objects[i].visible]
+    for i in all {
+        let name = s.objects[i].name.lower()
+        if !name.contains("head") { continue }
+        let size = rest_ball(s, i).1
+        if best is .Some(b) && b.1 >= size { continue }
+        best = .Some((i, size))
+    }
+    if best.is_none() { for i in all {
+        let size = rest_ball(s, i).1 * longest(place_at(s, i, s.now))
+        if best is .Some(b) && b.1 >= size { continue }
+        best = .Some((i, size))
+    } }
+    let .Some(b) = best else { return .None }
+    let (mid, r) = rest_ball(s, b.0)
+    if !(r > 0.0) { return .None }
+    .Some(Headed { who, i: b.0, mid, r, front: .None, up: Vec3.axis(2) })
+}
+/// Around a mesh in its own space: the middle of the box that it is in, and half of what is between its sides, on average.
+priv fn rest_ball(s: Scene, i: u64) -> (Vec3, f32) {
+    let m: view Mesh = s.meshes[s.objects[i].mesh]
+    if m.points.is_empty() { return (Vec3.zero(), 0.0) }
+    let a = m.points[0]
+    let b = a
+    for p in m.points {
+        a = Vec3.new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z))
+        b = Vec3.new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))
+    }
+    let d = b.minus(a)
+    (a.plus(b).times(0.5), (d.x + d.y + d.z) / 6.0)
+}
+fn Scene.head_at(s: Scene, h: Headed, f: i32) -> Head3 {
+    let m = place_at(s, h.i, f)
+    let l = m.lengths()
+    let front: Option<Vec3> = if h.front is .Some(v) { .Some(m.direction(v).unit()) } else { .None }
+    Head3 { who: h.who, mid: m.point(h.mid), r: h.r * (l.x + l.y + l.z) / 3.0, front, up: m.direction(h.up).unit() }
+}
+
+// ---- what is before them
+/// All that hides something at one frame: triangles in the scene, in boxes. `parts`: from which point on they are of which object, and `folks` the folder of
+/// each of those that is somebody's, or 0.
+struct Thicket { points: Vec<Vec3> = [], woods: Woods = Woods { triangles: [], boxes: [] }, parts: Vec<(u32, u64)> = [], folks: Vec<u32> = [] }
+/// One can see through it.
+priv fn is_clear(o: Object) -> bool {
+    for l in o.looks { if l.glass < 0.6 && l.alpha >= 0.6 { return false } }
+    !o.looks.is_empty()
+}
+/// Of the frame that is shown. `within`: only what is in that box matters.
+fn Scene.thicket(s: Scene, veil: Set<u32>, within: Option<(Vec3, Vec3)>) -> Thicket {
+    let out = Thicket {}
+    let edges = s.cutters()
+    let l: Vec<[u32; 3]> = []
+    let cut: Vec<[u32; 3]> = []
+    for i in 0..s.objects.len() {
+        let o = s.objects[i]
+        if o.what != .Mesh || !o.shows(veil) || o.absent || o.unseen || edges[i] || is_clear(o) { continue }
+        let m: view Mesh = s.meshes[o.shown]
+        if m.points.is_empty() { continue }
+        let a = o.place.point(m.points[0])
+        let b = a
+        let all: Vec<Vec3> = Vec.with_capacity(m.points.len())
+        for p in m.points {
+            let q = o.place.point(p)
+            a = Vec3.new(a.x.min(q.x), a.y.min(q.y), a.z.min(q.z))
+            b = Vec3.new(b.x.max(q.x), b.y.max(q.y), b.z.max(q.z))
+            all.push(q)
+        }
+        if within is .Some(w) && lies_apart(a, b, w.0, w.1) { continue }
+        let first = out.points.len().to_u32()
+        for f in 0..m.count() {
+            let c = face(m, f)
+            let _ = m.cut(f, mut cut)
+            for t in cut {
+                let k: [u32; 3] = [c[t[0].to_u64()], c[t[1].to_u64()], c[t[2].to_u64()]]
+                if within is .Some(w) {
+                    let (p, q, r) = (all[k[0].to_u64()], all[k[1].to_u64()], all[k[2].to_u64()])
+                    let low = Vec3.new(p.x.min(q.x).min(r.x), p.y.min(q.y).min(r.y), p.z.min(q.z).min(r.z))
+                    let high = Vec3.new(p.x.max(q.x).max(r.x), p.y.max(q.y).max(r.y), p.z.max(q.z).max(r.z))
+                    if lies_apart(low, high, w.0, w.1) { continue }
+                }
+                l.push([first + k[0], first + k[1], first + k[2]])
+            }
+        }
+        out.points.append_copy(all)
+        out.parts.push((first, i))
+        out.folks.push(s.somebody_of(i) ?? 0)
+    }
+    if !l.is_empty() { out.woods = in_boxes(out.points, move l) }
+    out
+}
+priv fn lies_apart(a: Vec3, b: Vec3, low: Vec3, high: Vec3) -> bool { a.x > high.x || b.x < low.x || a.y > high.y || b.y < low.y || a.z > high.z || b.z < low.z }
+/// The first triangle on a way that is one long, not farther than `most`: how far, and which object. What is of `own` counts only up to `free`.
+fn Thicket.hit(t: Thicket, from: Vec3, way: Vec3, most: f32, own: u32, free: f32) -> Option<(f32, u64)> {
+    if t.woods.boxes.is_empty() { return .None }
+    let best = most
+    let which: Option<u64> = .None
+    let todo: Vec<u64> = [0]
+    while todo.try_pop() is .Some(k) {
+        let b = t.woods.boxes[k]
+        if !passes_crate(b, from, way, best) { continue }
+        if b.first > 0 {
+            todo.push(b.first)
+            todo.push(b.first + 1)
+            continue
+        }
+        for i in b.from..b.to {
+            let c = t.woods.triangles[i]
+            let .Some(d) = hits_triangle(t.points[c[0].to_u64()], t.points[c[1].to_u64()], t.points[c[2].to_u64()], from, way) else { continue }
+            if d >= best { continue }
+            let n = part_place(t.parts, c[0])
+            if own != 0 && t.folks[n] == own && d > free { continue }
+            best = d
+            which = .Some(t.parts[n].1)
+        }
+    }
+    if which is .Some(w) { .Some((best, w)) } else { .None }
+}
+priv fn part_place(parts: [(u32, u64)], point: u32) -> u64 {
+    let low: u64 = 0
+    let high = parts.len()
+    while high - low > 1 {
+        let k = (low + high) / 2
+        if parts[k].0 <= point { low = k } else { high = k }
+    }
+    low
+}
+priv fn passes_crate(b: Crate, from: Vec3, way: Vec3, most: f32) -> bool {
+    let near: f32 = 0.0
+    let far = most
+    for i in 0..3u64 {
+        let d = way.get(i)
+        let o = from.get(i)
+        if d.abs() < 1.0e-9 {
+            if o < b.low.get(i) || o > b.high.get(i) { return false }
+            continue
+        }
+        let u = (b.low.get(i) - o) / d
+        let v = (b.high.get(i) - o) / d
+        near = near.max(u.min(v))
+        far = far.min(u.max(v))
+    }
+    near <= far + 1.0e-4
+}
+priv fn hits_triangle(a: Vec3, b: Vec3, c: Vec3, from: Vec3, way: Vec3) -> Option<f32> {
+    let e = b.minus(a)
+    let g = c.minus(a)
+    let p = way.cross(g)
+    let det = e.dot(p)
+    if det == 0.0 { return .None }
+    let s = from.minus(a)
+    let i = s.dot(p) / det
+    if !(i >= 0.0 && i <= 1.0) { return .None }
+    let q = s.cross(e)
+    let j = way.dot(q) / det
+    if !(j >= 0.0 && i + j <= 1.0) { return .None }
+    let far = g.dot(q) / det
+    if far > 1.0e-5 { .Some(far) } else { .None }
+}
+
+// ---- how a face is seen
+/// What can be wrong with it, the worst first.
+@derive(Copy, Eq, Show)
+pub enum Sees { Outside, Hidden, Away, Cut, Large, Small, Low, Well }
+/// `much`: how much of the face that is about, from 0 to 1; or how large it is in parts of the picture's height. `by`: what is before it. `lost`: how much is
+/// wrong with it though it may still do.
+@derive(Copy)
+struct Regard { how: Sees, much: f32, by: Option<u64> = .None, lost: f32 = 1.0 }
+/// The head is turned away further than so many degrees: then nothing of the face is left.
+const AWAY: f32 = 108.0
+/// So much of a head may be cut off.
+const CUT_MOST: f32 = 0.34
+const FACE_SMALL: f32 = 0.04
+const FACE_LARGE: f32 = 1.7
+/// Its middle is lower than that in the picture.
+const FACE_LOW: f32 = 0.74
+fn Eye.face(e: Eye, h: Head3, t: Thicket) -> Regard {
+    let .Some(at) = e.sees(h.mid) else { return Regard { how: .Outside, much: 1.0 } }
+    let size = e.part(h.r * 2.0, at.2)
+    // Five places on the face: its middle, and halfway to each side.
+    let ahead = h.front ?? e.at.minus(h.mid).unit()
+    let side = ahead.cross(h.up).unit()
+    let up = side.cross(ahead).unit()
+    let on = h.mid.plus(ahead.times(h.r * 0.6))
+    let spots: [Vec3; 5] = [on, on.plus(side.times(h.r * 0.5)), on.minus(side.times(h.r * 0.5)), on.plus(up.times(h.r * 0.45)), on.minus(up.times(h.r * 0.45))]
+    let out: u64 = 0
+    let hid: Vec<u64> = []
+    for p in spots {
+        let .Some(v) = e.sees(p) else {
+            out += 1
+            continue
+        }
+        if v.0 < 0.0 || v.0 > 1.0 || v.1 < 0.0 || v.1 > 1.0 {
+            out += 1
+            continue
+        }
+        let (from, way, far) = e.ray_to(p)
+        // The head itself hides nothing of it, nor do hair, hat and beak; a hand before it does.
+        let to = h.mid.minus(from).dot(way)
+        let off = h.mid.minus(from.plus(way.times(to))).length()
+        let near = to - (h.r * h.r * 1.21 - off * off).max(0.0).sqrt()
+        let free = to - (h.r * h.r * 4.0 - off * off).max(0.0).sqrt()
+        if t.hit(from, way, near.min(far), h.who, free) is .Some(b) { hid.push(b.1) }
+    }
+    if out == 5 { return Regard { how: .Outside, much: 1.0 } }
+    if hid.len() >= 3 { return Regard { how: .Hidden, much: hid.len().to_f32() / 5.0, by: .Some(usual_one(hid)) } }
+    let lost = hid.len().to_f32() / 5.0
+    if h.front is .Some(v) {
+        let to = if e.flat { e.axes.back } else { e.at.minus(h.mid).unit() }
+        let turned = v.dot(to).max(-1.0).min(1.0).acos() * DEG
+        if turned > AWAY { return Regard { how: .Away, much: turned } }
+        lost = lost.max((turned - 75.0) / 40.0)
+    }
+    let r = size * 0.5
+    let over = (r - at.1).max(at.1 + r - 1.0).max((r / e.aspect - at.0) * e.aspect).max((at.0 + r / e.aspect - 1.0) * e.aspect) / size
+    if size > FACE_LARGE { return Regard { how: .Large, much: size } }
+    if size < 0.9 && over > CUT_MOST || out >= 3 { return Regard { how: .Cut, much: over.max(0.0).min(1.0) } }
+    if size < FACE_SMALL { return Regard { how: .Small, much: size } }
+    if at.1 > FACE_LOW && size < 0.5 { return Regard { how: .Low, much: at.1 } }
+    if size < 0.9 { lost = lost.max(over * 2.0) }
+    Regard { how: .Well, much: size, lost: lost.max(0.0) }
+}
+priv fn usual_one(l: [u64]) -> u64 {
+    let best = l[0]
+    let most: u64 = 0
+    for a in l {
+        let n: u64 = 0
+        for b in l { if a == b { n += 1 } }
+        if n > most {
+            most = n
+            best = a
+        }
+    }
+    best
+}

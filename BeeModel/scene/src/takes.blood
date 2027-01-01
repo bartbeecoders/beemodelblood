@@ -1,0 +1,415 @@
+/// Versions of a shot, to compare them and to keep the best. One of them is in use: that is what is in the scene, and what all else works on. Of the others
+/// `Movie.takes` has what was theirs: how the shot was (its camera, who is in it, what is said, its length), what characters begin to do in it, the sounds that
+/// begin in it, and every key in its frames. To use another one is to put the one in use away, and that in its place. What has no keys is the same in all of them, and so is
+/// what happens in other shots; only what somebody does later begins where this version leaves them.
+namespace bee_scene
+
+/// So many a shot can have.
+pub const TAKES_MOST: u64 = 20
+priv const KEY_NEAR: f32 = 0.01
+
+/// Where the versions of a shot are in `Movie.takes`, in their order; none if it has only one.
+pub fn Scene.takes_of(s: Scene, k: u64) -> Vec<u64> {
+    let id = s.movie.shots[k].id
+    [n for n in 0..s.movie.takes.len() if s.movie.takes[n].shot.id == id]
+}
+pub fn Scene.take_at(s: Scene, id: u32) -> Option<u64> { if id == 0 { .None } else { s.movie.takes.find_index({ t => t.id == id }) } }
+/// The shot that a version is of.
+pub fn Scene.shot_of_take(s: Scene, id: u32) -> Option<u64> { if s.take_at(id) is .Some(n) { s.shot_at(s.movie.takes[n].shot.id) } else { .None } }
+/// How a shot is in a version: the one in use as the scene has it.
+pub fn Scene.take_shot(s: Scene, n: u64) -> bee_files.Shot {
+    let t: view bee_files.Take = s.movie.takes[n]
+    if s.shot_at(t.shot.id) is .Some(k) && s.movie.shots[k].take == t.id { s.movie.shots[k].clone() } else { t.shot.clone() }
+}
+
+// ---- which keys are somebody's
+/// Keys that actions made, of the numbers from `first` up to `end`: those are made anew, and nobody has to keep them.
+@derive(Copy)
+priv struct Ready { first: u32, end: u32, from: i32, to: i32 }
+priv fn add_ready(mut all: Map<u64, Vec<Ready>>, i: u64, r: Ready) {
+    let l = all.remove(i) ?? []
+    l.push(r)
+    all.insert(i, l)
+}
+priv fn ready_keys(s: Scene) -> Map<u64, Vec<Ready>> {
+    let out: Map<u64, Vec<Ready>> = Map.new()
+    for p in s.movie.players {
+        let spans = spans_of(of_body(p.acts))
+        let bones = if spans.is_empty() && p.size.is_none() { [] } else { s.skeleton_in(p.folder) }
+        for b in bones {
+            for q in spans { add_ready(mut out, b.1, Ready { first: 0, end: 9, from: q.0, to: q.1 }) }
+            if b.0 == "Root" && p.size.is_some() { add_ready(mut out, b.1, Ready { first: 6, end: 9, from: 0, to: END_OF_ALL }) }
+        }
+        let faces = face_spans(p.acts, s.film.rate)
+        if !faces.is_empty() && s.face_in(p.folder) is .Some(i) { for q in faces { add_ready(mut out, i, Ready { first: DIALS_FROM, end: DIALS_FROM + DIALS.to_u32(), from: q.0, to: q.1 }) } }
+    }
+    for c in carried_before(s, s.movie.players) { for q in c.spans { add_ready(mut out, c.thing, Ready { first: 0, end: 6, from: q.0, to: q.1 }) } }
+    out
+}
+priv fn is_ready_key(all: [Ready], prop: u32, at: f32) -> bool { all.any({ r => prop >= r.first && prop < r.end && at >= r.from.to_f32() - KEY_NEAR && at <= r.to.to_f32() + KEY_NEAR }) }
+/// The frames that are a shot's own: none of a card.
+priv fn frames_of(s: bee_files.Shot) -> (i32, i32) { if s.card.is_some() { (s.start, s.start) } else { (s.start, shot_end(s)) } }
+priv fn is_in(at: f32, r: (i32, i32)) -> bool { at >= r.0.to_f32() - KEY_NEAR && at < r.1.to_f32() - KEY_NEAR }
+
+// ---- putting away
+/// What the shot has now, for its version. Nothing in the scene changes.
+priv fn pack_take(s: Scene, k: u64, mut t: bee_files.Take) {
+    t.shot = s.movie.shots[k].clone()
+    t.players = []
+    t.clips = []
+    t.tracks = []
+    let r = frames_of(t.shot)
+    if r.0 == r.1 { return }
+    for p in s.movie.players {
+        let acts = [a for a in p.acts if a.start >= r.0 && a.start < r.1]
+        // Where they begin is this shot's to say as long as they did nothing before it.
+        if acts.is_empty() && p.acts.any({ a => a.start < r.0 }) { continue }
+        t.players.push(bee_files.Player { folder: p.folder, at: p.at, facing: p.facing, look: p.look, says: [w.clone() for w in p.says if acts.any({ a => a.id == w.id })], acts })
+    }
+    t.clips = [c.clone() for c in s.movie.clips if c.track == IN_SCENE && c.start >= r.0 && c.start < r.1]
+    let ready = ready_keys(s)
+    for i in 0..s.objects.len() {
+        if s.objects[i].gone || s.objects[i].motion.is_empty() { continue }
+        let made = ready.lookup(i) ?? []
+        for o in s.objects[i].motion.tracks {
+            let keys = [q for q in o.keys if is_in(q.at, r) && !is_ready_key(made, o.prop, q.at)]
+            if !keys.is_empty() { t.tracks.push(Track { prop: o.prop, before: o.before, after: o.after, keys }.to_file(i.to_u32())) }
+        }
+    }
+    // What moves in another version and has no keys here stands still: where it does is said too, or the other one would leave it elsewhere.
+    for o in s.movie.takes { if o.shot.id == t.shot.id && o.id != t.id { for q in o.tracks { stay(mut t, s, q.thing, q.prop, r.0) } } }
+}
+priv fn stay(mut t: bee_files.Take, s: Scene, thing: u32, prop: u32, at: i32) {
+    let i = thing.to_u64()
+    if i >= s.objects.len() || s.objects[i].gone || s.objects[i].motion.of(prop).is_some() { return }
+    if s.objects[i].value(prop) is .Some(v) { one_key(mut t, thing, prop, at, v) }
+}
+priv fn one_key(mut t: bee_files.Take, thing: u32, prop: u32, at: i32, value: f32) {
+    if t.tracks.any({ q => q.thing == thing && q.prop == prop }) { return }
+    let new = Track { prop }
+    new.put(at.to_f32(), value, .None)
+    t.tracks.push(new.to_file(thing))
+}
+/// Nobody begins anything in these frames any more, and nothing has keys there but what actions from before them go on with.
+priv fn empty_frames(mut s: Scene, r: (i32, i32)) {
+    if r.0 == r.1 { return }
+    let old = s.movie.players.clone()
+    let who: Vec<u32> = []
+    for k in 0..s.movie.players.len() {
+        let ids = [a.id for a in s.movie.players[k].acts if a.start >= r.0 && a.start < r.1]
+        if ids.is_empty() { continue }
+        who.push(s.movie.players[k].folder)
+        s.movie.players[k].acts.retain({ a => !has_id(ids, a.id) })
+        s.movie.players[k].says.retain({ w => !has_id(ids, w.id) })
+    }
+    if !who.is_empty() { let _ = s.act_out(old, who) }
+    s.movie.clips.retain({ c => c.track != IN_SCENE || c.start < r.0 || c.start >= r.1 })
+    let ready = ready_keys(s)
+    for i in 0..s.objects.len() {
+        if s.objects[i].gone || s.objects[i].motion.is_empty() { continue }
+        let made = ready.lookup(i) ?? []
+        let m = s.objects[i].motion.clone()
+        m.keep({ (p: u32, q: Key) -> bool => !is_in(q.at, r) || is_ready_key(made, p, q.at) })
+        let _ = s.set_motion(i, move m)
+    }
+}
+
+// ---- and back
+/// The keys of a version, so many frames later than they were.
+priv fn put_keys(mut s: Scene, tracks: [bee_files.Track], by: f32) {
+    let all: Map<u64, Vec<Track>> = Map.new()
+    for t in tracks {
+        let i = t.thing.to_u64()
+        if i >= s.objects.len() || s.objects[i].gone { continue }
+        let .Some(new) = track_from(t) else { continue }
+        for n in 0..new.keys.len() { new.keys[n].at += by }
+        let l = all.remove(i) ?? []
+        l.push(new.clone())
+        all.insert(i, l)
+    }
+    for i in all.keys_view() {
+        let m = s.objects[i].motion.clone()
+        for new in all.lookup(i) ?? [] {
+            if m.of(new.prop) is .Some(k) {
+                for q in new.keys {
+                    m.tracks[k].keys.retain({ o => (o.at - q.at).abs() >= SAME_FRAME })
+                    m.tracks[k].keys.push(q)
+                }
+                put_in_order(mut m.tracks[k])
+            } else { m.tracks.push(new.clone()) }
+        }
+        m.tracks.sort_by({ (a: Track, b: Track) -> Ordering => a.prop.cmp(b.prop) })
+        let _ = s.set_motion(i, move m)
+    }
+}
+/// What characters begin to do in a version, so many frames later than it was. `r`: the frames of the shot.
+priv fn put_deeds(mut s: Scene, players: [bee_files.Player], by: i32, r: (i32, i32)) {
+    let old = s.movie.players.clone()
+    for p in players {
+        if !is_role(s.movie, p.folder, SOMEBODY) { continue }
+        let k = s.player_of(p.folder) ?? s.movie.players.len()
+        if k == s.movie.players.len() {
+            if p.acts.is_empty() { continue }
+            s.movie.players.push(bee_files.Player { folder: p.folder, at: p.at, facing: p.facing, look: p.look })
+        }
+        if !s.movie.players[k].acts.any({ a => a.start < r.0 }) {
+            s.movie.players[k].at = p.at
+            s.movie.players[k].facing = p.facing
+        }
+        for a in p.acts {
+            if s.movie.players[k].acts.len() >= DEEDS { break }
+            let new = a
+            new.start = a.start + by
+            if a.to is .Some(t) && (t.to_u64() >= s.objects.len() || s.objects[t.to_u64()].gone) {
+                // What it was about was deleted meanwhile.
+                new.to = .None
+                if takes_aim(a.kind) && a.at.is_none() { continue }
+            }
+            new = mended_act(new)
+            if new.id == 0 || s.movie.players[k].acts.any({ o => o.id == new.id }) { new.id = next_act(s.movie.players[k]) }
+            s.movie.players[k].acts.push(new)
+            for w in p.says { if w.id == a.id { s.movie.players[k].says.push(bee_files.Said { id: new.id, ..w.clone() }) } }
+            hold_acts(mut s, new)
+        }
+    }
+    // Also those who go on with what they began before it: keys by hand were put over theirs.
+    let who: Vec<u32> = []
+    for p in s.movie.players { if players.any({ o => o.folder == p.folder }) || p.acts.any({ a => a.start < r.1 && act_end(a) + a.blend >= r.0 }) { who.push(p.folder) } }
+    if !who.is_empty() { let _ = s.act_out(old, who) }
+    s.movie.players.retain({ p => !p.acts.is_empty() })
+}
+/// What comes after a shot, in the time of the scene, comes as much later as it takes for the shot to go on until `end`. `false`: there can't be so many frames.
+fn Scene.room_after(mut s: Scene, now: bee_files.Shot, end: i32) -> bool {
+    let next: Option<i32> = .None
+    for o in s.movie.shots { if o.id != now.id && o.card.is_none() && o.start >= (if now.card.is_some() { now.start + 1 } else { shot_end(now) }) && (next ?? END_OF_ALL) >= o.start { next = .Some(o.start) } }
+    if next is .Some(at) && end > at { s.insert_time(at, end - at) } else { true }
+}
+/// The shot is as in that version from now on; what it was until now stays as the version that it is. If that one is longer, what comes after it comes later. A part of
+/// the open transaction, which has to be dropped if it fails.
+pub fn Scene.use_take(mut s: Scene, id: u32) -> Result<(), str> {
+    let .Some(n) = s.take_at(id) else { return .Err("there is no such version") }
+    let .Some(k) = s.shot_of_take(id) else { return .Err("its shot isn't there any more") }
+    if s.movie.shots[k].take == id { return .Ok(()) }
+    let new = s.movie.takes[n].clone()
+    s.touch_movie()
+    let now = s.movie.shots[k].clone()
+    if s.take_at(now.take) is .Some(h) {
+        let t = s.movie.takes[h].clone()
+        pack_take(s, k, mut t)
+        s.movie.takes[h] = move t
+    }
+    empty_frames(mut s, frames_of(now))
+    if new.shot.card.is_none() {
+        if !s.room_after(now, now.start + new.shot.length) { return .Err("there is no room for so many frames") }
+    }
+    let to = mended_shot(new.shot, s.movie, s.objects.len())
+    to.start = now.start
+    if !is_shot_sound(to.start, to.length) { return .Err("there is no room for so many frames") }
+    to.id = now.id
+    to.name = now.name.clone()
+    to.scene = now.scene.clone()
+    to.take = id
+    s.movie.shots[k] = to.clone()
+    hold_shots(mut s)
+    s.movie.takes[n] = bee_files.Take { id, name: new.name.clone(), note: new.note.clone(), eye: new.eye, shot: to.clone() }
+    let by = now.start - new.shot.start
+    put_keys(mut s, new.tracks, by.to_f32())
+    put_deeds(mut s, new.players, by, frames_of(to))
+    for c in new.clips {
+        let one = bee_files.Clip { start: c.start + by, ..c.clone() }
+        if s.clip_at(c.id).is_some() { one.id = 0 }
+        // It keeps its number if that is free.
+        if one.id != 0 && s.movie.clips.len() < CLIPS { s.movie.clips.push(mended_clip(one)) } else { let _ = s.put_clip(one) }
+    }
+    .Ok(())
+}
+
+/// A copy of the scene in which that version is in use, for a picture of it.
+pub fn Scene.with_take(s: Scene, id: u32) -> Option<Scene> {
+    if s.is_open() || s.shot_of_take(id).is_none() { return .None }
+    let c = s.clone()
+    if c.use_take(id).is_err() { return .None }
+    let _ = c.views_along()
+    let _ = c.commit("")
+    .Some(move c)
+}
+
+// ---- more and fewer
+priv fn free_take_name(s: Scene, k: u64, wanted: str, but: u32) -> str {
+    let have = [s.movie.takes[n].name.clone() for n in s.takes_of(k) if s.movie.takes[n].id != but]
+    let name = wanted.trim().clone()
+    if !name.is_empty() && !have.contains(name) { return name }
+    let stem = if name.is_empty() { "Version" } else { name }
+    let n: u64 = if name.is_empty() { have.len() + 1 } else { 2 }
+    while have.contains("$stem $n") { n += 1 }
+    "$stem $n"
+}
+priv fn next_take(s: Scene) -> u32 {
+    let last: u32 = 0
+    for t in s.movie.takes { last = std.num.max(last, t.id) }
+    last + 1
+}
+/// Another version, which is as the one in use and takes its place. It has a camera of its own, so that this can go elsewhere too. The first time what was there before becomes a
+/// version as well. Gives its number. A part of the open transaction.
+pub fn Scene.add_take(mut s: Scene, k: u64, name: str, note: str) -> Result<u32, str> {
+    if s.takes_of(k).len() >= TAKES_MOST { return .Err("a shot can have $TAKES_MOST versions at most") }
+    s.touch_movie()
+    if s.take_at(s.movie.shots[k].take).is_none() {
+        let id = next_take(s)
+        let first = free_take_name(s, k, "", 0)
+        s.movie.shots[k].take = id
+        s.movie.takes.push(bee_files.Take { id, name: first, shot: s.movie.shots[k].clone() })
+    }
+    let had = s.take_at(s.movie.shots[k].take) ?? 0
+    let t = s.movie.takes[had].clone()
+    pack_take(s, k, mut t)
+    s.movie.takes[had] = move t
+    let id = next_take(s)
+    let called = free_take_name(s, k, name, 0)
+    let eye: Option<u32> = .None
+    if s.movie.shots[k].card.is_none() && s.shot_eye(k) is .Some(c) {
+        let chosen = s.selected()
+        let active = s.active
+        let new = s.duplicate([c], false)[0]
+        s.select_only(chosen)
+        s.set_active(active)
+        eye = .Some(new.to_u32())
+        s.movie.shots[k].camera = eye
+    }
+    s.movie.shots[k].take = id
+    s.movie.takes.push(bee_files.Take { id, name: called, note: note.clone(), eye, shot: s.movie.shots[k].clone() })
+    .Ok(id)
+}
+/// `false`: there is no such one.
+pub fn Scene.call_take(mut s: Scene, id: u32, name: Option<str>, note: Option<str>) -> bool {
+    let .Some(n) = s.take_at(id) else { return false }
+    let .Some(k) = s.shot_of_take(id) else { return false }
+    s.touch_movie()
+    if name is .Some(t) { s.movie.takes[n].name = free_take_name(s, k, t, id) }
+    if note is .Some(t) { s.movie.takes[n].note = t.clone() }
+    true
+}
+/// Cameras that were made for versions, unless something else is seen by them.
+priv fn drop_eyes(mut s: Scene, eyes: [u32]) {
+    let gone: Vec<u64> = []
+    for c in eyes {
+        let i = c.to_u64()
+        if i >= s.objects.len() || s.objects[i].gone || gone.contains(i) || s.setup.camera == .Some(i) { continue }
+        if !is_looked_by(s, c) { gone.push(i) }
+    }
+    if !gone.is_empty() { s.remove(gone) }
+}
+/// A shot, or one of its versions, is seen by this camera.
+priv fn is_looked_by(s: Scene, c: u32) -> bool { s.movie.shots.any({ o => o.camera == .Some(c) }) || s.movie.takes.any({ o => o.shot.camera == .Some(c) }) }
+/// A version is gone for good, with its camera. If it was in use, the one before it is then, or else the one after it. Is only one left, the shot has no versions any more.
+pub fn Scene.remove_take(mut s: Scene, id: u32) -> Result<(), str> {
+    let .Some(k) = s.shot_of_take(id) else { return .Err("there is no such version") }
+    let ids = [s.movie.takes[n].id for n in s.takes_of(k)]
+    s.touch_movie()
+    if s.movie.shots[k].take == id && ids.len() > 1 {
+        let at = ids.find_index({ o => o == id }) ?? 0
+        if s.use_take(ids[if at > 0 { at - 1 } else { 1 }]) is .Err(why) { return .Err(why.clone()) }
+    }
+    let n = s.take_at(id) ?? 0
+    let eye = s.movie.takes[n].eye
+    let _ = try s.movie.takes.remove(n)
+    if ids.len() <= 2 { end_takes(mut s, k) }
+    if eye is .Some(c) { drop_eyes(mut s, [c]) }
+    .Ok(())
+}
+/// What is in use is all that there is of the shot.
+priv fn end_takes(mut s: Scene, k: u64) {
+    let id = s.movie.shots[k].id
+    s.movie.takes.retain({ t => t.shot.id != id })
+    s.movie.shots[k].take = 0
+}
+/// The best one: the shot is as in this version, and the others are gone, with their cameras.
+pub fn Scene.keep_take(mut s: Scene, id: u32) -> Result<(), str> {
+    let .Some(k) = s.shot_of_take(id) else { return .Err("there is no such version") }
+    if s.use_take(id) is .Err(why) { return .Err(why.clone()) }
+    s.touch_movie()
+    let eyes = take_eyes(s, k)
+    end_takes(mut s, k)
+    drop_eyes(mut s, eyes)
+    .Ok(())
+}
+priv fn take_eyes(s: Scene, k: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in s.takes_of(k) { if s.movie.takes[n].eye is .Some(c) { out.push(c) } }
+    out
+}
+
+// ---- along with what is done
+/// Before a transaction ends: what had no keys until now and got some in a shot with versions stays as it was in the other ones.
+pub fn Scene.takes_along(mut s: Scene) {
+    if s.movie.takes.is_empty() { return }
+    let .Some(o) = s.open else { return }
+    let more: Vec<(u64, u32, u32, i32, f32)> = []
+    for w in o.was {
+        if w.object.gone || s.objects[w.at].gone { continue }
+        for t in s.objects[w.at].motion.tracks {
+            if w.object.motion.of(t.prop).is_some() { continue }
+            let .Some(v) = w.object.value(t.prop) else { continue }
+            for n in 0..s.movie.takes.len() {
+                let id = s.movie.takes[n].id
+                let .Some(k) = s.shot_of_take(id) else { continue }
+                let r = frames_of(s.movie.shots[k])
+                if s.movie.shots[k].take == id || s.movie.takes[n].shot.card.is_some() || !t.keys.any({ q => is_in(q.at, r) }) { continue }
+                more.push((n, w.at.to_u32(), t.prop, s.movie.takes[n].shot.start, v))
+            }
+        }
+    }
+    if more.is_empty() { return }
+    s.touch_movie()
+    let all = std.mem.take(mut s.movie.takes)
+    for m in more { one_key(mut all[m.0], m.1, m.2, m.3, m.4) }
+    s.movie.takes = move all
+}
+
+// ---- in files
+/// What a file may have wrong is put right: see `movie_of`. The shots of `m` have those that they have in the file.
+priv fn takes_of_file(from: [bee_files.Take], mut m: bee_files.Movie, n: u64) {
+    let last: u32 = 0
+    for t in from { if t.id < std.u32.MAX { last = std.num.max(last, t.id) } }
+    for t in from {
+        let .Some(k) = m.shots.find_index({ s => s.id == t.shot.id }) else { continue }
+        if t.id == 0 || t.id == std.u32.MAX || m.takes.any({ o => o.id == t.id }) || [o.id for o in m.takes if o.shot.id == t.shot.id].len() >= TAKES_MOST { continue }
+        let one = bee_files.Take { id: t.id, name: if t.name.trim().is_empty() { "Version" } else { t.name.clone() }, note: t.note.clone(), eye: if t.eye is .Some(c) && c.to_u64() < n { t.eye } else { .None }, shot: mended_shot(t.shot, m, n) }
+        if m.shots[k].take != t.id {
+            one.players = players_in(t.players, m, n, true)
+            one.clips = [c.clone() for c in clips_of(t.clips) if c.track == IN_SCENE]
+            one.tracks = [q.clone() for q in t.tracks if q.thing.to_u64() < n && track_from(q).is_some()]
+        }
+        m.takes.push(move one)
+    }
+    for k in 0..m.shots.len() {
+        let id = m.shots[k].id
+        let has = m.takes.any({ t => t.shot.id == id })
+        let take = m.shots[k].take
+        if m.takes.any({ t => t.shot.id == id && t.id == take }) { continue }
+        m.shots[k].take = 0
+        // Nobody knows which one is in use: then that is one more.
+        if has {
+            last += 1
+            m.shots[k].take = last
+            m.takes.push(bee_files.Take { id: last, name: "Version in use", shot: m.shots[k].clone() })
+        }
+    }
+}
+/// `to` says where the things of the objects are in the file.
+priv fn take_to_file(t: bee_files.Take, to: [Option<u32>]) -> bee_files.Take {
+    let out = t.clone()
+    if t.eye is .Some(c) { out.eye = thing_of(to, .Some(c.to_u64())) }
+    shot_to_file(mut out.shot, to)
+    players_to_file(mut out.players, to)
+    out.tracks = []
+    for q in t.tracks { if thing_of(to, .Some(q.thing.to_u64())) is .Some(i) { out.tracks.push(bee_files.Track { thing: i, ..q.clone() }) } }
+    out
+}
+/// Words that only a version has that isn't in use.
+priv fn takes_hear(s: Scene, mut used: Vec<bool>) {
+    for t in s.movie.takes {
+        for p in t.players { for w in p.says { if s.sound_named(w.sound) is .Some(k) { used[k] = true } } }
+        for c in t.clips { if s.sound_named(c.sound) is .Some(k) { used[k] = true } }
+    }
+}

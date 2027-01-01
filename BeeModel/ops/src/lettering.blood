@@ -1,0 +1,304 @@
+/// What is written in a picture of the film, and where: titles, texts and credits, what is said, and the ground of a card. The same for what one sees
+/// while one works and for the finished picture, whatever its size is.
+namespace bee_ops
+
+priv const INK: u32 = 0x16_1322
+priv const PAPER: u32 = 0xff_ffff
+/// For who isn't to be seen, or is only a voice.
+priv const CAPTION: u32 = 0xff_f1c9
+/// How large things are, in parts of the picture's height, or of three quarters of its width if that is less.
+priv const SUB_SIZE: f32 = 0.052
+priv const SAY_SIZE: f32 = 0.05
+priv const TITLE_SIZE: f32 = 0.16
+priv const TEXT_SIZE: f32 = 0.07
+priv const CREDIT_SIZE: f32 = 0.056
+/// What begins with this is a heading in a text.
+priv const HEADING: str = "# "
+
+priv fn unit_of(w: u64, h: u64) -> f32 { h.to_f32().min(w.to_f32() * 0.75) }
+/// From 0 to 1, a little over that on the way.
+priv fn springs(t: f32) -> f32 {
+    let x = t.max(0.0).min(1.0) - 1.0
+    1.0 + 2.9 * x * x * x + 1.9 * x * x
+}
+/// Everything that is written at a frame of the scene in the shot `k`, in a picture of that size.
+pub fn written(s: bee_scene.Scene, c: bee_letter.Case, k: u64, f: i32, w: u64, h: u64) -> Vec<bee_letter.Item> {
+    let out: Vec<bee_letter.Item> = []
+    if k >= s.movie.shots.len() || w == 0 || h == 0 || !s.has_writing(k) { return out }
+    let shot: view bee_files.Shot = s.movie.shots[k]
+    if shot.card is .Some(g) { out.push(bee_letter.Item.Ground { colour: g.colour, look: g.look }) }
+    let rate = s.film.rate.to_f64()
+    let t = ((f - shot.start).to_f64() + 0.5) / rate
+    let way = s.way_said(k)
+    let here: Vec<Cue> = []
+    let begins = s.film_before(k).to_f64() / rate
+    let long = shot.length.to_f64() / rate
+    if way != bee_scene.SAID_NOT { here = [q.clone() for q in cues(s) if q.end > begins && q.at < begins + long] }
+    if way & bee_scene.SAID_IN_BALLOONS != 0 { balloons(s, c, k, here, (begins, begins + t, begins + long), way == bee_scene.SAID_BOTH, w, h, mut out) }
+    for x in shot.texts { one_writing(s, c, x, (t.to_f32(), long.to_f32()), way & bee_scene.SAID_BELOW != 0, w, h, mut out) }
+    if way & bee_scene.SAID_BELOW != 0 { below(c, [q.words.clone() for q in here if q.at <= begins + t && q.end > begins + t], s.movie.letter, w, h, mut out) }
+    out
+}
+
+// ---- subtitles
+priv fn below(c: bee_letter.Case, all: [str], size: f32, w: u64, h: u64, mut out: Vec<bee_letter.Item>) {
+    let px = (unit_of(w, h) * SUB_SIZE * size).max(4.0)
+    let rows: Vec<str> = []
+    for words in all { for r in c.rows(bee_letter.ROUND, words, px, w.to_f32() * 0.9) { rows.push(r.clone()) } }
+    let y = h.to_f32() * 0.935 - (rows.len().to_f32() - 1.0) * px * 1.2
+    for r in rows {
+        out.push(bee_letter.Item.Row { face: bee_letter.ROUND, words: r.clone(), x: (w.to_f32() - c.width(bee_letter.ROUND, r, px)) * 0.5, y: y.round(), px, colour: PAPER, edge: px * 0.12, ink: INK, fall: 0.0, much: 1.0 })
+        y += px * 1.2
+    }
+}
+
+// ---- balloons
+@derive(Copy)
+priv struct Box2 { x: f32, y: f32, w: f32, h: f32 }
+priv fn Box2.shared(a: Box2, b: Box2) -> f32 { ((a.x + a.w).min(b.x + b.w) - a.x.max(b.x)).max(0.0) * ((a.y + a.h).min(b.y + b.h) - a.y.max(b.y)).max(0.0) }
+priv fn Box2.moved_in(a: Box2, r: Box2) -> Box2 { Box2 { x: a.x.min(r.x + r.w - a.w).max(r.x), y: a.y.min(r.y + r.h - a.h).max(r.y), ..a } }
+/// What is said, in rows about as wide as each other.
+priv fn say_rows(c: bee_letter.Case, words: str, px: f32, most: f32) -> Vec<str> {
+    let flat = words.replace("\n", " ")
+    let wide = most
+    let best = c.rows(bee_letter.ROUND, flat, px, wide)
+    let n = best.len()
+    while n > 1 {
+        wide *= 0.95
+        let next = c.rows(bee_letter.ROUND, flat, px, wide)
+        if next.len() > n || next.any({ r => c.width(bee_letter.ROUND, r, px) > wide }) { break }
+        best = next
+    }
+    best
+}
+/// `times`: when the shot begins, now, and when it ends, in seconds of the film. Each balloon stays where it is, where it hides no face as long as it is there,
+/// and its tail goes along with who says it.
+priv fn balloons(s: bee_scene.Scene, c: bee_letter.Case, k: u64, here: [Cue], times: (f64, f64, f64), low: bool, w: u64, h: u64, mut out: Vec<bee_letter.Item>) {
+    if !here.any({ q => q.at <= times.1 && q.end > times.1 }) { return }
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    let u = unit_of(w, h)
+    let px = (u * SAY_SIZE * s.movie.letter).max(4.0)
+    let edge = (u * 0.0065).max(1.0)
+    let rate = s.film.rate.to_f64()
+    let start = s.movie.shots[k].start
+    let last = start + s.movie.shots[k].length - 1
+    let folk = if s.movie.shots[k].card.is_some() { [] } else { folk_of(s, k) }
+    let inside = Box2 { x: u * 0.03, y: u * 0.03, w: fw - u * 0.06, h: fh - u * (if low { 0.2 } else { 0.06 }) }
+    let placed: Vec<(f64, Box2)> = []
+    for q in here {
+        if q.at > times.1 { break }
+        let rows = say_rows(c, q.words, px, (px * 12.5).min(fw * 0.8))
+        let wide: f32 = 0.0
+        for r in rows { wide = wide.max(c.width(bee_letter.ROUND, r, px)) }
+        let size = Box2 { x: 0.0, y: 0.0, w: wide + px * 1.5, h: rows.len().to_f32() * px * 1.12 + px * 0.95 }
+        // Where all heads are while it is there.
+        let (a, b) = (frame_then(q.at.max(times.0) - times.0, rate, start, last), frame_then(q.end.min(times.2) - times.0, rate, start, last))
+        let seen = s.heads_in(k, folk, [a, a + (b - a) / 4, (a + b) / 2, b - (b - a) / 4, b])
+        let heads: Vec<(u32, Box2)> = []
+        for i in 0..folk.len() {
+            let low_at = (1.0e9f32, 1.0e9f32)
+            let high_at = (-1.0e9f32, -1.0e9f32)
+            for row in seen { if row[i] is .Some(p) {
+                low_at = (low_at.0.min(p.x * fw - p.r * fh), low_at.1.min((p.y - p.r) * fh))
+                high_at = (high_at.0.max(p.x * fw + p.r * fh), high_at.1.max((p.y + p.r) * fh))
+            } }
+            if high_at.0 >= low_at.0 { heads.push((folk[i], Box2 { x: low_at.0, y: low_at.1, w: high_at.0 - low_at.0, h: high_at.1 - low_at.1 })) }
+        }
+        let who = heads.find_index({ x => x.0 == q.who })
+        let before = [p.1 for p in placed if p.0 > q.at]
+        let box = if who is .Some(i) { balloon_place(size, heads, i, before, inside) } else {
+            // A voice alone.
+            let p = Box2 { x: inside.x + u * 0.01, y: inside.y + u * 0.01, ..size }
+            for o in before { if p.shared(o) > 0.0 { p.y = o.y + o.h + u * 0.015 } }
+            p.moved_in(inside)
+        }
+        placed.push((q.end, box))
+        if q.end <= times.1 { continue }
+        let tip: Option<(f32, f32)> = .None
+        if who is .Some(i) {
+            let now = s.heads_in(k, [heads[i].0], [frame_then(times.1 - times.0, rate, start, last)])
+            if now.len() == 1 && now[0][0] is .Some(p) { tip = tail_to(box, p.x * fw, p.y * fh, p.r * fh, u, fw, fh) }
+        }
+        one_balloon(c, rows, box, tip, if who.is_some() { PAPER } else { CAPTION }, px, edge, springs(((times.1 - q.at) / 0.2).to_f32()), mut out)
+    }
+}
+priv fn frame_then(seconds: f64, rate: f64, first: i32, last: i32) -> i32 { std.num.clamp(first + (seconds * rate).floor().to_i32(), first, last) }
+/// The best place of some around a head: where it lies on no other face and on no other balloon, near to who says it, and rather above.
+priv fn balloon_place(size: Box2, heads: [(u32, Box2)], who: u64, before: [Box2], inside: Box2) -> Box2 {
+    let own = heads[who].1
+    let (mx, my) = (own.x + own.w * 0.5, own.y + own.h * 0.5)
+    let gap = inside.h * 0.045
+    let (up, down) = (own.y - gap - size.h, own.y + own.h + gap)
+    let (left, right) = (own.x - gap - own.w * 0.07 - size.w, own.x + own.w * 1.07 + gap)
+    let mid = my - size.h * 0.5
+    let far = inside.x + inside.w - size.w
+    let low = inside.y + inside.h - size.h
+    let tries: [(f32, f32); 13] = [
+        (mx + own.w * 0.2, up), (mx - own.w * 0.2 - size.w, up), (mx - size.w * 0.5, up), (right, mid - own.h * 0.5), (left, mid - own.h * 0.5), (right, mid), (left, mid),
+        (inside.x, inside.y), (far, inside.y), (right, down), (left, down), (inside.x, low), (far, low),
+    ]
+    let best = Box2 { x: inside.x, y: inside.y, ..size }
+    let least: f32 = 1.0e18
+    let area = (size.w * size.h).max(1.0)
+    for n in 0..13u64 {
+        let p = Box2 { x: tries[n].0, y: tries[n].1, ..size }.moved_in(inside)
+        let bad = n.to_f32() * 0.012
+        for i in 0..heads.len() {
+            let o = heads[i].1
+            // The corners of the box around a head are free.
+            let face = Box2 { x: o.x + o.w * 0.08, y: o.y + o.h * 0.08, w: o.w * 0.84, h: o.h * 0.84 }
+            bad += p.shared(face) / area.min((face.w * face.h).max(1.0)) * (if i == who { 3.0 } else { 4.0 })
+        }
+        for o in before { bad += p.shared(o) / area * 6.0 }
+        let dx = p.x + p.w * 0.5 - mx
+        let dy = p.y + p.h * 0.5 - my
+        bad += (dx * dx + dy * dy).sqrt() / inside.h * 0.25
+        // Below the head it lies on what they do with their hands.
+        if p.y + p.h * 0.5 > own.y + own.h { bad += 0.4 }
+        // Nearer to somebody else, it looks as if they said it.
+        for i in 0..heads.len() { if i != who {
+            let ex = p.x + p.w * 0.5 - heads[i].1.x - heads[i].1.w * 0.5
+            let ey = p.y + p.h * 0.5 - heads[i].1.y - heads[i].1.h * 0.5
+            if ex * ex + ey * ey < dx * dx + dy * dy { bad += 0.15 }
+        } }
+        if bad < least {
+            least = bad
+            best = p
+        }
+    }
+    best
+}
+/// Where the tail ends: near the mouth, but not on the face; or at the edge of the picture, on the side where who says it is.
+priv fn tail_to(b: Box2, x: f32, y: f32, r: f32, u: f32, w: f32, h: f32) -> Option<(f32, f32)> {
+    let (mx, my) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    let to = (x.max(-u * 0.02).min(w + u * 0.02), (y + r * 0.35).max(-u * 0.02).min(h + u * 0.02))
+    let dx = mx - to.0
+    let dy = my - to.1
+    let far = (dx * dx + dy * dy).sqrt()
+    if far < 1.0 { return .None }
+    let (ux, uy) = (dx / far, dy / far)
+    // How far one has to go back from the mouth to be off the head.
+    let m = (to.0 - x, to.1 - y)
+    let along = m.0 * ux + m.1 * uy
+    let free = (along * along + r * r * 1.16 - m.0 * m.0 - m.1 * m.1).max(0.0).sqrt() - along
+    // How far it is to the edge of the balloon.
+    let edge = far - (b.w * 0.5 / ux.abs().max(1.0e-4)).min(b.h * 0.5 / uy.abs().max(1.0e-4))
+    if edge <= u * 0.02 { return .None }
+    let back = free.max(0.0).min(edge - u * 0.035).max(edge - u * 0.16).max(0.0)
+    .Some((to.0 + ux * back, to.1 + uy * back))
+}
+priv fn one_balloon(c: bee_letter.Case, rows: [str], b: Box2, tip: Option<(f32, f32)>, colour: u32, px: f32, edge: f32, grown: f32, mut out: Vec<bee_letter.Item>) {
+    let k = grown.max(0.2)
+    let (mx, my) = (b.x + b.w * 0.5, b.y + b.h * 0.5)
+    let told: Option<(f32, f32)> = if tip is .Some(t) { .Some((mx + (t.0 - mx) * k, my + (t.1 - my) * k)) } else { .None }
+    let (w, h) = (b.w * k, b.h * k)
+    out.push(bee_letter.Item.Balloon { x: mx - w * 0.5, y: my - h * 0.5, w, h, round: (if colour == CAPTION { px * 0.35 } else { px * 1.3 }).min(b.h * 0.5) * k, tip: told, colour, edge, ink: INK, much: 1.0 })
+    let y = my + (-(rows.len().to_f32() - 1.0) * 0.56 + 0.34) * px * k
+    for r in rows {
+        out.push(bee_letter.Item.Row { face: bee_letter.ROUND, words: r.clone(), x: mx - c.width(bee_letter.ROUND, r, px * k) * 0.5, y: if grown == 1.0 { y.round() } else { y }, px: px * k, colour: INK, edge: 0.0, ink: INK, fall: 0.0, much: 1.0 })
+        y += px * 1.12 * k
+    }
+}
+
+// ---- titles, texts and credits
+priv struct Laid { face: u64, words: str, px: f32, w: f32, high: f32 }
+/// The words that a text has, or those that the film has for it.
+pub fn words_written(s: bee_scene.Scene, t: bee_files.Writing) -> str {
+    if !t.words.trim().is_empty() { return t.words.clone() }
+    match t.kind { bee_scene.TITLE => s.movie.title.clone(), bee_scene.CREDITS => credits_shown(s), _ => "" }
+}
+/// Who plays in it, and whose work is in it, to be read in the picture. Addresses are only in the description: nobody can click one in a film.
+pub fn credits_shown(s: bee_scene.Scene) -> str {
+    let out: Vec<str> = []
+    if !s.movie.title.trim().is_empty() { out.push("$HEADING${s.movie.title.trim()}") }
+    let heads: [str; 5] = ["With", "Voices", "Music and sounds", "Models", "Pictures"]
+    let parts: Vec<Vec<str>> = [[folder_called(s, f) for f in s.roles(bee_scene.SOMEBODY)], [], [], [], []]
+    for o in origins(s) {
+        if o.about.by.trim().is_empty() || o.judged.verdict == .Unknown || o.judged.verdict == .No || o.about.licence.lower() == "my own work" { continue }
+        let title = if o.about.title.trim().is_empty() { stem(o.name) } else { o.about.title.clone() }
+        let l = "$title by ${o.about.by}${if o.judged.name.is_empty() { "" } else { ", ${o.judged.name}" }}"
+        let k: u64 = match o.kind { VOICES => 1, bee_scene.OF_SOUND => 2, bee_scene.OF_MODEL => 3, _ => 4 }
+        if !parts[k].contains(l) { parts[k].push(l) }
+    }
+    for k in 0..heads.len() { if !parts[k].is_empty() {
+        if !out.is_empty() { out.push("") }
+        out.push("$HEADING${heads[k]}")
+        for l in parts[k] { out.push(l.clone()) }
+    } }
+    if out.is_empty() { "# The End" } else { std.text.join(out, "\n") }
+}
+priv fn laid_rows(c: bee_letter.Case, kind: u32, words: str, px: f32, most: f32) -> Vec<Laid> {
+    let out: Vec<Laid> = []
+    for given in words.trim().split("\n") {
+        let l = given.trim_end()
+        let head = kind != bee_scene.TITLE && l.starts_with(HEADING)
+        if l.is_empty() {
+            out.push(Laid { face: bee_letter.ROUND, words: "", px, w: 0.0, high: px * 0.8 })
+            continue
+        }
+        let face = if kind == bee_scene.TITLE || head { bee_letter.FAT } else { bee_letter.ROUND }
+        // The title of the film on top of its credits is larger than what the others are called.
+        let size = if !head { px } else if out.is_empty() && kind == bee_scene.CREDITS { px * 2.2 } else { px * 1.3 }
+        let text = if head { l[HEADING.len()..].clone() } else { l.clone() }
+        for r in c.rows(face, text, size, most) { out.push(Laid { face, words: r.clone(), px: size, w: c.width(face, r, size), high: size * (if face == bee_letter.FAT { 1.06 } else { 1.24 }) }) }
+    }
+    out
+}
+/// `times`: the second of the shot, and how long the shot is. `low`: there are subtitles below.
+priv fn one_writing(s: bee_scene.Scene, c: bee_letter.Case, t: bee_files.Writing, times: (f32, f32), low: bool, w: u64, h: u64, mut out: Vec<bee_letter.Item>) {
+    let at = times.0 - t.from
+    let long = if t.seconds > 0.0 { t.seconds.min(times.1 - t.from) } else { times.1 - t.from }
+    if at < 0.0 || at >= long { return }
+    let words = words_written(s, t)
+    if words.trim().is_empty() { return }
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    let px = (unit_of(w, h) * t.size * (match t.kind { bee_scene.TITLE => TITLE_SIZE, bee_scene.CREDITS => CREDIT_SIZE, _ => TEXT_SIZE })).max(3.0)
+    let rows = laid_rows(c, t.kind, words, px, fw * 0.9)
+    // What doesn't fit is made smaller.
+    for _ in 0..4 {
+        let (wide, high) = all_rows(rows)
+        let k = (fw * 0.94 / wide.max(1.0)).min(if t.comes == bee_scene.ROLLS { 9.0 } else { fh * 0.9 / high.max(1.0) })
+        if k >= 1.0 { break }
+        px *= k
+        rows = laid_rows(c, t.kind, words, px, fw * 0.9)
+    }
+    let (_, high) = all_rows(rows)
+    let y = match t.place {
+        bee_scene.AT_TOP => fh * 0.07
+        bee_scene.AT_BOTTOM => fh * (if low { 0.8 } else { 0.92 }) - high
+        _ => (fh - high) * 0.5
+    }
+    let much: f32 = 1.0
+    if t.comes == bee_scene.ROLLS { y = fh - (fh + high) * (at / long) } else {
+        y = y.round()
+        // One that goes before the shot ends doesn't vanish at once.
+        if t.comes == bee_scene.FADES { much = (at / 0.5).min((long - at) / 0.5).min(1.0) } else if t.comes == bee_scene.POPS && t.seconds > 0.0 && t.seconds < times.1 - t.from { much = ((long - at) / 0.25).min(1.0) }
+    }
+    let count: u64 = 0
+    for r in rows { count += letters(r.words) }
+    let wait = (0.9 / std.num.max(count, 1).to_f32()).min(0.055)
+    let nth: u64 = 0
+    for r in rows {
+        let x = match t.place { bee_scene.AT_LEFT => fw * 0.05, bee_scene.AT_RIGHT => fw * 0.95 - r.w, _ => (fw - r.w) * 0.5 }
+        // The letters stand on a line that is about so far below the top of the row.
+        let base = y + r.px * (if r.face == bee_letter.FAT { 0.88 } else { 0.95 })
+        let edge = r.px * (if r.face == bee_letter.FAT { 0.085 } else { 0.1 })
+        let fall = if t.kind == bee_scene.TITLE { r.px * 0.065 } else { 0.0 }
+        if t.comes == bee_scene.POPS { for ch in r.words.chars() {
+            let one = ""
+            one.push_char(ch)
+            let wide = c.width(r.face, one, r.px)
+            let k = springs((at - nth.to_f32() * wait) / 0.32)
+            nth += 1
+            // It grows from its middle.
+            if k > 0.02 && ch != ' ' { out.push(bee_letter.Item.Row { face: r.face, words: one, x: x + wide * (1.0 - k) * 0.5, y: base - r.px * 0.35 * (1.0 - k), px: r.px * k, colour: t.colour, edge: edge * k.min(1.0), ink: INK, fall: fall * k.min(1.0), much }) }
+            x += wide
+        } } else if !r.words.is_empty() { out.push(bee_letter.Item.Row { face: r.face, words: r.words.clone(), x, y: base, px: r.px, colour: t.colour, edge, ink: INK, fall, much }) }
+        y += r.high
+    }
+}
+priv fn all_rows(rows: [Laid]) -> (f32, f32) {
+    let out = (0.0f32, 0.0f32)
+    for r in rows { out = (out.0.max(r.w), out.1 + r.high) }
+    out
+}
