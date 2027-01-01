@@ -785,6 +785,10 @@ command for Claude Code" gives the line that connects it. Any other program that
 What an AI makes itself it can change at once. What it would change or delete of anything else is a proposal: the views show it, and below them you accept or
 reject it. It asks each time before it has a film made. All that it does is one step to undo for each piece of work. It writes over no file that it didn't write itself, but for the one of the scene.
 
+To prove that something works an AI asks what happened, in place of looking at pictures: `look` with "happened" plays it all and tells what hit what first, how fast, and where it comes to rest; the angles that a joint goes through, and whether it reaches its end; how far cloth stretches; and how much of a liquid is in or on what. It warns of what falls out of the scene, what is inside something else at the start, and what never rests. The same scene always gives the same report. `joint.room of=Door at=0.5,0.5,1 axis=0,0,1 low=0 high=90` turns something without changing it, and tells the smallest gap to each thing that it comes near, and at which angle; `slide=true` has it slide. `./run.sh chest` is a scene to try this with.
+
+All mistakes of a call are told at once, each with what was probably meant, and then nothing is changed. The same commands can be done for a list of values ("each"), and a change can bring its picture along. `./run.sh tokens` counts what ten fixed jobs cost an AI, estimated by the letters and without one, and fails if a job has become larger.
+
 The packages are `BeeUi/mcp` (the protocol), `BeeUi/link` (the socket, and the program in the background), `BeeModel/ops` (`agent.blood`, `tools.blood`: what an AI may do) and
 `ai.blood` and `assistant.blood` in `BeeModel/app`. `./run.sh ai` tests them.
 

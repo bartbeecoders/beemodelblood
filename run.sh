@@ -45,6 +45,7 @@
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh cloth              a cloth over a table, a curtain and a net: Space plays it, here and in the next ones
+#   ./run.sh chest              a chest whose lid opens, a door beside a bookcase, and a ball that falls: ask the assistant what happens (AI menu)
 #   ./run.sh soft               jelly, rubber and a cushion under a weight
 #   ./run.sh wind               a flag, a fan, a whirl that lifts leaves, and a magnet
 #   ./run.sh rain               rain, snow, sparks, leaves and a fountain
@@ -116,6 +117,7 @@
 #   ./run.sh importing          test importing Blender, Rhino, OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh exporting          test exporting GLB, OBJ, STL and STEP files from BeeModel, without a window (tools/test_exporting.sh)
 #   ./run.sh ai [PART...]       test the assistant, and other AI programs at the controls, without a window (tools/test_ai.sh)
+#   ./run.sh tokens [JOB...]    how much an AI reads and writes for ten fixed jobs, without an AI (tools/tokens.py)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
@@ -175,7 +177,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | weather | trees | fur | land | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | weather | trees | fur | land | mistakes | camera | cloth | soft | wind | rain | water | float | chest | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -227,6 +229,7 @@ case "$what" in
     importing) build_model; tools/test_importing.sh ;;
     exporting) build_model; tools/test_exporting.sh ;;
     ai) build_model; tools/test_ai.sh "$@" ;;
+    tokens) build_model; python3 -I tools/tokens.py build/beemodel "$@" ;;
     together) build_model; tools/test_together.sh ;;
     files) exec tools/test_files.sh "$@" ;;
     modifiers) exec tools/test_modifiers.sh "$@" ;;

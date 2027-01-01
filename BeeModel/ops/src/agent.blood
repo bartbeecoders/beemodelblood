@@ -46,6 +46,8 @@ pub struct Agent {
     priv verdict: Option<(str, Verdict)> = .None
     priv numbers: u64 = 0
     priv film: OwnFilm = OwnFilm {}
+    /// What is there of its last call, if that did something.
+    priv last: Vec<u64> = []
 }
 fn Agent.new() -> Agent { Agent { made: Map.new() } }
 fn Agent.owns(a: Agent, s: bee_scene.Scene, i: u64) -> bool {
@@ -76,7 +78,7 @@ pub fn for_agents() -> Vec<bee_commands.Command> { [c.clone() for c in COMMANDS 
 
 /// The corners of the box around what an object shows, along the scene's axes.
 pub fn box_around(s: bee_scene.Scene, i: u64) -> (bee_scene.Vec3, bee_scene.Vec3) {
-    let m = s.stands_at(i)
+    let m = s.lies_at(i)
     let low = m.point(bee_scene.Vec3.zero())
     let high = low
     let first = true
@@ -198,8 +200,10 @@ pub fn Editor.act(mut e: Editor, name: str, orders: [bee_mcp.Order]) -> Result<D
             if asks {
                 if e.other.proposal.is_some() { return .Err("This would change what isn't yours, so the user has to agree; but the user is asked about another program's proposal now. Nothing was changed. Try again later.") }
                 done.proposed = true
+                e.agent.last = []
                 propose(mut e, step, all, selected, active, eye, move scene, done)
             } else {
+                e.agent.last = seen_of(scene, done)
                 done.joined = keep_tried(mut e, step, done, move scene, move history, false)
                 e.agent_speech(speech)
                 e.agent_scores(scores)
@@ -243,12 +247,19 @@ priv fn attempt(e: Editor, orders: [bee_mcp.Order], selected: [u64], active: Opt
         t.scene.set_active(active)
     }
     let said: Vec<str> = []
+    let hunt = Hunt {}
     for n in 0..orders.len() {
-        match one_order(mut t, orders[n]) {
-            .Ok(s) => said.push(s.clone())
-            .Err(why) => return .Err("Command ${std.num.max((n + 1).saturating_sub(skip), 1)}, ${bee_commands.parted(orders[n].text).0}: ${on_a_line(why, 2000)}. Nothing was changed, by the commands before it neither.")
-        }
+        if hunt.is_over() { break }
+        if hunt.found.is_empty() {
+            if orders[n].wrong.is_none() {
+                match one_order(mut t, orders[n]) {
+                    .Ok(s) => said.push(s.clone())
+                    .Err(why) => hunt.finds(t.scene, orders[n], (n + 1).saturating_sub(skip), why)
+                }
+            } else { hunt.finds(t.scene, orders[n], (n + 1).saturating_sub(skip), orders[n].wrong ?? "") }
+        } else { hunt.goes_on(mut t, orders[n], (n + 1).saturating_sub(skip)) }
     }
+    if !hunt.found.is_empty() { return .Err(hunt.told()) }
     t.end_open("Edit")
     // And the frame that the user sees, which a new shot leaves.
     if t.scene.frame() != e.scene.frame() { let _ = t.scene.show_frame(e.scene.frame(), std.u64.MAX) }
@@ -265,6 +276,109 @@ priv fn attempt(e: Editor, orders: [bee_mcp.Order], selected: [u64], active: Opt
     let seen = t.eye_now()
     let Editor { scene, history, speech, scores, .. } = move t
     .Ok(Tried { scene, history, said, eye: seen, speech, scores })
+}
+/// So many mistakes are told at once.
+const MOST_WRONG: u64 = 20
+/// What is wrong with a call. After the first mistake the other commands are still tried, on the copy that is thrown away, to find what is
+/// wrong with those too. What works with something that an earlier one should have made isn't tried: that would only say the same again.
+priv struct Hunt {
+    found: Vec<str> = []
+    /// Those that couldn't be tried.
+    left: Vec<str> = []
+    /// What would be there by now without the mistakes, and isn't.
+    missing: Vec<str> = []
+    /// What the next command works with without saying so isn't what it would be.
+    unselected: bool = false
+    more: bool = false
+}
+priv fn Hunt.is_over(h: Hunt) -> bool { h.more }
+priv fn Hunt.finds(mut h: Hunt, s: bee_scene.Scene, o: bee_mcp.Order, n: u64, why: str) {
+    h.loses(o)
+    let id = bee_commands.parted(o.text).0
+    let why = on_a_line(with_names(s, why), 2000)
+    // What goes wrong for each of many is told for the first.
+    if o.called.contains(" for ") && h.found.any({ f => f.ends_with(": $why") || f.ends_with(", $why") }) { return }
+    if h.found.len() == MOST_WRONG {
+        h.more = true
+        return
+    }
+    let called = if o.called.is_empty() { "${std.num.max(n, 1)}" } else { o.called.clone() }
+    h.found.push("Command $called, ${if id.is_empty() || why.starts_with(id) || why.starts_with("there is no command") { "" } else { "$id: " }}$why")
+}
+/// What it would have made isn't there, and isn't selected.
+priv fn Hunt.loses(mut h: Hunt, o: bee_mcp.Order) {
+    let (id, rest) = bee_commands.parted(o.text)
+    h.unselected = true
+    let named = false
+    if COMMANDS.find_index({ c => c.id == id }) is .Some(k) && COMMANDS[k].read(rest) is .Ok(g) {
+        for a in ["name", "rename", "kind"] { if g.text(a) is .Some(t) && (a != "kind" || !named) {
+            h.missing.push(t.clone())
+            named = true
+        } }
+    } else { for a in ["name", "rename", "kind"] { if text_in(rest, a) is .Some(t) && (a != "kind" || !named) {
+        h.missing.push(t.clone())
+        named = true
+    } } }
+    // Copies have the name of what they are of, with a number.
+    if o.on is .Some(l) { for n in l { h.missing.push("$n.") } }
+}
+/// Of arguments that can't all be read.
+priv fn text_in(rest: str, name: str) -> Option<str> {
+    let text = " $rest"
+    let .Some(i) = (try text.find(" $name=\"")).ok() else { return .None }
+    let from = i + name.len() + 3
+    let .Some(n) = (try text[from..].find("\"")).ok() else { return .None }
+    .Some(text[from..from + n].clone())
+}
+priv fn Hunt.misses(h: Hunt, name: str) -> bool {
+    for m in h.missing { if name == m || (name.len() == m.len() + 4 && name.starts_with("$m.")) || (m.ends_with(".") && name.len() == m.len() + 3 && name.starts_with(m)) { return true } }
+    false
+}
+priv fn Hunt.leaves(mut h: Hunt, o: bee_mcp.Order, n: u64) {
+    h.left.push(if o.called.is_empty() { "${std.num.max(n, 1)}" } else { o.called.clone() })
+    h.loses(o)
+}
+priv fn Hunt.goes_on(mut h: Hunt, mut t: Editor, o: bee_mcp.Order, n: u64) {
+    if o.wrong is .Some(why) { return h.finds(t.scene, o, n, why) }
+    let (id, rest) = bee_commands.parted(o.text)
+    let .Some(k) = COMMANDS.find_index({ c => c.id == id }) else { return h.finds(t.scene, o, n, "there is no such command") }
+    let g = match COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return h.finds(t.scene, o, n, why) }
+    let needs = false
+    if o.on is .Some(l) { for w in l { if h.misses(w) { needs = true } } } else if h.unselected && g.text("name").is_none() && COMMANDS[k].about.contains("selected") { needs = true }
+    // Another one of that name can be there already.
+    for a in COMMANDS[k].args.split(" ") { if g.text(a[..a.find(":") ?? a.len()]) is .Some(w) && h.misses(w) && t.scene.named(w).is_none() && !(a.starts_with("name:") && makes(id)) && !a.contains("|") { needs = true } }
+    if needs { return h.leaves(o, n) }
+    let had = t.scene.objects.len()
+    match one_order(mut t, o) {
+        .Ok(_) => if o.on.is_some() || t.scene.objects.len() > had { h.unselected = false }
+        // Without "on" it may be about what should have been selected.
+        .Err(why) => if h.unselected && o.on.is_none() && !makes(id) && why.contains("select") { h.leaves(o, n) } else { h.finds(t.scene, o, n, why) }
+    }
+}
+/// Its name is that of something new.
+priv fn makes(id: str) -> bool { [".add", ".new", ".duplicate", ".cast"].any({ e => id.ends_with(e) }) }
+priv fn Hunt.told(h: Hunt) -> str {
+    if h.found.len() == 1 && h.left.is_empty() { return "${h.found[0]}. Nothing was changed, by the commands before it neither." }
+    let out = "${std.text.join(h.found, ".\n")}.\n"
+    if h.more { out.push("There may be more: the rest wasn't tried.\n") }
+    if !h.left.is_empty() { out.push("Not tried, as it needs what those should have made: ${if h.left.len() > 20 { "${h.left.len()} commands" } else { "command ${std.text.join(h.left, ", ")}" }}.\n") }
+    out.push("Nothing was changed: send all of them again.")
+    out
+}
+/// If it is about a name that isn't there, with the one that was probably meant.
+priv fn with_names(s: bee_scene.Scene, why: str) -> str {
+    if !why.contains("no object") && !why.contains("is called") && !why.contains("nothing is called") { return why.clone() }
+    let parts = why.split("\"")
+    if parts.len() < 3 { return why.clone() }
+    let names: Vec<str> = []
+    let had: Set<str> = Set.new()
+    for i in 0..s.objects.len() { if s.is_there(i) {
+        if had.insert(s.objects[i].name.clone()) { names.push(s.objects[i].name.clone()) }
+        if !s.objects[i].group.is_empty() && had.insert(s.objects[i].group.clone()) { names.push(s.objects[i].group.clone()) }
+    } }
+    for f in s.folders { names.push(f.name.clone()) }
+    if names.len() > 5000 { return why.clone() }
+    if bee_commands.nearest(parts[1], names) is .Some(n) && n != parts[1] { "$why: probably \"${on_a_line(n, 60)}\"" } else { why.clone() }
 }
 priv fn one_order(mut t: Editor, o: bee_mcp.Order) -> Result<str, str> {
     let id = bee_commands.parted(o.text).0

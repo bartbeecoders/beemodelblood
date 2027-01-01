@@ -1,9 +1,10 @@
 /// The app's commands, as an AI program is told of them and gives them.
 namespace bee_mcp
 
-/// A command with its arguments, as text; and the objects it is for, by their names, if not the selected ones.
+/// A command with its arguments, as text; and the objects it is for, by their names, if not the selected ones. `wrong`: it can't be
+/// run, and why; `text` is then what could be read of it. `called`: what its place is in the call, if that isn't how many came before.
 @derive(Eq, Show)
-pub struct Order { pub on: Option<Vec<str>>, pub text: str }
+pub struct Order { pub on: Option<Vec<str>>, pub text: str, pub wrong: Option<str> = .None, pub called: str = "" }
 
 /// What a command does, and takes.
 pub fn manual(c: bee_commands.Command) -> str {
@@ -105,6 +106,8 @@ pub fn like(id: str, all: [bee_commands.Command]) -> str {
         best[at].0 = 0
         if !best.any({ b => b.0 > 0 }) { break }
     }
+    // A letter too few or too many in a short word.
+    if first.is_empty() && bee_commands.nearest(short_of(id, 60), [c.id.clone() for c in all]) is .Some(n) { first.push(n.clone()) }
     let out = if first.is_empty() { ", nor one like it" } else { ". Like it are: ${std.text.join(first, ", ")}" }
     if !own.is_empty() && !kind.is_empty() { out.push(". All of \"$kind\": ${std.text.join(own, ", ")}") }
     else if first.is_empty() {
@@ -118,36 +121,119 @@ pub fn like(id: str, all: [bee_commands.Command]) -> str {
     out
 }
 
+/// Words for arguments that others use: of each, those that a command may have for the same.
+const SAME_ARGS: [str; 9] = [" at position pos location origin place ", " size scale dimensions dims ", " turn rotation rotate angle degrees ", " color colour material ", " name id object target ", " kind type shape ", " by offset delta translation ", " to target parent ", " who character actor name "]
+/// What was probably meant by an argument that a command doesn't have.
+priv fn meant(name: str, args: [str]) -> Option<str> {
+    if bee_commands.nearest(name, args) is .Some(n) { return .Some(n.clone()) }
+    let low = std.text.lower(name)
+    for l in SAME_ARGS { if l.contains(" $low ") { for a in args { if l.contains(" $a ") { return .Some(a.clone()) } } } }
+    .None
+}
+/// The first kind that is declared for it, or "".
+priv fn kind_of_arg(c: bee_commands.Command, name: str) -> str {
+    for a in c.args.split(" ") { if a.starts_with("$name:") { return a[name.len() + 1..if a.ends_with("!") { a.len() - 1 } else { a.len() }].clone() } }
+    ""
+}
+/// A text with a value for each `$NAME` in it. `sums`: where a number is meant, so that -1 stays one number.
+priv fn filled(t: str, with: [(str, Json)], sums: bool) -> str {
+    if with.is_empty() || !t.contains("$") { return t.clone() }
+    let out = ""
+    let first = true
+    for part in t.split("$") {
+        if first {
+            out.push(part)
+            first = false
+            continue
+        }
+        // The longest name that it begins with, if that is all of the word.
+        let n: u64 = 0
+        while n < part.len() && is_of_name(part.byte(n)) { n += 1 }
+        if with.find_index({ w => w.0 == part[..n] }) is .Some(k) {
+            let v = match with[k].1 { .Number(x) => number_told(x), .Text(x) => x.clone(), .Bool(b) => if b { "true" } else { "false" }, _ => "" }
+            out.push(if sums && with[k].1 is .Number(_) { "($v)" } else { v })
+            out.push(part[n..])
+        } else { out.push("$$$part") }
+    }
+    out
+}
+priv fn is_of_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+/// A number, also as a sum in a text: "$w/2 + 0.1".
+priv fn sum_of(v: Json, with: [(str, Json)]) -> Option<str> {
+    if v is .Number(n) { return .Some(number_told(n)) }
+    if v is .Text(t) && bee_calc.work_out(filled(t, with, true)) is .Some(n) { .Some(number_told(n)) } else { .None }
+}
+/// A value as it is written in a command. `Err`: what it should be.
+priv fn value_told(v: Json, kind: str, with: [(str, Json)]) -> Result<str, str> {
+    match v {
+        .Null => .Ok("")
+        .Bool(b) => .Ok(if b { "true" } else { "false" })
+        .Number(n) => .Ok(number_told(n))
+        .Text(t) => {
+            // All of it is one that is filled in: also a list.
+            if t.starts_with("$") && with.find_index({ w => w.0 == t[1..] }) is .Some(k) { return value_told(with[k].1, kind, []) }
+            if kind == "number" && sum_of(v, with) is .Some(n) { return .Ok(n.clone()) }
+            .Ok(filled(t, with, false))
+        }
+        .List(l) => {
+            let all: Vec<str> = []
+            for x in l { if sum_of(x, with) is .Some(n) { all.push(n.clone()) } else { return .Err("should be numbers") } }
+            .Ok(std.text.join(all, ","))
+        }
+        .Map(_) => .Err("can't be an object")
+    }
+}
 /// A command as an AI gives it, `{"do": "object.add", "at": [0,0,1]}`, as the text that every command is given by. What isn't
 /// declared is refused there, so there is one place that decides. `on` has names of objects.
 pub fn order(j: Json, all: [bee_commands.Command]) -> Result<Order, str> {
+    let o = order_with(j, all, [])
+    if o.wrong is .Some(why) { .Err(why.clone()) } else { .Ok(o) }
+}
+/// The same with a value for each `$NAME`, and with all that is wrong with it in `wrong`.
+pub fn order_with(j: Json, all: [bee_commands.Command], with: [(str, Json)]) -> Order {
     let id = j.word("do")
-    if id.is_empty() { return .Err("each command needs \"do\", with the name of the command") }
-    let .Some(at) = all.find_index({ c => c.id == id }) else { return .Err("there is no command \"${short_of(id, 60)}\" for you${like(id, all)}") }
-    let args = [a[..a.find(":") ?? a.len()].clone() for a in all[at].args.split(" ") if !a.is_empty()]
-    let text = id.clone()
+    if id.is_empty() { return Order { on: .None, text: "", wrong: .Some("each command needs \"do\", with the name of the command") } }
+    let wrong: Vec<str> = []
+    let args: Vec<str> = []
+    let c = bee_commands.Command { id: id.clone(), label: "", args: "", about: "" }
+    let known = false
+    if all.find_index({ c => c.id == id }) is .Some(at) {
+        c = all[at].clone()
+        known = true
+        for a in c.args.split(" ") { if !a.is_empty() { args.push(a[..a.find(":") ?? a.len()].clone()) } }
+    } else { wrong.push("there is no command \"${short_of(id, 60)}\" for you${like(id, all)}") }
+    let text = short_of(id, 60).replace(" ", "_")
     let on: Option<Vec<str>> = .None
     for p in j.as_map() {
         let name = p.0.clone()
         if name == "do" || p.1 == .Null { continue }
         if name == "on" {
-            if p.1 is .Text(t) { on = .Some([t.clone()]) } else if p.1.as_texts() is .Some(l) { on = .Some(l.clone()) } else { return .Err("$id: \"on\" should be names of objects") }
+            if p.1 is .Text(t) { on = .Some([filled(t, with, false)]) } else if p.1.as_texts() is .Some(l) { on = .Some([filled(t, with, false) for t in l]) } else { wrong.push("$id: \"on\" should be names of objects") }
             continue
         }
-        if !args.contains(name) { return .Err("$id has no \"$name\"${if args.is_empty() { "" } else { "; it has ${std.text.join(args, ", ")}" }}") }
-        let value = match p.1 {
-            .Null => ""
-            .Bool(b) => if b { "true" } else { "false" }
-            .Number(n) => number_told(n)
-            .Text(t) => t.clone()
-            .List(l) => {
-                let all_of: Vec<str> = []
-                for v in l { if v is .Number(n) { all_of.push(number_told(n)) } else { return .Err("$id: $name should be numbers") } }
-                std.text.join(all_of, ",")
-            }
-            .Map(_) => return .Err("$id: $name can't be an object")
+        // Of what can't be read only what it would be called matters.
+        if !known && name != "name" && name != "kind" { continue }
+        if known && !args.contains(name) {
+            wrong.push("$id has no \"$name\"${if args.is_empty() { "" } else if meant(name, args) is .Some(n) { ": probably \"$n\"" } else { "; it has ${std.text.join(args, ", ")}" }}")
+            continue
         }
-        text.push(" $name=${bee_commands.quoted(value)}")
+        match value_told(p.1, kind_of_arg(c, name), with) {
+            .Ok(value) => text.push(" $name=${bee_commands.quoted(value)}")
+            .Err(why) => if known { wrong.push("$id: $name $why") }
+        }
     }
-    .Ok(Order { on, text })
+    // And what is wrong with the rest of it.
+    if known && !wrong.is_empty() && c.read(bee_commands.parted(text).1) is .Err(why) { wrong.push(if why.starts_with("$id: ") { why[id.len() + 2..].clone() } else if why.starts_with("$id ") { why[id.len() + 1..].clone() } else { why.clone() }) }
+    Order { on, text, wrong: if wrong.is_empty() { .None } else { .Some(std.text.join(wrong, "; ")) } }
+}
+/// What `each` has, one after the other: names with a value, or only a value, which is `$each` then. `$i` counts from 1.
+pub fn rounds(each: Json) -> Result<Vec<Vec<(str, Json)>>, str> {
+    let .List(l) = each else { return .Err("\"each\" should be a list, as in [{\"n\":\"Low\",\"h\":0.4},{\"n\":\"High\",\"h\":0.7}]") }
+    let out: Vec<Vec<(str, Json)>> = []
+    for k in 0..l.len() {
+        let one: Vec<(str, Json)> = if l[k] is .Map(m) { m.clone() } else { [("each", l[k].clone())] }
+        if !one.any({ v => v.0 == "i" }) { one.push(("i", .Number(k.to_f64() + 1.0))) }
+        out.push(one)
+    }
+    .Ok(out)
 }

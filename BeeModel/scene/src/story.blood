@@ -1,0 +1,297 @@
+/// What happened while things fell: what hit what and when, where it came to rest, how far joints went, how far cloth stretched and where liquid
+/// is in the end. It is worked out anew from the first frame, so the same scene always gives the same.
+namespace bee_scene
+
+/// Two that came together: the other one, after how many seconds first, how fast they were then, and how fast at most. 0: too slow to hear.
+@derive(Copy) pub struct Meeting { pub with: u64, pub at: f32, pub speed: f32, pub most: f32 }
+pub struct Fell {
+    pub i: u64
+    /// In the order in which it met them. Those at 0 touched it from the beginning.
+    pub met: Vec<Meeting> = []
+    /// Since when it lies still, in seconds; `None` if it still moves in the end, and how fast.
+    pub rests: Option<f32> = .None
+    pub speed: f32 = 0.0
+    /// Where its own place is in the end, how far that is from where it began, and by how many degrees it tipped over.
+    pub at: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub far: f32 = 0.0
+    pub tipped: f32 = 0.0
+    /// What it got through, or past a hole of; and whether it is below all that it could lie on, and goes on falling.
+    pub through: Option<u64> = .None
+    pub lost: bool = false
+    /// It is a part of something that came apart: since when.
+    pub loose: Option<f32> = .None
+}
+/// How a joint went: degrees for a hinge, metres for others.
+pub struct Went {
+    pub i: u64, pub low: f32 = 0.0, pub high: f32 = 0.0, pub end: f32 = 0.0
+    /// After how many seconds it was at its lowest and its highest first; since when it stays as it is; and when it broke.
+    pub low_at: f32 = 0.0, pub high_at: f32 = 0.0, pub still: Option<f32> = .None, pub broke: Option<f32> = .None
+    /// What the two that it holds touch in the end, besides each other.
+    pub touches: Vec<u64> = []
+}
+/// Cloth or something soft: how much longer all of its edges were at most, and the one that was stretched most, as 0.1 for a tenth; and since when it
+/// lies still.
+pub struct Draped { pub i: u64, pub whole: f32 = 0.0, pub worst: f32 = 0.0, pub at: f32 = 0.0, pub rests: Option<f32> = .None, pub low: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }, pub high: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+/// A liquid: how many drops there were at first and in the end, and in or on what those were: `None` for below everything. The most come first.
+pub struct Poured { pub i: u64, pub first: u64 = 0, pub last: u64 = 0, pub began: Vec<(Option<u64>, f32)> = [], pub ends: Vec<(Option<u64>, f32)> = [], pub short: Option<str> = .None }
+/// Something that came apart: when, what hit it just then, and how many of its parts are loose in the end, of how many.
+pub struct Burst { pub i: u64, pub at: f32, pub by: Option<u64> = .None, pub loose: u64 = 0, pub parts: u64 = 0 }
+pub struct Story {
+    /// The last frame that it was worked out for; and whether there was no more time for the rest.
+    pub last: i32, pub short: bool = false
+    /// Two that are in each other at the start, and how deep.
+    pub overlaps: Vec<(u64, u64, f32)> = []
+    /// What should bend, spray or pour and can't, and why.
+    pub trouble: Vec<(u64, str)> = []
+    pub fell: Vec<Fell> = [], pub joints: Vec<Went> = [], pub draped: Vec<Draped> = [], pub poured: Vec<Poured> = [], pub bursts: Vec<Burst> = []
+}
+/// A frame in which it went less than this, in metres, and turned less, is one of rest.
+priv const HARDLY: f32 = 0.0005
+priv const HARDLY_TURNED: f32 = 0.005
+/// So many frames of rest are needed at the end to call it that.
+priv const RESTED: u64 = 5
+
+/// `s` is a copy: it is thrown away. `to`: up to this frame. `most`: about so many nanoseconds.
+pub fn Scene.story(move s: Scene, to: i32, most: u64) -> Story {
+    let from = std.perf.now_ns()
+    s.fall_anew()
+    let last = std.num.clamp(to, s.film.first, s.film.last)
+    let out = Story { last: s.film.first }
+    if !s.has_falls() { return out }
+    let run = begin(mut s)
+    for o in run.world.overlaps() { if run.who.lookup(o.0) is .Some(a) && run.who.lookup(o.1) is .Some(b) && a != b { out.overlaps.push((a, b, o.2)) } }
+    out.trouble = run.reel.trouble.clone()
+    let _ = warmed(mut run, from, std.u64.MAX, { mut w, seconds, led => step_alone(mut w, seconds, led) })
+    let rate = s.film.rate
+    let met: Map<u64, Vec<Meeting>> = Map.new()
+    for p in run.world.presses() { met_by(mut met, run, p, 0.0, 0.0) }
+    let ways: Vec<Vec<f32>> = [[run.world.goes(t.tie)] for t in run.ties]
+    let wet = drops_now(s, run)
+    while run.frames.len() <= (last - s.film.first).to_u64() && !has_no_room(run) {
+        let before = (run.frames.len() - 1).to_f32() / rate
+        go_on(s, mut run, { mut w, seconds, led => step_alone(mut w, seconds, led) })
+        for k in run.world.knocked() { met_by(mut met, run, (k.a, k.b), before + k.after, k.speed) }
+        // What lies on something from the start pushes it in the first step.
+        for p in run.world.presses() { met_by(mut met, run, p, if run.frames.len() == 2 { 0.0 } else { before + 1.0 / rate }, 0.0) }
+        for k in 0..run.ties.len() { ways[k].push(run.world.goes(run.ties[k].tie)) }
+        if std.perf.now_ns() - from > most && run.frames.len() <= (last - s.film.first).to_u64() {
+            out.short = true
+            break
+        }
+    }
+    let n = run.frames.len()
+    out.last = s.film.first + (n - 1).to_i32()
+    for k in 0..run.ties.len() { out.joints.push(went_as(s, run, k, ways[k])) }
+    for b in run.brittle { if b.since is .Some(k) { out.bursts.push(burst_told(run, b, k, rate)) } }
+    // As all of it lies in the end.
+    s.now = out.last
+    s.falls.now = n - 1
+    pose(mut s)
+    show_run(mut s, run)
+    let solids: Vec<(u64, Vec3, Vec3)> = []
+    let lowest = std.f32.INFINITY
+    for i in 0..s.objects.len() { if s.is_there(i) && s.objects[i].what == .Mesh && s.objects[i].rigid.is_some() && solid_faces(s, i) > 0 {
+        let (l, h) = box_there(s, i)
+        solids.push((i, l, h))
+        if !falls_itself(s, root_of(s, i)) { lowest = lowest.min(l.z) }
+    } }
+    for k in 0..run.falling.len() {
+        let f = run.falling[k]
+        let loose: Option<f32> = .None
+        let held = false
+        for b in run.brittle { if b.shards.contains(k) { if b.since is .Some(at) && run.world.is_away(f.n) { loose = .Some(at.to_f32() / rate) } else { held = true } } }
+        if held { continue }
+        out.fell.push(fell(s, run, k, met.lookup(f.n) ?? [], loose, solids, lowest))
+    }
+    for k in 0..run.reel.bent.len() { out.draped.push(draped(s, run, k)) }
+    for p in run.reel.pours {
+        let now = whereabouts(solids, run.world.drop_places(p.part), run.world.drop_size())
+        let was: Vec<(Option<u64>, f32)> = []
+        let first: u64 = 0
+        for w in wet { if w.0 == p.part {
+            was = w.1.clone()
+            first = w.2
+        } }
+        if p.own { out.poured.push(Poured { i: p.i, first, last: run.world.drops(p.part), began: was, ends: now, short: run.world.liquid_short() }) }
+    }
+    out
+}
+priv fn met_by(mut met: Map<u64, Vec<Meeting>>, run: Run, two: (u64, u64), at: f32, speed: f32) {
+    let (.Some(a), .Some(b)) = (run.who.lookup(two.0), run.who.lookup(two.1)) else { return }
+    if a == b { return }
+    for x in [(two.0, b), (two.1, a)] {
+        let l = met.remove(x.0) ?? []
+        if l.find_index({ m => m.with == x.1 }) is .Some(k) { l[k].most = l[k].most.max(speed) } else { l.push(Meeting { with: x.1, at, speed, most: speed }) }
+        met.insert(x.0, l)
+    }
+}
+/// The box around what it shows, where it is now.
+priv fn box_there(s: Scene, i: u64) -> (Vec3, Vec3) { box_of([s.objects[i].place.point(p) for p in s.meshes[s.objects[i].shown].points]) }
+priv fn lay_apart(a: Lying, b: Lying) -> bool { a.at.minus(b.at).length() > HARDLY || a.q.speed_to(b.q, 1.0).length() > HARDLY_TURNED }
+/// Since which frame it lies as it does in the end.
+priv fn still_since(run: Run, k: u64) -> u64 {
+    let end = run.frames.len() - 1
+    let n = end
+    while n > 0 && !lay_apart(run.frames[n - 1][k], run.frames[end][k]) { n -= 1 }
+    n
+}
+priv fn fell(s: Scene, run: Run, k: u64, met: Vec<Meeting>, loose: Option<f32>, solids: [(u64, Vec3, Vec3)], lowest: f32) -> Fell {
+    let f = run.falling[k]
+    let end = run.frames.len() - 1
+    let now = run.frames[end][k]
+    let first = run.frames[0][k]
+    let since = still_since(run, k)
+    let out = Fell { i: f.i, met: met.clone(), loose, at: Vec3.new(now.at.x, now.at.y, now.at.z), far: now.at.minus(first.at).length() }
+    out.met.sort_by({ (a: Meeting, b: Meeting) -> Ordering => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } })
+    out.tipped = now.q.matrix().z.z.max(-1.0).min(1.0).acos() / RAD
+    out.speed = run.world.speed(f.n).0.length()
+    if since + RESTED <= end || since == 0 { out.rests = .Some(since.to_f32() / s.film.rate) }
+    // What stands still, and is where it began, can't be fallen through without a trace: it was above that, and is below it.
+    for o in solids {
+        if falls_itself(s, root_of(s, o.0)) || s.is_led(o.0) { continue }
+        for n in 1..run.frames.len() {
+            let a = run.frames[n - 1][k].at
+            let b = run.frames[n][k].at
+            if a.z >= o.2.z && b.z < o.2.z && is_above_box(o, a) && is_above_box(o, b) && now.at.z < o.1.z { out.through = .Some(o.0) }
+        }
+        if out.through.is_some() { break }
+    }
+    out.lost = out.rests.is_none() && now.at.z < lowest && run.world.speed(f.n).0.z < -0.5
+    out
+}
+priv fn is_above_box(o: (u64, Vec3, Vec3), p: bee_physics.V3) -> bool { p.x >= o.1.x && p.x <= o.2.x && p.y >= o.1.y && p.y <= o.2.y }
+priv fn went_as(s: Scene, run: Run, k: u64, way: [f32]) -> Went {
+    let t = run.ties[k]
+    let turns = if s.joint(t.i) is .Some(j) { j.turns() } else { false }
+    let all: Vec<f32> = [if turns { v / RAD } else { v } for v in way]
+    let rate = s.film.rate
+    let end = all.len() - 1
+    let out = Went { i: t.i, low: all[0], high: all[0], end: all[end] }
+    for n in 0..all.len() {
+        if all[n] < out.low { out.low = all[n] }
+        if all[n] > out.high { out.high = all[n] }
+    }
+    // A degree or a millimetre before that is as good as there.
+    let near: f32 = if turns { 0.5 } else { 0.001 }
+    let n: u64 = 0
+    while all[n] > out.low + near { n += 1 }
+    out.low_at = n.to_f32() / rate
+    n = 0
+    while all[n] < out.high - near { n += 1 }
+    out.high_at = n.to_f32() / rate
+    n = end
+    while n > 0 && (all[n - 1] - all[end]).abs() < near { n -= 1 }
+    if n + RESTED <= end || n == 0 { out.still = .Some(n.to_f32() / rate) }
+    for b in run.broke { if b.0 == t.i { out.broke = .Some((b.1 - s.film.first).to_f32() / rate) } }
+    let (who, on) = s.joins(t.i)
+    let two: Vec<u64> = [root_of(s, i) for i in [who ?? NOTHING_THERE, on ?? NOTHING_THERE] if i < s.objects.len()]
+    for p in run.world.presses() { if run.who.lookup(p.0) is .Some(a) && run.who.lookup(p.1) is .Some(b) {
+        let (x, y) = (two.contains(root_of(s, a)), two.contains(root_of(s, b)))
+        if x == y { continue }
+        let other = if x { b } else { a }
+        if !out.touches.contains(other) { out.touches.push(other) }
+    } }
+    out
+}
+priv fn burst_told(run: Run, b: Brittle, k: u64, rate: f32) -> Burst {
+    let out = Burst { i: b.i, at: k.to_f32() / rate, parts: b.shards.len() }
+    for l in b.shards { if run.world.is_away(run.falling[l].n) { out.loose += 1 } }
+    let best = out.at - 2.5 / rate
+    for c in run.bumps { if c.breaks && c.a == b.i { out.at = c.at.to_f32() } }
+    for c in run.bumps { if !c.breaks && (c.a == b.i || c.b == b.i) && c.at.to_f32() >= best && c.at.to_f32() <= out.at + 0.001 {
+        best = c.at.to_f32()
+        out.by = .Some(if c.a == b.i { c.b } else { c.a })
+    } }
+    out
+}
+priv fn draped(s: Scene, run: Run, k: u64) -> Draped {
+    let i = run.reel.bent[k].i
+    let out = Draped { i }
+    let m = first_mesh(s, i)
+    let rate = s.film.rate
+    let first = run.reel.surfaces[run.reel.moments[0].bent[k]].clone()
+    let last = run.reel.moments.len() - 1
+    if m.points.len() == first.len() {
+        let edges: Set<(u32, u32)> = Set.new()
+        let all: Vec<(u64, u64, f32)> = []
+        let whole: f32 = 0.0
+        for f in 0..m.count() {
+            let c = m.corners[m.starts[f].to_u64()..m.starts[f + 1].to_u64()]
+            for a in 0..c.len() {
+                let (p, q) = (c[a], c[(a + 1) % c.len()])
+                if !edges.insert(if p < q { (p, q) } else { (q, p) }) { continue }
+                let long = first[p.to_u64()].minus(first[q.to_u64()]).length()
+                whole += long
+                if long > 1.0e-6 { all.push((p.to_u64(), q.to_u64(), long)) }
+            }
+        }
+        let before = std.u64.MAX
+        for n in 0..last + 1 {
+            let now = run.reel.moments[n].bent[k]
+            if now == before { continue }
+            before = now
+            let sum: f32 = 0.0
+            let worst: f32 = 0.0
+            for e in all {
+                let long = run.reel.surfaces[now][e.0].minus(run.reel.surfaces[now][e.1]).length()
+                sum += long
+                worst = worst.max(long / e.2 - 1.0)
+            }
+            out.worst = out.worst.max(worst)
+            if sum / whole - 1.0 > out.whole {
+                out.whole = sum / whole - 1.0
+                out.at = n.to_f32() / rate
+            }
+        }
+    }
+    let end = run.reel.surfaces[run.reel.moments[last].bent[k]].clone()
+    let n = last
+    while n > 0 && hangs_alike(run.reel.surfaces[run.reel.moments[n - 1].bent[k]], end) { n -= 1 }
+    if n + RESTED <= last || n == 0 { out.rests = .Some(n.to_f32() / rate) }
+    let b = box_of([Vec3.new(p.x, p.y, p.z) for p in end])
+    out.low = b.0
+    out.high = b.1
+    out
+}
+/// No point of it is more than some millimetres elsewhere: cloth never quite stops.
+priv fn hangs_alike(a: [bee_physics.V3], b: [bee_physics.V3]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].minus(b[i]).length() > HARDLY * 10.0 { return false } }
+    true
+}
+/// Of each liquid: where its drops are, and how many there are.
+priv fn drops_now(s: Scene, run: Run) -> Vec<(u64, Vec<(Option<u64>, f32)>, u64)> {
+    let out: Vec<(u64, Vec<(Option<u64>, f32)>, u64)> = []
+    if run.reel.pours.is_empty() { return out }
+    let solids: Vec<(u64, Vec3, Vec3)> = []
+    for i in 0..s.objects.len() { if s.is_there(i) && s.objects[i].what == .Mesh && s.objects[i].rigid.is_some() && solid_faces(s, i) > 0 {
+        let (l, h) = box_there(s, i)
+        solids.push((i, l, h))
+    } }
+    for part in 0..run.reel.seas { out.push((part, whereabouts(solids, run.world.drop_places(part), run.world.drop_size()), run.world.drops(part))) }
+    out
+}
+/// In or on which of these they are, and which part of all: the smallest box that one is in, or else the highest one below it.
+priv fn whereabouts(solids: [(u64, Vec3, Vec3)], drops: [bee_physics.V3], size: f32) -> Vec<(Option<u64>, f32)> {
+    let counts: Vec<u64> = Vec.filled(solids.len() + 1, 0)
+    for d in drops {
+        let best = solids.len()
+        let room = std.f32.INFINITY
+        let top = -std.f32.INFINITY
+        let inside = false
+        for k in 0..solids.len() {
+            let (_, l, h) = solids[k]
+            if d.x < l.x - size || d.x > h.x + size || d.y < l.y - size || d.y > h.y + size || d.z < l.z - size { continue }
+            if d.z <= h.z {
+                let v = (h.x - l.x) * (h.y - l.y) * (h.z - l.z)
+                if !inside || v < room { best = k; room = v }
+                inside = true
+            } else if !inside && h.z > top { best = k; top = h.z }
+        }
+        counts[best] += 1
+    }
+    let out: Vec<(Option<u64>, f32)> = []
+    for k in 0..counts.len() { if counts[k] > 0 { out.push((if k < solids.len() { .Some(solids[k].0) } else { .None }, counts[k].to_f32() / drops.len().to_f32())) } }
+    out.sort_by({ (a: (Option<u64>, f32), b: (Option<u64>, f32)) -> Ordering => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } })
+    out
+}
