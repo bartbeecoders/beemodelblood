@@ -74,7 +74,7 @@ echo "ok: read again"
 do_it --do "run select.none; run select.object name=Sphere; run file.export path=one.glb objects=Selected" >/dev/null
 [[ "$(look one.glb)" == *"objects 1 "* ]] || fail "not only the sphere: $(look one.glb)"
 said="$(do_it --do "run select.none; try file.export path=none.stl objects=Selected; try file.export path=x.3ds; try file.export path=x.stl scale=0; try file.export path=$HOME/nowhere/x.stl; title; run file.export path=x.obj; run scene.list")"
-has "its name has to end with .glb, .obj, .stl or .step"; has "the scale has to be more than 0"; has '"Cube"'; hasnt "* Untitled"
+has "its name has to end with .glb, .obj, .stl, .step, .3mf or .usdz"; has "the scale has to be more than 0"; has '"Cube"'; hasnt "* Untitled"
 [[ ! -e none.stl && ! -e x.stl && ! -e x.3ds && -e x.obj ]] || fail "something was written that shouldn't be, or not what should: $(ls)"
 echo "ok: only what is selected, and nothing for what can't be"
 
@@ -113,3 +113,35 @@ P
 said="$(do_it "$root/BeeModel/gltf/samples/toys.glb" --do "dump; run scene.list; key ctrl+s; type ~/toys; key Enter; title")"
 hasnt 'item "Close"'; hasnt '"Cube"'; has '"Small crate" at=-1.800,0.100,1.900'; has '"Camera"'; has "toys.bee - BeeModel"
 echo "ok: what moves, and a GLB from Blender"
+
+# Somebody for a game: bones, a movement for each of its actions, and a face; from the page, which keeps how it was done, and by a command.
+said="$(do_it --preferences "$HOME/games" --do "run character.add like=Mika; click File; click Export…; click Kind; click GLB; click Objects; click Selected; click Movement; click Each ready action; click Bones; click Mixamo; type hero; dump; key Enter; dump")"
+has 'menu "Movement" Each ready action'; has 'menu "Bones" Mixamo'; [[ -f hero.glb ]] || fail "hero.glb isn't there: $said"
+do_it --do "run character.add like=Mika; run file.export path=two.glb objects=Selected clips=Walk,Wave" >/dev/null
+parts() { python3 -I -c 'import json, struct, sys
+d = open(sys.argv[1], "rb").read(); j = json.loads(d[20:20 + struct.unpack_from("<I", d, 12)[0]]); n = j["nodes"]
+print(len(j["skins"]), len(j["skins"][0]["joints"]), ",".join(a["name"] for a in j["animations"]), any("mixamorig:Hips" == x.get("name") for x in n), "BlinkLeft" in str(j["meshes"]))' "$1"; }
+[[ "$(parts two.glb)" == "1 17 Walk,Wave False True" ]] || fail "not its bones, two movements and a face: $(parts two.glb)"
+[[ "$(parts hero.glb)" == "1 17 "*Walk*Laugh*" True True" ]] || fail "not every movement, with Mixamo's names: $(parts hero.glb)"
+said="$(do_it two.glb --do "run scene.list; try file.export path=x.glb clips=Moonwalk")"; has '"Mika Top"'; has "there is no ready action Moonwalk"
+echo "ok: somebody for a game"
+
+# For a 3D printer, in two colours, and what it would make badly; and for a phone.
+said="$(do_it print --do "run file.export path=coaster.3mf bed=180,180,180; try file.export path=no.3mf fit=true; run file.export path=coaster.usdz")"; has "say how much room the printer has too"
+python3 -I - <<'P' || fail "the 3MF or the USDZ isn't as it should be"
+import re, zipfile
+z = zipfile.ZipFile("coaster.3mf"); assert z.testzip() is None
+m = z.read("3D/3dmodel.model").decode(); c = z.read("Metadata/Slic3r_PE_model.config").decode()
+v = [[float(x) for x in t] for t in re.findall(r'<vertex x="([^"]+)" y="([^"]+)" z="([^"]+)"', m)]
+low, high = [min(p[k] for p in v) for k in range(3)], [max(p[k] for p in v) for k in range(3)]
+# In millimetres, in the middle of the bed and on it; one thing, whose place is in its points.
+assert all(abs(a - b) < 0.02 for a, b in zip(low + high, [44, 44, 0, 136, 136, 8.1])), (low, high)
+assert m.count("<object ") == 1 and m.count("displaycolor=") == 2 and "transform=" not in m and c.count("<volume ") == 13
+z = zipfile.ZipFile("coaster.usdz"); assert z.testzip() is None and z.infolist()[0].filename == "model.usda"
+d = open("coaster.usdz", "rb").read()
+for i in z.infolist(): assert i.compress_type == 0 and (i.header_offset + 30 + sum(int.from_bytes(d[i.header_offset + k:i.header_offset + k + 2], "little") for k in (26, 28))) % 64 == 0
+assert z.read("model.usda").decode().count("def Mesh ") == 13
+P
+said="$(do_it coaster.3mf --do "run scene.list; try file.export path=x.3mf bed=60,60,60; wait 1")"; has '"Wing.L"'
+[[ "$(grep -c ' at=' <<<"$said")" == 13 ]] || fail "not its thirteen parts: $said"
+echo "ok: for a 3D printer and for a phone"

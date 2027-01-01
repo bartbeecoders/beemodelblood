@@ -1,0 +1,450 @@
+/// What a GLB needs for games: bones under each other with what hangs on them, meshes that those bend, the looks of a face as shapes, and movements: the
+/// film as it is, or each ready action by itself, in the middle of the scene and so that it can go round.
+namespace bee_ops
+
+/// What the bones of somebody are called in a file: as here, or as other programs look for them, which then know how to move them.
+@derive(Copy, Eq, Show)
+pub enum BoneNames { BeeModel, Humanoid, Mixamo }
+/// How they are called where one is chosen.
+pub const BONE_NAMES: [str; 3] = ["BeeModel", "Humanoid", "Mixamo"]
+pub fn BoneNames.of_name(n: str) -> BoneNames { if n == "Humanoid" { .Humanoid } else if n == "Mixamo" { .Mixamo } else { .BeeModel } }
+/// Of each standard bone what it is called in Unity's and Godot's humanoids, and by Mixamo.
+priv const CALLED: [(str, str, str); 17] = [
+    ("Root", "Root", "Root"), ("Hip", "Hips", "Hips"), ("Chest", "Spine", "Spine"), ("Neck", "Neck", "Neck"), ("Head", "Head", "Head"),
+    ("Arm.L", "LeftUpperArm", "LeftArm"), ("Forearm.L", "LeftLowerArm", "LeftForeArm"), ("Hand.L", "LeftHand", "LeftHand"),
+    ("Thigh.L", "LeftUpperLeg", "LeftUpLeg"), ("Shin.L", "LeftLowerLeg", "LeftLeg"), ("Foot.L", "LeftFoot", "LeftFoot"),
+    ("Arm.R", "RightUpperArm", "RightArm"), ("Forearm.R", "RightLowerArm", "RightForeArm"), ("Hand.R", "RightHand", "RightHand"),
+    ("Thigh.R", "RightUpperLeg", "RightUpLeg"), ("Shin.R", "RightLowerLeg", "RightLeg"), ("Foot.R", "RightFoot", "RightFoot"),
+]
+/// Of a bone of a scene. Only who goes on two legs has those of people.
+fn BoneNames.of(n: BoneNames, s: bee_scene.Scene, i: u64) -> str {
+    let own = s.objects[i].name.clone()
+    if n == .BeeModel { return own }
+    let .Some(part) = bee_scene.part_named(own) else { return own }
+    if s.somebody_of(i) is .Some(f) && s.body_of(f) != .Person { return own }
+    let .Some(k) = CALLED.find_index({ c => c.0 == part }) else { return own }
+    if n == .Humanoid { CALLED[k].1.clone() } else if part == "Root" { "Root" } else { "mixamorig:${CALLED[k].2}" }
+}
+
+// ---- how all hangs together
+/// Who bends a mesh: see `bee_scene.Unbent`.
+struct Binding { top: u64, who: Vec<u64>, rests: Vec<bee_scene.Mat4>, soft: bool, mesh: bee_scene.Mesh }
+/// One in the file: which object that is, and the place among these of the bone that it hangs on. `cast`: the folder of the character that it is a part of,
+/// if it hangs on nothing here. `face`: the Expression that it goes by.
+struct Spot { of: u64, bone: bool = false, up: Option<u64> = .None, skin: Option<Binding> = .None, cast: u32 = 0, face: Option<u64> = .None }
+fn spot_with(l: [Spot], i: u64) -> Option<u64> { l.find_index({ p => p.of == i }) }
+/// The nearest bone above it.
+priv fn bone_above(s: bee_scene.Scene, i: u64) -> Option<u64> {
+    for k in s.above(i) { if s.is_there(k) && s.objects[k].is_bone() { return .Some(k) } }
+    .None
+}
+/// These objects, in this order, and then the bones that they need.
+fn spots_of(s: bee_scene.Scene, ids: [u64]) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let tops: Vec<u64> = []
+    for i in ids {
+        let p = Spot { of: i, face: s.face_of_part(i) }
+        if s.unbent(i, .Some([0.0; 12])) is .Some(u) {
+            if !tops.contains(u.top) { tops.push(u.top) }
+            p.cast = s.somebody_of(u.top) ?? 0
+            p.skin = .Some(Binding { top: u.top, who: u.who.clone(), rests: u.rests.clone(), soft: u.soft, mesh: u.mesh.clone() })
+        } else if bone_above(s, i) is .Some(b) && s.top_bone(b) is .Some(t) && !tops.contains(t) { tops.push(t) }
+        out.push(move p)
+    }
+    let first = out.len()
+    for t in tops { for b in s.bones(t) { out.push(Spot { of: b, bone: true, cast: if b == t { s.somebody_of(t) ?? 0 } else { 0 } }) } }
+    let at: Map<u64, u64> = Map.new()
+    for n in first..out.len() { at.insert(out[n].of, n) }
+    for n in 0..out.len() {
+        if out[n].skin.is_some() || (out[n].bone && tops.contains(out[n].of)) { continue }
+        if bone_above(s, out[n].of) is .Some(b) { out[n].up = at.lookup(b) }
+    }
+    out
+}
+/// Where it is, as seen from what it hangs on there.
+fn place_of(s: bee_scene.Scene, l: [Spot], n: u64) -> Parted {
+    let o: view bee_scene.Object = s.objects[l[n].of]
+    let .Some(u) = l[n].up else { return if l[n].skin.is_some() { Parted { stand: bee_scene.Stand { at: bee_scene.Vec3.zero(), turn: bee_scene.Vec3.zero(), scale: bee_scene.Vec3.new(1.0, 1.0, 1.0) }, slant: .None } } else { stands(o) } }
+    let to = if s.objects[l[u].of].place.inverse() is .Some(back) { back.times(o.place) } else { o.place }
+    let m: [f64; 16] = [0.0; 16]
+    for k in 0..16 { m[k] = to.m[k].to_f64() }
+    parted_of(m, 1.0)
+}
+/// The same in the file's numbers.
+@derive(Copy)
+struct Row { at: [f32; 3], turn: [f64; 4], size: [f32; 3] }
+priv const HALF: f64 = 0.7071067811865476
+priv fn both(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0], a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]]
+}
+/// Y is up there for whatever hangs on nothing, and along a bone, so bones stay as they are here; the points of all else are turned.
+fn Parted.row(p: Parted, n: Spot) -> Row {
+    let free = n.up.is_none()
+    let at = if free { to_y(p.stand.at) } else { p.stand.at }
+    let q = quaternion(p.stand.turn)
+    let t = p.stand.scale
+    if free && !n.bone { q = [q[0], q[2], -q[1], q[3]] } else {
+        if free { q = both([-HALF, 0.0, 0.0, HALF], q) }
+        if !n.bone { q = both(q, [HALF, 0.0, 0.0, HALF]) }
+    }
+    Row { at: [at.x, at.y, at.z], turn: q, size: if n.bone { [t.x, t.y, t.z] } else { [t.x, t.z, t.y] } }
+}
+/// From the file's space to that of a bone, while it rests as `rest` has it.
+fn unturned(rest: bee_scene.Mat4) -> bee_scene.Mat4 {
+    let back = rest.inverse() ?? bee_scene.Mat4.identity()
+    let c = bee_scene.Mat4.identity()
+    // The file's Y is Z here, and its Z is -Y.
+    c.m = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let out = back.times(c)
+    for k in [3u64, 7, 11] { out.m[k] = 0.0 }
+    out.m[15] = 1.0
+    out
+}
+
+// ---- faces
+/// What a part of a face can be as well. `dial`, `far`: which number of a face it is for, and what that is then. `also`: another one that has to be so too: it is
+/// what the two together are beside each alone, as what is seen of the teeth in an open mouth.
+@derive(Eq)
+struct Shape { name: str, mesh: bee_scene.Mesh, dial: u64, far: f32, also: Option<(u64, f32)> = .None, now: f32 = 0.0 }
+/// A mesh that isn't as it is seen. `long`: how long a step along each of its axes is in the scene.
+struct Figure { mesh: bee_scene.Mesh, bent: bool, long: bee_scene.Vec3, shapes: Vec<Shape> }
+/// What each number of a face does where it is more than 0, and where it is less.
+priv const SHAPES: [(str, str); 12] = [
+    ("Open", ""), ("Wide", "Round"), ("Smile", "Sad"), ("Teeth", ""), ("Tongue", ""), ("BlinkLeft", "WideLeft"), ("BlinkRight", "WideRight"),
+    ("BrowUpLeft", "BrowDownLeft"), ("BrowUpRight", "BrowDownRight"), ("Worried", "Angry"), ("LookLeft", "LookRight"), ("LookUp", "LookDown"),
+]
+/// How much of a shape there is with these dials.
+fn Shape.much(w: Shape, d: [f32; 12]) -> f32 {
+    let k = (d[w.dial] / w.far).max(0.0).min(1.0)
+    if w.also is .Some(o) { k * (d[o.0] / o.1).max(0.0).min(1.0) } else { k }
+}
+priv fn bare_mesh(s: bee_scene.Scene, p: Spot, d: [f32; 12]) -> Option<bee_scene.Mesh> {
+    if p.skin.is_none() { return .Some(s.face_with(p.of, d)) }
+    if s.unbent(p.of, .Some(d)) is .Some(u) { .Some(u.mesh.clone()) } else { .None }
+}
+/// What goes into the file instead of what is seen: nothing else for most.
+fn figure_of(s: bee_scene.Scene, p: Spot) -> Option<Figure> {
+    let face = p.face
+    if p.skin.is_none() && face.is_none() { return .None }
+    let none: [f32; 12] = [0.0; 12]
+    let base = if p.skin is .Some(k) { k.mesh.clone() } else { s.face_with(p.of, none) }
+    let out = Figure { mesh: base.clone(), bent: p.skin.is_some(), long: s.objects[if p.skin is .Some(k) { k.top } else { p.of }].place.lengths(), shapes: [] }
+    let .Some(e) = face else { return .Some(out) }
+    let now = s.objects[e].dials() ?? none
+    let hair = wide_of(base) * 1.0e-4
+    // Each way that a number goes, by itself.
+    let ends: Vec<(str, u64, f32)> = []
+    for k in 0..bee_scene.DIALS {
+        let (low, high) = bee_scene.dial_ends(k)
+        for end in [(SHAPES[k].0, high), (SHAPES[k].1, low)] { if end.1 != 0.0 && !end.0.is_empty() { ends.push((end.0.clone(), k, end.1)) } }
+    }
+    let lone: Vec<Option<bee_scene.Mesh>> = []
+    for end in ends {
+        let d = none
+        d[end.1] = end.2
+        let m = bare_mesh(s, p, d)
+        if m is .Some(one) && (one.point_count() != base.point_count() || one.count() != base.count()) { m = .None }
+        if m is .Some(one) && away_from(one, base) >= hair { out.shapes.push(Shape { name: end.0.clone(), mesh: one.clone(), dial: end.1, far: end.2 }) }
+        lone.push(move m)
+    }
+    // And what two at once are beyond that, where it is seen; the largest of them.
+    let pairs: Vec<(f32, Shape)> = []
+    for a in 0..ends.len() { for b in a + 1..ends.len() {
+        if ends[a].1 == ends[b].1 { continue }
+        let .Some(one) = lone[a] else { continue }
+        let .Some(two) = lone[b] else { continue }
+        let d = none
+        d[ends[a].1] = ends[a].2
+        d[ends[b].1] = ends[b].2
+        let .Some(m) = bare_mesh(s, p, d) else { continue }
+        if m.point_count() != base.point_count() || m.count() != base.count() { continue }
+        let points: Vec<bee_scene.Vec3> = []
+        for q in 0..base.point_count() {
+            let i = q.to_u32()
+            points.push(base.point_at(i).times(2.0).plus(m.point_at(i)).minus(one.point_at(i)).minus(two.point_at(i)))
+        }
+        let more = base.moved_along(points, bee_scene.Mat4.identity())
+        let far = away_from(more, base)
+        // What only comes with the other, as teeth, has its name.
+        let hidden = away_from(two, base) < hair
+        if far < hair * (if hidden { 1.0 } else { 800.0 }) { continue }
+        pairs.push((if hidden { std.f32.INFINITY } else { far }, Shape { name: if hidden { ends[b].0.clone() } else { "${ends[a].0}And${ends[b].0}" }, mesh: more, dial: ends[b].1, far: ends[b].2, also: .Some((ends[a].1, ends[a].2)) }))
+    } }
+    pairs.sort_by({ (x: (f32, Shape), y: (f32, Shape)) -> Ordering => if y.0 > x.0 { .Greater } else if y.0 < x.0 { .Less } else { .Equal } })
+    for k in 0..std.num.min(pairs.len(), 8) { out.shapes.push(pairs[k].1.clone()) }
+    for k in 0..out.shapes.len() { out.shapes[k].now = out.shapes[k].much(now) }
+    .Some(out)
+}
+/// How far the points of two meshes are apart, at most.
+priv fn away_from(a: bee_scene.Mesh, b: bee_scene.Mesh) -> f32 {
+    let far: f32 = 0.0
+    for q in 0..a.point_count() { far = far.max(a.point_at(q.to_u32()).minus(b.point_at(q.to_u32())).length()) }
+    far
+}
+priv fn wide_of(m: bee_scene.Mesh) -> f32 {
+    if m.point_count() == 0 { return 0.0 }
+    let low = m.point_at(0)
+    let high = low
+    for i in 1..m.point_count() {
+        let p = m.point_at(i.to_u32())
+        low = bee_scene.Vec3.new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+        high = bee_scene.Vec3.new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+    }
+    high.minus(low).length()
+}
+
+// ---- movements
+/// Where one of them is at each time. `led`: it moves by keys, its own or those of what it hangs on. `looks`: what its face says then.
+struct Walk { led: bool, at: Vec<f32> = [], turn: Vec<f32> = [], size: Vec<f32> = [], last: [f64; 4] = [0.0; 4], from: bee_scene.Mat4, moves: bool = false, slant: bool = false, face: Option<u64> = .None, looks: Vec<[f32; 12]> = [] }
+fn Walk.add(mut w: Walk, r: Row) {
+    for v in r.at { w.at.push(v) }
+    let q = r.turn
+    // The same turn, on the side of the one before it.
+    let l = w.last
+    if w.turn.len() > 0 && l[0] * q[0] + l[1] * q[1] + l[2] * q[2] + l[3] * q[3] < 0.0 { q = [-q[0], -q[1], -q[2], -q[3]] }
+    w.last = q
+    for x in q { w.turn.push(x.to_f32()) }
+    for x in r.size { w.size.push(x) }
+}
+/// A movement of the file: what each of the spots does at these seconds. `loose`: a ready action, not the film. `face`: it is only for the face.
+/// `of`: the character that does it. `speed`: how fast that one goes while it does this on the spot.
+struct Reel { name: str, times: Vec<f32>, walks: Vec<Walk>, loose: bool = false, face: bool = false, of: u32 = 0, speed: f32 = 0.0 }
+fn Reel.seconds(r: Reel) -> f32 { if r.times.is_empty() { 0.0 } else { r.times[r.times.len() - 1] } }
+
+priv fn walks_of(s: bee_scene.Scene, spots: [Spot]) -> Vec<Walk> {
+    let out: Vec<Walk> = []
+    for p in spots {
+        let w = Walk { led: if p.skin.is_some() { false } else { s.is_led(p.of) || p.up.is_some() || p.bone }, from: s.objects[p.of].place }
+        w.face = p.face
+        out.push(move w)
+    }
+    out
+}
+priv fn note_all(s: bee_scene.Scene, spots: [Spot], mut all: Vec<Walk>, every: bool) {
+    for n in 0..spots.len() {
+        let o: view bee_scene.Object = s.objects[spots[n].of]
+        if all[n].led || (every && spots[n].skin.is_none()) {
+            if o.place != all[n].from { all[n].moves = true }
+            let p = place_of(s, spots, n)
+            if p.slant.is_some() { all[n].slant = true }
+            all[n].add(p.row(spots[n]))
+        }
+        if all[n].face is .Some(e) { all[n].looks.push(s.objects[e].dials() ?? [0.0; 12]) }
+    }
+}
+/// The film as one movement, or nothing if nothing moves. `slanted` gets those of which it can't be said how they lie.
+fn film_of(mut s: bee_scene.Scene, ids: [u64], mut slanted: Set<u64>, stop: () -> bool) -> Result<Vec<Reel>, str> {
+    let falls = s.has_falls()
+    let spots = spots_of(s, ids)
+    let any = falls
+    for p in spots {
+        if p.skin.is_none() && s.is_led(p.of) { any = true }
+        if p.bone && s.objects[p.of].bone() is .Some(b) && b.swing.is_some() { any = true }
+        if p.face is .Some(e) && !s.objects[e].motion.tracks.is_empty() { any = true }
+    }
+    if !any { return .Ok([]) }
+    let all = walks_of(s, spots)
+    let times: Vec<f32> = []
+    let here = s.frame()
+    for f in s.film.first..=s.film.last {
+        if stop() { return .Err("it was stopped") }
+        if !s.show_frame(f, std.u64.MAX) { break }
+        // As Blender has it: frame 24 is one second. A time can't be less than 0 there.
+        times.push((f - std.num.min(s.film.first, 0)).to_f32() / s.film.rate)
+        if times.len() == 1 { for n in 0..spots.len() { all[n].from = s.objects[spots[n].of].place } }
+        note_all(s, spots, mut all, falls)
+    }
+    let _ = s.show_frame(here, std.u64.MAX)
+    for n in 0..spots.len() { if all[n].slant && !spots[n].bone && (all[n].led || all[n].moves) { let _ = slanted.insert(spots[n].of) } }
+    .Ok([Reel { name: "Film", times, walks: all }])
+}
+
+/// So many pictures a second have the movements of ready actions.
+priv const CLIP_RATE: f32 = 30.0
+/// What goes round without an end of its own goes over from its end into its start for so many of them.
+priv const MELT: u64 = 12
+/// Which of the ready actions those are by their names, by bits; or the one that there isn't.
+pub fn clips_named(l: str) -> Result<u64, str> {
+    let out: u64 = 0
+    for part in l.replace(",", " ").split(" ") {
+        let n = std.text.lower(part.trim())
+        if n.is_empty() { continue }
+        if n == "all" { return .Ok(std.u64.MAX) }
+        let .Some(k) = bee_scene.ACTIONS.find_index({ a => std.text.lower(a.name) == n }) else { return .Err("there is no ready action ${part.trim()}") }
+        out = out | 1u64 << k.to_u32()
+    }
+    .Ok(out)
+}
+/// What the characters among these can do, each by itself. The scene is calm after it: they stand as their bones rest, one alone in the middle.
+priv fn cast_of(s: bee_scene.Scene, spots: [Spot]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in spots { if p.cast != 0 && !out.contains(p.cast) { out.push(p.cast) } }
+    out
+}
+fn clips_of(mut s: bee_scene.Scene, ids: [u64], how: How, stop: () -> bool) -> Result<Vec<Reel>, str> {
+    let cast = cast_of(s, spots_of(s, ids))
+    if cast.is_empty() { return .Err("nobody in it has bones and can do ready actions: take the film's movement") }
+    s.calm(cast, cast.len() == 1, CLIP_RATE)
+    let spots = spots_of(s, ids)
+    // Only where all is counts, so nothing is bent or made.
+    let b = s.clone()
+    b.take_off_modifiers()
+    let out: Vec<Reel> = []
+    for f in cast {
+        let home: [f32; 3] = [0.0; 3]
+        if s.root_of(f) is .Some(r) && spot_with(spots, r) is .Some(n) { home = place_of(s, spots, n).row(spots[n]).at }
+        for kind in b.alone_can(f) {
+            if how.more.clips >> kind & 1 == 0 { continue }
+            if stop() { return .Err("it was stopped") }
+            let name = bee_scene.ACTIONS[kind.to_u64()].name.clone()
+            if clip_of(mut b, spots, f, kind, home) is .Some(r) { out.push(Reel { name: if cast.len() > 1 { "${s.name_of_folder(f)} $name" } else { name }, ..r }) }
+        }
+    }
+    if out.is_empty() { return .Err("nobody in it can do these ready actions") }
+    .Ok(out)
+}
+priv fn clip_of(mut s: bee_scene.Scene, spots: [Spot], folder: u32, kind: u32, home: [f32; 3]) -> Option<Reel> {
+    let a: view bee_scene.Action = bee_scene.ACTIONS[kind.to_u64()]
+    let round = bee_scene.goes_round(kind)
+    let long = if round { 400 } else { (a.seconds * CLIP_RATE).round().to_i32() }
+    let .Some(span) = s.does_only(folder, kind, if round || a.face { 1 } else { 61 }, long, !a.face && !a.goes && kind != 0) else { return .None }
+    // One that has no round of its own is taken from its middle.
+    let melts = round && span.1 >= 399.0
+    let (from, n) = if melts { (121.0f32, 90u64) } else { (span.0, span.1.round().max(1.0).to_u64()) }
+    let step = if melts { 1.0f32 } else { span.1 / n.to_f32() }
+    let took = n + if melts { MELT } else { 0 }
+    let first = from.floor().to_i32()
+    let all = walks_of(s, spots)
+    for p in 0..all.len() { all[p].led = spots[p].skin.is_none() }
+    let last = (from + step * took.to_f32()).ceil().to_i32()
+    for f in first..=last {
+        if !s.show_frame(f, std.u64.MAX) { return .None }
+        note_all(s, spots, mut all, false)
+    }
+    let out = Reel { name: "", times: [k.to_f32() * step / CLIP_RATE for k in 0..n + 1], walks: [], loose: true, face: a.face, of: folder }
+    let top: Option<u64> = if s.root_of(folder) is .Some(r) { spot_with(spots, r) } else { .None }
+    for p in 0..all.len() {
+        let w = Walk { led: all[p].led, from: all[p].from, face: all[p].face }
+        for k in 0..n + 1 {
+            let t = from - first.to_f32() + step * k.to_f32()
+            if !all[p].at.is_empty() {
+                let r = row_at(all[p], t)
+                // Its first frames are more and more what follows its last.
+                if melts && k >= n + 1 - MELT { r = mixed_row(r, row_at(all[p], (t - n.to_f32() * step).max(0.0)), (k + MELT - n).to_f32() / MELT.to_f32()) }
+                if round && !melts && k == n && top != .Some(p) { r = row_at(all[p], from - first.to_f32()) }
+                w.add(r)
+            }
+            if !all[p].looks.is_empty() { w.looks.push(looks_at(all[p], t)) }
+        }
+        out.walks.push(move w)
+    }
+    // Who goes somewhere does it on the spot, and how fast is told.
+    if a.goes && top is .Some(t) { out.speed = stay_there(mut out.walks[t].at, home) / out.seconds().max(1.0e-6) }
+    .Some(out)
+}
+/// The way from the first to the last of these places is taken out. Gives how long it was.
+priv fn stay_there(mut at: Vec<f32>, home: [f32; 3]) -> f32 {
+    let n = at.len() / 3
+    if n < 2 { return 0.0 }
+    let far: [f32; 3] = [at[n * 3 - 3] - at[0], at[n * 3 - 2] - at[1], at[n * 3 - 1] - at[2]]
+    let first: [f32; 3] = [at[0], at[1], at[2]]
+    for k in 0..n { for c in 0..3 { at[k * 3 + c] += home[c] - first[c] - far[c] * k.to_f32() / (n - 1).to_f32() } }
+    (far[0] * far[0] + far[1] * far[1] + far[2] * far[2]).sqrt()
+}
+priv fn row_at(w: Walk, t: f32) -> Row {
+    let most = w.at.len() / 3 - 1
+    let a = std.num.min(t.max(0.0).floor().to_u64(), most)
+    let b = std.num.min(a + 1, most)
+    mixed_row(row_of(w, a), row_of(w, b), (t - a.to_f32()).max(0.0).min(1.0))
+}
+priv fn row_of(w: Walk, k: u64) -> Row {
+    Row { at: [w.at[k * 3], w.at[k * 3 + 1], w.at[k * 3 + 2]], turn: [w.turn[k * 4].to_f64(), w.turn[k * 4 + 1].to_f64(), w.turn[k * 4 + 2].to_f64(), w.turn[k * 4 + 3].to_f64()], size: [w.size[k * 3], w.size[k * 3 + 1], w.size[k * 3 + 2]] }
+}
+priv fn mixed_row(a: Row, b: Row, k: f32) -> Row {
+    if k <= 0.0 { return a }
+    let out = a
+    for c in 0..3 {
+        out.at[c] = a.at[c] + (b.at[c] - a.at[c]) * k
+        out.size[c] = a.size[c] + (b.size[c] - a.size[c]) * k
+    }
+    let (p, q) = (a.turn, b.turn)
+    let side: f64 = if p[0] * q[0] + p[1] * q[1] + p[2] * q[2] + p[3] * q[3] < 0.0 { -1.0 } else { 1.0 }
+    let w = k.to_f64()
+    let sum: f64 = 0.0
+    for c in 0..4 {
+        out.turn[c] = p[c] * (1.0 - w) + q[c] * w * side
+        sum += out.turn[c] * out.turn[c]
+    }
+    for c in 0..4 { out.turn[c] = out.turn[c] / sum.sqrt().max(1.0e-9) }
+    out
+}
+priv fn looks_at(w: Walk, t: f32) -> [f32; 12] {
+    let most = w.looks.len() - 1
+    let a = std.num.min(t.max(0.0).floor().to_u64(), most)
+    let (x, y) = (w.looks[a], w.looks[std.num.min(a + 1, most)])
+    let k = (t - a.to_f32()).max(0.0).min(1.0)
+    let out = x
+    for c in 0..12 { out[c] = x[c] + (y[c] - x[c]) * k }
+    out
+}
+
+// ---- and into the file
+/// The same as the first, all along. What hangs on bones is worked out from two places, so it is never quite.
+priv fn is_constant(all: [f32], n: u64, hair: f32) -> bool {
+    for k in n..all.len() { if (all[k] - all[k % n]).abs() > hair { return false } }
+    true
+}
+/// This part of it isn't what the file says of it without any movement.
+priv fn moves_in(r: Reel, base: Row, n: u64, k: u64, hair: f32) -> bool {
+    let all = part_of(r.walks[n], k)
+    if all.is_empty() { return false }
+    let own: Vec<f32> = if k == 0 { base.at.to_vec() } else if k == 1 { [v.to_f32() for v in base.turn] } else { base.size.to_vec() }
+    let side: f32 = 1.0
+    if k == 1 && all[0] * own[0] + all[1] * own[1] + all[2] * own[2] + all[3] * own[3] < 0.0 { side = -1.0 }
+    for c in 0..own.len() { if (all[c] - own[c] * side).abs() > hair { return true } }
+    !is_constant(all, own.len(), hair)
+}
+priv fn part_of(w: Walk, k: u64) -> Vec<f32> { if k == 0 { w.at.clone() } else if k == 1 { w.turn.clone() } else { w.size.clone() } }
+priv const NODE_PARTS: [(str, u64); 3] = [("translation", 3), ("rotation", 4), ("scale", 3)]
+/// Adds these to the movements of the file. Gives the places of all that move by any of them. A ready action says of each bone that any of them moves where that
+/// is, so a game can go from one to another; one of the face says nothing of the bones, so it goes with any other.
+fn written_reels(mut g: Hold, mut out: Listed, spots: [Spot], figures: [Option<Figure>], bases: [Row], reels: [Reel]) -> Vec<u64> {
+    let moving: Vec<u64> = []
+    let used: Set<u64> = Set.new()
+    for r in reels { if r.loose && !r.face { for n in 0..spots.len() { for k in 0..3 { if moves_in(r, bases[n], n, k, hair_of(spots[n])) { let _ = used.insert(n * 3 + k) } } } } }
+    for r in reels {
+        if r.times.len() < 2 { continue }
+        let channels = Listed {}
+        let samplers = Listed {}
+        let clock = g.clock(r.times)
+        for n in 0..spots.len() {
+            let w: view Walk = r.walks[n]
+            let any = false
+            if !w.at.is_empty() && (!w.slant || spots[n].bone) { for k in 0..3 {
+                let yes = if r.loose && !r.face { used.contains(n * 3 + k) } else if r.loose { false } else { !is_constant(part_of(w, k), NODE_PARTS[k].1, hair_of(spots[n])) }
+                if !yes { continue }
+                any = true
+                let output = g.numbers(part_of(w, k), NODE_PARTS[k].1)
+                let _ = channels.add("{\"sampler\":${samplers.n},\"target\":{\"node\":$n,\"path\":\"${NODE_PARTS[k].0}\"}}")
+                let _ = samplers.add("{\"input\":$clock,\"output\":$output,\"interpolation\":\"LINEAR\"}")
+            } }
+            if figures[n] is .Some(f) && !f.shapes.is_empty() && !w.looks.is_empty() && !(r.loose && !r.face) {
+                let all: Vec<f32> = []
+                for d in w.looks { for p in f.shapes { all.push(p.much(d)) } }
+                if !is_constant(all, f.shapes.len(), 1.0e-6) {
+                    any = true
+                    let output = g.numbers(all, 1)
+                    let _ = channels.add("{\"sampler\":${samplers.n},\"target\":{\"node\":$n,\"path\":\"weights\"}}")
+                    let _ = samplers.add("{\"input\":$clock,\"output\":$output,\"interpolation\":\"LINEAR\"}")
+                }
+            }
+            if any && !moving.contains(n) { moving.push(n) }
+        }
+        if channels.n == 0 { continue }
+        let _ = out.add("{\"name\":${quoted(r.name)},\"channels\":[${channels.text}],\"samplers\":[${samplers.text}]${if r.speed > 0.0 { ",\"extras\":{\"speed\":${row([r.speed])[1..row([r.speed]).len() - 1]}}" } else { "" }}}")
+    }
+    // A mesh moves with any of its bones.
+    for n in 0..spots.len() { if spots[n].skin is .Some(k) && k.who.any({ w => moving.any({ m => spots[m].of == w }) }) { moving.push(n) } }
+    moving
+}
+priv fn hair_of(p: Spot) -> f32 { if p.up.is_some() || p.bone { 2.0e-5 } else { 0.0 } }

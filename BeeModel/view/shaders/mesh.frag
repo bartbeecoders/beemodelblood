@@ -49,6 +49,7 @@ vec3 covered(vec3 base) {
 }
 vec3 material(vec3 m, vec3 view, bool behind) {
     vec3 base = pow(color, vec3(2.2));
+    vec3 inner = vec3(0);
     float metal = surface.x, rough = surface.y;
     uint wear = floatBitsToUint(objects[which].wear.x);
     if (wear != 0u) {
@@ -58,15 +59,15 @@ vec3 material(vec3 m, vec3 view, bool behind) {
         // How much of the surface a pixel shows, the narrow way, however the view is rolled: the low layers of noise
         // that is finer than that aren't worked out.
         const vec3 dx = dFdx(at), dy = dFdy(at); const float broad = max(length(dx), length(dy)); const vec3 across = broad > 0.0 ? cross(dx / broad, dy) : vec3(0);
-        Feel f = net_run(wear, own / safe, mapped, dot(on, on) > 0.0 ? normalize(on) : vec3(0, 0, 1), across * to, size, u, v, all_detail ? 0.0 : length(across), 0.0);
+        Feel f = net_run(wear, own / safe, mapped, dot(on, on) > 0.0 ? normalize(on) : vec3(0, 0, 1), across * to, size, u, v, all_detail ? 0.0 : length(across), 0.0, -(view * to) / safe, (floatBitsToUint(objects[which].wear.y) & 7u) != 0u);
         if (f.bent) { vec3 w = to * (f.normal / safe) * (behind ? -1.0 : 1.0); if (dot(w, w) > 0.0) { w = normalize(w); float c = dot(w, view); m = c < 0.01 ? normalize(w + view * (0.01 - c)) : w; } }
-        base = f.color; metal = f.metallic; rough = f.roughness;
+        base = f.color; metal = f.metallic; rough = f.roughness; inner = f.glow;
     }
     base = covered(base);
     const uint drawn_ = floatBitsToUint(objects[which].wear.y);
     soak(drawn_ >> 13 & 3u, surface.w, (drawn_ & 7u) != 0u, at, m, base, metal, rough);
     const uint glow = floatBitsToUint(surface.z);
-    const vec3 shines = vec3(glow & 1023u, glow >> 10 & 1023u, glow >> 20 & 1023u) * 0.003, toon = toon_of(floatBitsToUint(objects[which].wear.y));
+    const vec3 shines = vec3(glow & 1023u, glow >> 10 & 1023u, glow >> 20 & 1023u) * 0.003 + inner, toon = toon_of(floatBitsToUint(objects[which].wear.y));
     if (toon.x > 0.0) {
         // By the sun and the sky, as toon.blood has it, but without shadows.
         vec3 tint = vec3(1);

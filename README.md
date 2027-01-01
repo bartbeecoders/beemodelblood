@@ -327,6 +327,22 @@ still. A frame is the same whether it is played to or made by itself. Leaves don
 
 In a script that is `run tree.add kind=Oak height=6 seed=3 at=2,1,0`, `run tree.add kind=Ivy on=Wall height=2.5`, `run tree.add kind=Fern on=Pot`, `run tree.set name=Oak look=Leaves leaves=0.5 color=0.9,0.5,0.1`, `run tree.again name=Oak` and `run tree.list`. `./run.sh growing` tests all this.
 
+### Buildings with rooms behind their windows
+
+`./run.sh buildings` opens four shots of a street of ten buildings, each made by one command: in the morning, at night, past the windows, and as a cartoon. Space plays it.
+
+Add, Building… puts up a brick building, a canal house, a stucco house, a block of flats or an office tower. They are in the Library too, among the props for a street, with Another one like it until you like the one in the picture. Each is an object with the modifier Building: Properties, Modifiers
+has its Style, Floors, Width and Depth in metres, Seed, Lit rooms (how many of them, from 0 to 1), Dirt and Shop. A file keeps only those numbers. Its walls, trim, windows, roof and door are materials of their own; those that you change by hand stay as you made them. It looks to -Y: `facing=` turns it.
+
+The rooms aren't there. Each pane is flat, and for each of its dots BeeModel works out what a ray would meet in a room behind it: walls, a lamp, a couch, shelves, somebody. So they shift as the camera goes by, in the 3D view and in films, on the processor and on the graphics card alike. They don't light the
+street, and nothing can go into them. A street of ten took about twice as long as ten plain boxes on a processor.
+
+For a model of your own, use the ready material Rooms in the node editor on its glass: Room is how wide, deep and high each of them is in metres, and Begin where the first one begins. Its output Glow goes to the input Glow of Surface, and the Strength of the material says how bright they are. Old wall
+is the other new one: streaks of rain, and dark at the foot.
+
+In a script that is `run building.add style=Brick floors=5 width=12 seed=2 at=0,0,0`, `run building.add style=Gable beside="Brick building" side=Right`, `run building.add style=Stucco shop=true color=0.6,0.7,0.65`, `run building.set name="Brick building" floors=7 lit=0.8 dirt=0`, `run building.again`
+and `run building.list`. `./run.sh building` tests all this.
+
 ### Actions
 
 `./run.sh actions` opens three friends who meet at a bench, and all that they do is made of ready actions: Space plays it. View, With the actions shows the Actions below any scene. Each character
@@ -725,7 +741,7 @@ it ends. Scripts leave none, unless `BEE_COPIES` names a folder. `./run.sh savin
 
 ## Importing
 
-File, Import… adds the objects of a Blender, Rhino, GLB, glTF, OBJ, STL or STEP file to the scene, as one step to undo: with their names, faces, smooth and flat
+File, Import… adds the objects of a Blender, Rhino, GLB, glTF, OBJ, STL, STEP or 3MF file to the scene, as one step to undo: with their names, faces, smooth and flat
 faces, and the colours and pictures (PNG and JPEG) that the OBJ's .mtl file names, if they are beside it. The pictures become part of the scene, and of the file when it is saved. At the bottom
 of the page one chooses which axis is up and a scale, as one unit is a metre here. What isn't taken over is listed.
 
@@ -751,9 +767,12 @@ and listed: points, dimensions and text, hatches, pages for printing, history an
 
 GLB and glTF files (.glb, .gltf) bring a whole scene too: meshes, materials, pictures, lights, cameras, and what moves, with a key for each
 frame. Data beside a .gltf comes along if it is in the same folder. `./run.sh toys` opens a sample from Blender. Bones come along with what they bend,
-what hangs on them and how they move; Put bones in what is selected then gives somebody on two legs the standard ones. Not yet: shape keys, normals set by hand, and packed meshes (Draco, meshopt).
+what hangs on them and how they move; Put bones in what is selected then gives somebody on two legs the standard ones. Several movements come one after another in time, and a message says which
+frames each one has. Not yet: shape keys, normals set by hand, and packed meshes (Draco, meshopt).
 
-`BeeModel/exchange` reads OBJ and STL, `BeeModel/gltf` GLB and glTF, `BeeModel/step` STEP, `BeeModel/rhino` Rhino and `BeeModel/blend` Blender files, on another thread, so the window goes on. `./run.sh importing`
+3MF files (.3mf) bring their parts in the size that the file says, with names and colours. What was painted on faces in a slicer isn't taken over.
+
+`BeeModel/exchange` reads OBJ, STL and 3MF, `BeeModel/gltf` GLB and glTF, `BeeModel/step` STEP, `BeeModel/rhino` Rhino and `BeeModel/blend` Blender files, on another thread, so the window goes on. `./run.sh importing`
 tests it, and `./run.sh exchange` reads thousands of files, whole and damaged, here and in beemodelrt, and compares what was
 found. `./run.sh blending` does so for Blender and glTF files, and compares the scenes that come of them too, and what is exported. Both need `rustc` and a checkout of beemodelrt beside this one. `./run.sh rhinos FOLDER` compares what is read in Rhino files with what
 McNeel's own `rhino3dm` for Python finds in them, and reads thousands of damaged ones.
@@ -764,10 +783,22 @@ File, Export… writes all that is shown, or only what is selected, for other pr
 
 | Kind | For | What goes with it |
 | --- | --- | --- |
-| GLB | The web, games, Blender | Materials, pictures, groups, and what moves, frame by frame |
+| GLB | The web, games, Blender | Materials, pictures, groups, and what moves, frame by frame; or characters with bones, a movement for each ready action, and shapes of the face |
 | OBJ | Nearly every program | Colours in a .mtl file beside it, and pictures beside that |
 | STL | 3D printing | Only the shape; × 1000 makes millimetres of metres |
 | STEP | CAD | Solids with flat faces, names and colours, in millimetres |
+| 3MF | 3D printing in colours | One thing of several parts, with their names and colours, in millimetres |
+| USDZ | iPhones, iPads and Macs, also in the room | Materials and pictures; nothing moves |
+
+For games, select a character and choose Each ready action for Movement. The GLB then has each action as an animation with its name, 26 for somebody on two legs. They go
+round where that makes sense and stay in one place, so the game moves the character. Each animation has in its `extras` how fast it walks, as `speed` in metres a second. Seventeen bones
+bend the body, by the names of BeeModel, of Unity's Humanoid or of Mixamo. The twelve values of a face are shapes (morph targets), such as
+Smile and Blink Left, and some more for two of them together. `./run.sh game` makes such a file of Mika, `build/mika.glb`, and opens it again.
+In a script: `run file.export path=mika.glb objects=Selected clips=all bones=Mixamo`, or `clips=Walk,Wave`.
+
+For a printer, 3MF says what the size is and which part has which colour, so a slicer needs to ask nothing. Before, BeeModel looks at each part: whether it is
+closed, and if not, where; whether a wall is thinner than 0.8 mm; and whether all of it fits the printer that you chose. As large as fits makes it so large.
+`./run.sh print` has a small example in two colours. In a script: `run file.export path=x.3mf bed=256,256,256 fit=true`.
 
 The page shows how large it is going to be. Afterwards BeeModel says what such a file couldn't hold, and what isn't closed or is inside out.
 A file is written as a whole or not at all, and those of other programs beside it stay as they are. In a script:

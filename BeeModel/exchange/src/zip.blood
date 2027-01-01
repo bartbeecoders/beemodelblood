@@ -1,0 +1,117 @@
+/// ZIP: several files in one. 3MF and USDZ are such files.
+namespace bee_exchange
+
+priv fn put_two(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push((v >> 8 & 255).to_u8())
+}
+/// `align`: what each begins at is so many times something; `squeeze`: they are packed, if that makes them smaller. None is larger than 4 GB.
+pub fn zip(files: [(str, Vec<u8>)], align: u64, squeeze: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let list: Vec<u8> = []
+    for f in files {
+        let at = out.len()
+        let sum = std.hash.crc32(f.1)
+        let body: Vec<u8> = []
+        let packed = false
+        if squeeze && f.1.len() > 64 {
+            // With two bytes before it that say how it was packed, and four after it to check it.
+            let z = std.compress.deflate.deflate_zlib_level(f.1, 6)
+            if z.len() > 6 && z.len() - 6 < f.1.len() {
+                body = z[2..z.len() - 4].to_vec()
+                packed = true
+            }
+        }
+        let long = if packed { body.len() } else { f.1.len() }
+        let name = std.bytes.of_str(f.0)
+        // What is in front of it gets longer until it lies right.
+        let more: u64 = 0
+        if align > 1 {
+            more = (align - (at + 30 + name.len()) % align) % align
+            if more > 0 && more < 4 { more += align }
+        }
+        let head: Vec<u8> = []
+        put_two(mut head, if packed { 20 } else { 10 })
+        put_two(mut head, 0x800)
+        put_two(mut head, if packed { 8 } else { 0 })
+        // The first day that there is in it, so that the same is always the same.
+        put_two(mut head, 0)
+        put_two(mut head, 33)
+        head.push_u32_le(sum)
+        head.push_u32_le(long.to_u32())
+        head.push_u32_le(f.1.len().to_u32())
+        put_two(mut head, name.len())
+        out.push_u32_le(0x0403_4b50)
+        out.append_copy(head)
+        put_two(mut out, more)
+        for b in name { out.push(b) }
+        if more > 0 {
+            put_two(mut out, 0x1986)
+            put_two(mut out, more - 4)
+            for _ in 4..more { out.push(0) }
+        }
+        if packed { out.append_copy(body) } else { out.append_copy(f.1) }
+        list.push_u32_le(0x0201_4b50)
+        put_two(mut list, 20)
+        list.append_copy(head)
+        for _ in 0..12 { list.push(0) }
+        list.push_u32_le(at.to_u32())
+        for b in name { list.push(b) }
+    }
+    let at = out.len()
+    out.append_copy(list)
+    out.push_u32_le(0x0605_4b50)
+    put_two(mut out, 0)
+    put_two(mut out, 0)
+    put_two(mut out, files.len())
+    put_two(mut out, files.len())
+    out.push_u32_le(list.len().to_u32())
+    out.push_u32_le(at.to_u32())
+    put_two(mut out, 0)
+    out
+}
+
+priv fn two_at(d: [u8], at: u64) -> u64 { d[at].to_u64() | d[at + 1].to_u64() << 8 }
+priv fn four_at(d: [u8], at: u64) -> u64 { two_at(d, at) | two_at(d, at + 2) << 16 }
+/// One of the files in a ZIP: where it is there, and how long it is there and by itself.
+pub struct Zipped { pub name: str, at: u64, packed: u64, pub long: u64, how: u64 }
+/// What is in it, by the list at its end; or why that can't be told.
+pub fn zipped_in(d: [u8]) -> Result<Vec<Zipped>, str> {
+    let n = d.len()
+    if n < 22 { return .Err("it is cut off, or damaged") }
+    let end = n - 22
+    let least = end.saturating_sub(65_535)
+    while four_at(d, end) != 0x0605_4b50 {
+        if end == least { return .Err("it is cut off, or damaged") }
+        end -= 1
+    }
+    let count = two_at(d, end + 10)
+    let at = four_at(d, end + 16)
+    if count == 0xffff || at == 0xffff_ffff { return .Err("it is a ZIP file of the large kind, which isn't read") }
+    let out: Vec<Zipped> = []
+    for _ in 0..count {
+        if at + 46 > n || four_at(d, at) != 0x0201_4b50 { return .Err("it is cut off, or damaged") }
+        let long = two_at(d, at + 28)
+        if at + 46 + long > n { return .Err("it is cut off, or damaged") }
+        if two_at(d, at + 8) & 1 == 1 { return .Err("it is locked with a password") }
+        out.push(Zipped { name: std.text.from_utf8_lossy(d[at + 46..at + 46 + long]), at: four_at(d, at + 42), packed: four_at(d, at + 20), long: four_at(d, at + 24), how: two_at(d, at + 10) })
+        at += 46 + long + two_at(d, at + 30) + two_at(d, at + 32)
+    }
+    .Ok(out)
+}
+/// One of them by itself; `None` if it is damaged or packed in an unknown way.
+pub fn Zipped.open(z: Zipped, d: [u8]) -> Option<Vec<u8>> {
+    if z.at + 30 > d.len() || four_at(d, z.at) != 0x0403_4b50 { return .None }
+    let from = z.at + 30 + two_at(d, z.at + 26) + two_at(d, z.at + 28)
+    if from + z.packed > d.len() { return .None }
+    let body = d[from..from + z.packed]
+    if z.how == 0 { return .Some(body.to_vec()) }
+    // So little can't be so much: who says so wants all the memory.
+    if z.how != 8 || z.long / 1100 > z.packed { return .None }
+    let out: Vec<u8> = []
+    match try std.compress.deflate.inflate_prefix_into(body, std.compress.deflate.Options { max_out: z.long, size_hint: z.long }, 32768, mut out) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    if out.len() != z.long { .None } else { .Some(out) }
+}
