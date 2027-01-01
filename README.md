@@ -222,6 +222,20 @@ view follows. What has keys pushes what falls. `./run.sh timeline` tests it.
 
 Render, Make a film… makes a film of it: see Pictures.
 
+### Along a path
+
+`./run.sh path` opens a square where a car winds around cones, a camera goes along on a path of its own and keeps its eye on the car, a paper plane leans into its bends, and somebody walks around a table. Space plays it. None of them has a key, but for the walker, whose action makes them.
+
+A path is a line through points. The menu Add has an open one and a round one, and shows their points right away; later Tab does. A point is dragged in the view, along the ground, and up or down after Z. E adds another one, Ctrl+R puts one between each two, X deletes, F closes the path or opens it, and Alt+N turns its way around. A path can hang on something else, and move.
+
+Select something and a path, and choose Go along a path in the menu Object. Where it is at each frame is worked out from the path, and no keys are made: what is moved of the path moves all at once, also while it plays. Properties, Object, Along a path has the frames, how long it speeds up and slows down, from which part of the path to which, where it faces, what it looks at, how much it leans into bends, and how far beside, above or behind it is. The front of a shape is its side -Y; Turn is for others. By script something can go along several paths one after another, with `more=true`.
+
+Characters walk there on their own feet: give Walk, Run or Sneak the path to go to, in the Actions. They go to where it begins first, or to the nearest point of a round one and once around.
+
+Turn its wheels, in the menu Object, makes the wheels of a car objects of their own, which turn by how far it goes, along a path or by keys. It finds what is round, upright and on the ground.
+
+In a script that is `run object.add kind=Path name=Road points="0,4,0 1,0,0 0,-4,0"`, `run object.follow name=Car path=Road ease=0.2 bank=0.5`, `run object.follow name=Camera path=Rail look=Car`, `run path.point name=Road index=2 at=2,0,0` or `run action.add who=Mika act=Walk to=Road`. `./run.sh driving` tests all this.
+
 ## Films of shots
 
 `./run.sh film` opens a small film to try it with: a bee, its friend, two sets and four shots. For any scene, View, With the Film shows the shots below the view.

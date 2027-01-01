@@ -2,6 +2,17 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.33.0] - 2027-01-01
+
+Things move along a path: cars, birds, cameras and people. `./run.sh path` opens a car that winds around cones with turning wheels, a camera and a paper plane on paths of their own, and somebody who walks around a table.
+
+- The menu Add has Path and Round path. Tab shows the points of a path, and each can be dragged in the view. E adds one, Ctrl+R puts some between, X deletes, F closes the path and Alt+N turns its way around.
+- Select something and a path, then Go along a path in the menu Object. Nothing gets keys for that: when a point is moved, all of the movement changes at once, also while it plays.
+- Properties, Object, Along a path says from which frame to which it goes, how softly it starts and stops, which part of the path, where it faces or what it looks at, how much it leans into bends, and how far beside, above or behind the path it is.
+- Somebody walks, runs or sneaks along a path with the action Walk, to that path. Their feet stay where they are put.
+- Turn its wheels, in the menu Object, has the wheels of a car turn by how far it goes. They do so with keys as well. The car of the library has holes in its hubs now, so that it can be seen.
+- `object.add kind=Path`, `object.follow`, `object.unfollow`, `object.wheels`, `object.roll`, `path.set`, `path.point`, `path.remove` and `path.list` for scripts and the assistant.
+
 ## [0.30.1] - 2027-01-01
 
 End puts what is selected on the ground.

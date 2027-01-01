@@ -1,0 +1,145 @@
+/// The wheels of something that is one shape become objects of their own, which hang on it and roll.
+namespace bee_scene
+
+/// One part of a mesh that holds together by itself: its faces, and the box around it.
+priv struct Chunk { points: Vec<u32>, low: Vec3, high: Vec3 }
+/// How far its points are from a line through `c` along an axis, at most.
+priv fn reach_from(m: Mesh, l: Chunk, c: Vec3, axis: u64) -> f32 {
+    let out: f32 = 0.0
+    for p in l.points {
+        let d = m.points[p.to_u64()].minus(c)
+        out = out.max(d.with(axis, 0.0).length())
+    }
+    out
+}
+priv fn chunks_of(m: Mesh) -> (Vec<Chunk>, Vec<u32>) {
+    let n = m.points.len()
+    let up = sets(n)
+    for f in 0..m.count() {
+        let c = face(m, f)
+        for k in 1..c.len() { join_sets(mut up, c[0], c[k]) }
+    }
+    // Files often have a point once for each side of a seam.
+    let at: Map<(f32, f32, f32), u32> = Map.new()
+    for k in 0..n {
+        let p = m.points[k]
+        let key = (p.x + 0.0, p.y + 0.0, p.z + 0.0)
+        if at.lookup(key) is .Some(o) { join_sets(mut up, o, k.to_u32()) } else { at.insert(key, k.to_u32()) }
+    }
+    let of: Vec<u32> = Vec.filled(n, NIL)
+    let out: Vec<Chunk> = []
+    for f in 0..m.count() { for c in face(m, f) {
+        let k = c.to_u64()
+        if of[k] != NIL { continue }
+        let top = set_of(mut up, c).to_u64()
+        if of[top] == NIL {
+            of[top] = out.len().to_u32()
+            out.push(Chunk { points: [], low: m.points[k], high: m.points[k] })
+            if top != k { of[k] = of[top] }
+        } else { of[k] = of[top] }
+        let l = of[k].to_u64()
+        let p = m.points[k]
+        out[l].points.push(c)
+        out[l].low = Vec3.new(out[l].low.x.min(p.x), out[l].low.y.min(p.y), out[l].low.z.min(p.z))
+        out[l].high = Vec3.new(out[l].high.x.max(p.x), out[l].high.y.max(p.y), out[l].high.z.max(p.z))
+    } }
+    (out, of)
+}
+/// Where the wheels of a mesh are: round, upright and on the ground. The faces of each with what is inside of it, its middle, its axis and its radius.
+priv fn wheels_in(m: Mesh) -> Vec<(Vec<bool>, Vec3, u64, f32)> {
+    let (all, of) = chunks_of(m)
+    if all.len() < 2 { return [] }
+    let low = all[0].low.z
+    let high = all[0].high.z
+    for l in all {
+        low = low.min(l.low.z)
+        high = high.max(l.high.z)
+    }
+    let found: Vec<(u64, Vec3, u64, f32)> = []
+    for k in 0..all.len() {
+        let d = all[k].high.minus(all[k].low)
+        if all[k].points.len() < 16 || !(d.z > (high - low) * 0.1) || all[k].low.z > low + d.z * 0.1 { continue }
+        for axis in 0..2u64 {
+            let c = all[k].low.plus(all[k].high).times(0.5)
+            // What is round is nowhere wider than its sides say.
+            if (d.get(1 - axis) - d.z).abs() > d.z * 0.05 || d.get(axis) > d.z * 1.5 || reach_from(m, all[k], c, axis) > d.z * 0.52 { continue }
+            found.push((k, c, axis, d.z * 0.5))
+            break
+        }
+    }
+    let out: Vec<(Vec<bool>, Vec3, u64, f32)> = []
+    let taken: Vec<bool> = Vec.filled(all.len(), false)
+    for w in found {
+        if taken[w.0] { continue }
+        let mine: Vec<bool> = Vec.filled(all.len(), false)
+        let wide = all[w.0].high.minus(all[w.0].low).get(w.2)
+        for k in 0..all.len() {
+            let c = all[k].low.plus(all[k].high).times(0.5)
+            // Its hub and its spokes, but no axle that goes on to the other side.
+            if k == w.0 || (!taken[k] && (c.get(w.2) - w.1.get(w.2)).abs() < wide && all[k].high.get(w.2) - all[k].low.get(w.2) < wide * 1.5 && reach_from(m, all[k], w.1, w.2) <= w.3 * 1.02) { mine[k] = true }
+        }
+        for k in 0..all.len() { if mine[k] { taken[k] = true } }
+        out.push(([mine[of[face(m, f)[0].to_u64()].to_u64()] for f in 0..m.count()], w.1, w.2, w.3))
+    }
+    // There would be nothing left that they hang on.
+    if taken.all({ t => t }) { return [] }
+    out
+}
+/// The wheels of an object roll from now on: each is an object of its own that hangs on it. Gives their numbers.
+pub fn Scene.part_wheels(mut s: Scene, i: u64) -> Result<Vec<u64>, str> {
+    if s.can_edit(i) is .Err(why) { return .Err(why.clone()) }
+    let name = s.objects[i].name.clone()
+    if s.objects[i].what != .Mesh { return .Err("$name has no shape, so it has no wheels") }
+    let m = s.meshes[s.objects[i].mesh].clone()
+    let all = wheels_in(m)
+    if all.is_empty() { return .Err("nothing in $name is round, upright and on the ground: object.roll has a wheel roll that is an object of its own") }
+    if s.sharing(i).len() > 1 {
+        // The others keep theirs.
+        s.touch_shape(i)
+        s.shares += 1
+        s.objects[i].share = s.shares
+        let own = new_place(mut s, m.clone())
+        s.objects[i].mesh = own
+        s.objects[i].shown = own
+    }
+    let names = Names.of(s)
+    let out: Vec<u64> = []
+    let off: Vec<bool> = Vec.filled(m.count(), false)
+    for w in all {
+        for f in 0..off.len() { if w.0[f] { off[f] = true } }
+        let part = only_faces(m, w.0)
+        for k in 0..part.points.len() { part.points[k] = part.points[k].minus(w.1) }
+        s.shares += 1
+        let o = s.objects[i].clone()
+        let new = Object {
+            name: names.take("$name wheel"), hung: .Some(Hung { to: i, fix: Mat4.identity() }), at: w.1, turn: Vec3.zero(), scale: Vec3.new(1.0, 1.0, 1.0), share: s.shares,
+            rolls: .Some(Rolls { axis: w.2, radius: w.3 }), follows: [], rail: Rail {}, motion: Motion {}, posed: .None, chosen: .None, picked: [], sketch: .None, rigid: .None, field: .None,
+            selected: false, squash: 0.0, sounds: "", origin: .None, modifiers: [q.clone() for q in o.modifiers if !q.is_cloth() && !q.is_liquid()], ..o
+        }
+        let n = put_in(mut s, move new)
+        s.objects[n].mesh = new_place(mut s, move part)
+        s.objects[n].shown = s.objects[n].mesh
+        out.push(n)
+    }
+    s.reshape(i, without(m, off, Vec.filled(m.points.len(), false)), Chosen.none(.Vertex))
+    .Ok(out)
+}
+/// How large a wheel is that is an object of its own: half of its longer side across the axis, in its own space.
+pub fn Scene.wheel_radius(s: Scene, i: u64, axis: u64) -> f32 {
+    let m: view Mesh = s.meshes[s.objects[i].mesh]
+    let out: f32 = 0.0
+    for p in m.points { for k in 0..3u64 { if k != axis { out = out.max(p.get(k).abs()) } } }
+    out
+}
+/// The axis about which it turns, most likely: the one along which it is the shortest.
+pub fn Scene.wheel_axis(s: Scene, i: u64) -> u64 {
+    let m: view Mesh = s.meshes[s.objects[i].mesh]
+    let low = Vec3.zero()
+    let high = Vec3.zero()
+    for p in m.points {
+        low = Vec3.new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+        high = Vec3.new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+    }
+    let d = high.minus(low)
+    if d.x <= d.y * 1.01 && d.x <= d.z * 1.01 { 0 } else if d.y <= d.z * 1.01 { 1 } else { 2 }
+}

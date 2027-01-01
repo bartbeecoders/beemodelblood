@@ -1,0 +1,188 @@
+/// A path: a smooth line through some points, for others to go along. It is an object without a surface, and its points are those of its mesh, which has no
+/// faces: so they are chosen, moved and undone in edit mode as those of any other.
+///
+/// The line bends evenly where it goes through a point: it is a cubic spline whose bend is the same on both sides of it, as that of a ruler held by pins.
+namespace bee_scene
+
+const PATH: u32 = 24
+/// So many pieces the line between two points is measured in.
+const PATH_PARTS: u64 = 24
+/// More points than that a path doesn't get.
+pub const PATH_MOST: u64 = 2000
+
+/// It is a path; and whether that ends where it begins.
+pub fn Object.is_path(o: Object) -> bool { if o.lamp is .Some(l) { l.kind == PATH } else { false } }
+pub fn Object.is_round(o: Object) -> bool { if o.lamp is .Some(l) { l.kind == PATH && !l.values.is_empty() && l.values[0] >= 0.5 } else { false } }
+
+/// The line through some points, and how long it is up to each piece of it.
+pub struct Curve {
+    priv points: Vec<Vec3>
+    /// Where it goes at each point, and how far it is from that one to the next.
+    priv ways: Vec<Vec3>
+    priv steps: Vec<f32>
+    priv round: bool
+    /// How long it is up to the beginning of each piece, and in the end.
+    priv far: Vec<f32>
+}
+/// `None` if fewer than two places are left of these.
+pub fn Curve.through(all: [Vec3], round: bool) -> Option<Curve> {
+    let p: Vec<Vec3> = []
+    for q in all { if q.is_finite() && (p.is_empty() || p[p.len() - 1].minus(q).length() > 1.0e-4) { p.push(q) } }
+    while round && p.len() > 1 && p[p.len() - 1].minus(p[0]).length() <= 1.0e-4 { let _ = p.try_pop() }
+    let n = p.len()
+    if n < 2 { return .None }
+    // Two points make no round.
+    let closes = round && n > 2
+    let steps: Vec<f32> = [p[(i + 1) % n].minus(p[i]).length() for i in 0..(if closes { n } else { n - 1 })]
+    let c = Curve { ways: ways_of(p, steps, closes), points: p, steps, round: closes, far: [0.0] }
+    measure(mut c)
+    .Some(c)
+}
+/// Each depends on those beside it: going through them again and again comes as near as there are digits for.
+priv fn ways_of(p: [Vec3], h: [f32], round: bool) -> Vec<Vec3> {
+    let n = p.len()
+    let m: Vec<Vec3> = Vec.filled(n, Vec3.zero())
+    for _ in 0..40 { for i in 0..n {
+        if !round && (i == 0 || i == n - 1) {
+            let (a, b, o) = if i == 0 { (0u64, 1u64, 1u64) } else { (n - 2, n - 1, n - 2) }
+            m[i] = p[b].minus(p[a]).times(3.0 / h[a]).minus(m[o]).times(0.5)
+            continue
+        }
+        let a = (i + n - 1) % n
+        let b = (i + 1) % n
+        let (x, y) = (h[a], h[i])
+        let sum = p[i].minus(p[a]).times(y / x).plus(p[b].minus(p[i]).times(x / y)).times(3.0)
+        m[i] = sum.minus(m[a].times(y)).minus(m[b].times(x)).times(0.5 / (x + y))
+    } }
+    m
+}
+priv fn measure(mut c: Curve) {
+    let sum: f32 = 0.0
+    for i in 0..c.steps.len() {
+        let was = c.points[i]
+        for k in 1..PATH_PARTS + 1 {
+            let now = c.inside(i, k.to_f32() / PATH_PARTS.to_f32()).0
+            sum += now.minus(was).length()
+            c.far.push(sum)
+            was = now
+        }
+    }
+}
+/// Between a point and the next one, from 0 to 1: where that is, and where it goes there.
+priv fn Curve.inside(c: Curve, i: u64, t: f32) -> (Vec3, Vec3) {
+    let j = (i + 1) % c.points.len()
+    let h = c.steps[i]
+    let (a, b) = (c.points[i], c.points[j])
+    let (v, w) = (c.ways[i].times(h), c.ways[j].times(h))
+    let d = b.minus(a)
+    // From a, as what is added to it: that has more digits far away from the middle of the scene.
+    let (q, r) = (t * t, t * t * t)
+    let at = a.plus(d.times(3.0 * q - 2.0 * r)).plus(v.times(r - 2.0 * q + t)).plus(w.times(r - q))
+    let to = d.times(6.0 * t - 6.0 * q).plus(v.times(3.0 * q - 4.0 * t + 1.0)).plus(w.times(3.0 * q - 2.0 * t))
+    (at, if to.length() > d.length() * 1.0e-4 { to.unit() } else { way(d) })
+}
+pub fn Curve.long(c: Curve) -> f32 { c.far[c.far.len() - 1] }
+pub fn Curve.is_round(c: Curve) -> bool { c.round }
+/// So many metres along it: where that is, and which way it goes there. One that ends goes straight on before and after that; one that is round begins again.
+pub fn Curve.spot(c: Curve, metres: f32) -> (Vec3, Vec3) {
+    let all = c.long()
+    let m = metres
+    if c.round { m = m - (m / all).floor() * all }
+    if m < 0.0 || (m > all && !c.round) {
+        let (p, w) = if m < 0.0 { c.inside(0, 0.0) } else { c.inside(c.steps.len() - 1, 1.0) }
+        return (p.plus(w.times(if m < 0.0 { m } else { m - all })), w)
+    }
+    // The last piece that begins before it.
+    let low: u64 = 0
+    let high = c.far.len() - 1
+    while high - low > 1 {
+        let k = (low + high) / 2
+        if c.far[k] <= m { low = k } else { high = k }
+    }
+    let wide = c.far[low + 1] - c.far[low]
+    let part = if wide > 0.0 { ((m - c.far[low]) / wide).max(0.0).min(1.0) } else { 0.0 }
+    c.inside(low / PATH_PARTS, ((low % PATH_PARTS).to_f32() + part) / PATH_PARTS.to_f32())
+}
+/// How many metres along it the place is that is nearest to this one.
+pub fn Curve.nearest(c: Curve, to: Vec3) -> f32 {
+    let best: f32 = 0.0
+    let least = std.f32.INFINITY
+    for k in 0..c.far.len() {
+        let d = c.spot(c.far[k]).0.minus(to).length()
+        if d < least {
+            least = d
+            best = c.far[k]
+        }
+    }
+    let wide = c.long() / c.steps.len().to_f32() / PATH_PARTS.to_f32()
+    for _ in 0..12 {
+        for m in [best - wide, best + wide] {
+            let d = c.spot(m).0.minus(to).length()
+            if (c.round || (m >= 0.0 && m <= c.long())) && d < least {
+                least = d
+                best = m
+            }
+        }
+        wide = wide * 0.5
+    }
+    best
+}
+/// The line as the places that it is measured at.
+pub fn Curve.line(c: Curve) -> Vec<Vec3> { [if k == c.far.len() - 1 { c.inside(c.steps.len() - 1, 1.0).0 } else { c.inside(k / PATH_PARTS, (k % PATH_PARTS).to_f32() / PATH_PARTS.to_f32()).0 } for k in 0..c.far.len()] }
+
+/// The line of a path, for something that stands there. `None`: it isn't one, or has no length.
+priv fn curve_in(s: Scene, i: u64, to: Mat4) -> Option<Curve> {
+    if !s.is_there(i) || !s.objects[i].is_path() { return .None }
+    Curve.through([to.point(p) for p in s.meshes[s.objects[i].mesh].points], s.objects[i].is_round())
+}
+/// A path as it lies in the scene at the frame that is shown.
+pub fn Scene.curve(s: Scene, i: u64) -> Option<Curve> { if s.is_there(i) { curve_in(s, i, s.objects[i].place) } else { .None } }
+
+/// A new one through these places, which are seen from `at`, selected alone.
+pub fn Scene.add_path(mut s: Scene, name: str, points: [Vec3], round: bool, at: Vec3) -> u64 {
+    let i = add_lamp(mut s, name, PATH, [if round { 1.0 } else { 0.0 }], at, Vec3.zero())
+    s.objects[i].mesh = new_place(mut s, line_mesh(points))
+    s.objects[i].shown = s.objects[i].mesh
+    s.objects[i].looks[0].color = [1.0, 0.62, 0.2]
+    i
+}
+priv fn line_mesh(points: [Vec3]) -> Mesh { Mesh { points: points.to_vec(), ..Mesh.empty() } }
+/// Ends where it begins from now on, or doesn't.
+pub fn Scene.set_round(mut s: Scene, i: u64, round: bool) { put_lamp(mut s, i, PATH, [if round { 1.0 } else { 0.0 }]) }
+/// It goes through these places from now on, seen from itself; and these of them are chosen.
+pub fn Scene.set_points(mut s: Scene, i: u64, points: [Vec3], on: [u32]) { s.reshape(i, line_mesh(points), Chosen { level: .Vertex, on: on.to_vec() }) }
+/// The points that a path goes through, seen from itself.
+pub fn Scene.path_points(s: Scene, i: u64) -> Vec<Vec3> { if s.objects[i].is_path() { s.meshes[s.objects[i].mesh].points.clone() } else { [] } }
+/// How paths begin that are added: a soft S of eight metres, and a round of two metres on each side.
+pub fn path_shape(round: bool) -> Vec<Vec3> {
+    if round { return [Vec3.new((k.to_f32() * 0.78539816).cos() * 2.0, (k.to_f32() * 0.78539816).sin() * 2.0, 0.0) for k in 0..8] }
+    [Vec3.new(0.0, 4.0, 0.0), Vec3.new(1.2, 1.6, 0.0), Vec3.new(-1.2, -1.6, 0.0), Vec3.new(0.0, -4.0, 0.0)]
+}
+/// The lines that show it: the way itself, and arrows that say where it goes. `size`: the length of 20 points of the view there.
+priv fn path_lines(s: Scene, i: u64, size: f32, mut out: Vec<(Vec3, Vec3)>) {
+    let place = s.objects[i].place
+    let .Some(c) = curve_in(s, i, place) else {
+        // Something to find it by.
+        for k in 0..3 { out.push((place.point(Vec3.zero()).minus(Vec3.axis(k).times(size * 0.5)), place.point(Vec3.zero()).plus(Vec3.axis(k).times(size * 0.5)))) }
+        return
+    }
+    let l = c.line()
+    for k in 1..l.len() { out.push((l[k - 1], l[k])) }
+    let n = std.num.clamp((c.long() / (size * 4.0).max(1.0e-3)).min(1000.0).to_u64(), 1, 40)
+    for k in 0..n {
+        let (p, w) = c.spot((k.to_f32() + 0.5) / n.to_f32() * c.long())
+        arrow_at(p, w, size * 0.35, mut out)
+    }
+    // Where it begins.
+    if !c.is_round() {
+        let (p, w) = c.spot(0.0)
+        let side = beside_it(w).times(size * 0.35)
+        out.push((p.minus(side), p.plus(side)))
+    }
+}
+priv fn arrow_at(p: Vec3, w: Vec3, size: f32, mut out: Vec<(Vec3, Vec3)>) {
+    let side = (if w.x.abs() + w.y.abs() > 1.0e-3 { Vec3.axis(2).cross(w).unit() } else { beside_it(w) }).times(size * 0.6)
+    let back = p.minus(w.times(size))
+    out.push((back.plus(side), p))
+    out.push((back.minus(side), p))
+}
