@@ -1,0 +1,103 @@
+/// Trees sway in the wind of the scene: they lean away from it, and go to and fro about that, each at its own pace. It is the place of a tree that changes, by a slant
+/// that leaves its foot where it is, and never its shape: a whole wood takes no longer to show than one that stands still.
+///
+/// How one leans at a frame follows from the wind of the seconds before it alone, so a frame is the same whether it is reached by playing or made by itself.
+namespace bee_scene
+
+/// So far back the wind counts, in seconds, and at so many moments in that time it is asked.
+const SWAY_BACK: f32 = 1.8
+const SWAY_ASKS: u64 = 7
+/// A wind of so many metres a second bends one two thirds as far as it ever bends.
+const SWAY_FRESH: f32 = 9.0
+
+priv fn tree_in(o: Object) -> Option<Modifier> {
+    if o.gone || o.what != .Mesh || o.modifiers.is_empty() { return .None }
+    if o.modifiers.find_index({ m => m.on && m.kind == TREE }) is .Some(k) { .Some(o.modifiers[k]) } else { .None }
+}
+/// The place of the modifier that makes it a tree, if it is one.
+pub fn Object.tree(o: Object) -> Option<u64> { o.modifiers.find_index({ m => m.kind == TREE }) }
+priv fn sways_by(o: Object) -> f32 {
+    let .Some(m) = tree_in(o) else { return 0.0 }
+    if o.rigid is .Some(r) && r.falls { return 0.0 }
+    KINS[seedling_of(m).kind].gives * m.values[TREE_SWAY]
+}
+/// There are trees, and wind that moves them.
+priv fn rustles(s: Scene) -> bool {
+    if s.fields().is_empty() { return false }
+    for i in 0..s.objects.len() { if s.is_there(i) && sways_by(s.objects[i]) > 0.0 { return true } }
+    false
+}
+/// What blew at each moment that is asked for, the last one first.
+priv fn winds_before(s: Scene, fields: [u64], f: i32) -> Vec<Vec<(bee_physics.Field, f32)>> {
+    let step = std.num.max((SWAY_BACK * s.film.rate / SWAY_ASKS.to_f32()).round().to_i32(), 1)
+    [blowing_at(s, fields, f - k.to_i32() * step) for k in 0..SWAY_ASKS]
+}
+/// Those that lean now: where each would be without that, and where it is. `not`: what is squashed or stretched already.
+priv fn swayed(s: Scene, not: [(u64, Mat4, Mat4)]) -> Vec<(u64, Mat4, Mat4)> {
+    let out: Vec<(u64, Mat4, Mat4)> = []
+    if !rustles(s) { return out }
+    let fields = s.fields()
+    let (now, part) = drawn_at(s)
+    let winds = winds_before(s, fields, now)
+    // Between two frames it is between what it is at those.
+    let next = if part > 0.0 { winds_before(s, fields, now + 1) } else { [] }
+    let done: Vec<bool> = Vec.filled(s.objects.len(), false)
+    for x in not { done[x.0] = true }
+    for i in 0..s.objects.len() {
+        let much = sways_by(s.objects[i])
+        // A tree that hangs on another one goes along with that.
+        if done[i] || !(much > 0.0) || !s.is_there(i) || s.above(i).any({ k => sways_by(s.objects[k]) > 0.0 }) { continue }
+        let m = slant_of(s, i, much, winds, now) ?? Mat4.identity()
+        if part > 0.0 { m = between_forms(m, slant_of(s, i, much, next, now + 1) ?? Mat4.identity(), part) }
+        if m == Mat4.identity() { continue }
+        for k in s.with_children([i]) {
+            if done[k] { continue }
+            done[k] = true
+            let was = s.objects[k].place
+            out.push((k, was, m.times(was)))
+        }
+    }
+    out
+}
+priv fn slant_of(s: Scene, i: u64, much: f32, winds: [Vec<(bee_physics.Field, f32)>], now: i32) -> Option<Mat4> {
+    let place = s.objects[i].place
+    let foot = place.point(Vec3.zero())
+    let .Some(w) = tree_in(s.objects[i]) else { return .None }
+    let stem = place.direction(at3(0.0, 0.0, seedling_of(w).high))
+    let high = stem.length()
+    if !(high > 1.0e-4) || !high.is_finite() { return .None }
+    let up = stem.times(1.0 / high)
+    let crown = foot.plus(stem.times(0.65))
+    // What came last counts most.
+    let air = Vec3.zero()
+    let all: f32 = 0.0
+    for k in 0..winds.len() {
+        let counts = 1.0 - k.to_f32() / winds.len().to_f32()
+        for o in winds[k] { air = air.plus(from_v3(o.0.air_there(to_v3(crown), o.1)).times(counts)) }
+        all += counts
+    }
+    air = air.times(1.0 / all)
+    air = air.minus(up.times(air.dot(up)))
+    let fast = air.length()
+    if !(fast > 1.0e-3) || !fast.is_finite() { return .None }
+    let way = air.times(1.0 / fast)
+    let side = up.cross(way)
+    // Each has its own pace by its seed and by where it stands; high ones are slow.
+    let own = hash_of(w.values[TREE_SEED].to_u32(), foot.x.to_bits(), foot.y.to_bits(), 3)
+    let chance = (own & 0xffff).to_f32() / 65536.0
+    let start = (own >> 16).to_f32() / 65536.0 * std.f32.TAU
+    let pace = std.f32.TAU / (1.1 + 0.75 * high.sqrt()) * (0.82 + 0.36 * chance)
+    let t = now.to_f32() / s.film.rate * pace
+    let sway = 0.6 * (t + start).sin() + 0.4 * (t * 1.618 + start * 2.3).sin()
+    let roll = 0.6 * (t * 0.81 + start * 1.7).sin() + 0.4 * (t * 1.37 + start * 0.6).sin()
+    let bends = much * (1.0 - (-fast / SWAY_FRESH).exp()) * 1.55
+    let by = way.times(bends * (0.45 + 0.55 * sway)).plus(side.times(bends * 0.3 * roll))
+    // A slant: what is higher goes farther.
+    let m = Mat4.identity()
+    for c in 0..3u64 { for r in 0..3u64 { m.m[c * 4 + r] += by.get(r) * up.get(c) } }
+    let back = by.times(foot.dot(up))
+    m.m[12] = -back.x
+    m.m[13] = -back.y
+    m.m[14] = -back.z
+    if m.is_finite() { .Some(m) } else { .None }
+}
