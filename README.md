@@ -341,6 +341,16 @@ narrator, with their pitch, pace and loudness: `run voice.set who=Otto name=Geor
 The + at Sounds in the Actions, and at Music in the Film, takes a file: `run file.sound path=door.wav start=48`, or `track=Film` for music, which goes on over the cuts. WAV files need nothing else, and MP3, OGG, FLAC and M4A need ffmpeg.
 Their blocks can be dragged, made shorter and removed with X; loudness and fading are in Properties. It is heard through PulseAudio or PipeWire, or else ALSA. `./run.sh sounding` tests all this.
 
+### Footsteps, bumps and music that makes room
+
+`./run.sh effects` opens a little film in which Mika walks over five floors and then things fall: Shift+Space plays it. Nobody put a sound there. Whoever walks, runs, sneaks or jumps is heard when a foot comes down, by what is under it, and things are heard when they fall on something, hit each other, break, or stop all at once. BeeModel makes these sounds itself, so they are free for any film.
+
+The names of a thing's material and of the thing itself tell what it sounds like: "Stone tiles" are stone, a "Glass vase" is glass, and what no word tells is wood. Sounds like, in Properties, Object, says it otherwise: one of eleven materials, a sound from a file, or None. Feet, at each character in Properties, Film, can be in shoes or boots, bare, or paws. Footsteps and Bumps there make all of them louder, or silent at 0. In the Actions thin lines below the sounds show when they come; those of things that fall appear once that was played.
+
+Music in the Film gets quieter while somebody speaks, and comes back after it. Makes room, among its values in Properties, says by how much: 0 is not at all, 0.6 is usual, and 1 is silent.
+
+In a script that is `run sound.effects steps=0.8 bumps=1.2`, `run sound.like name=Lawn as=Grass`, `run sound.like who=Mika as=Boots`, and `run sound.set id=3 room=0.5`. `./run.sh stepping` tests all this.
+
 ### A film of it
 
 Render, Make a film… renders the shots in their order; its choice "Of" takes all frames of the scene instead. In a script that is `run render.film path=~/x.mp4`, with

@@ -10,6 +10,7 @@
 #   ./run.sh camera             the same film with a camera for each shot by its name: a close-up, over a shoulder, a pan, one that follows; the menu Camera, in the Film, changes it
 #   ./run.sh faces            a little film of three who talk, with moving mouths, moods and blinking: Shift+Space plays it
 #   ./run.sh voices             the same film to be heard: spoken lines, somebody who tells it, and music; Shift+Space plays it
+#   ./run.sh effects            a little film of footsteps on five floors and of things that fall, heard by themselves, with music that makes room: Shift+Space plays it
 #   ./run.sh cartoon            the same film, drawn: flat colours and lines of ink; Properties, Material, Cartoon changes that
 #   ./run.sh youtube            the same film, with Properties at the folder for YouTube: Make the folder makes it, with all that goes with it
 #   ./run.sh titles             that film with a title, balloons, subtitles and credits in its pictures
@@ -61,6 +62,7 @@
 #   ./run.sh titling            test titles, balloons, subtitles and credits, without a window (tools/test_titles.sh)
 #   ./run.sh talking            test faces, spoken lines and voices, without a window (tools/test_faces.sh)
 #   ./run.sh sounding           test voices, sounds and films with sound, without a window (tools/test_sound.sh)
+#   ./run.sh stepping           test footsteps, bumps and music that makes room, without a window (tools/test_effects.sh)
 #   ./run.sh drawing            test the cartoon look, without a window (tools/test_cartoon.sh)
 #   ./run.sh publishing         test where things come from, credits and the folder for YouTube, without a window (tools/test_youtube.sh)
 #   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
@@ -126,7 +128,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    titles | falling | breaking | squash | mistakes | camera | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    titles | falling | breaking | squash | mistakes | camera | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | effects | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -142,6 +144,7 @@ case "$what" in
     filming) build_model; tools/test_film.sh ;;
     casting) build_model; tools/test_characters.sh ;;
     sounding) build_model; tools/test_sound.sh ;;
+    stepping) build_model; tools/test_effects.sh ;;
     publishing) build_model; tools/test_youtube.sh ;;
     reaching) build_model; tools/test_hands.sh ;;
     squashing) build_model; tools/test_squash.sh ;;

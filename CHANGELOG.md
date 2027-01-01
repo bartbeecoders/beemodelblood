@@ -2,6 +2,40 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.24.0] - 2027-01-01
+
+Music and effects. Footsteps and bumps are heard by themselves, from what happens in the scene, and music gets quieter while somebody speaks. `./run.sh effects` opens a little film of it: Mika walks over five floors, and then things fall.
+
+### Footsteps and bumps
+
+- Whoever walks, runs, sneaks or jumps is heard each time a foot comes down. What is under the foot says how it sounds: wood, stone, grass, steel, snow and more.
+- Things that fall are heard when they hit something, and louder when they are faster. What breaks is heard to break, and a door or a lift that stops all at once is heard too.
+- The names of materials and things tell what they sound like. Sounds like, in Properties, Object, changes it: eleven materials, a sound of your own from a file, or none.
+- Each character has shoes, boots, bare feet or paws for the ear, and Properties, Film makes all footsteps and all bumps louder or silent.
+- BeeModel makes all these sounds itself. Nobody else has rights to them, so they are free for your films.
+
+### Music
+
+- Music in the film makes room for what is said: it goes down just before somebody speaks, and comes back after it. Makes room, among its values, says by how much.
+
+### In the window
+
+- The Actions show with thin lines when feet come down and when things hit each other, and the music in the Film is drawn as loud as it is heard.
+
+### The AI
+
+- The assistant knows that footsteps and bumps come by themselves, and can say what things sound like.
+
+### By commands
+
+- `sound.effects` and `sound.like`. `sound.add`, `sound.set` and `file.sound` have `room`, and `sound.list` tells all of it.
+
+### Good to know
+
+- Films that you made before get footsteps, bumps and quieter music under speech too. Properties, Film, Footsteps and bumps at 0, and Makes room at 0, make them sound as before.
+- New music is at loudness 0.5 in place of 0.4, as it now goes down under speech.
+- Steps are found for characters with the standard bones, as all in the library have them.
+
 ## [0.23.0] - 2027-01-01
 
 Words in the picture. A film gets its title, credits, speech balloons and subtitles, drawn in cartoon letters right into the pictures. `./run.sh titles` opens the little film about the last cookie with all of them in it.
