@@ -1,0 +1,97 @@
+namespace bee_ops
+
+priv fn bare_stage() -> Editor { Editor.new(bee_scene.Scene.of(bee_files.File {})) }
+priv fn foot_of(e: Editor, name: str) -> bee_scene.Vec3 { if e.scene.named(name) is .Some(i) { e.scene.objects[i].place.point(bee_scene.Vec3.zero()) } else { bee_scene.Vec3.new(-999.0, 0.0, 0.0) } }
+priv fn folder_named_for(e: Editor, name: str) -> str { if e.scene.named(name) is .Some(i) { e.scene.name_of_folder(e.scene.folder_of(i)) } else { "?" } }
+
+test "a set comes in one step, and the next one beside it" {
+    let e = bare_stage()
+    assert e.run("set.add like=kitchen name=\"Grandma's kitchen\"") is .Ok(t) && t.contains("Grandma's kitchen Middle") && t.contains("light from all around")
+    assert e.history.done.len() == 1 && e.scene.roles(bee_scene.PLACE).len() == 1 && foot_of(e, "Grandma's kitchen Table").x > 1.0
+    let sky = e.scene.setup.sky
+    assert e.run("set.add like=Forest") is .Ok(t) && !t.contains("light from all around") && e.scene.setup.sky == sky
+    // None of it is in the other.
+    let a = e.scene.extent(e.scene.in_folder(e.scene.roles(bee_scene.PLACE)[0])) ?? (bee_scene.Vec3.zero(), bee_scene.Vec3.zero())
+    let b = e.scene.extent(e.scene.in_folder(e.scene.roles(bee_scene.PLACE)[1])) ?? (bee_scene.Vec3.zero(), bee_scene.Vec3.zero())
+    assert a.1.x < b.0.x
+    for _ in 0..2 { assert e.run("edit.undo").is_ok() }
+    assert e.scene.visible().is_empty() && e.scene.folders.is_empty() && e.scene.setup.sky != sky
+    // One that the script only named is filled.
+    assert e.run("film.cast name=Garden kind=Set empty=true about=\"green\"").is_ok() && e.run("set.add like=Forest name=Garden").is_ok()
+    assert e.scene.roles(bee_scene.PLACE).len() == 1 && e.scene.named("Garden Campfire").is_some()
+}
+
+test "props go where they are asked to" {
+    let e = bare_stage()
+    assert e.run("set.add like=Kitchen").is_ok()
+    assert e.run("prop.add like=Cup on=\"Kitchen Table\" color=0,0,1") is .Ok(t) && t.contains("on Kitchen Table")
+    let v = foot_of(e, "Cup")
+    assert (v.z - foot_of(e, "Kitchen Plate").z).abs() < 0.03 && folder_named_for(e, "Cup") == "Kitchen"
+    assert e.run("prop.add like=Cup on=\"Kitchen Table\"") is .Ok(t) && t.starts_with("Cup 2 is") && foot_of(e, "Cup 2").minus(v).length() > 0.05
+    assert e.run("prop.add like=Teddy in=Kitchen height=0.5").is_ok() && folder_named_for(e, "Teddy") == "Kitchen"
+    let .Some(b) = e.scene.extent([e.scene.named("Teddy") ?? 0]) else { assert false; return }
+    assert (b.1.z - b.0.z - 0.5).abs() < 1.0e-3 && b.0.z.abs() < 0.02
+    // Somebody of the library stands in the set, and things come beside them.
+    assert e.run("character.add like=Mika in=Kitchen").is_ok()
+    assert e.run("prop.add like=Ball beside=Mika side=Left") is .Ok(t) && t.contains("beside Mika")
+    assert foot_of(e, "Ball").x > foot_of(e, "Mika Root").x + 0.2
+    for t in [("prop.add like=Dragon", "no prop Dragon"), ("prop.add like=tea", "Teapot"), ("prop.add like=Cup on=Moon", "nothing is called Moon"), ("prop.add like=Cup on=\"Kitchen Table\" at=0,0,0", "give one of"), ("prop.add like=Cup side=Left", "side goes with beside"), ("prop.add like=Car on=Cup", "too small"), ("prop.add like=Cup height=-1", "a height is"), ("prop.add like=Cup in=Attic", "Attic"), ("set.add like=Moon", "There are Kitchen"), ("prop.forget name=Cup", "comes with BeeModel"), ("set.forget name=Cellar", "no set Cellar")] {
+        let n = e.history.done.len()
+        let r = e.run(t.0)
+        dbg("${t.0}: ${if r is .Err(why) { why } else { "it went" }}")
+        assert r is .Err(why) && why.contains(t.1) && e.history.done.len() == n
+    }
+}
+
+test "a set and a prop are kept, and come into another film" {
+    let e = bare_stage()
+    assert e.run("set.add like=Kitchen name=Galley").is_ok() && e.run("prop.add like=Cake on=\"Galley Table\"").is_ok()
+    assert e.run("character.add like=Mika in=Galley").is_ok()
+    assert e.run("set.save name=Galley") is .Ok(t) && t == "Galley is in the library"
+    assert e.run("set.save name=Galley").is_err() && e.run("set.save name=Galley replace=true").is_ok() && e.sets.own.len() == 1 && e.sets.names()[0] == "Galley"
+    assert e.run("select.object name=Cake").is_ok() && e.run("prop.save name=\"Birthday cake\" about=\"with cherries\"").is_ok() && e.props.about("birthday cake") == "with cherries"
+    // As a program does it that reads the files again.
+    let other = bare_stage()
+    let .Some(k) = Kept.for_shelf(OF_SETS, "Galley", e.sets.own[0].data.clone()) else { assert false; return }
+    other.sets.put(move k)
+    let .Some(q) = Kept.for_shelf(OF_PROPS, "Birthday cake", e.props.own[0].data.clone()) else { assert false; return }
+    other.props.put(move q)
+    assert Kept.for_shelf(OF_SETS, "Cake", e.props.own[0].data.clone()).is_none()
+    assert other.run("set.add like=Galley name=Mess").is_ok() && other.scene.named("Mess Table").is_some() && other.scene.named("Mika Root").is_none() && other.scene.roles(bee_scene.SOMEBODY).is_empty()
+    assert other.scene.setup.sky == e.scene.setup.sky
+    assert other.run("prop.add like=\"Birthday cake\" on=\"Mess Counter\"").is_ok() && foot_of(other, "Birthday cake").z > 0.8
+    assert other.run("prop.forget name=\"Birthday cake\"").is_ok() && other.props.own.is_empty() && other.props.news[0].data.is_none()
+}
+
+test "a thing of several parts is one prop" {
+    let e = bare_stage()
+    put(mut e, "Cube", "Seat", "3,2,0.5", "0,0,0", "0.5,0.5,0.1", "0.8,0.5,0.3", "")
+    put(mut e, "Cube", "Leg", "3,2,0.225", "0,0,0", "0.1,0.1,0.45", "0.8,0.5,0.3", "")
+    assert e.run("select.all").is_ok() && e.run("prop.save name=Perch").is_ok()
+    assert e.run("prop.add like=Perch at=0,0,0").is_ok() && e.run("prop.add like=Perch at=-2,0,0 color=1,0,0").is_ok()
+    assert foot_of(e, "Perch Seat").minus(bee_scene.Vec3.new(0.0, 0.0, 0.5)).length() < 1.0e-3 && foot_of(e, "Perch 2 Leg").x < -1.9
+    assert e.scene.objects[e.scene.named("Perch 2 Leg") ?? 0].group == "Perch 2" && e.scene.objects[e.scene.named("Perch 2 Seat") ?? 0].looks[0].color == [1.0, 0.0, 0.0]
+}
+
+test "an AI furnishes a film at once, and keeps nothing" {
+    let e = bare_stage()
+    let .Ok(d) = e.act("Set", [ask_for("", "set.list"), ask_for("", "set.add like=Street"), ask_for("", "prop.add like=Gift on=\"Street Bench\"")]) else { assert false; return }
+    dbg("${d.proposed} ${d.said[0]}")
+    assert !d.proposed && d.said[0].contains("\"Forest\": ") && foot_of(e, "Gift").z > 0.3
+    for t in ["set.save name=Street", "prop.save name=Gift", "set.forget name=Street", "prop.forget name=Gift"] { assert e.act("Keep", one("", t)).is_err() }
+    assert ABOUT_ALL.len() < LONGEST && ABOUT_ALL.contains("prop.add")
+}
+
+test "what comes from the library is drawn as the rest of the film" {
+    let e = bare_stage()
+    assert e.run("set.add like=Kitchen").is_ok() && e.run("select.all").is_ok() && e.run("material.cartoon").is_ok()
+    assert e.run("prop.add like=Cup on=\"Kitchen Table\"").is_ok() && e.run("character.add like=Pip in=Kitchen").is_ok()
+    for n in ["Cup", "Pip Body"] { assert e.scene.named(n) is .Some(i) && e.scene.objects[i].looks[0].toon.is_on() }
+}
+
+test "the film through three sets has nothing wrong" {
+    let e = Editor.new(bee_scene.Scene.of(staged_file()))
+    let r = e.run("shot.check all=true")
+    if r is .Ok(t) { dbg("$t") }
+    assert r is .Ok(t) && t.contains("Nothing wrong")
+}

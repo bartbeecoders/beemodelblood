@@ -2,6 +2,38 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.26.0] - 2027-01-01
+
+A library of sets and props. A kitchen, a living room, a street and a forest are ready to film in, with 62 things to put in them, and what you make yourself is kept for the next film. `./run.sh sets` opens a little film through three of them, with the library beside it.
+
+### Sets
+
+- Four to begin with: a kitchen, a living room, a street with houses and a shop, and a forest with a clearing and a campfire. Each has its own lights and its own light from all around, and is open to the front, where the cameras stand.
+- A set comes into the film as a folder, beside the sets that are there. Everything in it is an object of its own, to move, colour or delete.
+- Each has three free places on its floor, as "Kitchen Middle", to which characters can be sent.
+- A set that the script only named gets its button: Choose a set for it.
+
+### Props
+
+- 62 of them: furniture, things for the kitchen, toys, houses, street lamps, a car, trees, rocks, a tent. A word finds them.
+- Each takes another name, height and colour. Put it on, or beside, what is selected: it finds a free place there itself.
+- Everything has its foot at its place, so that characters can hold it, walk to it and sit on it by its name.
+
+### Your own
+
+- Save keeps a set of your film, or whatever is selected, in the library with its materials. They are `.bee` files in `~/.local/share/beemodel-blood/sets` and `props`.
+
+### By asking
+
+- Ask for something, in the library: "three cups on the table", "a beach with palm trees". The assistant takes what the library has, puts it where you say, and builds what isn't there.
+- `set.add`, `prop.add` with `on`, `beside` or `in`, `set.save`, `prop.save` and their lists. `character.add` has `in`, for the middle of a set.
+
+### Besides
+
+- The library has three pages: Characters, Sets and Props. Add has Set… and Prop….
+- Who sits down on a chair with a back sits with the back to it, whichever side they come from.
+- In a film that is drawn as a cartoon, what comes from the library is drawn like the rest.
+
 ## [0.25.0] - 2027-01-01
 
 Motion blur. What is fast is smeared in the pictures of a film, as a film camera sees it, so it moves smoothly in place of jumping from picture to picture. `./run.sh blur` opens a little film of it: Mika runs by, sharp and with motion blur, and a camera swings round.

@@ -246,7 +246,7 @@ it as long as they take. The characters and sets of a script are empty folders a
 
 ### Characters
 
-`./run.sh characters` opens a scene with all characters of the library, who move alike: Space plays it. View, With the characters shows the library beside any scene, and so does
+`./run.sh characters` opens a scene with all characters of the library, who move alike: Space plays it. View, With the library shows the library beside any scene, and so does
 Add, Character…. There are eight to begin with. Click one, give it a name, a height and colours, and Add to the film puts it on the floor, beside whoever is there. Who is "still to be made" in a script can
 be chosen from the library too, with the button at their name on the script page or on the page Film of Properties.
 
@@ -258,6 +258,21 @@ or in the folder that `BEE_CHARACTERS` names; those files can be opened, copied 
 own, select its shapes and click Put bones in what is selected: its bones are guessed from its size, and can be moved after that. In a script of the window that is
 `run character.add like=Miso name=Tom height=1.2 top=0.1,0.3,0.8`, `run character.list`, `run character.bones name=Tom`, `run character.save`, which takes its keys along with `moves=true`, and `run view.bones`, which hides the
 bones or shows them. `./run.sh casting` tests all this.
+
+### Sets and props
+
+`./run.sh sets` opens a little film, "Where is Teddy?", through a kitchen, a street and a forest of the library, which is beside it: Shift+Space plays it. View, With the library and
+Add, Set… or Prop… show the library beside any scene. Click a set and Add to the film: it comes as a folder of the Outliner, beside the sets that are there, as each shot shows only its own.
+It is open along -Y, where the cameras stand, has its own lights, and three empties mark free places on its floor: `Kitchen Middle`, `Kitchen Left spot` and `Kitchen Right spot`. The first set
+of a film also gives it its light from all around, unless you changed that already. A set that is "still to be made" in a script is chosen with the button at its name.
+
+A prop is a single object, or a group, with its foot at its place, looking along -Y. Give it a name, a height and a colour, and put it on or beside what is selected, or into the set that is
+looked at: a free place is found. Ask for something has the assistant do that, in your own words, and build what the library lacks.
+
+Save, below the pictures, keeps a set of the film, or what is selected as a prop. They are `.bee` files in `~/.local/share/beemodel-blood/sets` and `props`, or in the folders that `BEE_SETS`
+and `BEE_PROPS` name. In a script of the window that is `run set.add like=Kitchen name="Grandma's kitchen"`, `run prop.add like=Cup on="Kitchen Table" color=0.1,0.2,0.8`,
+`run prop.add like=Stool beside=Mika side=Left`, `run character.add like=Mika in=Kitchen`, `run set.save name=Kitchen as=Mine`, `run prop.save name=Perch about="a stool for birds"`, and
+`run set.list` and `run prop.list`. `./run.sh staging` tests all this.
 
 ### Actions
 

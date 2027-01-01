@@ -14,7 +14,7 @@ hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 
 said="$(do_it --size 1500x900 --do "run app.layout kind=Characters; bench 12; dump; shot one.ppm; click Fern; click Called; type Holly; key Enter; dump; click Add to the film; run scene.list; run app.areas; dump")"
 for n in Mika Nora Otto Oslo Miso Fern Nib Pip; do has "choice \"$n\" false"; done
-has 'choice "Fern" true'; has '"Holly Head" at='; has 'folder="Holly"'; has "area 12 Characters"; has 'button "Save Holly"'
+has 'choice "Fern" true'; has '"Holly Head" at='; has 'folder="Holly"'; has "area 12 Library"; has 'button "Save Holly"'
 # The pictures are there: the first and the last are of many colours.
 colours() { python3 -I - "$1" "$2" "$3" "$4" "$5" <<'PY'
 import sys

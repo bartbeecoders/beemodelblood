@@ -19,6 +19,7 @@
 #   ./run.sh film               a small film of a bee: four shots, two sets, two characters; Shift+Space plays it
 #   ./run.sh script             the same film with its script beside the view: change it, or let the assistant write one from an idea
 #   ./run.sh characters         the characters of the library, all with the same bones and the same movements: Space plays it
+#   ./run.sh sets               a film through a kitchen, a street and a forest of the library, which is beside it, with sets and props to add: Shift+Space plays it
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh cloth              a cloth over a table, a curtain and a net: Space plays it, here and in the next ones
@@ -56,6 +57,7 @@
 #   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
 #   ./run.sh filming            test shots, the Film and films made of shots, without a window (tools/test_film.sh)
 #   ./run.sh casting            test the library of characters, without a window (tools/test_characters.sh)
+#   ./run.sh staging            test the library of sets and props, without a window (tools/test_sets.sh)
 #   ./run.sh acting             test ready actions and their blocks in time, without a window (tools/test_actions.sh)
 #   ./run.sh reaching           test hands that take, hold and reach, feet on steps and eyes that follow, without a window (tools/test_hands.sh)
 #   ./run.sh squashing          test squash and stretch, and drawings that stay for some frames, without a window (tools/test_squash.sh)
@@ -130,7 +132,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | effects | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | faces | voices | effects | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -145,6 +147,7 @@ case "$what" in
     timeline) build_model; tools/test_timeline.sh ;;
     filming) build_model; tools/test_film.sh ;;
     casting) build_model; tools/test_characters.sh ;;
+    staging) build_model; tools/test_sets.sh ;;
     sounding) build_model; tools/test_sound.sh ;;
     stepping) build_model; tools/test_effects.sh ;;
     blurring) build_model; tools/test_blur.sh ;;
