@@ -24,6 +24,28 @@ Sky and sun by the time of day: one value makes it morning, noon, evening, sunse
 - Hour, in Properties, Film, Shot, gives a shot a time of its own, so that a story goes from day to night with one set.
 - `render.sky time=18:30 haze=2 clouds=0.3` or `time=Night`, `shot.set time=Sunset` and `light.set shines=At_night` for scripts and the assistant. A story that says it is night gets a night.
 
+## [0.32.0] - 2027-01-01
+
+Music and songs for a film, made of a few words.
+
+- + at Music in the Film has Make music…: say what it is like, or begin with a mood such as Sneaky or Chase. With words to sing it becomes a song.
+- It is made in the background, for the whole film or one shot, and gets quieter while somebody speaks. Another like it makes a new one in its place.
+- GroovaMusic makes it, on your own computer: `./run.sh get-music` fetches it once, 16 GB. It is for a graphics card of NVIDIA with 8 GB free.
+- GroovaMusic is licensed for academic research alone. Whoever has the permission of Ant Group ticks that in the form; otherwise the list of sources warns before the film is published.
+- `music.make` and `music.stop` for scripts and the assistant.
+
+## [0.31.0] - 2027-01-01
+
+Choose which program speaks in your films, now also Atlas TTS: a small English voice that is done at once.
+
+- Edit, Settings, Text to speech has Kokoro, Supertonic and Atlas. The choice is kept for all films.
+- It speaks for every character whose voice you didn't choose. Use it for everybody in this film changes the others too, and undo brings them back.
+- `./run.sh get-voices atlas` fetches Atlas once, 10 MB. It is free, also for films that earn money, and works on your own computer, without a graphics card.
+- Atlas has one voice. BeeModel makes it higher or lower for each character, so that they can be told apart. In other languages than English Supertonic speaks.
+- The credits name Atlas when it is heard in the film.
+- `app.speech` and `voice.all` for scripts, and `voice.all` for the assistant.
+- An AI can have lines spoken in other languages than English too: until now it was told that those voices were missing.
+
 ## [0.30.1] - 2027-01-01
 
 End puts what is selected on the ground.

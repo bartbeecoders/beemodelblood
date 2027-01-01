@@ -1,20 +1,22 @@
 /// What the window lets hear: the film in time with its picture, and the voices that are made for its lines. A program beside this one speaks them,
-/// Sherpa-ONNX with the voices of Kokoro: `run.sh get-voices` brings both, and nothing of it goes to anybody else's computer.
+/// Sherpa-ONNX with the voices of Kokoro or Supertonic, or Atlas: `run.sh get-voices` brings them, and nothing of it goes to anybody else's computer.
 namespace beemodel
 
 const SOUND: bee_commands.Command = bee_commands.Command { id: "file.sound", label: "Sound from a file…", args: "path:text track:Scene|Film start:number end:number seconds:number skip:number loud:number room:number rise:number fall:number", about: "a sound effect or music from a WAV, MP3, OGG, FLAC or M4A file, heard from the frame that is shown on. The rest is as with sound.add" }
 const SOUND_ENDS: [str; 8] = [".wav", ".mp3", ".ogg", ".opus", ".flac", ".m4a", ".aac", ".aiff"]
-const SOUND_COMMANDS: [bee_commands.Command; 3] = [
+const SOUND_COMMANDS: [bee_commands.Command; 4] = [
     bee_commands.Command { id: "app.hear", label: "Listen", args: "who:text words:text sound:text", about: "lets hear how somebody speaks, by some words, or a sound; without a name it is quiet again" },
     bee_commands.Command { id: "app.volume", label: "How loud it is", args: "value:number mute:flag", about: "how loud all of it is here, from 0 to 1: that changes nothing in the film" },
+    bee_commands.Command { id: "app.speech", label: "Speaks with", args: "with:Kokoro|Supertonic|Atlas!", about: "which program speaks for everybody whose voice nobody chose yet, in every film here. voice.all changes those that were chosen, too" },
     bee_commands.Command { id: "app.hush", label: "Stop speaking", args: "", about: "the lines that still wait aren't spoken" },
 ]
 /// Something that is heard by itself: since when, by the clock.
 struct Alone { sound: bee_files.Sound, since: f64 }
 struct Sounding {
-    /// Where the voices are, or would be, and the program for them; "" if they aren't there.
+    /// Where the voices are, or would be.
     folder: str = ""
-    speaker: str = ""
+    /// The program that the user chose: see `bee_scene.ENGINES`.
+    teller: u32 = bee_scene.KOKORO
     looked: f64 = -1000.0
     /// How loud it is here.
     volume: f32 = 0.8
@@ -53,8 +55,13 @@ fn voices_folder() -> str needs { std.sys.Env } {
     if std.sys.Env.var("HOME") is .Some(h) && h.starts_with("/") { return "$h/.local/share/beemodel-blood/voices" }
     ""
 }
-fn Sounding.write(s: Sounding) -> str { "volume ${(s.volume * 100.0).round().to_u32()} ${if s.mute { "off" } else { "on" }}\n" }
+fn Sounding.write(s: Sounding) -> str { "volume ${(s.volume * 100.0).round().to_u32()} ${if s.mute { "off" } else { "on" }}\nspeech ${bee_scene.ENGINES[s.teller.to_u64()].name}\n" }
 fn Sounding.read(mut s: Sounding, line: str) -> bool {
+    if line.starts_with("speech ") {
+        let name = line[7..].clone()
+        s.teller = bee_scene.engine_named(name) ?? bee_scene.KOKORO
+        return true
+    }
     if !line.starts_with("volume ") { return false }
     let w = line.split(" ")
     if w.len() == 3 && (try std.text.parse_u64(w[1])).ok() is .Some(v) {
@@ -71,6 +78,11 @@ fn sounding_order(mut m: Model, order: str) -> Option<Result<str, str>> {
     let g = match SOUND_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
     .Some(match id {
         "app.hear" => listen(mut m, g)
+        "app.speech" => {
+            m.sounds.teller = bee_scene.engine_named(g.text("with") ?? "") ?? bee_scene.KOKORO
+            m.doc.ed.scene.teller = m.sounds.teller
+            .Ok(if m.doc.ed.can_speak(m.sounds.teller) { "${bee_scene.ENGINES[m.sounds.teller.to_u64()].name} speaks for whom nobody chose a voice" } else { bee_ops.no_engine(m.sounds.teller) })
+        }
         "app.volume" => {
             if g.number("value") is .Some(v) {
                 m.sounds.volume = v.max(0.0).min(1.0)
@@ -106,8 +118,8 @@ priv fn listen(mut m: Model, g: bee_commands.Given) -> Result<str, str> {
         for k in m.doc.ed.scene.movie.shots { for l in k.lines { if l.who == f && words == who && !bee_scene.words_said(l.words).trim().is_empty() { words = bee_scene.words_said(l.words) } } }
     }
     m.sounds.asks = .Some(bee_ops.Saying { voice: v.clone(), words: words.clone(), key: bee_scene.voice_key(v, words, code), code })
-    let all = if bee_scene.speaker_named(v.name) is .Some(k) { bee_scene.SPEAKERS[k].is_of_all() } else { false }
-    if !(if all { m.doc.ed.has_tongues } else { m.doc.ed.has_voices }) { .Err(if all { bee_ops.NO_TONGUES } else { bee_ops.NO_VOICES }) } else { .Ok("") }
+    let engine = bee_scene.engine_of(v.name)
+    if m.doc.ed.can_speak(engine) { .Ok("") } else { .Err(bee_ops.no_engine(engine)) }
 }
 /// `file.sound` as a command. Without a path it asks for the file.
 fn order_sound(mut m: Model, mut u: bee_ui.Ui, rest: str) -> Result<str, str> {
@@ -169,13 +181,11 @@ fn told_by_file(path: str, programs: str) -> bee_files.Source needs { std.sys.Fs
 }
 
 // ---- speaking
-/// The program that speaks, if all that it needs is there.
-priv fn find_speaker(folder: str) -> str needs { std.sys.Fs } {
-    if folder.is_empty() { return "" }
-    let at = "$folder/engine/bin/sherpa-onnx-offline-tts"
-    if kind_of(at) != .Some(.File) || !(has_kokoro(folder) || has_supertonic(folder)) { return "" }
-    at
-}
+/// The program that speaks with the voices of Kokoro and Supertonic.
+priv fn sherpa(folder: str) -> str { "$folder/engine/bin/sherpa-onnx-offline-tts" }
+priv fn has_sherpa(folder: str) -> bool needs { std.sys.Fs } { !folder.is_empty() && kind_of(sherpa(folder)) == .Some(.File) }
+/// Atlas is a program with its own voice.
+priv fn has_atlas(folder: str) -> bool needs { std.sys.Fs } { !folder.is_empty() && ["atlas", "weights.bin", "front.bin", "size.txt"].all({ n => kind_of("$folder/atlas/$n") == .Some(.File) }) }
 priv fn has_kokoro(folder: str) -> bool needs { std.sys.Fs } { kind_of("$folder/kokoro/voices.bin") == .Some(.File) && !model_in(folder).is_empty() }
 /// The voices for other languages.
 priv fn has_supertonic(folder: str) -> bool needs { std.sys.Fs } { kind_of("$folder/supertonic/voice.bin") == .Some(.File) && kind_of("$folder/supertonic/vocoder.int8.onnx") == .Some(.File) }
@@ -184,7 +194,8 @@ priv fn model_in(folder: str) -> str needs { std.sys.Fs } {
     ""
 }
 /// What it is told. The higher a voice is to be, the slower it speaks, as `heard_so` plays that faster again.
-priv fn told_speaker(program: str, folder: str, t: bee_ops.Saying, file: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn told_speaker(folder: str, t: bee_ops.Saying, file: str) -> Vec<str> needs { std.sys.Fs } {
+    let program = sherpa(folder)
     let k = "$folder/kokoro"
     let v = bee_scene.SPEAKERS[bee_scene.speaker_named(t.voice.name) ?? 0].clone()
     let slow = higher(t.voice) / t.voice.pace
@@ -202,25 +213,49 @@ priv fn told_speaker(program: str, folder: str, t: bee_ops.Saying, file: str) ->
     out.push(" ${t.words}")
     out
 }
+/// Atlas takes a text from its input, as how many bytes and those, and gives pieces of sound in the same way. Both are files here.
+priv fn told_atlas(folder: str, asked: str, file: str) -> Vec<str> { ["/bin/sh", "-c", "exec \"$1/atlas\" \"$1\" \"$1/front.bin\" <\"$2\" >\"$3\"", "sh", "$folder/atlas", asked.clone(), file.clone()] }
+priv fn atlas_asked(words: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(words.len().to_u32())
+    for i in 0..words.len() { out.push(words.byte(i)) }
+    out
+}
+priv fn atlas_said(data: [u8]) -> Result<bee_files.Sound, str> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 4 <= data.len() {
+        let n = std.bytes.load_u32_le(data, at).to_u64()
+        at += 4
+        if n == 0 { break }
+        if n % 2 != 0 || n > data.len() - at { return .Err("it was cut off") }
+        for i in at..at + n { out.push(data[i]) }
+        at += n
+    }
+    if out.is_empty() { .Err("it said nothing") } else { .Ok(bee_files.Sound { name: "", rate: 24_000, ways: 1, data: move out }) }
+}
 /// Left to itself Supertonic speaks faster than somebody would in a film.
 const TONGUE_PACE: f32 = 0.85
 priv fn higher(v: bee_files.Voice) -> f32 { (2.0f32).pow(v.pitch / 12.0) }
 priv fn heard_so(t: bee_ops.Saying, data: [u8]) -> Result<bee_files.Sound, str> {
-    let s = match move bee_scene.sound_from("", data) { .Ok(s) => s, .Err(why) => return .Err(why) }
+    let small = bee_scene.engine_of(t.voice.name) == bee_scene.ATLAS
+    let s = match move (if small { atlas_said(data) } else { bee_scene.sound_from("", data) }) { .Ok(s) => s, .Err(why) => return .Err(why) }
+    // The others speak slower or faster themselves.
+    if small { s = bee_scene.drawn_out(move s, higher(t.voice) / t.voice.pace) }
     s.rate = (s.rate.to_f32() * higher(t.voice)).round().to_u32()
     .Ok(bee_scene.levelled(bee_scene.trimmed(move s)))
 }
 /// After each pass, and when the one that speaks is done.
 fn carry_sound(mut m: Model, h: bee_link.Helper, g: Ground) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let clock = std.sys.Clock.now().to_f64() / 1.0e9
-    if m.sounds.speaker.is_empty() && clock - m.sounds.looked > 2.0 {
+    // Another scene may be open since the last pass.
+    m.doc.ed.scene.teller = m.sounds.teller
+    if !(m.doc.ed.has_voices && m.doc.ed.has_tongues && m.doc.ed.has_atlas) && clock - m.sounds.looked > 2.0 {
         m.sounds.looked = clock
-        m.sounds.speaker = find_speaker(m.sounds.folder)
-    }
-    if clock == m.sounds.looked || (!(m.doc.ed.has_voices && m.doc.ed.has_tongues) && clock - m.sounds.looked > 2.0) {
-        m.sounds.looked = clock
-        m.doc.ed.has_voices = !m.sounds.speaker.is_empty() && has_kokoro(m.sounds.folder)
-        m.doc.ed.has_tongues = !m.sounds.speaker.is_empty() && has_supertonic(m.sounds.folder)
+        let there = has_sherpa(m.sounds.folder)
+        m.doc.ed.has_voices = there && has_kokoro(m.sounds.folder)
+        m.doc.ed.has_tongues = there && has_supertonic(m.sounds.folder)
+        m.doc.ed.has_atlas = has_atlas(m.sounds.folder)
     }
     if m.sounds.doing.is_some() {
         // What it has to tell of its work is of no use here.
@@ -228,7 +263,7 @@ fn carry_sound(mut m: Model, h: bee_link.Helper, g: Ground) needs { std.sys.Cloc
         if !h.ended() { return }
         let .Some(t) = std.mem.take(mut m.sounds.doing) else { return }
         let r: Result<bee_files.Sound, str> = if h.well() { match move try std.sys.Fs.read(m.sounds.file) { .Ok(d) => heard_so(t, d), .Err(_) => .Err("it said nothing") } } else { .Err(last_line(h.wrong())) }
-        let _ = try std.sys.Fs.remove(m.sounds.file)
+        for end in ["", ".asked"] { let _ = try std.sys.Fs.remove("${m.sounds.file}$end") }
         m.sounds.news = true
         match move r {
             .Err(why) => {
@@ -262,13 +297,24 @@ fn carry_sound(mut m: Model, h: bee_link.Helper, g: Ground) needs { std.sys.Cloc
         next = .Some(l[0].clone())
     }
     let .Some(t) = next else { return }
-    if m.sounds.speaker.is_empty() {
+    let engine = bee_scene.engine_of(t.voice.name)
+    if !m.doc.ed.can_speak(engine) {
         m.doc.ed.hush()
         return
     }
     m.sounds.count += 1
     m.sounds.file = "${m.sounds.folder}/.said-${g.pid}-${m.sounds.count}.wav"
-    h.start(bee_link.Start { words: told_speaker(m.sounds.speaker, m.sounds.folder, t, m.sounds.file), folder: "", env: g.env.clone() })
+    let words = told_speaker(m.sounds.folder, t, m.sounds.file)
+    if engine == bee_scene.ATLAS {
+        let asked = "${m.sounds.file}.asked"
+        if (try std.sys.Fs.write(asked, atlas_asked(t.words))).is_err() {
+            m.doc.ed.hush()
+            m.doc.ed.say("The voice can't speak: ${m.sounds.folder} can't be written to", true)
+            return
+        }
+        words = told_atlas(m.sounds.folder, asked, m.sounds.file)
+    }
+    h.start(bee_link.Start { words, folder: "", env: g.env.clone() })
     h.hush()
     m.sounds.doing = .Some(t)
 }
@@ -328,4 +374,26 @@ priv fn feed(mut mixer: bee_scene.Mixer, sounds: [bee_files.Sound], pieces: [bee
         mixer.add(sounds, pieces, from, mut part)
         bee_scene.as_samples(part)
     })
+}
+
+// ---- in Properties, View
+/// Which program speaks.
+fn speech_values(mut m: Model, mut u: bee_ui.Ui) {
+    let now = m.sounds.teller
+    let e = bee_scene.ENGINES[now.to_u64()].clone()
+    let order = ""
+    if u.named_chooser("Voices", e.whole) {
+        for k in 0..bee_scene.ENGINES.len() {
+            if u.item_if("${bee_scene.ENGINES[k].whole}##engine", if m.doc.ed.can_speak(k.to_u32()) { "" } else { "not here yet" }, true, now == k.to_u32()) { order = "app.speech with=${bee_scene.ENGINES[k].name}" }
+            u.tip(bee_scene.ENGINES[k].about)
+        }
+        u.end_menu()
+    }
+    u.tip("The program that speaks what is said in films, for everybody whose voice you didn't choose")
+    u.explain(e.about)
+    if now == bee_scene.ATLAS { u.explain("In other languages than English Supertonic speaks.") }
+    if !m.doc.ed.can_speak(now) { u.explain("It isn't on this computer yet: ./run.sh get-voices${if now == bee_scene.ATLAS { " atlas" } else if now == bee_scene.SUPERTONIC { " languages" } else { "" }} in a terminal brings it, for free.") }
+    if u.button("Use it for everybody in this film") { order = "voice.all with=${e.name}" }
+    u.tip("Also for those whose voice was chosen or heard already. Ctrl+Z takes it back")
+    if !order.is_empty() { let _ = m.run(u, order) }
 }
