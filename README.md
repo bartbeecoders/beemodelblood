@@ -377,6 +377,25 @@ narrator, with their pitch, pace and loudness: `run voice.set who=Otto name=Geor
 The + at Sounds in the Actions, and at Music in the Film, takes a file: `run file.sound path=door.wav start=48`, or `track=Film` for music, which goes on over the cuts. WAV files need nothing else, and MP3, OGG, FLAC and M4A need ffmpeg.
 Their blocks can be dragged, made shorter and removed with X; loudness and fading are in Properties. It is heard through PulseAudio or PipeWire, or else ALSA. `./run.sh sounding` tests all this.
 
+### Other languages
+
+`./run.sh languages` opens the film about the last cookie in English, Dutch, French and German. Click a language on the page at the left, and the film is in it: what is said and heard, its title, and what is written in its pictures. View, With the languages, opens that page for any film.
+
+To begin with your own: Add a language, and then give each line its words, below the ones that it is from. Translate it asks the assistant for all that is missing. Have it spoken says all lines with the voices that are chosen on the page. They come with `./run.sh get-voices languages` (Supertonic 3, 0.13 GB beside Sherpa-ONNX):
+ten voices, each of which speaks all 31 languages. What they say may be used in films that earn money, and it has to be told that a computer made it, which the credits do. Made in says which language you wrote the film in, if that isn't English.
+
+The pictures, the music, and what everybody does belong to all languages. Only the lines move: where a language needs more time a shot gets longer, and it is as it was when you go back. What you change while another language is shown is in that one, and a new shot or line is in both. When a line changes later, its translations
+stay, and the page says that they are from older words. BeeModel's letters for the picture have no Greek, Arabic, Hindi, Japanese, Korean or Vietnamese; the subtitles for YouTube have all.
+
+In a script that is `run language.add name=Dutch`, `run language.tell name=Dutch shot=Crumbs line=1 words="Er zitten kruimels in je snor!"`, `run language.speak name=Dutch`, `run language.show name=Dutch` and `run language.list name=Dutch`. `./run.sh translating` tests all this.
+
+### Upright and square
+
+Language and shape, in the head of the Film, or Shape in Properties, Render, makes the picture Upright for a phone, or Square. A camera that was asked for by name is put anew, so that it shows the same people. A camera that you put there yourself stays where it is: the shot shows the part of its picture with those who speak in it. Properties, Film, Shot then has
+Part to the right, Part upwards and Room for it. Where such a camera looks from afar, more of the ceiling and the floor is seen, so look through the shots once. Back to Wide, all is as it was.
+
+A film can have another language or shape than the window shows: Language and Shape are on the page for a film, and in the part for YouTube. In a script: `run render.film path=~/koek.mp4 language=Dutch shape=Upright`, `run render.package language=Dutch`, `run render.shape to=Square`, and `run shot.part right=0.2 room=1.5`.
+
 ### Footsteps, bumps and music that makes room
 
 `./run.sh effects` opens a little film in which Mika walks over five floors and then things fall: Shift+Space plays it. Nobody put a sound there. Whoever walks, runs, sneaks or jumps is heard when a foot comes down, by what is under it, and things are heard when they fall on something, hit each other, break, or stop all at once. BeeModel makes these sounds itself, so they are free for any film.

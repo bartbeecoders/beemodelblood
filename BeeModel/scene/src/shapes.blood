@@ -1,0 +1,129 @@
+/// The same film as a wide picture, an upright one for a phone, or a square one. A camera that was asked for a view goes where that needs it. One that was put there by hand stays, and its shots
+/// see a part of its picture that has those who matter in it: `Fit` says which. That is so only as long as the picture has another shape than the one that it was put there for.
+namespace bee_scene
+
+pub const SHAPES: [str; 3] = ["Wide", "Upright", "Square"]
+priv fn shape_of(w: u32, h: u32) -> u64 { if w > h { 0 } else if w < h { 1 } else { 2 } }
+/// The one that the picture has: its place in `SHAPES`.
+pub fn Scene.shape(s: Scene) -> u64 { shape_of(s.setup.width, s.setup.height) }
+/// How wide and high a picture of that shape is, as fine as now.
+pub fn Scene.size_in(s: Scene, shape: u64) -> (u32, u32) {
+    let (w, h) = (s.setup.width, s.setup.height)
+    if shape == shape_of(w, h) { return (w, h) }
+    let made = if s.movie.made == [0, 0] { [w, h] } else { s.movie.made }
+    let (long, short) = (std.num.max(made[0], made[1]).to_f64(), std.num.min(made[0], made[1]).to_f64())
+    let part = if long > short { long / short } else { 16.0 / 9.0 }
+    let least = std.num.min(w, h)
+    // Videos want even numbers.
+    let most = std.num.min(std.num.max((least.to_f64() * part / 2.0).round().to_u32() * 2, 1), 65_536)
+    match shape { 0 => (most, least), 1 => (least, most), _ => (least, least) }
+}
+/// The picture gets that shape, as a part of the open transaction; and each shot of a camera that was put there by hand is fitted into it, unless the user did that.
+pub fn Scene.to_shape(mut s: Scene, shape: u64) -> bool {
+    if shape == s.shape() { return true }
+    let (width, height) = s.size_in(shape)
+    let now = [s.setup.width, s.setup.height]
+    if !s.set_up(Setup { width, height, ..s.setup.clone() }) { return false }
+    s.touch_movie()
+    if s.movie.made == [0, 0] { s.movie.made = now } else if shape_of(s.movie.made[0], s.movie.made[1]) == shape { s.movie.made = [0, 0] }
+    s.movie.fits.retain({ f => f.own })
+    for k in 0..s.movie.shots.len() { s.fit_shot(k) }
+    true
+}
+/// It has another shape than its cameras were put there for.
+pub fn Scene.is_reshaped(s: Scene) -> bool { s.movie.made != [0, 0] && s.shape() != shape_of(s.movie.made[0], s.movie.made[1]) }
+/// Another size was asked for: if it has the old shape again, so is all else.
+pub fn Scene.sized_anew(mut s: Scene) {
+    if s.movie.made == [0, 0] || s.is_reshaped() { return }
+    s.touch_movie()
+    s.movie.made = [0, 0]
+    s.movie.fits.retain({ f => f.own })
+}
+
+// ---- what a shot sees of its camera's picture
+pub const FIT_ROOMS: (f32, f32) = (0.25, 4.0)
+pub const FIT_FAR: f32 = 4.0
+priv fn mended_fit(f: bee_files.Fit) -> bee_files.Fit { bee_files.Fit { x: sound_within(f.x, -FIT_FAR, FIT_FAR, 0.0), y: sound_within(f.y, -FIT_FAR, FIT_FAR, 0.0), room: sound_within(f.room, FIT_ROOMS.0, FIT_ROOMS.1, 1.0), ..f } }
+/// How a shot is fitted in now. `None`: it needs none of that.
+pub fn Scene.fit_of(s: Scene, k: u64) -> Option<bee_files.Fit> {
+    let shot: view bee_files.Shot = s.movie.shots[k]
+    if !s.is_reshaped() || shot.view.is_some() || shot.card.is_some() { return .None }
+    let id = shot.id
+    if s.movie.fits.find_index({ f => f.shot == id }) is .Some(i) { .Some(s.movie.fits[i]) } else { .None }
+}
+/// By hand, or one that was found. A part of the open transaction.
+pub fn Scene.set_fit(mut s: Scene, to: bee_files.Fit) {
+    s.touch_movie()
+    let new = mended_fit(to)
+    if s.movie.fits.find_index({ f => f.shot == to.shot }) is .Some(i) { s.movie.fits[i] = new } else { s.movie.fits.push(new) }
+}
+/// Finds anew what a shot sees, if it has to be found.
+pub fn Scene.fit_shot(mut s: Scene, k: u64) {
+    let id = s.movie.shots[k].id
+    if !s.is_reshaped() || s.movie.shots[k].view.is_some() || s.movie.shots[k].card.is_some() || s.movie.fits.any({ f => f.shot == id && f.own }) { return }
+    if s.found_fit(k) is .Some(f) { s.set_fit(f) }
+}
+/// As wide as those need it who speak in it, or whom it tells of, or else who are in the picture; and not narrower than the two shapes ask for on average, nor wider than all of the old picture.
+priv fn Scene.found_fit(s: Scene, k: u64) -> Option<bee_files.Fit> {
+    let .Some(i) = s.shot_eye(k) else { return .None }
+    let shot = s.movie.shots[k].clone()
+    let was = s.movie.made[0].to_f32() / s.movie.made[1].to_f32()
+    let now = s.setup.aspect()
+    let .Some(l) = s.objects[i].lens() else { return .None }
+    // Halves of the two pictures, one metre away.
+    let (high, half) = (l.half(was), l.half(now))
+    let (a, b) = (high * was / (half * now), high / half)
+    let (least, most) = (a.min(b), a.max(b))
+    let asked = [e.who for e in s.expected_in(k)]
+    let heads = [h for h in [s.headed(f) for f in s.roles(SOMEBODY) if !is_off(s, shot, f)] if h.is_some()]
+    // From the left to the right, and from below to above, in halves of the new picture as it is without this.
+    let spans: Option<(f32, f32, f32, f32)> = .None
+    for round in 0..2 {
+        if spans.is_some() || (round == 0 && asked.is_empty()) { continue }
+        for f in some_frames(shot, 5) {
+            let .Some(e) = s.raw_eye(i, f) else { continue }
+            // As the camera's own picture has it.
+            let (mine, old) = (Eye { moved: (0.0, 0.0), ..e }, Eye { half: l.half(was) * e.half / half, aspect: was, ..e })
+            for h in heads {
+                let .Some(x) = h else { continue }
+                if round == 0 && !asked.contains(x.who) { continue }
+                let p = s.head_at(x, f)
+                let .Some(o) = old.sees(p.mid) else { continue }
+                if o.0 < -0.02 || o.0 > 1.02 || o.1 < -0.02 || o.1 > 1.02 { continue }
+                let .Some(at) = mine.sees(p.mid) else { continue }
+                let r = mine.part(p.r * 2.0, at.2) * 1.5
+                let (u, v) = (at.0 * 2.0 - 1.0 - e.moved.0 / (e.half * e.aspect), 1.0 - at.1 * 2.0 - e.moved.1 / e.half)
+                // With the arms, which hang beside a body.
+                let (w, t) = (r * 1.3 / e.aspect, r)
+                spans = .Some(if spans is .Some(q) { (q.0.min(u - w), q.1.max(u + w), q.2.min(v - t), q.3.max(v + t)) } else { (u - w, u + w, v - t, v + t) })
+            }
+        }
+    }
+    let usual = (least * most).sqrt()
+    let .Some(q) = spans else { return .Some(bee_files.Fit { shot: shot.id, room: usual }) }
+    let room = usual.max((q.1 - q.0) * 0.5).max((q.3 - q.2) * 0.5).min(most)
+    // Not past the sides of what the camera was put there to see, as long as that is wide enough.
+    let side = (a - room).max(0.0)
+    let x = ((q.0 + q.1) * 0.5).max(-side).min(side)
+    // Nobody's head is cut off; else it looks as high as before.
+    let (low, top) = (q.2, q.3)
+    let y = if top > room { top - room } else if low < -room { low + room } else { 0.0 }
+    .Some(bee_files.Fit { shot: shot.id, x: x / room, y: y / room, room })
+}
+priv fn seen_in_fit(l: Optics, f: bee_files.Fit, aspect: f32) -> Optics {
+    let d = 2.0 * aspect.max(1.0)
+    Optics { length: (l.length / f.room).max(1.0).min(5000.0), wide: l.wide * f.room, shift: [l.shift[0] / f.room + f.x * aspect / d, l.shift[1] / f.room + f.y / d], ..l }
+}
+/// The lens of a camera as the shot that is looked at sees through it, or else the first that does.
+pub fn Scene.optics(s: Scene, i: u64) -> Option<Optics> {
+    let .Some(l) = s.objects[i].lens() else { return .None }
+    .Some(s.seen_through(i, l))
+}
+fn Scene.seen_through(s: Scene, i: u64, l: Optics) -> Optics {
+    if !s.is_reshaped() || s.movie.fits.is_empty() { return l }
+    let now = s.shot_now()
+    let k = now
+    if now is .Some(n) && s.shot_eye(n) != .Some(i) { k = .None }
+    if k.is_none() { for n in 0..s.movie.shots.len() { if k.is_none() && s.shot_eye(n) == .Some(i) { k = .Some(n) } } }
+    if k is .Some(n) && s.fit_of(n) is .Some(f) { seen_in_fit(l, f, s.setup.aspect()) } else { l }
+}

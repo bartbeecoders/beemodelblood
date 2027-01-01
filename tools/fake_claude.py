@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Stands in for Claude Code in the tests: it takes and gives the same lines, and uses the tools of the server that it is told of.
-A message from the script page or from the check in the Film or the library does what is in the file FAKE_SCRIPT. Any other message says what to do, a tool on each line as for ai_client.py; "wait" goes on until it is interrupted, "die" ends it at once."""
+A message from the script page or from the check in the Film, the library or the Languages does what is in the file FAKE_SCRIPT. Any other message says what to do, a tool on each line as for ai_client.py; "wait" goes on until it is interrupted, "die" ends it at once."""
 import json, os, subprocess, sys
 
 words = sys.argv[1:]
@@ -36,7 +36,7 @@ for line in sys.stdin:
     text = "".join(p.get("text", "") for p in parts)
     print("heard", json.dumps(text), [p["source"]["media_type"] for p in parts if p["type"] == "image"], file=log, flush=True)
     over = {"type": "result", "subtype": "success", "is_error": False, "session_id": talk, "result": "done"}
-    if ("asks on the script page" in text or "asks in the Film" in text or "asks in the library" in text) and "FAKE_SCRIPT" in os.environ:
+    if ("asks on the script page" in text or "asks in the Film" in text or "asks in the library" in text or "asks on the page Languages" in text) and "FAKE_SCRIPT" in os.environ:
         with open(os.environ["FAKE_SCRIPT"]) as f:
             text = f.read().strip()
     for order in text.split("\n\n[")[0].split("\n"):

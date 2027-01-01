@@ -11,6 +11,7 @@
 #   ./run.sh versions           one shot in three versions side by side, playing in step: Use takes one, Keep only drops the others, and Another version begins the next
 #   ./run.sh camera             the same film with a camera for each shot by its name: a close-up, over a shoulder, a pan, one that follows; the menu Camera, in the Film, changes it
 #   ./run.sh faces            a little film of three who talk, with moving mouths, moods and blinking: Shift+Space plays it
+#   ./run.sh languages          the film of the last cookie in English, Dutch, French and German: a click on a language in the Languages shows and speaks it, and "Language and shape", in the Film, makes it upright for a phone
 #   ./run.sh voices             the same film to be heard: spoken lines, somebody who tells it, and music; Shift+Space plays it
 #   ./run.sh effects            a little film of footsteps on five floors and of things that fall, heard by themselves, with music that makes room: Shift+Space plays it
 #   ./run.sh make-film FILE.bee FILM.mp4 [quality=Draft]   make the film of that scene here in the terminal, without a window; a word as draft or film, in place of the file, takes that example
@@ -71,6 +72,7 @@
 #   ./run.sh talking            test faces, spoken lines and voices, without a window (tools/test_faces.sh)
 #   ./run.sh sounding           test voices, sounds and films with sound, without a window (tools/test_sound.sh)
 #   ./run.sh comparing          test versions of a shot, side by side, by commands and by an AI, without a window (tools/test_versions.sh)
+#   ./run.sh translating        test films in other languages and shapes, without a window (tools/test_languages.sh)
 #   ./run.sh stepping           test footsteps, bumps and music that makes room, without a window (tools/test_effects.sh)
 #   ./run.sh drawing            test the cartoon look, without a window (tools/test_cartoon.sh)
 #   ./run.sh drafting           test drafts in pictures and films, and compare them with what rays make, without a window (tools/test_draft.sh)
@@ -141,7 +143,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    versions | titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    versions | languages | titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -164,6 +166,7 @@ case "$what" in
     reaching) build_model; tools/test_hands.sh ;;
     squashing) build_model; tools/test_squash.sh ;;
     checking) build_model; tools/test_checks.sh "$@" ;;
+    translating) build_model; tools/test_languages.sh "$@" ;;
     comparing) build_model; tools/test_versions.sh ;;
     shooting) build_model; tools/test_camera.sh ;;
     titling) build_model; tools/test_titles.sh "$@" ;;

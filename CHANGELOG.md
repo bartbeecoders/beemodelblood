@@ -2,6 +2,20 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.30.0] - 2027-01-01
+
+Other languages and shapes: the same film in Dutch, French, German or 28 more languages, and upright for a phone. `./run.sh languages` opens the film about the last cookie in four languages.
+
+- View, With the languages has a page for it. Add a language, translate what is said and written, by hand or with the assistant, and have it spoken. A click on a language shows the film in it, with its voices and titles.
+- The pictures, the music and what everybody does stay the same. A shot gets longer where the words of a language need more time, and only in that language.
+- When a line changes later, the page says which translations were made from the older words.
+- `./run.sh get-voices languages` fetches the voices, 0.13 GB more. They are Supertonic 3: ten voices that speak all 31 languages, free, on your own computer. In English the voices that were there are still the usual ones.
+- Language and shape, in the head of the Film, makes the picture wide, upright or square. Cameras that were chosen by name go where all still fits. Of a camera that you put there yourself a shot shows the part with those who speak in it, which Properties, Film, Shot changes. Back to the first shape, all is as it was.
+- The page for a film has Language and Shape, for that film alone. Each of them makes one film for each language, in the background.
+- The folder for YouTube can be made in a language and a shape as well. Subtitles, title and description in the other languages come with it, for under Languages in YouTube Studio.
+- Subtitles in an upright picture are larger and higher, clear of the buttons on a phone.
+- `language.add`, `language.tell`, `language.list`, `language.speak`, `language.show`, `language.own`, `language.remove`, `render.shape` and `shot.part` for scripts and the assistant, and `language=` and `shape=` for `render.film`, `render.package` and `render.leave`.
+
 ## [0.29.0] - 2027-01-01
 
 Versions of a shot: try it in several ways, see them side by side, and keep the best. `./run.sh versions` opens a short film with one shot in three versions.
