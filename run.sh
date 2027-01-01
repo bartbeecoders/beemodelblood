@@ -5,9 +5,14 @@
 #   ./run.sh FILE.bee           the same with a file; a .3dm, .blend, .glb, .gltf, .obj, .stl or .step file is imported
 #   ./run.sh actions            three friends who walk, wave, sit, jump and dance, all by ready actions: Space plays it
 #   ./run.sh hands              up some steps to a cup, which goes from hand to hand, while somebody comes over a hill: Space plays it
+#   ./run.sh path               a car that winds around cones, a camera and a paper plane on paths, and somebody who walks around a table: Space plays it, Tab and a drag of a point change it at once
 #   ./run.sh squash             two who jump and two balls, as usual and as in a drawn cartoon, on every second frame: Space plays it
+#   ./run.sh words              three who do what no ready action does, made from words by NVIDIA's Kimodo: Space plays it, and above the blocks you type what somebody does
+#   ./run.sh get-motion [small] fetch and build the program that makes such movements, 9 GB, into your home; it needs a graphics card (tools/motion.sh)
 #   ./run.sh swing              a cat, a rabbit, a robot and a woman with long hair: tails, ears, hair and scarves that swing along, and a wind at the end: Space plays it
 #   ./run.sh animals            a dog walks up to a child and sits down, a horse goes by, and a bird flies from a branch to a hand: Space plays it
+#   ./run.sh sky                one day in a street: morning, noon, evening, sunset and night, each shot with its own time, and then a day that goes by. Space plays it
+#   ./run.sh cartoonsky         the same as a cartoon, with a sky of a few flat colours
 #   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
 #   ./run.sh mistakes           a little film with a mistake in each shot but the first: Check, in the Film, finds them, and Repair puts them right
 #   ./run.sh versions           one shot in three versions side by side, playing in step: Use takes one, Keep only drops the others, and Another version begins the next
@@ -22,6 +27,7 @@
 #   ./run.sh draft              that drawn film again, as a draft: F12 makes a picture in about a second, and Render, Film… the whole film many times sooner
 #   ./run.sh youtube            the same film, with Properties at the folder for YouTube: Make the folder makes it, with all that goes with it
 #   ./run.sh titles             that film with a title, balloons, subtitles and credits in its pictures
+#   ./run.sh series             that film as the first episode of a series: Properties, Film, Series begins the second one, with the same characters, voices and look
 #   ./run.sh get-voices [small] fetch the program and the voices that speak new lines, 0.4 GB, into your home (tools/voices.sh)
 #   ./run.sh get-voices atlas   fetch Atlas TTS, one small and quick English voice, 10 MB: Edit, Settings, Text to speech chooses it
 #   ./run.sh get-music          fetch GroovaMusic, which makes music and songs of a few words, 16 GB, for a graphics card of NVIDIA; needs the permission of Ant Group (tools/music.sh)
@@ -69,9 +75,12 @@
 #   ./run.sh staging            test the library of sets and props, without a window (tools/test_sets.sh)
 #   ./run.sh acting             test ready actions and their blocks in time, without a window (tools/test_actions.sh)
 #   ./run.sh reaching           test hands that take, hold and reach, feet on steps and eyes that follow, without a window (tools/test_hands.sh)
+#   ./run.sh wording            test movements from words, with a stand-in for the program that makes them, without a window (tools/test_words.sh)
 #   ./run.sh squashing          test squash and stretch, and drawings that stay for some frames, without a window (tools/test_squash.sh)
+#   ./run.sh driving            test paths and what goes along them, without a window (tools/test_paths.sh)
 #   ./run.sh swinging           test tails, ears, hair and scarves that swing along, without a window (tools/test_swing.sh)
 #   ./run.sh creatures          test animals on four legs and birds, without a window (tools/test_animals.sh)
+#   ./run.sh skies              test the sky by the time of day, without a window (tools/test_sky.sh)
 #   ./run.sh blurring           test motion blur in pictures and films, without a window (tools/test_blur.sh)
 #   ./run.sh checking           test the check and the repair of shots, by hand and by an AI, without a window (tools/test_checks.sh)
 #   ./run.sh titling            test titles, balloons, subtitles and credits, without a window (tools/test_titles.sh)
@@ -79,6 +88,7 @@
 #   ./run.sh sounding           test voices, sounds and films with sound, without a window (tools/test_sound.sh)
 #   ./run.sh comparing          test versions of a shot, side by side, by commands and by an AI, without a window (tools/test_versions.sh)
 #   ./run.sh translating        test films in other languages and shapes, without a window (tools/test_languages.sh)
+#   ./run.sh episodes           test the episodes of a series, without a window (tools/test_series.sh)
 #   ./run.sh stepping           test footsteps, bumps and music that makes room, without a window (tools/test_effects.sh)
 #   ./run.sh drawing            test the cartoon look, without a window (tools/test_cartoon.sh)
 #   ./run.sh drafting           test drafts in pictures and films, and compare them with what rays make, without a window (tools/test_draft.sh)
@@ -111,6 +121,7 @@ cd "$(dirname "$0")"
 # That needs nothing of what follows.
 if [[ "${1:-}" == get-voices ]]; then shift; exec tools/voices.sh "$@"; fi
 if [[ "${1:-}" == get-music ]]; then shift; exec tools/music.sh "$@"; fi
+if [[ "${1:-}" == get-motion ]]; then shift; exec tools/motion.sh "$@"; fi
 # Where Blood's installer puts it, if the shell doesn't know that yet.
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
 # The C has #embed, which clang knows from 19 on.
@@ -150,7 +161,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    versions | languages | titles | falling | breaking | squash | swing | animals | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -168,14 +179,18 @@ case "$what" in
     staging) build_model; tools/test_sets.sh ;;
     sounding) build_model; tools/test_sound.sh ;;
     stepping) build_model; tools/test_effects.sh ;;
+    driving) build_model; tools/test_paths.sh ;;
     blurring) build_model; tools/test_blur.sh ;;
+    skies) build_model; tools/test_sky.sh ;;
     publishing) build_model; tools/test_youtube.sh ;;
     reaching) build_model; tools/test_hands.sh ;;
+    wording) build_model; tools/test_words.sh ;;
     squashing) build_model; tools/test_squash.sh ;;
     swinging) build_model; tools/test_swing.sh ;;
     creatures) build_model; tools/test_animals.sh ;;
     checking) build_model; tools/test_checks.sh "$@" ;;
     translating) build_model; tools/test_languages.sh "$@" ;;
+    episodes) build_model; tools/test_series.sh "$@" ;;
     comparing) build_model; tools/test_versions.sh ;;
     shooting) build_model; tools/test_camera.sh ;;
     titling) build_model; tools/test_titles.sh "$@" ;;

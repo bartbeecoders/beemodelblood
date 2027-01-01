@@ -1,0 +1,157 @@
+/// Movements from words, by commands: `action.add act=Do words="sneaks in and trips"`. Kimodo makes them, a program of its own that takes a while, so here is what has to be made
+/// (`Editor.feats_wanted`), how it is told that, and what is done with a movement once it is there. Until then somebody who is to do it just stands.
+namespace bee_ops
+
+pub const NO_FEATS: str = "the program that makes movements from words isn't on this computer yet: in a terminal ./run.sh get-motion brings it, for free"
+/// Kimodo does at most so many pictures for one sentence, and so many sentences in a row; a part of less than a second is nothing to see.
+priv const FEAT_MOST: u64 = 300
+priv const FEAT_PARTS: u64 = 16
+priv const FEAT_PICTURES: f32 = 30.0
+/// How many pictures two parts have in common where the one becomes the other.
+pub const FEAT_JOINS: u32 = 5
+
+// ---- what it is told
+/// What is done one after the other: "walks in, then sits down" is two things.
+priv fn feat_parts(words: str) -> Vec<str> {
+    let all = " ${words.replace("\n", ". ").replace(";", ".").replace("!", ".")} "
+    for w in [", and then ", " and then ", ", then ", " then "] { all = all.replace(w, ". ") }
+    let out: Vec<str> = []
+    for p in all.split(".") {
+        let t = p.trim().clone()
+        while t.ends_with(",") { t = t[..t.len() - 1].trim().clone() }
+        if t.starts_with("Then ") || t.starts_with("then ") { t = t[5..].trim().clone() }
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+priv fn begins_with(t: str, with: str) -> bool { t.len() > with.len() && t.lower().starts_with("${with.lower()} ") }
+/// As the texts are from which Kimodo learned: "A person sneaks in and trips."
+priv fn feat_sentence(part: str) -> str {
+    for w in ["a person", "the person", "a man", "a woman", "a zombie", "a robot", "a child", "someone", "somebody"] { if begins_with(part, w) { return "${part[..1].upper()}${part[1..]}." } }
+    let t = part.clone()
+    for w in ["he", "she", "they", "it"] { if begins_with(part, w) { t = part[w.len() + 1..].trim().clone() } }
+    // Only the name of a thing keeps its capital.
+    "A person ${t[..1].lower()}${t[1..]}."
+}
+/// The sentences for a movement, and how many pictures each gets.
+pub fn feat_prompts(f: bee_files.Feat) -> Vec<(str, u32)> {
+    let parts = feat_parts(f.words)
+    if parts.is_empty() { return [] }
+    let all = (f.seconds * FEAT_PICTURES).round().to_u64() + 1
+    let each = all / parts.len()
+    let out: Vec<(str, u32)> = []
+    for k in 0..parts.len() {
+        let mine = if k + 1 == parts.len() { all - each * k } else { each }
+        let pieces = (mine + FEAT_MOST - 1) / FEAT_MOST
+        for i in 0..pieces { out.push((feat_sentence(parts[k]), (if i + 1 == pieces { mine - mine / pieces * i } else { mine / pieces }).to_u32())) }
+    }
+    out
+}
+/// How long it will take, if nobody says.
+priv fn feat_guess(words: str) -> f32 {
+    let all: f32 = 0.0
+    for p in feat_parts(words) { all += (4.0 + 1.5 * (p.split(" and ").len() - 1).to_f32() + 1.0 * (p.split(",").len() - 1).to_f32()).min(9.0) }
+    all.max(4.0).min(bee_scene.FEAT_LONG)
+}
+
+// ---- commands
+/// What an action Do does from now on, by its words.
+priv fn told_feat(mut e: Editor, folder: u32, mut a: bee_files.Act, g: bee_commands.Given) -> Result<(), str> {
+    if a.kind != bee_scene.DO { return .Ok(()) }
+    if e.scene.unfit(folder, a.kind) is .Some(why) { return .Err(why) }
+    let had = e.scene.feat_of(a)
+    let .Some(w) = g.text("words") else { return if had.is_none() { .Err("do what? Give the words, as words=\"sneaks in and trips\"") } else { .Ok(()) } }
+    let words = on_a_line(w, 5000).trim().clone()
+    let name = folder_called(e.scene, folder)
+    if begins_with(words, name) { words = words[name.len() + 1..].trim().clone() }
+    while words.ends_with(".") { words = words[..words.len() - 1].trim().clone() }
+    let parts = feat_parts(words).len()
+    if parts == 0 { return .Err("do what? Give the words, as words=\"sneaks in and trips\"") }
+    if words.len() > bee_scene.FEAT_WORDS { return .Err("that is too much for once: ${bee_scene.FEAT_WORDS} letters at most, and another action for the rest") }
+    if had is .Some(k) && e.scene.feats[k].words == words { return .Ok(()) }
+    let timed = g.number("end").is_some() || g.number("seconds").is_some()
+    let rate = e.scene.film.rate
+    let seconds = if timed { a.length.to_f32() / rate } else { feat_guess(words) }
+    if seconds > bee_scene.FEAT_LONG + 0.5 { return .Err("a movement from words takes ${bee_scene.FEAT_LONG.to_u32()} s at most: give the rest to another action") }
+    if parts > FEAT_PARTS || parts.to_f32() > bee_scene.FEAT_LONG { return .Err("that are too many things for once: give some of them to another action") }
+    seconds = seconds.max(parts.to_f32()).max(bee_scene.FEAT_SHORT).min(bee_scene.FEAT_LONG)
+    a.toward = e.scene.feat_for(words, seconds, 1)
+    if !e.has_feats && e.scene.feat_at(a.toward) is .Some(k) && e.scene.feats[k].data.is_empty() { return .Err(NO_FEATS.clone()) }
+    wake_feat(mut e, a.toward)
+    if !timed { a.length = e.scene.act_wants(folder, a) }
+    .Ok(())
+}
+/// The same words once more, done in another way; as long as the action is now.
+priv fn feat_again(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let (folder, n) = match deed_asked(e.scene, g, e.deed) { .Ok(d) => d, .Err(why) => return .Err(why.clone()) }
+    let .Some(a) = e.scene.act_of(folder, n) else { return .Err("it is gone") }
+    let .Some(k) = e.scene.feat_of(a) else { return .Err("only what was made from words can be made in another way: Do does that") }
+    if !e.has_feats { return .Err(NO_FEATS.clone()) }
+    let f = e.scene.feats[k].clone()
+    // One that couldn't be made, or was stopped, is still to be made.
+    if f.data.is_empty() {
+        wake_feat(mut e, f.id)
+        return .Ok(deed_told(e.scene, folder, n))
+    }
+    let now = a.length.to_f32() / e.scene.film.rate
+    let seconds = if (now / bee_scene.feat_lasts(f) - 1.0).abs() > 0.05 { now.max(bee_scene.FEAT_SHORT).max(feat_parts(f.words).len().to_f32()).min(bee_scene.FEAT_LONG) } else { f.seconds }
+    let seed: u32 = 1
+    for o in e.scene.feats { if o.words == f.words { seed = std.num.max(seed, o.seed + 1) } }
+    a.toward = e.scene.feat_for(f.words, seconds, seed)
+    if e.scene.put_act(folder, a) is .Err(why) { return .Err(why.clone()) }
+    .Ok(deed_told(e.scene, folder, n))
+}
+/// What there is to say of a movement: that it is still to be made, or that it doesn't get where it should.
+priv fn feat_told(s: bee_scene.Scene, folder: u32, a: bee_files.Act) -> str {
+    let .Some(k) = s.feat_of(a) else { return "" }
+    if s.feats[k].data.is_empty() { return ". It is being made now: that can take a minute, and until then they just stand. action.list tells when it is done" }
+    let .Some(far) = s.feat_lacks(folder, a) else { return "" }
+    if far < 0.3 { "" } else { ". That ends ${in_short((far * 10.0).round() / 10.0)} m before where it should: begin nearer, or Walk first" }
+}
+
+// ---- what waits
+pub fn Editor.feats_wanted(e: Editor) -> Vec<bee_files.Feat> {
+    if !e.scene.feats.any({ f => f.data.is_empty() }) { return [] }
+    let used = e.scene.feats_used()
+    [f.clone() for f in e.scene.feats if f.data.is_empty() && used.contains(f.id) && !e.idle.contains(f.id)]
+}
+/// It won't be made, unless somebody asks for it again.
+pub fn Editor.rest_feat(mut e: Editor, id: u32) { if !e.idle.contains(id) { e.idle.push(id) } }
+priv fn wake_feat(mut e: Editor, id: u32) { e.idle.retain({ i => i != id }) }
+/// What a file brings that wasn't made there waits until somebody asks for it.
+priv fn rest_all(mut e: Editor) { e.idle = [f.id for f in e.scene.feats if f.data.is_empty()] }
+/// A movement as Kimodo made it: whoever is to do it does so from now on. `None`: the user is in the middle of something, so not yet.
+pub fn Editor.feat_made(mut e: Editor, id: u32, places: [f32], turns: [f32]) -> Option<Result<str, str>> {
+    if is_held(e) || e.is_editing() { return .None }
+    e.end_open("Edit")
+    e.scene.settle(true)
+    let last = e.history.state()
+    if e.scene.feat_made(id, places, turns) is .Err(why) {
+        e.rest_feat(id)
+        return .Some(.Err(why.clone()))
+    }
+    let .Some(k) = e.scene.feat_at(id) else { return .Some(.Ok("")) }
+    let words = e.scene.feats[k].words.clone()
+    e.scene.act_feats([id])
+    e.follows = .Nothing
+    let kept = e.keep("Movement from words")
+    e.follows = .All
+    if kept is .Err(why) { return .Some(.Err(why.clone())) }
+    let now = e.history.state()
+    if now != last {
+        // One step with the command that asked for it.
+        if e.feat_step == last {
+            e.history.join()
+            e.feat_step = e.history.state()
+            renumber(mut e.agent, last, e.feat_step)
+            renumber(mut e.other, last, e.feat_step)
+        }
+    }
+    .Some(.Ok("Made: ${shorter(words, 80)}"))
+}
+priv fn renumber(mut a: Agent, from: u64, to: u64) {
+    // What comes of its own words isn't news to it.
+    if a.seen == .Some(from) { a.seen = .Some(to) }
+    let n = a.mine.len()
+    if n > 0 && a.mine[n - 1].0 == from { a.mine[n - 1].0 = to }
+}

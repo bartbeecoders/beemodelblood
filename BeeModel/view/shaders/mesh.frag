@@ -27,6 +27,9 @@ vec3 studio(vec3 d, float rough) {
     c += vec3(0.42, 0.43, 0.45) * mix(smoothstep(0.62 - w, 0.62 + w, s), 0.4, rough * rough) * smoothstep(0.75, 0.1, abs(d.z - 0.05)) * min(1.0, 6.0 * length(d.xy));
     return c + vec3(1.0, 0.96, 0.9) * 3.8 * lamp(d, vec3(-0.55, -0.6, 0.75), 0.93, rough) + vec3(0.8, 0.9, 1.0) * 2.4 * lamp(d, vec3(0.85, -0.15, 0.35), 0.95, rough) + vec3(1.0) * 2.5 * lamp(d, vec3(0.1, 0.9, 0.5), 0.95, rough);
 }
+#include "heaven.glsl"
+// What is all around: the sky, if it has a time of day, or else the studio.
+vec3 mirrored(vec3 d, float rough) { return cam.sun.w > 0.5 ? heaven(d, rough) : studio(d, rough); }
 vec3 covered(vec3 base) {
     uint i = cover_picture(cover);
     if (i == 0u) return base;
@@ -61,17 +64,27 @@ vec3 material(vec3 m, vec3 view, bool behind) {
     const uint glow = floatBitsToUint(surface.z);
     const vec3 shines = vec3(glow & 1023u, glow >> 10 & 1023u, glow >> 20 & 1023u) * 0.003, toon = toon_of(floatBitsToUint(objects[which].wear.y));
     if (toon.x > 0.0) {
+        // By the sun and the sky, as toon.blood has it, but without shadows.
+        vec3 tint = vec3(1);
+        float share = 0.0;
+        if (cam.sun.w > 0.5) {
+            const vec3 sky = cam.air.rgb * 3.1415927, whole = sky + cam.sunlight.rgb, some = sky * (0.5 + 0.5 * m.z) + cam.sunlight.rgb * max(dot(m, cam.sun.xyz), 0.0), hue = whole * 0.3 + some;
+            const vec3 to = vec3(0.2126, 0.7152, 0.0722);
+            share = dot(some, to) / max(dot(whole, to), 1e-6);
+            tint = hue / max(max(hue.r, max(hue.g, hue.b)), 1e-6) * min(max(whole.r, max(whole.g, whole.b)) / 3.1415927, 1.0);
+        }
         // Drawn, not lit: its colour in flat steps, as step_of in render/src/toon.blood has them.
-        const float part = 0.3 * (0.5 + 0.5 * m.z) + max(dot(m, normalize(vec3(-0.55, -0.6, 0.75))), 0.0) + 0.29 * max(dot(m, normalize(vec3(0.85, -0.15, 0.35))), 0.0) + 0.23 * max(dot(m, normalize(vec3(0.1, 0.9, 0.5))), 0.0);
+        const float part = cam.sun.w > 0.5 ? share : 0.3 * (0.5 + 0.5 * m.z) + max(dot(m, normalize(vec3(-0.55, -0.6, 0.75))), 0.0) + 0.29 * max(dot(m, normalize(vec3(0.85, -0.15, 0.35))), 0.0) + 0.23 * max(dot(m, normalize(vec3(0.1, 0.9, 0.5))), 0.0);
         // A step's edge is as soft as a pixel is wide.
         const float along = pow(clamp(part, 0.0, 1.0), 0.6666667) * toon.x, next = round(along);
         const float k = min(next - 1.0 + clamp((along - next) / max(fwidth(along), 1e-6) + 0.5, 0.0, 1.0), toon.x - 1.0);
-        return pow(clamp(base * (toon.y + (1.0 - toon.y) * max(k, 0.0) / (toon.x - 1.0)) + shines, 0.0, 1.0), vec3(1.0 / 2.2));
+        return pow(clamp(base * (toon.y + (1.0 - toon.y) * max(k, 0.0) / (toon.x - 1.0)) * tint + shines, 0.0, 1.0), vec3(1.0 / 2.2));
     }
     rough = clamp(rough, 0.02, 1.0);
     float facing = max(dot(m, view), 1e-3);
     vec3 light = mix(vec3(0.17, 0.165, 0.16), vec3(0.46, 0.48, 0.52), 0.5 + 0.5 * m.z)
         + vec3(1.0, 0.96, 0.9) * 0.62 * max(dot(m, normalize(vec3(-0.55, -0.6, 0.75))), 0.0) + vec3(0.8, 0.9, 1.0) * 0.18 * max(dot(m, normalize(vec3(0.85, -0.15, 0.35))), 0.0) + 0.14 * max(dot(m, normalize(vec3(0.1, 0.9, 0.5))), 0.0);
+    if (cam.sun.w > 0.5) light = cam.air.rgb * (0.85 + 0.35 * m.z) + cam.sunlight.rgb * max(dot(m, cam.sun.xyz), 0.0) * 0.26;
     // How much of what is around it a surface mirrors: Karis' fit for GGX.
     vec4 r = rough * vec4(-1, -0.0275, -0.572, 0.022) + vec4(1, 0.0425, 1.04, -0.04);
     float a = min(r.x * r.x, exp2(-9.28 * facing)) * r.x + r.y;
@@ -81,8 +94,8 @@ vec3 material(vec3 m, vec3 view, bool behind) {
     vec3 body = base * (1.0 - metal) * light;
     // Through something clear the studio is seen, bent and in its colour.
     float clear = surface.w * (1.0 - metal);
-    if (clear > 0.0) body = mix(body, studio(normalize(refract(-view, m, 0.75) - 0.2 * m), max(rough, 0.25)) * sqrt(base), clear * 0.85);
-    vec3 c = body + studio(reflect(-view, m), rough) * spec;
+    if (clear > 0.0) body = mix(body, mirrored(normalize(refract(-view, m, 0.75) - 0.2 * m), max(rough, 0.25)) * sqrt(base), clear * 0.85);
+    vec3 c = body + mirrored(reflect(-view, m), rough) * spec;
     c += shines;
     // What is brighter than the screen can show goes to white slowly.
     c = mix(c, 1.0 - 0.36 / (c + 0.2), step(0.4, c));
