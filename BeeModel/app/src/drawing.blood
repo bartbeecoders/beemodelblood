@@ -1,0 +1,243 @@
+/// Has somebody made of a drawing, by two programs beside this one that `run.sh get-drawing` brings: trellis.cpp with Microsoft's TRELLIS.2 makes the body, and skin-tokens.cpp
+/// with SkinTokens its bones. They work one after the other, so that the graphics card has room for each, and nothing of it goes to anybody else's computer.
+namespace beemodel
+
+@derive(Copy, Eq)
+enum DrawnSoFar { Body, Bones, Join }
+struct Drawing {
+    /// Where the programs are, or would be; whether they are there; and when that was looked at.
+    folder: str = ""
+    there: bool = false
+    looked: f64 = -1000.0
+    /// Who is made now, of which file, how far that is, where the parts are, and since when.
+    doing: Option<bee_ops.Drawn> = .None
+    path: str = ""
+    fine: bool = true
+    stage: DrawnSoFar = .Body
+    place: str = ""
+    count: u64 = 0
+    began: f64 = 0.0
+    told: u64 = 0
+    /// What is asked for and hasn't begun.
+    next: bool = false
+    stops: bool = false
+    /// Both parts are there, and are to be read.
+    joins: bool = false
+    /// The form is shown, and what is in it.
+    opens: bool = false
+    from: str = ""
+    name: str = ""
+    tall: f32 = 1.2
+    face: u64 = 0
+    quick: bool = false
+    news: bool = false
+}
+const DRAW: bee_commands.Command = bee_commands.Command { id: "character.draw", label: "Character from a drawing…", args: "path:text name:text height:number detail:Fine|Quick face:Drawn|Mouth|New", about: "makes somebody of a PNG or JPEG of a whole figure, with the standard bones, on this computer's graphics card, which takes minutes; without a path you choose it. They go into the library and the film. height: in metres, 1.2 without it. detail: Quick takes less time and memory. face: as it is drawn, with a mouth that moves over it, or with new eyes, brows and mouth" }
+const DRAW_STOPS: bee_commands.Command = bee_commands.Command { id: "character.draw_stop", label: "Stop making a character", args: "", about: "" }
+const DRAWING_ENDS: [str; 3] = [".png", ".jpg", ".jpeg"]
+priv const FACE_WORDS: [str; 3] = ["Drawn", "Mouth", "New"]
+
+fn drawing_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BEE_DRAWING") is .Some(d) && d.starts_with("/") { return d.clone() }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(d) && d.starts_with("/") { return "$d/beemodel-blood/drawing" }
+    if std.sys.Env.var("HOME") is .Some(h) && h.starts_with("/") { return "$h/.local/share/beemodel-blood/drawing" }
+    ""
+}
+/// Both were tried there, and made something.
+priv fn has_makers(folder: str) -> bool needs { std.sys.Fs } { !folder.is_empty() && kind_of("$folder/ready") == .Some(.File) && kind_of("$folder/body/trellis-cli") == .Some(.File) && kind_of("$folder/bones/skintokens-cli") == .Some(.File) }
+fn Drawing.works(d: Drawing) -> bool { d.doing.is_some() }
+
+// ---- what is asked for
+fn order_drawing(mut m: Model, mut u: bee_ui.Ui, rest: str) -> Result<str, str> {
+    let g = match DRAW.read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Err(why.clone()) }
+    if m.draws.doing.is_some() { return .Err("somebody is being made already: wait for that, or stop it") }
+    let .Some(p) = g.text("path") else {
+        m.end_all()
+        m.trade.asks = .Drawing
+        m.files.ask(mut u, mut m.doc, bee_shell.Asks { verb: "Take it", what: "drawing", ends: DRAWING_ENDS.to_vec(), backups: false }, if m.trade.shelf.is_some() { m.trade.shelf.clone() } else { m.trade.folder.clone() })
+        return .Ok("")
+    }
+    let low = std.text.lower(p)
+    if !DRAWING_ENDS.any({ e => low.ends_with(e) }) { return .Err("a drawing is a PNG or JPEG file") }
+    let name = if g.text("name") is .Some(n) && !n.trim().is_empty() { n.trim().clone() } else { bee_ops.name_from(p) }
+    let face = FACE_WORDS.find_index({ f => f == (g.text("face") ?? "") }) ?? 0
+    let d = bee_ops.Drawn { name, tall: g.number("height") ?? bee_ops.USUAL_TALL, face: bee_ops.DRAWN_FACES[face].0.clone(), from: name_of(p) }
+    if d.wrong() is .Some(why) { return .Err(why.clone()) }
+    m.draws.doing = .Some(d)
+    m.draws.path = p.clone()
+    m.draws.fine = g.text("detail") != .Some("Quick")
+    m.draws.next = true
+    m.draws.stops = false
+    m.draws.news = true
+    .Ok("")
+}
+fn stop_drawing(mut m: Model) -> Result<str, str> {
+    if m.draws.doing.is_none() { return .Err("nobody is being made") }
+    m.draws.stops = true
+    .Ok("")
+}
+/// The file was chosen: the form asks for the rest.
+fn chosen_drawing(mut m: Model, path: str) {
+    m.trade.shelf = .Some((try std.path.parent(path)).ok() ?? "/")
+    m.draws.from = path.clone()
+    m.draws.name = bee_ops.name_from(path)
+    m.draws.opens = true
+}
+
+// ---- the work
+priv fn part_of(d: Drawing, what: str) -> str { "${d.place}-$what.glb" }
+priv fn clear_drawing(mut m: Model, body: bool) needs { std.sys.Fs } {
+    if m.draws.place.is_empty() { return }
+    if body { let _ = try std.sys.Fs.remove(part_of(m.draws, "body")) }
+    let _ = try std.sys.Fs.remove(part_of(m.draws, "bones"))
+}
+priv fn fail_drawing(mut m: Model, why: str) {
+    m.draws.doing = .None
+    m.draws.joins = false
+    m.draws.news = true
+    m.doc.ed.say(why, true)
+    m.view.changed()
+}
+/// After each pass, and when one of the programs says something.
+fn carry_drawing(mut m: Model, h: bee_link.Helper, g: Ground) needs { std.sys.Clock, std.sys.Fs } {
+    let clock = std.sys.Clock.now().to_f64() / 1.0e9
+    if !m.draws.there && clock - m.draws.looked > 2.0 {
+        m.draws.looked = clock
+        m.draws.there = has_makers(m.draws.folder)
+    }
+    let .Some(d) = m.draws.doing else { return }
+    if m.draws.stops {
+        h.stop()
+        m.draws.stops = false
+        m.draws.next = false
+        clear_drawing(mut m, true)
+        fail_drawing(mut m, "${d.name} isn't made: it was stopped")
+        return
+    }
+    if std.mem.replace(mut m.draws.next, false) {
+        m.draws.place = ""
+        if !m.draws.there {
+            fail_drawing(mut m, "The programs that make somebody of a drawing aren't on this computer yet: ./run.sh get-drawing in a terminal brings them")
+            return
+        }
+        // Programs that begin elsewhere need its whole path.
+        if !m.draws.path.starts_with("/") || kind_of(m.draws.path) != .Some(.File) {
+            fail_drawing(mut m, "There is no drawing ${m.draws.path}")
+            return
+        }
+        m.draws.count += 1
+        m.draws.place = "${m.draws.folder}/.made-${g.pid}-${m.draws.count}"
+        m.draws.stage = .Body
+        m.draws.began = clock
+        m.draws.told = 1_000_000
+        let (size, faces, skin) = if m.draws.fine { ("1024", "50000", "2048") } else { ("512", "20000", "1024") }
+        // Each time another one, also of the same drawing.
+        let seed = (clock * 1000.0).to_u64() % 2_000_000_000
+        let f = m.draws.folder.clone()
+        h.start(bee_link.Start { words: ["$f/body/trellis-cli", m.draws.path.clone(), part_of(m.draws, "body"), "--models", "$f/models/body", "--res", size, "--faces", faces, "--atlas", skin, "--seed", "$seed", "--require-gpu"], folder: f.clone(), env: g.env.clone() })
+        h.hush()
+        return
+    }
+    let past = (clock - m.draws.began).max(0.0).to_u64()
+    if m.draws.stage != .Join && past != m.draws.told {
+        m.draws.told = past
+        m.draws.news = true
+        m.doc.ed.say("Making ${d.name}, ${if m.draws.stage == .Body { "the body (1 of 2)" } else { "the bones (2 of 2)" }}: $past s", false)
+    }
+    if m.draws.stage == .Join { return }
+    let _ = h.hear()
+    if !h.ended() { return }
+    let now = part_of(m.draws, if m.draws.stage == .Body { "body" } else { "bones" })
+    if !h.well() || kind_of(now) != .Some(.File) {
+        let why = if h.wrong().trim().is_empty() { "it ended without a word, as it does when there is too little memory" } else { last_line(h.wrong()) }
+        if m.draws.stage == .Body {
+            clear_drawing(mut m, true)
+            fail_drawing(mut m, "No body can be made of ${d.from}: $why${if m.draws.fine { ". With less detail it needs less memory" } else { "" }}")
+        } else { fail_drawing(mut m, "The body of ${d.name} got no bones: $why. It is in ${part_of(m.draws, "body")}, to be imported as it is") }
+        return
+    }
+    if m.draws.stage == .Body {
+        m.draws.stage = .Bones
+        m.draws.told = 1_000_000
+        let f = m.draws.folder.clone()
+        h.start(bee_link.Start { words: ["$f/bones/skintokens-cli", "rig", "$f/models/bones", now, part_of(m.draws, "bones"), "--device", "vulkan"], folder: f.clone(), env: g.env.clone() })
+        h.hush()
+        return
+    }
+    m.draws.stage = .Join
+    m.draws.joins = true
+    m.draws.news = true
+}
+/// At each step of the window: the parts are read on a thread, as soon as nothing else is.
+fn join_drawing(mut m: Model, mut u: bee_ui.Ui) {
+    if !m.draws.joins { return }
+    let .Some(d) = m.draws.doing.clone() else { return }
+    let .Some(id) = m.files.begin_other(mut u, mut m.doc, "Making ${d.name}", false) else { return }
+    m.draws.joins = false
+    m.trade.skin = .None
+    m.trade.glances = false
+    m.trade.jobs.push(Job { id, path: part_of(m.draws, "body"), what: .Drawing(d, part_of(m.draws, "bones")) })
+}
+/// On a thread. The parts are only needed until then; but the body stays if nothing comes of it.
+fn join_parts(body: str, bones: str, d: bee_ops.Drawn) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let .Ok(a) = move try std.sys.Fs.read(body) else { return .Err("its body is gone") }
+    let .Ok(b) = move try std.sys.Fs.read(bones) else { return .Err("its bones are gone") }
+    let _ = try std.sys.Fs.remove(bones)
+    match move bee_ops.drawn_character(move a, move b, d) {
+        .Ok(v) => {
+            let _ = try std.sys.Fs.remove(body)
+            .Ok(v)
+        }
+        .Err(why) => .Err("$why. Its body is in $body, to be imported as it is")
+    }
+}
+fn hear_drawing(mut m: Model, u: bee_ui.Ui, data: Vec<u8>) -> Result<str, str> {
+    let .Some(d) = std.mem.take(mut m.draws.doing) else { return .Ok("") }
+    m.end_all()
+    let order = match m.doc.ed.keep_drawn(d.name, data) { .Ok(o) => o.clone(), .Err(why) => return .Err(why.clone()) }
+    m.draws.opens = false
+    match m.run(u, order) { .Ok(t) => .Ok("$t. The library has them too"), .Err(why) => .Err(why.clone()) }
+}
+/// Whether that file is what is waited for.
+fn Drawing.awaits(d: Drawing, path: str) -> bool { d.doing.is_some() && d.stage == .Join && path == part_of(d, "body") }
+
+// ---- in the library
+fn drawing_part(mut m: Model, mut u: bee_ui.Ui) {
+    let order = ""
+    if m.draws.doing is .Some(d) {
+        u.heading("From a drawing")
+        u.fact("Making ${d.name}", if m.draws.stage == .Body { "the body" } else if m.draws.stage == .Bones { "the bones" } else { "nearly done" })
+        u.explain("This takes some minutes, and the graphics card is busy. You can go on with your film meanwhile.")
+        if m.draws.stage != .Join && u.button("Stop making it") { order = DRAW_STOPS.id.clone() }
+    } else if m.draws.opens {
+        u.heading("From a drawing")
+        u.fact("Drawing", name_of(m.draws.from))
+        let name = m.draws.name.clone()
+        if u.field_in(u.row(u.theme.row), "Name", mut name, "What they are called", true) { m.draws.name = name.clone() }
+        let tall = m.draws.tall
+        if u.number_to("Height", mut tall, 0.01, 0.05, 100.0, 2) { m.draws.tall = tall }
+        u.tip("In metres, from the soles to the top")
+        if u.named_chooser("Face", bee_ops.DRAWN_FACES[m.draws.face].0) {
+            for k in 0..3u64 { if u.item_if("${bee_ops.DRAWN_FACES[k].0}##drawn", "", true, m.draws.face == k) { m.draws.face = k } }
+            u.end_menu()
+        }
+        u.tip("A mouth that moves can speak. It lies over the one that is drawn, so leave that out of the drawing")
+        if u.named_chooser("Detail", if m.draws.quick { "Quick" } else { "Fine" }) {
+            if u.item_if("Fine##detail", "", true, !m.draws.quick) { m.draws.quick = false }
+            if u.item_if("Quick##detail", "", true, m.draws.quick) { m.draws.quick = true }
+            u.end_menu()
+        }
+        u.tip("Quick needs less time, and less memory of the graphics card")
+        if !m.draws.there { u.explain("The programs for it aren't on this computer yet: ./run.sh get-drawing in a terminal brings them.") }
+        u.split(2)
+        if u.button("Make it##drawn") { order = "character.draw path=${bee_commands.quoted(m.draws.from)}${if m.draws.name.trim().is_empty() { "" } else { " name=${bee_commands.quoted(m.draws.name.trim())}" }} height=${m.draws.tall} detail=${if m.draws.quick { "Quick" } else { "Fine" }} face=${FACE_WORDS[m.draws.face]}" }
+        u.tip("On this computer. They come into the library and into the film. A drawing of somebody else needs their permission, if the film is published")
+        if u.button("Close##drawn") { m.draws.opens = false }
+    }
+    if u.button("From a drawing…") { order = DRAW.id.clone() }
+    u.tip("A picture of one whole figure on an empty ground becomes a character that walks and talks. Best is one that stands on two legs and looks at you, with the arms a little away from the body")
+    if order.is_empty() { return }
+    let (id, rest) = bee_commands.parted(order)
+    let r = if id == DRAW_STOPS.id { stop_drawing(mut m) } else { order_drawing(mut m, mut u, rest) }
+    if r is .Err(why) { m.doc.ed.say(why, true) }
+}
