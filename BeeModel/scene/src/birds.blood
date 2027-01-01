@@ -1,0 +1,201 @@
+/// Birds: how wings fold and beat, and how one flies somewhere, glides, and comes down on a hand, a branch or the ground.
+namespace bee_scene
+
+/// Both wings. `open`: 0 folded along the body, 1 stretched out. Then, in degrees: how high they are, how much higher the outer half is, how far they go back, and
+/// how far their front edge is turned down.
+@derive(Copy)
+struct Wings { open: f32 = 0.0, up: f32 = 0.0, tip: f32 = 0.0, back: f32 = 0.0, roll: f32 = 0.0 }
+fn Wings.toward(a: Wings, b: Wings, w: f32) -> Wings { Wings { open: mix_of(a.open, b.open, w), up: mix_of(a.up, b.up, w), tip: mix_of(a.tip, b.tip, w), back: mix_of(a.back, b.back, w), roll: mix_of(a.roll, b.roll, w) } }
+/// A way through the air, in seconds since it begins: when the feet leave what they stand on, and when they touch down. `before`: it was in the air already;
+/// `ends`: it comes down; `stays`: it ends in the air, and nothing follows. `rise`: how much higher it goes than straight there.
+struct Flight { leaves: f32 = 0.0, touches: f32 = 1.0, before: bool = false, ends: bool = false, stays: bool = false, goes_on: bool = false, rise: f32 = 0.0, heading: f32 = 0.0, perch: Vec<Vec3> = [] }
+
+priv const STRUTS: Gait = Gait { long: 0.8, lift: 0.3, push: 38.0, land: 4.0, early: 0.16, arms: 0.0, elbow: 0.0, lean: 2.0, hop: 0.0, crouch: 0.03, rate: 3.2 }
+priv const SCURRIES: Gait = Gait { long: 1.3, lift: 0.4, push: 50.0, land: 4.0, early: -0.25, arms: 0.0, elbow: 0.0, lean: 12.0, hop: 0.16, crouch: 0.05, rate: 4.4 }
+fn bird_gait(kind: u32) -> Gait { if kind == RUN { SCURRIES } else { STRUTS } }
+/// The head stays behind at each step, and is there at once then.
+fn Build.hops_on(b: Build, way: [Stretch], ground: Ground, high: [f32], x: f32, g: Gait) -> Figure {
+    let f = b.goes(way, ground, high, x, g)
+    let e = smooth(x) * smooth(steps_in(way) - x)
+    f.head.x += 9.0 * swings(x + 0.1) * e
+    f.chest.x -= 4.0 * swings(x + 0.1) * e
+    f.chest.z *= 0.3
+    f.hip.z *= 0.5
+    f
+}
+
+/// How steep the body is as it stands, from the hips to the neck, in degrees above the floor.
+priv fn Build.slope(b: Build) -> f32 {
+    let d = b.joint(NECK).minus(b.joint(HIP))
+    d.z.atan2(-d.y) * DEG
+}
+/// The bones of a wing. It is turned about itself as it folds, so that its upper side looks out.
+fn Build.wing(b: Build, w: Wings, chest: Mat4, side: u64, mut turns: Vec<Mat4>) {
+    let o = w.open.max(0.0).min(1.0)
+    let droop = (b.slope() - 40.0).max(6.0) * (1.0 - o)
+    for k in 0..3u64 {
+        let more = k.to_f32() * 0.5
+        let back = mix_of(92.0 + 3.0 * k.to_f32(), w.back * (1.0 + more), o)
+        let t = Mat4.turned(Vec3.axis(0), -droop).times(Mat4.turned(Vec3.axis(1), -(w.up + w.tip * more) * o)).times(Mat4.turned(Vec3.axis(2), back)).times(Mat4.turned(Vec3.axis(0), mix_of(84.0, w.roll, o)))
+        // The other one is its mirror image.
+        if side == 1 { for i in [1u64, 2, 4, 8] { t.m[i] = -t.m[i] } }
+        turns[ARM_L + side * OTHER_SIDE + k] = chest.times(t)
+    }
+}
+
+// ---- where to
+/// How fast it flies, in metres in a second: large ones are faster.
+fn Build.air_speed(b: Build) -> f32 { 5.0 * (b.tall * b.k).sqrt() }
+/// Where a bird sits on something at a frame: on top of an object, on a hand or another bone, on a shoulder of somebody, or on the back of an animal. It is told
+/// as a place that goes along with an object.
+priv fn perch_on(s: Scene, i: u64, from: Vec3, f: i32) -> Option<(u64, Vec3, f32)> {
+    if person_at(s, i) is .Some(who) {
+        let .Ok(o) = s.build_of(who) else { return .None }
+        let size = o.tall * o.k
+        return if o.body == .Person { .Some((o.limbs[ARM_L].i, at3(0.0, o.arm * 0.3, 0.0), size * 0.045)) } else if o.body == .Beast { .Some((o.limbs[CHEST].i, Vec3.zero(), size * 0.12)) } else { .Some((o.limbs[HEAD_BONE].i, at3(0.0, o.tall - o.joint(HEAD_BONE).z, 0.0), 0.0)) }
+    }
+    if s.objects[i].bone() is .Some(o) { return .Some((i, at3(0.0, o.long * 0.55, 0.0), longest(place_at(s, i, f)) * o.long * 0.36)) }
+    let .Some(p) = plot_of(s, i, f) else { return .Some((i, Vec3.zero(), 0.0)) }
+    let off = from.minus(p.mid)
+    let at = p.mid.plus(p.x.times(off.dot(p.x).max(-p.wide * 0.5).min(p.wide * 0.5))).plus(p.y.times(off.dot(p.y).max(-p.deep * 0.5).min(p.deep * 0.5)))
+    // Where it is at that place, if it isn't flat.
+    let high = top_below(s, i, at3(at.x, at.y, p.top), f) ?? p.top
+    let .Some(back) = place_at(s, i, f).inverse() else { return .None }
+    .Some((i, back.point(at3(at.x, at.y, high)), 0.0))
+}
+/// How high the surface of an object is there, at a frame: the highest below that place.
+priv fn top_below(s: Scene, i: u64, from: Vec3, f: i32) -> Option<f32> {
+    let m: view Mesh = s.meshes[if s.meshes[s.objects[i].shown].points.is_empty() { s.objects[i].mesh } else { s.objects[i].shown }]
+    let to = place_at(s, i, f)
+    let all: Vec<Vec3> = [to.point(p) for p in m.points]
+    let best: Option<f32> = .None
+    let cut: Vec<[u32; 3]> = []
+    for n in 0..m.count() {
+        let c = face(m, n)
+        let _ = m.cut(n, mut cut)
+        for t in cut {
+            let (p, q, r) = (all[c[t[0].to_u64()].to_u64()], all[c[t[1].to_u64()].to_u64()], all[c[t[2].to_u64()].to_u64()])
+            let (e, g) = (q.minus(p), r.minus(p))
+            let det = e.x * g.y - e.y * g.x
+            if det.abs() < 1.0e-12 { continue }
+            let (dx, dy) = (from.x - p.x, from.y - p.y)
+            let (u, v) = ((dx * g.y - dy * g.x) / det, (e.x * dy - e.y * dx) / det)
+            if u < -1.0e-4 || v < -1.0e-4 || u + v > 1.0001 { continue }
+            let z = p.z + e.z * u + g.z * v
+            if best is .Some(b) && b >= z { continue }
+            best = .Some(z)
+        }
+    }
+    best
+}
+priv fn perched(s: Scene, p: (u64, Vec3, f32), f: i32) -> Vec3 { place_at(s, p.0, f).point(p.1).plus(at3(0.0, 0.0, p.2)) }
+/// Where a way through the air goes to. `f`: the frame at which what it is about counts.
+fn aims_air(s: Scene, b: Build, a: bee_files.Act, from: Stance, rate: f32, f: i32, mut m: Move) {
+    let long = b.air_speed() * a.length.to_f32() / rate * (if a.kind == LAND { 0.2 } else { 0.8 })
+    let to = from.at.plus(way_ahead(from.yaw).times(long))
+    if aim_of(s, a) is .Some(i) {
+        // It comes down before somebody, unless it shall sit on them.
+        if a.kind != LAND && person_at(s, i).is_some() { if stop_at(s, b, a, from, f) is .Some(t) { to = t.0 } } else if perch_on(s, i, from.at, f) is .Some(p) { to = perched(s, p, f) }
+    } else if a.at is .Some(v) { to = Vec3.of(v) }
+    m.to.at = to
+}
+priv fn Ground.floor_at(g: Ground, p: Vec3, up: f32, down: f32) -> Option<f32> { if g.under(p.x, p.y, p.z + up, up + down) is .Some(h) { .Some(h.0) } else { .None } }
+/// When it leaves and lands, and how it goes between. `before`: it is in the air already; `after`: it goes on through the air then.
+fn take_wing(s: Scene, b: Build, mut m: Move, rate: f32, ground: Ground, before: bool, after: bool) {
+    let a = m.act
+    let size = b.tall * b.k
+    let aimed = aim_of(s, a)
+    let free = aimed.is_none() && a.at.is_none()
+    let v = Flight { before, goes_on: after, leaves: if before { 0.0 } else { 0.16 } }
+    if free { if after { m.to.at.z = m.from.at.z + (if before { 0.0 } else { size * 2.5 }) } else { m.to.at.z = ground.floor_at(m.to.at, size, 1000.0) ?? (if before { 0.0 } else { m.from.at.z }) } }
+    v.ends = !after && (a.kind == LAND || free || aimed.is_some() || ground.floor_at(m.to.at, size * 0.15, size * 0.35).is_some())
+    v.stays = !after && !v.ends
+    let total = lasts(a) / rate
+    if a.kind == LAND {
+        if aimed is .Some(i) && perch_on(s, i, m.from.at, a.start) is .Some(p) {
+            v.perch = [perched(s, p, f) for f in a.start..act_end(a) + a.blend + 1]
+            m.to.at = v.perch[a.length.to_u64()]
+        }
+    }
+    let way = m.to.at.minus(m.from.at)
+    let far = way.length()
+    v.touches = if a.kind == LAND { (v.leaves + far / b.air_speed() * 1.35).max(0.7).min(total * 0.75) } else if v.ends { (total - 0.2).max(total * 0.6) } else { total }
+    v.leaves = v.leaves.min(v.touches * 0.4)
+    let flat = at3(way.x, way.y, 0.0)
+    v.rise = if before || after || v.stays { 0.0 } else { (if a.kind == GLIDE { 0.04f32 } else { 0.14 }) * flat.length() + 0.25 * size }
+    v.heading = if flat.length() > 0.3 * size { m.from.yaw + turn_between(m.from.yaw, heading_of(flat)) } else { m.from.yaw }
+    m.to.yaw = if a.facing is .Some(y) { v.heading + turn_between(v.heading, y) } else { v.heading }
+    m.flight = move v
+}
+/// How many frames it takes to get there.
+fn Move.air_wants(m: Move, b: Build, rate: f32, usual: i32) -> i32 {
+    if m.act.to.is_none() && m.act.at.is_none() && m.act.kind != LAND { return usual }
+    let t = (m.to.at.minus(m.from.at).length() / (b.air_speed() * (if m.act.kind == GLIDE { 0.75 } else { 1.0 })) * 1.35 + 0.36).max(0.8)
+    std.num.min((t * rate).round().to_i32() + (if m.act.kind == LAND { usual - (rate * 0.5).to_i32() } else { 0 }), ACT_LASTS)
+}
+/// How much of a way is behind it, if it gets faster for so much of the time and slower for so much at the end.
+priv fn ramped(u: f32, a: f32, b: f32) -> f32 {
+    let v = 1.0 / (1.0 - (a + b) * 0.5)
+    if u <= 0.0 { 0.0 } else if u >= 1.0 { 1.0 } else if u < a { v * u * u / (2.0 * a) } else if u > 1.0 - b { 1.0 - v * (1.0 - u) * (1.0 - u) / (2.0 * b) } else { v * (u - a * 0.5) }
+}
+/// Where it is at a frame, and how it is turned.
+fn Move.flown_to(m: Move, b: Build, rate: f32, f: f32) -> Stance {
+    let v: view Flight = m.flight
+    let t = (f - m.act.start.to_f32()) / rate
+    let to = if v.perch.is_empty() { m.to.at } else { v.perch[(t * rate).max(0.0).min((v.perch.len() - 1).to_f32()).round().to_u64()] }
+    let s = ramped((t - v.leaves) / (v.touches - v.leaves).max(0.01), if v.before { 0.0 } else { 0.3 }, if v.ends { 0.4 } else if v.stays { 0.5 } else { 0.0 })
+    let at = between_places(m.from.at, to, s)
+    at.z = mix_of(m.from.at.z, to.z, if v.goes_on && !v.before { s.pow(0.75) } else { s }) + v.rise * (s * std.f32.PI).sin().max(0.0).pow(0.85)
+    let yaw = mix_of(m.from.yaw, v.heading, smooth((t - v.leaves * 0.3) / 0.4))
+    Stance { at, yaw: yaw + (m.to.yaw - v.heading) * smooth((t - v.touches) / 0.4 + 1.0) }
+}
+
+/// Which way it looks at its nth look, as if by chance.
+priv fn peeks(n: f32) -> f32 { ((n * 2.4).sin() * 437.585) % 1.0 * 34.0 }
+/// The bird itself on its way.
+fn flies(p: Part, k: u64, f: f32, mut fig: Figure) {
+    let m: view Move = p.moves[k]
+    let b: view Build = p.b
+    let v: view Flight = m.flight
+    let t = (f - m.act.start.to_f32()) / p.rate
+    let leg = b.leg()
+    let much = m.act.much.max(0.3).min(1.6)
+    let left = if v.before { 1.0 } else { smooth((t - v.leaves * 0.5) / 0.12) }
+    let to_go = v.touches - t
+    let air = left * (if v.ends { smooth(to_go / 0.12) } else { 1.0 })
+    // It rears up before it lands, and the feet go forward.
+    let flare = if v.ends { smooth(1.0 - (to_go - 0.05) / 0.38) } else { 0.0 }
+    let off = if v.before { 0.0 } else { 1.0 - smooth((t - v.leaves) / 0.45) }
+    let size = b.tall * b.k
+    // Small ones beat them faster; but no faster than pictures can show.
+    let beats = (3.4 * (0.3 / size).sqrt()).max(1.3).min(p.rate / 5.5)
+    let turn = f / p.rate * beats * 2.0 * std.f32.PI
+    let works = if m.act.kind == FLY { 1.0 } else { off.max(flare).max(if m.act.kind == LAND { 0.25 } else { 0.0 }) }
+    let strong = works * (0.75 + 0.25 * off.max(flare)) * much
+    let since = (-to_go).max(0.0)
+    let open = if v.ends && to_go < 0.0 { 1.0 - smooth(since / 0.32) } else { left }
+    fig.wings = Wings { open: open * (1.0 - 0.3 * works * (-(turn.sin())).max(0.0) * (1.0 - flare)), up: 9.0 + 42.0 * strong * turn.cos() + 14.0 * flare + (1.0 - works) * 3.0 * swings(t * 0.9), tip: 7.0 + 30.0 * strong * (turn - 1.1).cos(), back: -4.0 + 10.0 * works * turn.cos() + 8.0 * flare, roll: -24.0 * flare * (1.0 - smooth(since / 0.3)) - 10.0 * works * turn.sin() }
+    let steep = mix_of(mix_of(if m.act.kind == GLIDE { 3.0 } else { 9.0 }, 38.0, off), 66.0, flare)
+    let bump = smooth(since / 0.1) * (1.0 - smooth((since - 0.1) / 0.35))
+    let pitch = (b.slope() - steep) * air + 14.0 * bump
+    // It leans into a turn.
+    let (was, next) = (m.flown_to(b, p.rate, f - 1.0).yaw, m.flown_to(b, p.rate, f + 1.0).yaw)
+    fig.hip = at3(pitch, ((next - was) * p.rate * -0.06).max(-28.0).min(28.0) * air, 0.0)
+    fig.head = at3(-pitch * 0.95, -fig.hip.y * 0.8, 0.0)
+    fig.lift = at3(0.0, 0.0, -0.045 * b.tall * strong * turn.cos() * air - 0.35 * leg * (if v.before { 0.0 } else { smooth(t / (v.leaves * 0.6).max(0.02)) * (1.0 - left) }) - 0.4 * leg * bump)
+    if since > 0.6 {
+        // It looks about, by short turns of the head.
+        let n = (since * 0.9).floor()
+        let w = smooth((since - 0.6) / 0.4)
+        fig.head.z = mix_of(peeks(n), peeks(n + 1.0), smooth((since * 0.9 - n) / 0.16)) * w
+        fig.head.y = 5.0 * swings(t / 3.1) * w
+        fig.chest.x = 1.5 * swings(t / 1.9) * w
+    }
+    let hip = turned_by(fig.hip)
+    for side in 0..2u64 {
+        let from = b.hip_joint(fig, hip, THIGH_L + side * OTHER_SIDE)
+        let hangs = from.plus(between_places(at3(0.0, 0.72 * leg, -0.28 * leg), at3(0.0, -0.4 * leg, -0.82 * leg), flare.max(off * 0.5)))
+        fig.feet[side] = between_places(fig.feet[side], fig.at.plus(about_z(hangs.times(b.k), fig.yaw)), air)
+        fig.toes[side] = mix_of(68.0, -18.0, flare) * air
+    }
+}

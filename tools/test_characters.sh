@@ -13,7 +13,7 @@ has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 
 said="$(do_it --size 1500x900 --do "run app.layout kind=Characters; bench 12; dump; shot one.ppm; click Fern; click Called; type Holly; key Enter; dump; click Add to the film; run scene.list; run app.areas; dump")"
-for n in Mika Nora Otto Oslo Miso Fern Nib Pip; do has "choice \"$n\" false"; done
+for n in Mika Nora Otto Oslo Miso Fern Nib Pip Bruno Juno Kiki; do has "choice \"$n\" false"; done
 has 'choice "Fern" true'; has '"Holly Head" at='; has 'folder="Holly"'; has "area 12 Library"; has 'button "Save Holly"'
 # The pictures are there: the first and the last are of many colours.
 colours() { python3 -I - "$1" "$2" "$3" "$4" "$5" <<'PY'
@@ -28,11 +28,11 @@ PY
 (( $(colours one.ppm 12 70 110 120) > 60 )) || fail "Mika has no picture"
 echo "ok: the library shows who there is, and adds them under a name"
 
-said="$(do_it --size 1500x900 --do 'run character.add like=Pip name=Zoe; run film.cast name=Zoe about="loves rain"; run app.layout kind=Characters; bench 10; click Save Zoe; dump; click Zoe; dump; click Save Zoe again; bench 2')"
+said="$(do_it --size 1500x900 --do 'run character.add like=Pip name=Zoe; run film.cast name=Zoe about="loves rain"; run app.layout kind=Characters; bench 10; reveal Save Zoe; click Save Zoe; dump; reveal Zoe; click Zoe; dump; reveal Save Zoe again; click Save Zoe again; bench 2')"
 has 'button "Save Zoe again"'; has 'choice "Zoe" true'; has "loves rain"; has "Take out of the library"
 [[ -s lib/Zoe.bee ]] || fail "no file: $(ls -R lib)"
 said="$(do_it lib/Zoe.bee --do 'run scene.list')"; has '"Zoe Root" at=0.000,0.000,0.000 turn=0.000,0.000,0.000'
-said="$(do_it --size 1500x900 --do 'run app.layout kind=Characters; bench 10; click Zoe; click Add to the film; run scene.list; click Take out of the library; dump; run character.list; bench 2')"
+said="$(do_it --size 1500x900 --do 'run app.layout kind=Characters; bench 10; reveal Zoe; click Zoe; reveal Add to the film; click Add to the film; run scene.list; reveal Take out of the library; click Take out of the library; dump; run character.list; bench 2')"
 has '"Zoe Head" at='; hasnt 'button "Take out of the library"'; hasnt '"Zoe": loves'; [[ -s "lib/taken out/Zoe.bee" && ! -e lib/Zoe.bee ]] || fail "it is there still: $(ls -R lib)"
 echo "not a character" >lib/Bad.bee
 said="$(do_it --do 'run character.list')"; hasnt Bad; has '"Mika"'
