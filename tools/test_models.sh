@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Tries ways of modelling by scripts, without a window: bending whole things and cages.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+model="$PWD/build/beemodel"
+fail() { head -c 6000 <<<"FAIL: $*" >&2; exit 1; }
+HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME XDG_DATA_HOME
+trap 'rm -rf "$HOME"' EXIT
+cd "$HOME"
+do_it() { timeout 170 "$model" "$@" 2>&1 || true; }
+has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
+# Whether two pictures of the window are the same in the 3D view: without the bar at the top and the one below.
+same() { python3 -I - "$1" "$2" <<'P'
+import sys
+def part(n):
+    a = open(n, 'rb').read().split(b'\n', 3); w, h = map(int, a[1].split())
+    return b''.join(a[3][(y * w + 60) * 3:(y * w + w // 2) * 3] for y in range(90, h * 5 // 9))
+sys.exit(part(sys.argv[1]) != part(sys.argv[2]))
+P
+}
+
+# Bending, in the panel and by the menu, and a file that keeps it.
+said="$(do_it --size 1280x1100 --do 'wait 1; run object.add kind=Cube name=Tower at=0,0,2; run object.set size=1,1,4; wait 1; click Object; wait 1; click Bend all of it; wait 1; run app.tab name=Modifiers; wait 1; dump; click Way; wait 1; click Twist; wait 1; click Key of Bend; wait 1; run time.go to=20; wait 1; drag Angle 60; wait 1; click Key of Bend; wait 1; dump; run key.list name=Tower; key ctrl+s; type ~/tower; key Enter; wait 1')"
+has 'menu "Way" Bend'; has 'menu "Way" Twist'; has 'number "Angle"'; has 'number "Slices"'; has 'Bend'
+[[ -s tower.bee ]] || fail "there is no file: $said"
+said="$(do_it tower.bee --do 'run modifier.set name=Tower index=1 angle=77; run select.object name=Tower; run app.tab name=Modifiers; wait 1; dump')"
+has 'menu "Way" Twist'; has 'number "Angle" 77'
+echo "ok: the menu Object bends, Properties has its values, and a file keeps them"
+
+# The house: it is bent otherwise at another frame, and the same again when that comes again.
+said="$(do_it bend --size 1280x900 --do 'wait 1; run select.none; bench 2; shot a.ppm; run time.go to=25; bench 2; shot b.ppm; run time.go to=49; bench 2; shot c.ppm')"
+same a.ppm c.ppm || fail "a frame that comes again is another: $said"
+! same a.ppm b.ppm || fail "nothing moves: $said"
+echo "ok: keys bend a house with all that hangs on it"
+
+# A cage, by hand: its points, all of them, are pulled up with what is in it, and that is one step back.
+said="$(do_it --size 1280x1100 --do 'wait 1; run object.add kind=Cylinder name=Mug at=0,0,1; wait 1; click Object; wait 1; click Put a cage around it; wait 1; dump; run select.object name="Mug cage"; bench 2; shot d.ppm; key Tab; wait 1; move 400 300; key a; key g; wait 1; move 400 240; wait 1; click; wait 1; key Tab; run select.object name="Mug cage"; bench 2; shot e.ppm; dump; run scene.list')"
+has 'Points along X'; has 'In it" Mug'; has 'dragged'
+! same d.ppm e.ppm || fail "the cage does nothing: $said"
+echo "ok: a cage is put around a thing, and its points are dragged in the view"

@@ -194,6 +194,22 @@ it says why. Between flat sides, cylinders and the like that meet squarely they 
 `./run.sh modifiers` runs four thousand stacks of them here and in beemodelrt and compares what they make. It needs `rustc`
 and a checkout of beemodelrt beside this one.
 
+### Bending whole things
+
+`./run.sh bend` opens a house that dances while its door, windows and roof go along, a lamp that bows, posts that are twisted, made thin, leant and made uneven, and a car in a
+cage. Space plays it.
+
+Select an object, and Object, Bend all of it. What hangs on it, and whatever else is selected, goes along. Modifiers in Properties then has Deform, with its Way (Bend, Twist,
+Taper, Lean or Noise), along which of its own axes, the angle, and from where to where: beyond that it goes on straight. From end to end fits it to the shape. What has too few
+points to bend gets more, in even slices, and only as it is shown. The others have a Deform with "Along with" the first, so there is one place to change it. The dot
+behind the angle (of Taper behind the end, of Noise behind how uneven) makes keys, so a film can bend things.
+
+Put a cage around it, in the same menu, puts a net of points around one thing or several. Tab, and drag them: what is in it goes along, smoothly. Properties, Cage has how many
+there are along each side, and Straight again.
+
+In scripts: `run object.deform name=House way=Bend angle=40`, `run modifier.set name=House index=1 angle=-20`, `run key.insert what=Bend name=House frame=25 value=30`,
+`run object.cage name=Car points=4,2,3`, `run cage.move name="Car cage" at=4,0,3 by=0,0,0.3`. `./run.sh modelling` tests all this.
+
 ## Pictures
 
 F12 makes a picture of the scene, seen through its camera, or as the view shows it when there is none. It appears at once and gets finer while

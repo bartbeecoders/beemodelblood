@@ -2,6 +2,15 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.48.0] - 2027-01-01
+
+Bend whole things, as a house that dances with its door and windows. `./run.sh bend` shows it.
+
+- Object, Bend all of it, bends, twists or leans a thing with all that hangs on it, makes one end smaller, or makes it uneven. Properties, Modifiers, Deform has the values, and keys can change them over time.
+- Object, Put a cage around it, puts a net of points around one thing or several. Drag the points, and what is in it goes along.
+- A simple box bends smoothly too: it gets the points that it needs, only as it is shown. Its materials, pictures, bones and fur stay as they are.
+- `object.deform`, `object.cage`, `cage.move` and `cage.set` for scripts and the assistant.
+
 ## [0.47.0] - 2027-01-01
 
 Landscapes: hills, mountains, dunes, an island in the sea, and a far row of hills for behind a street. `./run.sh land` shows five of them, with somebody in each.
