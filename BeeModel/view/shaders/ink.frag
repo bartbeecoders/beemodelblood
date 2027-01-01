@@ -8,16 +8,17 @@
 #include "haze.glsl"
 layout(set=0, binding=10) uniform utexture2D there; layout(set=0, binding=3) uniform texture2D depth;
 layout(location=0) out vec4 o;
-struct Dot { uint id; vec3 at, looks, flat_; float ink; };
+struct Dot { uint id; vec3 at, looks, flat_; float ink, reach; bool fur; };
 vec3 place(ivec2 p, float d) { vec2 f = (vec2(p) + 0.5 - cam.rect.xy) / cam.rect.zw * 2.0 - 1.0; vec4 q = cam.inv * vec4(f.x, -f.y, d, 1); return q.xyz / q.w; }
 float broad(uint id) { return id == 0u ? 0.0 : toon_of(floatBitsToUint(objects[id - 1u].wear.y)).z * cam.rect.w / 1080.0; }
 Dot dot_at(ivec2 p) {
     const uvec2 w = texelFetch(there, p, 0).xy;
-    Dot d; d.id = w.x;
+    Dot d; d.id = w.x; d.reach = 0.0; d.fur = false;
     if (w.x == 0u) { d.at = d.looks = d.flat_ = vec3(0); d.ink = 0.0; return d; }
     const vec4 e = unpackSnorm4x8(w.y);
     d.looks = unoct(e.xy); d.flat_ = unoct(e.zw); d.at = place(p, texelFetch(depth, p, 0).r); const float each = length(place(p + ivec2(1, 0), texelFetch(depth, p, 0).r) - d.at);
-    d.ink = min(broad(w.x), objects[w.x - 1u].wear.w / max(each, 1e-20));
+    if (is_fur(objects[w.x - 1u])) { const uint skin = floatBitsToUint(objects[w.x - 1u].wear.w); d.fur = true; d.reach = float(skin >> 16) * 0.001; if ((skin & 0xffffu) != 0xffffu) d.id = (skin & 0xffffu) + 1u; }
+    d.ink = min(broad(d.id), objects[d.id - 1u].wear.w / max(each, 1e-20));
     return d;
 }
 // How far one line's width reaches there, in metres.
@@ -26,6 +27,8 @@ float across(ivec2 p, Dot a) { const float d = texelFetch(depth, p, 0).r; return
 bool ends(Dot a, Dot b, float wide) {
     if (b.id == 0u) return true;
     const vec3 d = b.at - a.at, view = cam.lens.x > 0.5 ? cam.eye.xyz : normalize(cam.eye.xyz - a.at);
+    // Not at each strand, but around the whole coat.
+    if ((a.fur || b.fur) && length(d) < wide * 3.0 + max(a.reach, b.reach) * 2.0) return false;
     if (max(abs(dot(d, a.flat_)), abs(dot(d, b.flat_))) > wide * 3.0) return dot(d, view) < 0.0;
     if (a.id != b.id) return !(b.ink > 0.0) || a.id < b.id;
     if (dot(a.looks, b.looks) < 0.5) { const float x = dot(a.looks, view), y = dot(b.looks, view); return x > y || (x == y && a.looks.z >= b.looks.z); }

@@ -15,6 +15,29 @@ Files for games, for 3D printers and for phones. `./run.sh game` writes Mika for
 - `file.export path=mika.glb clips=all bones=Mixamo`, `clips=Walk,Wave`, `file.export path=x.3mf bed=256,256,256 fit=true` and `path=x.usdz` for scripts and the assistant.
 - Not yet: shapes of a face that a GLB file brings, and movement in USDZ.
 
+## [0.47.0] - 2027-01-01
+
+Landscapes: hills, mountains, dunes, an island in the sea, and a far row of hills for behind a street. `./run.sh land` shows five of them, with somebody in each.
+
+- Add, Landscape… makes one in a second, around the set of the film if there is one. In its middle it is flat, for what happens there, and the same seed always gives the same landscape.
+- Properties, Object, Landscape has its values: the sort, the colours of summer, autumn, winter or a desert, how high it is, how far from hill to hill, how rough, how large the flat middle is, and a lake behind it. Another one takes the next seed.
+- Grass, rock, sand and snow come by themselves, by how high and how steep it is. They are ordinary nodes, so you can change them.
+- It is a mesh like any other: characters walk over it, things fall on it, and you can sculpt it. What you shaped by hand stays so until you click Make it anew.
+- `terrain.add kind=Hills size=200,200 height=30 seed=4`, `terrain.set lake=12`, `terrain.put name=Tree` to stand something on it, and `terrain.height at=12,-4` for scripts and the assistant.
+- Feet of people and animals stand better on steep ground: they went up to 2 cm into it.
+- Not yet: many trees or dense grass at once over a whole landscape, rivers, and roads that follow it.
+
+## [0.46.0] - 2027-01-01
+
+Fur, hair and grass: a furry cat, a plush bear, a carpet or a lawn by one setting on an object. `./run.sh fur` shows a dog, a cat and a girl with hair on a lawn, and a plush bear on a carpet.
+
+- Add modifier, Fur, in Properties, Modifiers. Ready look has Fur, Plush, Grass, Carpet and Hair, fitted to the object; length, density, stiffness, clumps, curl and the colour of the tips can be set.
+- Fur goes along when a character moves, and has the same strands in each frame, so nothing flickers. It is in the 3D view, in drafts, in final pictures by the processor and by the graphics card, and in cartoons, where the ink goes around the whole animal.
+- A file keeps only the values, not the strands.
+- A final picture with fur took about three times as long as the same one without, in two tries; the README has the times.
+- `fur.add who=Bruno look=Fur`, `fur.add name=Lawn look=Grass top=true`, `fur.set` and `fur.remove` for scripts and the assistant.
+- Not yet: wind that moves fur, strands in files for other programs, and painting where it grows.
+
 ## [0.45.0] - 2027-01-01
 
 Pages for each kind of work, as tabs at the top of the window, as in Blender and the earlier BeeModel.

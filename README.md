@@ -183,7 +183,7 @@ meshes flat here and in beemodelrt and compares them; like the next one, it need
 
 What an object goes through before it is shown; its own mesh stays as it is. `BeeModel/scene/src/modify.blood` has the table
 of them. There are Mirror, Array, Solidify, Subdivision, Bevel, Boolean, Decimate, Remesh and Smooth by angle, Skeleton,
-which Bones below is about, and Cloth, Soft body, Particles and Liquid, which Physics below is about. Select an object, and
+which Bones below is about, Fur, which has a part of its own below, and Cloth, Soft body, Particles and Liquid, which Physics below is about. Select an object, and
 Modifiers in Properties has them. File, Save keeps what was changed.
 
 Boolean cuts an object with another one, joins the two, or leaves what they share: choose the other one under it, and hide
@@ -567,6 +567,41 @@ wide, says what is under a roof: there nothing falls, and nothing gets wet or wh
 Characters get a little wet, but snow doesn't lie on them. In `View` and `Draft` puddles mirror only the sky; final pictures show the houses in them.
 
 In a script that is `run render.weather kind=Snow amount=1.5 lying=0.9 wind=3 toward=90`, `run render.weather off=true`, `run shot.set name=Home weather=Storm falls=1` and `run key.insert name=Weather what=Amount value=0 frame=1`. `./run.sh weathers` tests all this.
+
+### Landscapes
+
+`./run.sh land` opens five shots: somebody comes over a hill, and then a lake in the mountains, dunes, an island in the sea, and a street with hills far behind it. Shift+Space plays them, and F12 makes a picture.
+
+Add, Landscape… makes Hills, Mountains, Dunes, an Island or a Backdrop, which is a far row of hills that is flat at its front. If the film has a set, the landscape comes around it and belongs to it, 2 cm below its lowest place, and is flat as far as the set goes;
+a Backdrop comes behind it. Properties, Object, Landscape has its values. Seed: each number is another landscape, and the same numbers always give the same one. Height of it is how high its highest place is, and Hill to hill how far apart they are, 0 as fits the height.
+Flat middle is for what happens there, and Lake is how wide the water behind that is from its middle to the shore. Squares is how fine the mesh is, up to 600 along its longer side.
+
+Its colours are nodes that go by height and slope, and follow when its height changes, until you change them yourself. The mesh is an ordinary one: characters walk on it, things fall on it, and the sculpting tools shape it. After that other values would undo what you did, so the panel has only Make it anew.
+
+In a script that is `run terrain.add kind=Hills size=200,200 height=30 seed=4`, `run terrain.add kind=Backdrop around=Street`, `run terrain.set lake=12 look=Autumn`, `run terrain.height at=12,-4`, and `run terrain.put deep=0.05`, which stands what is selected on it. `./run.sh lands` tests all this.
+
+### Fur, hair and grass
+
+`./run.sh fur` opens two shots: a dog, a cat and a girl with hair on a lawn, and a plush bear and a cat on a carpet. Space plays them, and F12 makes a picture with all strands.
+
+Select an object, and Add modifier, Fur, in Properties, Modifiers lets fur grow on it. Ready look has Fur, Plush, Grass, Carpet and Hair, each fitted to how large the object is. Below are its values: how long and how dense the strands are, how much they stand up,
+stick together and curl, where they lean, and how much of them has another colour at the tips. Material slot lets it grow on one material only, and Only on top where the shape looks up, as grass does. An object can have several. The strands have the colour of the skin under them, its picture too.
+
+Fur goes along with bones, cloth and soft bodies: each strand stays at its place on the skin, and it has the same strands in each frame, so nothing flickers. Another Seed gives others. The strands are made when they are shown, so a file keeps only the values.
+The 3D view shows up to 30,000 strands on an object, and 3,500 on one that bends, which are broader for that; a picture has up to 200,000. In a cartoon the line of ink goes around the animal and not around each strand.
+
+Measured on 4 cores of a cloud computer without a graphics card, at 1280 × 720 with 16 samples, from the command to the picture:
+
+| Shot of `./run.sh fur` | Final, with fur | without | Draft, with fur | without |
+| --- | --- | --- | --- | --- |
+| On the lawn | 26 s | 8 s | 9 s | 2 s |
+| On the carpet | 35 s | 12 s | 8 s | 2 s |
+
+In a film at 960 × 540 a frame of the lawn took 15 s with fur and 4 s without, and as a draft 5.5 s and 1.5 s. While a furry dog walks in the 3D view, working out a frame took 13 ms instead of 3 ms.
+
+In a script that is `run fur.add who=Bruno look=Fur length=0.05 tips=0.35 color=0.95,0.7,0.4`, which finds the parts of a character by itself, `run fur.add name=Lawn look=Grass top=true`, `run fur.set name=Lawn length=0.12` and `run fur.remove who=Bruno`. `./run.sh furs` tests all this.
+
+Not yet: wind doesn't move fur, files for other programs leave the strands out, and where it grows can't be painted.
 
 ### Drafts
 
