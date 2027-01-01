@@ -2,7 +2,7 @@
 # Build and run. It says what is missing, and how to install that.
 #
 #   ./run.sh                    BeeModel, in a window, with a few shapes
-#   ./run.sh FILE.bee           the same with a file; a .3dm, .blend, .glb, .gltf, .obj, .stl or .step file is imported
+#   ./run.sh FILE.bee           the same with a file; a .3dm, .blend, .glb, .gltf, .obj, .stl, .step or .3mf file is imported
 #   ./run.sh actions            three friends who walk, wave, sit, jump and dance, all by ready actions: Space plays it
 #   ./run.sh hands              up some steps to a cup, which goes from hand to hand, while somebody comes over a hill: Space plays it
 #   ./run.sh path               a car that winds around cones, a camera and a paper plane on paths, and somebody who walks around a table: Space plays it, Tab and a drag of a point change it at once
@@ -18,6 +18,8 @@
 #   ./run.sh fog                mist that rises in a street, a lamp at night with a halo, and an attic with the sun in beams: F12 makes a picture, which shows all of it
 #   ./run.sh weather            a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry: Shift+Space plays it, F12 makes a picture
 #   ./run.sh trees              every kind of tree, round and with single leaves, ivy on a wall, plants in pots, and a wood of a hundred trees in the wind: Space plays it
+#   ./run.sh game               Mika as a file for games, build/mika.glb, with bones, 26 movements and a face: it opens in Godot and in Blender, and here it plays them one after another
+#   ./run.sh print              a coaster with a bee for a 3D printer, in two colours: it is in build/coaster.3mf for your slicer, and File, Export… makes it again at another size
 #   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
 #   ./run.sh mistakes           a little film with a mistake in each shot but the first: Check, in the Film, finds them, and Repair puts them right
 #   ./run.sh versions           one shot in three versions side by side, playing in step: Use takes one, Keep only drops the others, and Another version begins the next
@@ -109,8 +111,8 @@
 #   ./run.sh sketching [quick]  test sketches in BeeModel, and compare solids and STEP files with beemodelrt's (tools/test_sketching.sh)
 #   ./run.sh materials          test materials and pictures on things in BeeModel, without a window (tools/test_materials.sh)
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
-#   ./run.sh importing          test importing Blender, Rhino, OBJ, STL and STEP files in BeeModel, without a window (tools/test_importing.sh)
-#   ./run.sh exporting          test exporting GLB, OBJ, STL and STEP files from BeeModel, without a window (tools/test_exporting.sh)
+#   ./run.sh importing          test importing Blender, Rhino, OBJ, STL, STEP and 3MF files in BeeModel, without a window (tools/test_importing.sh)
+#   ./run.sh exporting          test exporting GLB, OBJ, STL, STEP, 3MF and USDZ files from BeeModel, without a window (tools/test_exporting.sh)
 #   ./run.sh ai [PART...]       test the assistant, and other AI programs at the controls, without a window (tools/test_ai.sh)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
@@ -155,7 +157,7 @@ if ! command -v blood >/dev/null; then
 fi
 what="${1:-model}"
 shopt -s nocasematch
-if [[ "$what" == *.bee || "$what" == *.3dm || "$what" == *.blend || "$what" == *.glb || "$what" == *.gltf || "$what" == *.obj || "$what" == *.stl || "$what" == *.step || "$what" == *.stp ]]; then what=model; else shift || true; fi
+if [[ "$what" == *.bee || "$what" == *.3dm || "$what" == *.blend || "$what" == *.glb || "$what" == *.gltf || "$what" == *.obj || "$what" == *.stl || "$what" == *.step || "$what" == *.stp || "$what" == *.3mf ]]; then what=model; else shift || true; fi
 shopt -u nocasematch
 # What the C includes, made anew if a source of it changed.
 gen=BeeUi/window/gen/window
@@ -176,6 +178,16 @@ case "$what" in
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
     rhino) build_model; exec build/beemodel BeeModel/rhino/samples/desk.3dm "$@" ;;
+    game)
+        build_model
+        build/beemodel --do "run character.add like=Mika; run file.export path=build/mika.glb objects=Selected clips=all replace=true" >/dev/null
+        echo "run.sh: $PWD/build/mika.glb is for Godot, Blender and other programs; BeeModel shows now what is in it. Space plays it."
+        exec build/beemodel build/mika.glb "$@" ;;
+    print)
+        build_model
+        build/beemodel print --do "run file.export path=build/coaster.3mf replace=true" >/dev/null
+        echo "run.sh: $PWD/build/coaster.3mf is for PrusaSlicer, OrcaSlicer or Bambu Studio."
+        exec build/beemodel print "$@" ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
