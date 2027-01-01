@@ -9,6 +9,8 @@
 #   ./run.sh squash             two who jump and two balls, as usual and as in a drawn cartoon, on every second frame: Space plays it
 #   ./run.sh words              three who do what no ready action does, made from words by NVIDIA's Kimodo: Space plays it, and above the blocks you type what somebody does
 #   ./run.sh get-motion [small] fetch and build the program that makes such movements, 9 GB, into your home; it needs a graphics card (tools/motion.sh)
+#   ./run.sh robin              a boy who was only a drawing, with bones and a mouth: he walks, waves, talks and jumps. Space plays it, and "From a drawing…" in the Library makes another
+#   ./run.sh get-drawing [small] fetch and build the programs that make somebody of a drawing, 18 GB, into your home; they need a graphics card (tools/drawing.sh)
 #   ./run.sh swing              a cat, a rabbit, a robot and a woman with long hair: tails, ears, hair and scarves that swing along, and a wind at the end: Space plays it
 #   ./run.sh animals            a dog walks up to a child and sits down, a horse goes by, and a bird flies from a branch to a hand: Space plays it
 #   ./run.sh sky                one day in a street: morning, noon, evening, sunset and night, each shot with its own time, and then a day that goes by. Space plays it
@@ -82,6 +84,7 @@
 #   ./run.sh swinging           test tails, ears, hair and scarves that swing along, without a window (tools/test_swing.sh)
 #   ./run.sh creatures          test animals on four legs and birds, without a window (tools/test_animals.sh)
 #   ./run.sh skies              test the sky by the time of day, without a window (tools/test_sky.sh)
+#   ./run.sh portraying         test characters from drawings, with a stand-in for the programs that make them, without a window (tools/test_drawing.sh)
 #   ./run.sh fogs               test fog, halos and beams of light, without a window (tools/test_fog.sh)
 #   ./run.sh blurring           test motion blur in pictures and films, without a window (tools/test_blur.sh)
 #   ./run.sh checking           test the check and the repair of shots, by hand and by an AI, without a window (tools/test_checks.sh)
@@ -123,6 +126,7 @@ cd "$(dirname "$0")"
 # That needs nothing of what follows.
 if [[ "${1:-}" == get-voices ]]; then shift; exec tools/voices.sh "$@"; fi
 if [[ "${1:-}" == get-music ]]; then shift; exec tools/music.sh "$@"; fi
+if [[ "${1:-}" == get-drawing ]]; then shift; exec tools/drawing.sh "$@"; fi
 if [[ "${1:-}" == get-motion ]]; then shift; exec tools/motion.sh "$@"; fi
 # Where Blood's installer puts it, if the shell doesn't know that yet.
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
@@ -163,7 +167,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -188,6 +192,7 @@ case "$what" in
     publishing) build_model; tools/test_youtube.sh ;;
     reaching) build_model; tools/test_hands.sh ;;
     wording) build_model; tools/test_words.sh ;;
+    portraying) build_model; tools/test_drawing.sh ;;
     squashing) build_model; tools/test_squash.sh ;;
     swinging) build_model; tools/test_swing.sh ;;
     creatures) build_model; tools/test_animals.sh ;;

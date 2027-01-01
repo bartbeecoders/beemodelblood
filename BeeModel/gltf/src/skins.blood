@@ -1,0 +1,236 @@
+/// Bones in a glTF file. There a bone is only a place, where it turns; here it also goes somewhere: along its Y, to the one that hangs on it. So
+/// each is turned by `turn`, always as much, and all else follows from that.
+namespace bee_gltf
+
+/// A mesh that bones bend: which thing it is, and of which skin.
+struct Boned { thing: u64, skin: u64 }
+/// A bone: of which step, or `NOWHERE` for one that was put above several; which thing it became; the one that it hangs on, among these. `turn`:
+/// from how it is here to how it is there. `bind`: where it was when the mesh was made, and `now` where it is: here, in the scene. `fix`: what is between
+/// it and the one that it hangs on, at rest.
+struct Joint { step: u64, thing: u64, up: Option<u64>, turn: [f64; 16], bind: [f64; 16], now: [f64; 16], fix: [f64; 16] }
+/// The bones of a skin, by their steps, and where they were.
+priv struct Skin { steps: Vec<u64>, binds: Vec<[f64; 16]> }
+
+priv fn place_in(m: [f64; 16]) -> [f64; 3] { [m[12], m[13], m[14]] }
+priv fn seen_from(m: [f64; 16], p: [f64; 3]) -> [f64; 3] {
+    let out: [f64; 3] = [0.0; 3]
+    for r in 0..3 { out[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] }
+    out
+}
+priv fn long_of(v: [f64; 3]) -> f64 { (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() }
+/// The shortest turn that brings Y there.
+priv fn turn_to(way: [f64; 3]) -> [f64; 16] {
+    let n = long_of(way)
+    if !(n > 1.0e-12) { return bee_blend.ONE }
+    let (x, y, z) = (way[0] / n, way[1] / n, way[2] / n)
+    if y < -0.999999 { return bee_blend.spun([0.0, 1.0, 0.0, 0.0]) }
+    bee_blend.spun([1.0 + y, z, 0.0, 0.0 - x])
+}
+/// Up to eight bones can have a part of a point, or more: all of them, by points.
+fn shares_at(d: Data, attributes: u32, count: u64) -> Vec<Vec<(u32, f32)>> {
+    let out: Vec<Vec<(u32, f32)>> = []
+    for set in 0..4u64 {
+        let .Some(a) = d.j.whole(attributes, ["JOINTS_$set"]) else { break }
+        let .Some(b) = d.j.whole(attributes, ["WEIGHTS_$set"]) else { break }
+        let .Some(who) = d.numbers(a) else { break }
+        let .Some(much) = d.numbers(b) else { break }
+        if who.wide != 4 || much.wide != 4 || who.all.len() < count * 4 || much.all.len() < count * 4 { break }
+        if out.is_empty() { for _ in 0..count { out.push([]) } }
+        for i in 0..count * 4 { if much.all[i] > 0.0 && who.all[i] >= 0.0 { out[i / 4].push((who.all[i].to_u32(), much.all[i])) } }
+    }
+    out
+}
+/// Where all steps are as the file has them, without movement.
+fn Reader.at_rest(r: Reader) -> Vec<[f64; 16]> {
+    let now: Vec<[f64; 16]> = Vec.with_capacity(r.steps.len())
+    for s in r.steps { now.push(if s.under < now.len() { bee_blend.times(now[s.under], s.own) } else { s.own }) }
+    now
+}
+priv fn Reader.skin(r: Reader, k: u64, first: Map<u64, u64>) -> Skin {
+    let j: view Json = r.d.j
+    let s = j.one(j.top(), "skins", k)
+    let out = Skin { steps: [], binds: [] }
+    if s == NONE { return out }
+    let binds: Vec<f32> = []
+    if j.whole(s, ["inverseBindMatrices"]) is .Some(i) && r.d.numbers(i) is .Some(m) && m.wide == 16 { binds = m.all }
+    for n in j.list(s, "joints") {
+        let step = first.lookup(j.as_whole(n) ?? NOWHERE) ?? NOWHERE
+        let m = bee_blend.ONE
+        let at = out.steps.len() * 16
+        // The last row says nothing.
+        if at + 16 <= binds.len() { for i in 0..16 { if i % 4 != 3 { m[i] = binds[at + i].to_f64() } } }
+        if bee_blend.undone(m) is .Some(b) { out.binds.push(b) } else {
+            out.binds.push(bee_blend.ONE)
+            step = NOWHERE
+        }
+        out.steps.push(step)
+    }
+    out
+}
+/// Makes bones of what the skins name, and hangs on them what they bend or carry.
+fn Reader.dress(mut r: Reader) {
+    if r.boned.is_empty() { return }
+    let first: Map<u64, u64> = Map.new()
+    for i in 0..r.steps.len() { if !first.contains(r.steps[i].node) { first.insert(r.steps[i].node, i) } }
+    let skins: Map<u64, u64> = Map.new()
+    let all: Vec<Skin> = []
+    let binds: Map<u64, [f64; 16]> = Map.new()
+    for b in r.boned {
+        if skins.contains(b.skin) { continue }
+        skins.insert(b.skin, all.len())
+        let s = r.skin(b.skin, first)
+        for i in 0..s.steps.len() { if s.steps[i] != NOWHERE && !binds.contains(s.steps[i]) { binds.insert(s.steps[i], s.binds[i]) } }
+        all.push(s)
+    }
+    // A step comes after the one that it is under.
+    let now = r.at_rest()
+    let of: Map<u64, u64> = Map.new()
+    let over: Vec<Option<u64>> = []
+    for i in 0..r.steps.len() {
+        let up: Option<u64> = if r.steps[i].under < over.len() { over[r.steps[i].under] } else { .None }
+        if binds.lookup(i) is .Some(b) {
+            of.insert(i, r.joints.len())
+            r.joints.push(Joint { step: i, thing: 0, up, turn: bee_blend.ONE, bind: b, now: now[i], fix: bee_blend.ONE })
+            up = .Some(r.joints.len() - 1)
+        }
+        over.push(up)
+    }
+    r.one_top(all, of)
+    r.aim()
+    let tops: Vec<u64> = []
+    for i in 0..r.joints.len() { tops.push(if r.joints[i].up is .Some(u) { if u < i { tops[u] } else { u } } else { i }) }
+    r.bones_in(tops)
+    for b in r.boned.clone() {
+        let s: view Skin = all[skins.lookup(b.skin) ?? 0]
+        let who: Vec<Option<u64>> = [if of.lookup(k) is .Some(n) { .Some(r.joints[n].thing) } else { .None } for k in s.steps]
+        let top: Option<u64> = .None
+        for k in s.steps { if top.is_none() && of.lookup(k) is .Some(n) { top = .Some(tops[n]) } }
+        let name = r.w.things[b.thing].name.clone()
+        r.w.lost.about(name)
+        let back: Option<[f64; 16]> = if top is .Some(t) { bee_blend.undone(r.joints[t].bind) } else { .None }
+        if top is .Some(t) && back is .Some(k) {
+            // The mesh is where the top one brings it.
+            r.w.things[b.thing].matrix = bee_blend.times(r.joints[t].now, k)
+            r.w.things[b.thing].pullers = who
+            r.w.things[b.thing].changes = [bee_blend.Change { name: "Skeleton", on: true, drawn: true, values: [("soft", [0.0; 3])], thing: .Some(r.joints[t].thing) }]
+            r.hang(b.thing, t)
+        } else { r.w.lost.miss("bones") }
+    }
+    for i in 0..r.theirs.len() {
+        if r.theirs[i].step < over.len() && over[r.theirs[i].step] is .Some(n) {
+            r.theirs[i].on = .Some(n)
+            r.hang(r.theirs[i].thing, n)
+        }
+    }
+    r.w.lost.about("")
+}
+/// It goes along with this bone.
+priv fn Reader.hang(mut r: Reader, thing: u64, on: u64) {
+    let .Some(back) = bee_blend.undone(r.joints[on].now) else { return }
+    r.w.things[thing].group = ""
+    r.w.things[thing].parent = .Some(r.joints[on].thing)
+    r.w.things[thing].own = .Some((bee_blend.times(back, r.w.things[thing].matrix), bee_blend.ONE))
+}
+/// What bends one mesh is one skeleton: if that has several top ones, they get one above them.
+priv fn Reader.one_top(mut r: Reader, all: [Skin], of: Map<u64, u64>) {
+    let tops: Vec<u64> = []
+    for i in 0..r.joints.len() { tops.push(if r.joints[i].up is .Some(u) { tops[u] } else { i }) }
+    let several = false
+    for s in all {
+        let one: Option<u64> = .None
+        for k in s.steps { if of.lookup(k) is .Some(n) { if one is .Some(o) { if tops[n] != o { several = true } } else { one = .Some(tops[n]) } } }
+    }
+    if !several { return }
+    let new = r.joints.len()
+    for i in 0..new { if r.joints[i].up.is_none() { r.joints[i].up = .Some(new) } }
+    r.joints.push(Joint { step: NOWHERE, thing: 0, up: .None, turn: bee_blend.ONE, bind: bee_blend.ONE, now: bee_blend.ONE, fix: bee_blend.ONE })
+}
+/// Turns each to where the next one is, and takes its places over to how things are here.
+priv fn Reader.aim(mut r: Reader) {
+    let n = r.joints.len()
+    let under: Vec<Vec<u64>> = []
+    for _ in 0..n { under.push([]) }
+    for i in 0..n { if r.joints[i].up is .Some(u) { under[u].push(i) } }
+    let at: Vec<[f64; 3]> = [place_in(j.bind) for j in r.joints]
+    for i in 0..n {
+        let to = at[i]
+        let far: f64 = 0.0
+        let end = at[i]
+        for c in under[i] {
+            let d = long_of([at[c][0] - at[i][0], at[c][1] - at[i][1], at[c][2] - at[i][2]])
+            for k in 0..3 { to[k] = to[k] + (at[c][k] - at[i][k]) / under[i].len().to_f64() }
+            if d > far {
+                far = d
+                end = at[c]
+            }
+        }
+        // Where they go apart to all sides, their middle is no way to go.
+        if long_of([to[0] - at[i][0], to[1] - at[i][1], to[2] - at[i][2]]) < far * 0.3 { to = end }
+        if far <= 1.0e-9 && r.joints[i].up is .Some(u) { for k in 0..3 { to[k] = at[i][k] + (at[i][k] - at[u][k]) * 0.5 } }
+        let way: [f64; 3] = [0.0, 0.0, 0.0]
+        if bee_blend.undone(r.joints[i].bind) is .Some(back) { way = seen_from(back, to) }
+        r.joints[i].turn = turn_to(way)
+        r.long.push(long_of(way))
+    }
+    for i in 0..n {
+        let t = r.joints[i].turn
+        r.joints[i].bind = bee_blend.times(turned_up(r.joints[i].bind, false), t)
+        r.joints[i].now = bee_blend.times(turned_up(r.joints[i].now, false), t)
+    }
+}
+/// The things that they are. `tops`: the top one of each.
+priv fn Reader.bones_in(mut r: Reader, tops: [u64]) {
+    let from = r.w.things.len()
+    for i in 0..r.joints.len() { r.joints[i].thing = from + i }
+    let nodes = r.d.j.list(r.d.j.top(), "nodes").to_vec()
+    for i in 0..r.joints.len() {
+        let step = r.joints[i].step
+        let top = tops[i]
+        let name = if step < r.steps.len() && r.steps[step].node < nodes.len() { r.d.j.text(nodes[r.steps[step].node], "name") } else { "Bones" }
+        let rest = bee_blend.ONE
+        if i != top && bee_blend.undone(r.joints[top].bind) is .Some(back) { rest = bee_blend.times(back, r.joints[i].bind) }
+        let long = r.long[i]
+        if !(long > 1.0e-9) { long = 0.1 }
+        let t = bee_blend.Thing { name: if name.is_empty() { "Bone" } else { name }, kind: .Bone(long.to_f32(), rest), matrix: r.joints[i].now }
+        if r.joints[i].up is .Some(u) && bee_blend.undone(r.joints[u].bind) is .Some(back) && bee_blend.undone(r.joints[u].now) is .Some(there) {
+            let fix = bee_blend.times(back, r.joints[i].bind)
+            if bee_blend.undone(fix) is .Some(off) {
+                r.joints[i].fix = fix
+                t.parent = .Some(r.joints[u].thing)
+                t.own = .Some((fix, bee_blend.times(off, bee_blend.times(there, r.joints[i].now))))
+            }
+        }
+        r.w.things.push(t)
+    }
+}
+/// Where the bones are at a frame, and what hangs on them, given where all steps are.
+fn Reader.bones_at(mut r: Reader, f: f32, now: [[f64; 16]], mut there: Vec<[f64; 16]>) {
+    there.clear()
+    for i in 0..r.joints.len() { there.push(if r.joints[i].step < now.len() { bee_blend.times(turned_up(now[r.joints[i].step], false), r.joints[i].turn) } else { r.joints[i].now }) }
+    for i in 0..r.joints.len() {
+        let own = there[i]
+        if r.joints[i].up is .Some(u) {
+            let .Some(a) = bee_blend.undone(there[u]) else { continue }
+            let .Some(b) = bee_blend.undone(r.joints[i].fix) else { continue }
+            own = bee_blend.times(b, bee_blend.times(a, there[i]))
+        }
+        r.w.things[r.joints[i].thing].places.push((f, own))
+    }
+}
+/// Those that hang on a bone and don't move of themselves have no movement of their own.
+fn Reader.calm(mut r: Reader) {
+    let all: Vec<u64> = [j.thing for j in r.joints]
+    for t in r.theirs { if t.on.is_some() { all.push(t.thing) } }
+    for i in all {
+        let p = std.mem.take(mut r.w.things[i].places)
+        if p.is_empty() { continue }
+        let still = true
+        for a in p { for k in 0..16 { if (a.1[k] - p[0].1[k]).abs() > 1.0e-7 * p[0].1[k].abs().max(1.0) { still = false } } }
+        if !still {
+            r.w.things[i].places = p
+            continue
+        }
+        // It stands as the movement has it.
+        if r.w.things[i].own is .Some(o) { r.w.things[i].own = .Some((o.0, p[0].1)) } else { r.w.things[i].matrix = p[0].1 }
+    }
+}
