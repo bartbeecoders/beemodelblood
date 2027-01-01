@@ -73,7 +73,10 @@ fi
 film="run render.set width=160 height=91 samples=8 bounces=2"
 said="$(do_it moving --do "$film; run render.film path=~/m.png start=20 end=22; run render.told; run render.film path=~/m.png start=19 end=23; run render.told; run time.go to=22; key F12; run render.save path=~/at22.png; try render.film path=~/m.txt; try render.film path=~/m.png start=9 end=3; run render.film path=~/no/m.mp4; run render.told")"
 has "The film is ready: 3 pictures in $tmp/m"; has "The film is ready: 2 pictures in $tmp/m; 3 were there already"; has "has to end with .mp4"; has "the last frame comes before the first"; has "The film wasn't finished: there is no folder $tmp/no"
-[[ "$(ls "$tmp/m" | tr '\n' ' ')" == "m_0019.png m_0020.png m_0021.png m_0022.png m_0023.png " ]] || fail "the pictures of the film: $(ls "$tmp/m")"
+# Things bounce there, so what is heard lies beside the pictures; without bumps there are only the pictures.
+[[ "$(ls "$tmp/m" | tr '\n' ' ')" == "m.wav m_0019.png m_0020.png m_0021.png m_0022.png m_0023.png " ]] || fail "the pictures of the film: $(ls "$tmp/m")"
+do_it moving --do "$film; run sound.effects bumps=0; run render.film path=~/quiet.png start=19 end=20" >/dev/null
+[[ "$(ls "$tmp/quiet" | tr '\n' ' ')" == "quiet_0019.png quiet_0020.png " ]] || fail "the pictures of the silent film: $(ls "$tmp/quiet")"
 cmp "$tmp/m/m_0022.png" "$tmp/at22.png" || fail "a frame of the film isn't what F12 makes of it"
 ! cmp -s "$tmp/m/m_0020.png" "$tmp/m/m_0022.png" || fail "nothing moves in the film"
 echo "ok: a film as pictures, which goes on where it was stopped"

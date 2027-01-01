@@ -15,7 +15,7 @@ size=(--size 1600x1000)
 said="$(do_it effects "${size[@]}" --do 'wait 1; run app.layout kind=Actions; wait 1; run app.tab name=Film; wait 1; dump; reveal Feet; click Feet; wait 1; click Boots; wait 1; run sound.list; key ctrl+z; wait 1; run sound.list; run select.object name=Lawn; run app.tab name=Object; wait 1; dump; reveal Sounds like; click Sounds like; wait 1; click Snow; wait 1; run sound.list')"
 has 'slider "Footsteps" 1.00'; has 'slider "Bumps" 1.00'; has 'place "Taps" '; has 'menu "Feet" Shoes'; has 'as="Boots"'; has 'menu "Sounds like" As it looks: grass'; has 'name="Lawn" as="Snow"'
 [[ "$(grep -c 'as="Boots"' <<<"$said")" == 1 ]] || fail "undo keeps the boots: $said"
-said="$(do_it effects "${size[@]}" --do 'wait 1; run app.tab name=Film; wait 1; move 500 815; press left; release left; wait 1; dump; click Footsteps; key ctrl+a; type 0.5; key Enter; wait 1; run sound.list')"
+said="$(do_it effects "${size[@]}" --do 'wait 1; run app.tab name=Film; wait 1; move 500 815; press left; release left; wait 1; dump; reveal Footsteps; click Footsteps; key ctrl+a; type 0.5; key Enter; wait 1; run sound.list')"
 has 'slider "Makes room" 0.60'; has 'steps=0.5 bumps=1'
 echo "ok: footsteps, bumps and room are in the panels, and can be undone"
 
