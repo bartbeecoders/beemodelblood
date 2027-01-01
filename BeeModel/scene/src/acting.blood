@@ -17,6 +17,9 @@ struct Move {
     toes: [f32; 2] = [0.0, 0.0]
     /// How high its way is at each half step: see `heights_along`.
     high: Vec<f32> = []
+    /// How they stand at each picture of a movement that was made from words; and whether they stay as they are at its end, as one who fell.
+    poses: Vec<Figure> = []
+    stays: bool = false
 }
 /// Everything that somebody does, and on what ground.
 struct Part { b: Build, rate: f32, moves: Vec<Move>, signs: Vec<bee_files.Act>, grips: Vec<Hands> = [], touches: Vec<Feels> = [], mouth: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }, ground: Ground = Ground {} }
@@ -147,6 +150,10 @@ priv fn Move.step_at(m: Move, b: Build, rate: f32, f: f32) -> f32 {
 priv fn flown(m: Move, f: f32) -> f32 { ((f - m.act.start.to_f32()) / lasts(m.act) - 0.3) / 0.42 }
 priv fn Part.spot(p: Part, k: u64, f: f32) -> Stance {
     let m: view Move = p.moves[k]
+    if !m.poses.is_empty() {
+        let g = m.posed(f)
+        return Stance { at: g.at, yaw: g.yaw }
+    }
     if m.act.kind == JUMP {
         let u = flown(m, f)
         return Stance { at: between_places(m.from.at, m.to.at, u.max(0.0).min(1.0)), yaw: mix_of(m.from.yaw, m.to.yaw, smooth(u / 0.7 + 1.0)) }
@@ -175,6 +182,7 @@ priv fn in_between(u: f32, edge: f32) -> f32 { smooth(u / edge) * smooth((1.0 - 
 priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
     let m: view Move = p.moves[k]
     let b: view Build = p.b
+    if !m.poses.is_empty() { return m.posed(f) }
     let at = p.spot(k, f)
     let fig = b.stands(at.at, at.yaw)
     if m.way.is_empty() && m.act.kind != JUMP { b.plants(p.ground, mut fig, 1.0) }
@@ -183,7 +191,7 @@ priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
     let leg = b.leg()
     let much = m.act.much
     match m.act.kind {
-        STAND => {
+        STAND | DO => {
             fig.chest = at3(1.3 * swings(t / 3.6), 0.0, 0.0)
             fig.lift = at3(0.022 * leg * swings(t / 6.4), 0.0, 0.0)
             fig.hip.y = 1.6 * swings(t / 6.4)
@@ -423,18 +431,21 @@ fn Part.body(p: Part, n: u64, home: Stance, f: f32) -> Figure {
     p.b.plants(p.ground, mut fig, 1.0)
     for k in 0..n {
         let a = p.moves[k].act
-        if a.start.to_f32() > f || act_end(a).to_f32() + a.blend.to_f32() < f { continue }
+        let stays = p.moves[k].stays
+        if a.start.to_f32() > f || (act_end(a).to_f32() + a.blend.to_f32() < f && !stays) { continue }
         let on = comes(a, f)
-        let left = remains(a, f)
+        let left = if stays { 1.0 } else { remains(a, f) }
         // Where it stops it stays.
         let g = p.does(k, f)
         fig.toward(g, on * left)
         for side in 0..2 {
             let off = p.moves[k].feet[side].times(1.0 - on)
             let mine = g.feet[side].plus(off)
+            let far = mine.minus(fig.feet[side]).length()
             fig.feet[side] = between_places(fig.feet[side], mine, left)
-            fig.toes[side] = mix_of(fig.toes[side], g.toes[side] + p.moves[k].toes[side] * (1.0 - on), left)
-            fig.aims[side] = fig.aims[side] + turn_between(fig.aims[side], g.aims[side]) * left
+            // A foot that has to go elsewhere for it, or from there, is lifted.
+            if g.free > 0.0 { fig.feet[side].z += (far * left * (1.0 - left) + off.length() * on).min(0.12 * p.b.leg() * p.b.k) }
+            fig.sole_to(side, g.toes[side] + p.moves[k].toes[side] * (1.0 - on), g.rolls[side], g.aims[side], left, g.free > 0.0)
         }
     }
     fig
@@ -479,6 +490,7 @@ priv fn ground_for(s: Scene, p: bee_files.Player) -> Ground {
     let far = b.tall * b.k * 1.5
     for a in s.acts_of(p.folder) {
         let i = aim_of(s, a)
+        if a.kind == DO && s.feat_at(a.toward) is .Some(n) { far += feat_reach(s.feats[n]) * b.leg() * b.k }
         if i is .Some(k) { all.push(place_at(s, k, act_end(a)).point(Vec3.zero())) } else if a.at is .Some(v) { all.push(Vec3.of(v)) } else if a.kind == WALK || a.kind == RUN || a.kind == SNEAK { far += a.length.to_f32() / s.film.rate * b.leg() * b.k * gait_of(a.kind).long * steps_a_second(b, gait_of(a.kind)) }
         if a.kind == HOLD && a.at is .Some(v) { all.push(Vec3.of(v)) }
     }
@@ -515,8 +527,10 @@ priv fn move_for(s: Scene, b: Build, a: bee_files.Act, from: Stance, rate: f32, 
             m.way = way_to(b, from, to.at, .Some(to.yaw), g)
             m.seat = .Some(seat)
         }
+        DO => if s.feat_at(a.toward) is .Some(n) && !s.feats[n].data.is_empty() { feat_acted(s.feats[n], b, mut m, stop_at(s, b, a, from, f), rate, ground) }
         _ => {}
     }
+    if !m.poses.is_empty() { return m }
     m.high = heights_along(b, ground, m.way, a.to.is_none() && a.at.is_some())
     if !m.high.is_empty() {
         let last = m.way.len() - 1
@@ -531,6 +545,7 @@ priv fn move_for(s: Scene, b: Build, a: bee_files.Act, from: Stance, rate: f32, 
 /// How many frames an action takes, if it has its own pace.
 pub fn Scene.act_wants(s: Scene, folder: u32, a: bee_files.Act) -> i32 {
     let usual = (ACTIONS[a.kind.to_u64()].seconds * s.film.rate).round().max(1.0).to_i32()
+    if a.kind == DO { return if s.feat_at(a.toward) is .Some(n) { std.num.clamp((feat_lasts(s.feats[n]) * s.film.rate).round().to_i32(), 1, ACT_LASTS) } else { usual } }
     if !(ACTIONS[a.kind.to_u64()].goes || a.kind == TURN || a.kind == SIT) { return usual }
     let p = if s.player_of(folder) is .Some(k) { s.movie.players[k].clone() } else { bee_files.Player { folder } }
     if s.player_of(folder).is_none() && s.root_of(folder) is .Some(r) {

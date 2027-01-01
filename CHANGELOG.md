@@ -2,6 +2,19 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.32.0] - 2027-01-01
+
+Movement from words: write what somebody does when no ready action fits, as "sneaks in and trips". `./run.sh words` opens a sample with five such movements.
+
+- In the Actions, above the blocks, is a field for it: type and press Enter, and the character does it from the frame that is shown on. The menu Add has Do what you write for it too.
+- The movements are made by Kimodo, NVIDIA's free model, on your own graphics card. `./run.sh get-motion` fetches it once, 9.3 GB, and builds the program for it. Nothing that you write leaves your computer, and films with it may earn money.
+- "Limps forward, then sits down on the ground" is made as two parts that go over into each other. Write in English, for thirty seconds at most.
+- It fits every character: steps are as long as the legs, feet that stand don't slide, and who falls lies on the ground and stays there until the next action. It can end at a place or at somebody.
+- It is a block as any other action. Hands can hold something meanwhile, and faces have their moods.
+- Another way, in Properties, makes the same words once more, otherwise. Undo brings the one before back.
+- The file keeps each movement, so a film plays on any computer, also without Kimodo.
+- `act=Do words=".."` for `action.add` and `action.set`, and `action.again`, for scripts and the assistant.
+
 ## [0.30.1] - 2027-01-01
 
 End puts what is selected on the ground.

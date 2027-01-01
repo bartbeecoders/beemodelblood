@@ -1,0 +1,181 @@
+/// Who makes the movements that are asked for by words: a program beside this one, kimodo.cpp with NVIDIA's Kimodo. `run.sh get-motion` brings both, and nothing of it goes to
+/// anybody else's computer. It is started when there is something to make, and as it takes a while to begin it stays for a minute, for the next one.
+namespace beemodel
+
+struct Moving {
+    /// Where it is, or would be; the program, or "" if it isn't all there; and when that was looked at.
+    folder: str = ""
+    maker: str = ""
+    looked: f64 = -1000.0
+    /// What is made now, and where that comes.
+    doing: Option<bee_files.Feat> = .None
+    place: str = ""
+    count: u64 = 0
+    /// What came, while the user is in the middle of something.
+    came: Option<Came> = .None
+    /// It runs; and since when it has had nothing to do.
+    on: bool = false
+    idle: f64 = 0.0
+    began: f64 = 0.0
+    told: u64 = 0
+    /// Something is new to see.
+    news: bool = false
+}
+struct Came { id: u32, places: Vec<f32>, turns: Vec<f32> }
+/// How often it goes over a movement: what NVIDIA does.
+const FEAT_STEPS: u32 = 100
+/// So many seconds it stays with nothing to do.
+const FEAT_STAYS: f64 = 60.0
+const FEAT_MODELS: [str; 3] = ["soma.gguf", "text/text.gguf", "text/tokenizer.gguf"]
+fn motion_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BEE_MOTION") is .Some(d) && d.starts_with("/") { return d.clone() }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(d) && d.starts_with("/") { return "$d/beemodel-blood/motion" }
+    if std.sys.Env.var("HOME") is .Some(h) && h.starts_with("/") { return "$h/.local/share/beemodel-blood/motion" }
+    ""
+}
+priv fn find_maker(folder: str) -> str needs { std.sys.Fs } {
+    if folder.is_empty() { return "" }
+    for n in FEAT_MODELS { if kind_of("$folder/$n") != .Some(.File) { return "" } }
+    if kind_of("$folder/engine/bin/kmd-generate") == .Some(.File) { "$folder/engine/bin/kmd-generate" } else { "" }
+}
+/// The sentences as files, and the line that asks for it.
+priv fn ask_maker(place: str, f: bee_files.Feat) -> Option<str> needs { std.sys.Fs } {
+    clear_place(place)
+    if (try std.sys.Fs.create_dir(place)).is_err() { return .None }
+    let line = "${bee_ops.FEAT_JOINS}\t$FEAT_STEPS\t${f.seed}\t$place"
+    let all = bee_ops.feat_prompts(f)
+    for i in 0..all.len() {
+        if (try std.sys.Fs.write("$place/$i.txt", std.bytes.of_str(all[i].0))).is_err() { return .None }
+        line.push("\t${all[i].1}\t$place/$i.txt")
+    }
+    .Some(line)
+}
+priv fn clear_place(place: str) needs { std.sys.Fs } {
+    if place.is_empty() || kind_of(place).is_none() { return }
+    for n in ["root_positions.f32", "local_rotations_xyzw.f32"] { let _ = try std.sys.Fs.remove("$place/$n") }
+    for i in 0..40u64 { if kind_of("$place/$i.txt").is_some() { let _ = try std.sys.Fs.remove("$place/$i.txt") } }
+    let _ = try std.sys.Fs.remove(place)
+}
+priv fn what_came(place: str, id: u32) -> Option<Came> needs { std.sys.Fs } {
+    let .Ok(p) = move try std.sys.Fs.read("$place/root_positions.f32") else { return .None }
+    let .Ok(t) = move try std.sys.Fs.read("$place/local_rotations_xyzw.f32") else { return .None }
+    .Some(Came { id, places: bee_ops.reals_from(p), turns: bee_ops.reals_from(t) })
+}
+/// After each pass, and when the one that makes them says something.
+fn carry_feats(mut m: Model, h: bee_link.Helper, g: Ground) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let clock = std.sys.Clock.now().to_f64() / 1.0e9
+    if m.feats.maker.is_empty() && clock - m.feats.looked > 2.0 {
+        m.feats.looked = clock
+        m.feats.maker = find_maker(m.feats.folder)
+        m.doc.ed.has_feats = !m.feats.maker.is_empty()
+    }
+    hear_maker(mut m, h, clock)
+    if std.mem.take(mut m.feats.came) is .Some(c) {
+        match m.doc.ed.was_made(c.id, c.places, c.turns) {
+            .None => m.feats.came = .Some(move c)
+            .Some(r) => {
+                match r { .Ok(t) => if !t.is_empty() { m.doc.ed.say(t, false) }, .Err(why) => m.doc.ed.say("No movement came of it: $why", true) }
+                m.view.changed()
+                m.feats.news = true
+            }
+        }
+    }
+    if m.feats.doing is .Some(f) {
+        // Nobody wants it any more: it ends what it is at, and that is dropped.
+        let past = (clock - m.feats.began).max(0.0).to_u64()
+        if past != m.feats.told && m.doc.ed.feats_wanted().any({ o => o.id == f.id }) {
+            m.feats.told = past
+            m.doc.ed.say("Making the movement \"${bee_ops.on_a_line(f.words, 60)}\": $past s", false)
+            m.feats.news = true
+        }
+        return
+    }
+    if m.feats.came.is_some() { return }
+    let l = m.doc.ed.feats_wanted()
+    if l.is_empty() {
+        if m.feats.on && clock - m.feats.idle > FEAT_STAYS { h.hush() }
+        return
+    }
+    if m.feats.maker.is_empty() {
+        for f in l { m.doc.ed.rest_feat(f.id) }
+        return
+    }
+    if !m.feats.on {
+        // It reads the words in parts, so that no more than about 3 GB of the card are taken.
+        h.start(bee_link.Start { words: [m.feats.maker.clone(), "--server", "${m.feats.folder}/soma.gguf", "${m.feats.folder}/text/text.gguf"], folder: "", env: g.env.clone() })
+        m.feats.on = true
+    }
+    m.feats.count += 1
+    m.feats.place = "${m.feats.folder}/.made-${g.pid}-${m.feats.count}"
+    let .Some(line) = ask_maker(m.feats.place, l[0]) else {
+        m.doc.ed.rest_feat(l[0].id)
+        m.doc.ed.say("No movement can be made: ${m.feats.folder} can't be written to", true)
+        m.feats.news = true
+        return
+    }
+    h.say(line)
+    m.feats.doing = .Some(l[0].clone())
+    m.feats.began = clock
+    m.feats.told = 1_000_000
+}
+priv fn hear_maker(mut m: Model, h: bee_link.Helper, clock: f64) needs { std.sys.Fs } {
+    if !m.feats.on { return }
+    for line in h.hear() {
+        let .Some(f) = std.mem.take(mut m.feats.doing) else { continue }
+        m.feats.idle = clock
+        if line.starts_with("OK\t") && what_came(m.feats.place, f.id) is .Some(c) { m.feats.came = .Some(move c) } else {
+            m.doc.ed.rest_feat(f.id)
+            m.doc.ed.say("The movement can't be made: ${if line.starts_with("ERR\t") { bee_ops.on_a_line(line[4..], 200) } else { "nothing came of it" }}", true)
+            m.feats.news = true
+        }
+        clear_place(m.feats.place)
+    }
+    if !h.ended() { return }
+    m.feats.on = false
+    if std.mem.take(mut m.feats.doing) is .Some(f) {
+        m.doc.ed.rest_feat(f.id)
+        m.doc.ed.say("The movement can't be made: ${last_line(h.wrong())}", true)
+        m.feats.news = true
+        clear_place(m.feats.place)
+    }
+}
+fn Moving.works(m: Moving) -> bool { m.doing.is_some() || m.came.is_some() }
+
+// ---- in the Actions and in Properties
+const DO_FIELD: str = "What they do"
+/// Above the blocks: what is typed there somebody does from the frame that is shown on.
+fn feat_field(mut m: Model, mut u: bee_ui.Ui, other: u32) {
+    if !m.deeds.types && !u.types() && m.deeds.words.is_empty() || m.doc.ed.scene.folder(m.deeds.whose).is_none() { m.deeds.whose = 0 }
+    let who = if m.deeds.whose != 0 { m.deeds.whose } else { other }
+    let name = bee_ops.folder_called(m.doc.ed.scene, who)
+    if std.mem.replace(mut m.deeds.types, false) { u.type_into(DO_FIELD) }
+    let words = m.deeds.words.clone()
+    let r = u.slot(260.0)
+    if u.field_in(r, DO_FIELD, mut words, "Or type what $name does", false) {
+        m.deeds.words = words.clone()
+        if !words.trim().is_empty() && m.run(u, "action.add who=${bee_commands.quoted(name)} act=Do start=${m.doc.ed.scene.frame()} words=${bee_commands.quoted(words.trim())}").is_ok() {
+            m.deeds.words = ""
+            show_film_tab(mut m)
+        }
+    }
+    u.tip("In English, as \"sneaks in and trips\": a movement is made of that, on this computer, and $name does it from the frame that is shown on. ${if m.doc.ed.has_feats { "It takes up to a minute or so" } else { "That needs the program for it once: ./run.sh get-motion in a terminal" }}")
+}
+fn feat_values(mut m: Model, mut u: bee_ui.Ui, who: u32, a: bee_files.Act) {
+    let .Some(k) = m.doc.ed.scene.feat_of(a) else { return }
+    let f = m.doc.ed.scene.feats[k].clone()
+    let about = "id=${a.id} who=${bee_commands.quoted(bee_ops.folder_called(m.doc.ed.scene, who))}"
+    let words = f.words.clone()
+    if u.field("Words", mut words, "What they do", false) && words.trim() != f.words && !words.trim().is_empty() { let _ = m.run(u, "action.set $about words=${bee_commands.quoted(words.trim())} seconds=${a.length.to_f32() / m.doc.ed.scene.film.rate}") }
+    u.tip("In English, and what one does, not why: \"limps forward, then sits down on the ground\". Other words make another movement, as long as this one")
+    let waits = f.data.is_empty()
+    let wanted = waits && m.doc.ed.feats_wanted().any({ o => o.id == f.id })
+    u.fact("Movement", if !waits { "Made, ${bee_ops.in_short((bee_scene.feat_lasts(f) * 10.0).round() / 10.0)} s" } else if wanted { "Being made" } else { "Not made yet" })
+    if !wanted {
+        if u.button(if waits { "Make it" } else { "Another way" }) { let _ = m.run(u, "action.again $about") }
+        u.tip(if m.doc.ed.has_feats { "The same words done in another way, and made for the length that it has now. Undo brings this one back" } else { "That needs the program for it once: ./run.sh get-motion in a terminal" })
+    }
+    if m.doc.ed.scene.feat_lacks(who, a) is .Some(far) { if far >= 0.3 {
+        u.fact("Ends short by", "${bee_ops.in_short((far * 10.0).round() / 10.0)} m")
+        u.tip("The movement doesn't get that far: begin nearer, or Walk there first")
+    } }
+}
