@@ -1,0 +1,151 @@
+/// Landscapes, by commands.
+namespace bee_ops
+
+priv fn land_kind_told(kind: u32) -> str { bee_scene.LANDS[kind.to_u64()] }
+priv fn land_told(l: bee_scene.Land) -> str {
+    let out = "landscape kind=${land_kind_told(l.kind)} size=${in_short(l.size[0])},${in_short(l.size[1])} height=${in_short(l.height)} seed=${l.seed} apart=${in_short(l.apart)} flat=${in_short(l.flat)}"
+    if l.may_lake() && l.lake > 0.0 { out.push(" lake=${in_short(l.lake)}") }
+    out.push(" rough=${in_short(l.rough)} cells=${l.cells} look=${bee_scene.LAND_LOOKS[l.look.to_u64()]}")
+    out
+}
+/// Numbers with commas between them, as 12,-4.
+priv fn numbers_read(text: str) -> Option<Vec<f32>> {
+    let out: Vec<f32> = []
+    for w in text.split(",") { let v = std.num.parse_f64(w.trim()) ?? std.f64.NAN; if v.is_finite() { out.push(v.to_f32()) } else { return .None } }
+    .Some(out)
+}
+priv fn land_given(g: bee_commands.Given, had: bee_scene.Land) -> Result<bee_scene.Land, str> {
+    let l = had
+    if g.text("size") is .Some(t) {
+        let .Some(v) = numbers_read(t) else { return .Err("size is as 200, or as 300,150: metres along X and Y") }
+        if v.is_empty() || v.len() > 2 { return .Err("size is as 200, or as 300,150: metres along X and Y") }
+        l.size = [v[0], v[v.len() - 1]]
+    }
+    l.height = g.number("height") ?? l.height
+    l.apart = g.number("apart") ?? l.apart
+    l.flat = g.number("flat") ?? l.flat
+    l.lake = g.number("lake") ?? l.lake
+    l.rough = g.number("rough") ?? l.rough
+    if g.number("seed") is .Some(v) {
+        if !(v >= 0.0 && v <= 1.0e6 && v.floor() == v) { return .Err("seed is a whole number from 0 to 1000000") }
+        l.seed = v.to_u32()
+    }
+    if g.number("cells") is .Some(v) {
+        if !(v >= bee_scene.CELLS_LEAST.to_f32() && v <= bee_scene.CELLS_MOST.to_f32()) { return .Err("cells is from ${bee_scene.CELLS_LEAST} to ${bee_scene.CELLS_MOST}") }
+        l.cells = v.round().to_u32()
+    }
+    if g.text("look") is .Some(t) { l.look = (bee_scene.LAND_LOOKS.find_index({ n => n == t }) ?? 0).to_u32() }
+    if g.number("lake") is .Some(v) && v > 0.0 && !l.may_lake() { return .Err("${if l.kind == bee_scene.ISLAND { "an island has the sea" } else { "a backdrop is only seen from far away" }}: a lake is for hills, mountains and dunes") }
+    if !l.is_sound() { return .Err("size is from 1 to 20000 metres, height to 5000, lake 0 or from 0.5 to 5000, flat to 10000, and rough from 0 to 1") }
+    .Ok(l)
+}
+/// One by its name, or else the active one, or the only one.
+priv fn land_named_in(s: bee_scene.Scene, name: Option<str>) -> Result<u64, str> {
+    let all = s.lands()
+    if name is .Some(t) {
+        if all.find_index({ i => s.objects[i].name == t.trim() }) is .Some(k) { return .Ok(all[k]) }
+        return .Err("no landscape is called ${t.trim()}${if all.is_empty() { "" } else { ": there are ${few([s.objects[i].name.clone() for i in all])}" }}")
+    }
+    if s.active is .Some(i) && all.contains(i) { return .Ok(i) }
+    if all.len() == 1 { return .Ok(all[0]) }
+    .Err(if all.is_empty() { "there is no landscape: terrain.add makes one" } else { "which one? There are ${few([s.objects[i].name.clone() for i in all])}" })
+}
+/// The set of that name, or else what is meant by it.
+priv fn place_or_thing(s: bee_scene.Scene, name: str) -> Result<(Vec<u64>, u32), str> {
+    if role_named(s, name, bee_scene.PLACE) is .Ok(f) { return .Ok((s.in_folder(f), f)) }
+    match thing_named(s, name) { .Ok(t) => .Ok((t.0.clone(), if t.0.is_empty() { 0 } else { set_around(s, t.0[0]) })), .Err(why) => .Err(why.clone()) }
+}
+priv fn terrain_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "terrain.add" => add_terrain(mut s, g)
+        "terrain.set" => {
+            let i = match land_named_in(s, g.text("name")) { .Ok(i) => i, .Err(why) => return .Err(why.clone()) }
+            let had = s.land(i) ?? bee_scene.Land.new(0)
+            if g.text("kind") is .Some(t) { had.kind = bee_scene.land_named(t) ?? had.kind }
+            let l = match land_given(g, had) { .Ok(l) => l, .Err(why) => return .Err(why.clone()) }
+            if !s.is_as_made(i) && g.flag("anew") != .Some(true) { return .Err("${s.objects[i].name} was shaped by hand since it was made, and that would be lost: anew=true makes it anew all the same") }
+            s.set_land(i, l)
+            .Ok("${s.objects[i].name} is a ${land_told(l)}")
+        }
+        "terrain.put" => put_on_land(mut s, g)
+        _ => {
+            let why = "at is a place as 12,-4, along X and Y"
+            let .Some(v) = numbers_read(g.text("at") ?? "") else { return .Err(why) }
+            if v.len() < 2 || v.len() > 3 { return .Err(why) }
+            let i = match land_named_in(s, g.text("on")) { .Ok(i) => i, .Err(w) => return .Err(w.clone()) }
+            let .Some(z) = s.top_of(i, v[0], v[1]) else { return .Err("${s.objects[i].name} doesn't go as far as that") }
+            .Ok("${s.objects[i].name} is at ${in_short(v[0])},${in_short(v[1])},${in_short((z * 1000.0).round() / 1000.0)}")
+        }
+    }
+}
+priv fn add_terrain(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let kind = bee_scene.land_named(g.text("kind") ?? "") ?? 0
+    let new = bee_scene.Land.new(kind)
+    let at = vector(g, "at") ?? bee_scene.Vec3.zero()
+    let folder: u32 = 0
+    if g.text("around") is .Some(n) {
+        if g.vector("at").is_some() { return .Err("give one of around and at") }
+        let (ids, f) = match place_or_thing(s, n) { .Ok(r) => r, .Err(why) => return .Err(why.clone()) }
+        let .Some(r) = s.land_around(ids, new) else { return .Err("there is nothing to see of ${n.trim()}") }
+        new = r.0
+        at = r.1
+        folder = f
+    }
+    let l = match land_given(g, new) { .Ok(l) => l, .Err(why) => return .Err(why.clone()) }
+    let name = (g.text("name") ?? bee_scene.LANDS[kind.to_u64()]).trim().clone()
+    if !is_name(name) { return .Err(NO_NAME) }
+    let toon = s.usual_toon()
+    let i = s.add_land(name, l, at)
+    let all = s.with_children([i])
+    if folder != 0 { s.put_in_folder(all, folder) }
+    if toon is .Some(t) { let _ = s.draw_like(all, t) }
+    s.settle(true)
+    let low = l.flat > 0.0 && kind != bee_scene.BACKDROP
+    .Ok("${s.objects[i].name} is ${in_short(l.size[0])} by ${in_short(l.size[1])} metres, at ${in_short(at.x)},${in_short(at.y)},${in_short(at.z)}${if low { ", and flat for ${in_short((l.flat * 10.0).round() / 10.0)} metres around that" } else { "" }}")
+}
+priv fn put_on_land(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let i = match land_named_in(s, g.text("on")) { .Ok(i) => i, .Err(why) => {
+        // What is active is what shall stand on it.
+        return .Err(if s.lands().len() > 1 { "say with on which landscape: there are ${few([s.objects[k].name.clone() for k in s.lands()])}" } else { why.clone() })
+    } }
+    let deep = g.number("deep") ?? 0.0
+    // All that stays together is one: a character, a group, and what hangs on something.
+    let parts: Vec<Vec<u64>> = []
+    if g.text("name") is .Some(n) {
+        let t = match thing_named(s, n) { .Ok(t) => t, .Err(why) => return .Err(why.clone()) }
+        parts.push(t.0.clone())
+    } else {
+        let done: Set<u64> = Set.new()
+        for k in s.selected() {
+            if k == i || done.contains(k) { continue }
+            let top = k
+            while s.objects[top].hung is .Some(h) { top = h.to }
+            let all = if s.somebody_of(k) is .Some(f) { s.in_folder(f) } else if !s.objects[top].group.is_empty() { let t = s.objects[top].group.clone(); s.with_children([o for o in 0..s.objects.len() if s.is_there(o) && s.objects[o].group == t]) } else { s.with_children([top]) }
+            if top == i || all.contains(i) { continue }
+            for a in all { let _ = done.insert(a) }
+            parts.push(all)
+        }
+    }
+    if parts.is_empty() { return .Err("select what shall stand on ${s.objects[i].name}") }
+    let n: u64 = 0
+    for p in parts {
+        if p.contains(i) { return .Err("${s.objects[i].name} can't stand on itself") }
+        let .Some(b) = s.extent(p) else { continue }
+        let .Some(z) = s.top_of(i, (b.0.x + b.1.x) * 0.5, (b.0.y + b.1.y) * 0.5) else { continue }
+        for k in p {
+            if s.objects[k].hung is .Some(h) && p.contains(h.to) { continue }
+            s.touch_place(k)
+            s.objects[k].at.z += z - deep - b.0.z
+        }
+        n += 1
+    }
+    if n == 0 { return .Err("${s.objects[i].name} doesn't go as far as that") }
+    s.settle(true)
+    .Ok(if n == 1 { "It stands on ${s.objects[i].name}" } else { "$n stand on ${s.objects[i].name}" })
+}
+/// The set that a new landscape belongs under: that of what is active, or else that of the shot, or the only one.
+pub fn Editor.set_here(e: Editor) -> Option<str> {
+    let f: u32 = if e.scene.active is .Some(i) && e.scene.is_there(i) { set_around(e.scene, i) } else { 0 }
+    if f == 0 { f = only_set_of(e.scene) }
+    if f == 0 { .None } else { .Some(e.scene.name_of_folder(f)) }
+}

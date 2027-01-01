@@ -1,0 +1,474 @@
+/// Landscapes that are made of a few numbers: hills, mountains, dunes, an island, and a row of hills for far behind. The same numbers give the same
+/// landscape on every computer. What comes of them is an ordinary mesh, which brushes change and on which somebody walks.
+namespace bee_scene
+
+pub const LANDS: [str; 5] = ["Hills", "Mountains", "Dunes", "Island", "Backdrop"]
+pub const HILLS: u32 = 0
+pub const MOUNTAINS: u32 = 1
+pub const DUNES: u32 = 2
+pub const ISLAND: u32 = 3
+/// A row of hills for far behind.
+pub const BACKDROP: u32 = 4
+/// What the water of one is: it hangs on it, and goes where that says.
+const WATER: u32 = 99
+/// The colours of it.
+pub const LAND_LOOKS: [str; 4] = ["Summer", "Autumn", "Winter", "Desert"]
+pub fn land_named(name: str) -> Option<u32> {
+    let want = std.text.lower(name.trim())
+    if LANDS.find_index({ n => std.text.lower(n) == want }) is .Some(k) { .Some(k.to_u32()) } else { .None }
+}
+/// The fewest and the most squares along its longer side.
+pub const CELLS_LEAST: u32 = 8
+pub const CELLS_MOST: u32 = 600
+/// So far below the shore the water of a lake is; and that of the sea at most below the flat place of an island.
+const LAKE_LIES: f32 = 0.25
+const SEA_LIES: f32 = 1.5
+
+@derive(Copy, Eq)
+pub struct Land {
+    pub kind: u32
+    /// Another number is another landscape of the same sort.
+    pub seed: u32 = 1
+    /// How long it is along X and Y, in metres.
+    pub size: [f32; 2] = [200.0, 200.0]
+    /// How high its highest place is.
+    pub height: f32 = 20.0
+    /// How far it is from one hill to the next, about. 0: as fits the height.
+    pub apart: f32 = 0.0
+    /// How far from the middle it is flat, for what happens there. Of a backdrop: how far from its front.
+    pub flat: f32 = 12.0
+    /// How large a lake behind that is, from its middle to the shore. 0: none.
+    pub lake: f32 = 0.0
+    /// How much small there is on the large: 0 is smooth, and 1 rough.
+    pub rough: f32 = 0.5
+    pub cells: u32 = 200
+    pub look: u32 = 0
+    /// That of the mesh that was made of it: another one was shaped by hand since.
+    pub mark: u64 = 0
+}
+/// As one that is asked for without any numbers.
+pub fn Land.new(kind: u32) -> Land {
+    match kind {
+        1 => Land { kind, size: [600.0, 600.0], height: 140.0, flat: 30.0, cells: 260 }
+        2 => Land { kind, height: 7.0, flat: 8.0, rough: 0.3, look: 3 }
+        3 => Land { kind, size: [160.0, 160.0], height: 8.0, flat: 8.0 }
+        4 => Land { kind, size: [500.0, 180.0], height: 40.0, flat: 10.0 }
+        _ => Land { kind }
+    }
+}
+pub fn Land.is_sound(l: Land) -> bool { l.kind < LANDS.len().to_u32() && within(l.size[0], 1.0, 20000.0) && within(l.size[1], 1.0, 20000.0) && within(l.height, 0.0, 5000.0) && within(l.apart, 0.0, 20000.0) && within(l.flat, 0.0, 10000.0) && (l.lake == 0.0 || within(l.lake, 0.5, 5000.0)) && within(l.rough, 0.0, 1.0) && l.cells >= CELLS_LEAST && l.cells <= CELLS_MOST && l.look < LAND_LOOKS.len().to_u32() }
+/// It can have a lake: the others have the sea, or are only seen from far away.
+pub fn Land.may_lake(l: Land) -> bool { l.kind < ISLAND }
+pub fn Land.has_water(l: Land) -> bool { l.kind == ISLAND || (l.may_lake() && l.lake > 0.0) }
+pub fn Land.hill_to_hill(l: Land) -> f32 {
+    if l.apart > 0.0 { return l.apart.max(0.5) }
+    let much: f32 = match l.kind { 1 => 2.6, 2 => 5.6, 3 => 7.0, 4 => 3.5, _ => 4.0 }
+    (l.height * much).max(2.0)
+}
+/// How high its water is, seen from its flat place.
+fn Land.water_at(l: Land) -> f32 { if l.kind == ISLAND { -(l.height * 0.1).min(SEA_LIES) } else { -LAKE_LIES } }
+/// Where the middle of its lake is: behind the flat place, a little to the side.
+fn Land.lake_middle(l: Land) -> (f32, f32) { (l.lake * 0.3, if l.flat > 0.0 { l.flat + l.lake * 1.15 } else { 0.0 }) }
+
+// ---- noise of its own, in whole numbers, so that it is the same everywhere
+priv fn stir_up(x: i32, y: i32, seed: u32) -> u32 {
+    let h = (x + 0x1000_0000).to_u32().wrapping_mul(0x8da6b343) ^ (y + 0x1000_0000).to_u32().wrapping_mul(0xd8163841) ^ seed.wrapping_mul(0xcb1ab31f)
+    h = (h ^ (h >> 15)).wrapping_mul(0x2c1b3c6d)
+    h = (h ^ (h >> 12)).wrapping_mul(0x297a2d39)
+    h ^ (h >> 15)
+}
+/// A direction for each corner of a grid.
+priv fn slant_of(x: i32, y: i32, seed: u32) -> (f32, f32) {
+    let h = stir_up(x, y, seed)
+    ((h & 0xffff).to_f32() / 32767.5 - 1.0, (h >> 16).to_f32() / 32767.5 - 1.0)
+}
+/// From about -0.7 to 0.7, and how steep that is along X and Y.
+priv fn swell(x: f32, y: f32, seed: u32) -> (f32, f32, f32) {
+    let (i, j) = (x.floor(), y.floor())
+    let (fx, fy) = (x - i, y - j)
+    let (a, b) = (i.to_i32(), j.to_i32())
+    let (ux, uy) = (fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0), fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0))
+    let (dx, dy) = (30.0 * fx * fx * (fx * (fx - 2.0) + 1.0), 30.0 * fy * fy * (fy * (fy - 2.0) + 1.0))
+    let (ga, gb, gc, gd) = (slant_of(a, b, seed), slant_of(a + 1, b, seed), slant_of(a, b + 1, seed), slant_of(a + 1, b + 1, seed))
+    let va = ga.0 * fx + ga.1 * fy
+    let vb = gb.0 * (fx - 1.0) + gb.1 * fy
+    let vc = gc.0 * fx + gc.1 * (fy - 1.0)
+    let vd = gd.0 * (fx - 1.0) + gd.1 * (fy - 1.0)
+    let k = va - vb - vc + vd
+    (va + ux * (vb - va) + uy * (vc - va) + ux * uy * k,
+        ga.0 + ux * (gb.0 - ga.0) + uy * (gc.0 - ga.0) + ux * uy * (ga.0 - gb.0 - gc.0 + gd.0) + dx * (uy * k + vb - va),
+        ga.1 + ux * (gb.1 - ga.1) + uy * (gc.1 - ga.1) + ux * uy * (ga.1 - gb.1 - gc.1 + gd.1) + dy * (ux * k + vc - va))
+}
+priv fn rise_from(a: f32, b: f32, v: f32) -> f32 { ease_of(held_in((v - a) / (b - a))) }
+
+/// Round hills: what is steep has less small on it, as where rain has washed it down.
+priv fn Land.rolling(l: Land, x: f32, y: f32) -> f32 {
+    let w = l.hill_to_hill()
+    let (px, py) = (x / w, y / w)
+    let (sum, much, dx, dy) = (0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    let less = 0.28 + 0.22 * l.rough
+    for k in 0..6u32 {
+        let n = swell(px, py, l.seed.wrapping_mul(31).wrapping_add(k))
+        dx += n.1 * much
+        dy += n.2 * much
+        sum += much * n.0 / (1.0 + 0.5 * (dx * dx + dy * dy))
+        much *= less
+        let q = 1.6 * px - 1.2 * py
+        py = 1.2 * px + 1.6 * py
+        px = q
+    }
+    let v = held_in(0.42 + sum * 1.15)
+    v * (0.45 + 0.55 * v)
+}
+/// Ridges with valleys between them.
+priv fn Land.ridges(l: Land, x: f32, y: f32) -> f32 {
+    let w = l.hill_to_hill()
+    let s = l.seed.wrapping_mul(53).wrapping_add(7)
+    // The ridges wind.
+    let (a, b) = (swell(x / w * 0.9, y / w * 0.9, s.wrapping_add(101)).0, swell(x / w * 0.9, y / w * 0.9, s.wrapping_add(102)).0)
+    let (px, py) = (x / w + a * 0.45, y / w + b * 0.45)
+    let (sum, much, all, was) = (0.0f32, 1.0f32, 0.0f32, 1.0f32)
+    let less = 0.36 + 0.2 * l.rough
+    for k in 0..8u32 {
+        let n = swell(px, py, s.wrapping_add(k)).0
+        let r = 1.0 - (n.abs() * 2.1).min(1.0)
+        r = r * r
+        sum += r * much * was
+        all += much
+        // Little is rough in the valleys.
+        was = held_in(r * 1.5)
+        much *= less
+        let q = 1.6 * px - 1.2 * py
+        py = 1.2 * px + 1.6 * py
+        px = q
+    }
+    let large = 0.45 + 0.75 * held_in(0.5 + swell(x / w * 0.45, y / w * 0.45, s.wrapping_add(77)).0)
+    let v = sum / all * 1.25 * large
+    v.min(1.0)
+}
+/// Long ridges of sand, slow up the one side and steep down the other.
+priv fn Land.sand(l: Land, x: f32, y: f32) -> f32 {
+    let w = l.hill_to_hill()
+    let s = l.seed.wrapping_mul(71).wrapping_add(13)
+    let out: f32 = 0.0
+    for k in 0..2u32 {
+        let (wide, much, turn) = if k == 0 { (w, 0.85f32, 0.25f32) } else { (w * 0.37, 0.15f32 + 0.15 * l.rough, -0.45f32) }
+        let (sin, cos) = turn.sin_cos()
+        let (u, v) = ((x * cos + y * sin) / wide, (y * cos - x * sin) / wide)
+        let bends = swell(u * 0.45, v * 0.4, s.wrapping_add(k * 10)).0 * 1.1 + swell(u * 1.1, v * 0.9, s.wrapping_add(k * 10 + 1)).0 * 0.22
+        let t = rest_of(u + bends, 1.0)
+        let p = if t < 0.76 { let q = t / 0.76; q * (0.5 + q * (1.1 - 0.6 * q)) } else { let q = (1.0 - t) / 0.24; q * (1.1 - 0.1 * q) }
+        out += p * much * held_in(0.62 + swell(u * 0.5, v * 0.33, s.wrapping_add(k * 10 + 2)).0 * 1.1)
+    }
+    out.min(1.0)
+}
+/// How high it is at a place, seen from its flat one, which is at 0, before the mesh makes its highest place as high as `height`.
+priv fn Land.high(l: Land, x: f32, y: f32) -> f32 {
+    let (hx, hy) = (l.size[0] * 0.5, l.size[1] * 0.5)
+    let far = (x * x + y * y).sqrt()
+    let w = l.hill_to_hill()
+    // How much of it there is so near to what is flat.
+    let free: f32 = if l.flat > 0.0 && l.kind != BACKDROP {
+        let edge = far - l.flat - l.flat * 0.35 * held_in(0.5 + swell(x / (l.flat + 4.0), y / (l.flat + 4.0), l.seed.wrapping_add(900)).0)
+        rise_from(0.0, (w * 0.55).max(l.flat * 0.8), edge)
+    } else { 1.0 }
+    if l.kind == BACKDROP {
+        let v = held_in((y + hy - l.flat) / (hy * 2.0 - l.flat).max(1.0))
+        // Nothing at its front, and lower again at its back and its ends.
+        let up = rise_from(0.0, 0.75, v) * (1.0 - 0.3 * rise_from(0.8, 1.0, v)) * (1.0 - 0.6 * rise_from(0.75, 1.0, x.abs() / hx))
+        return l.height * up * (0.35 + 0.65 * l.rolling(x, y)) * free
+    }
+    if l.kind == ISLAND {
+        let sea = l.water_at()
+        let wide = hx.min(hy)
+        let d = ((x / hx) * (x / hx) + (y / hy) * (y / hy)).sqrt() + swell(x / wide * 2.2, y / wide * 2.2, l.seed.wrapping_add(301)).0 * 0.3 + swell(x / wide * 6.0, y / wide * 6.0, l.seed.wrapping_add(302)).0 * 0.07
+        // The flat place is always on land.
+        if l.flat > 0.0 { d = d.min(0.4 + 3.0 * rise_from(l.flat, l.flat * 2.5, far)) }
+        // From 0 at the shore to 1 inland, and less than 0 in the sea.
+        let inland = (0.74 - d) / 0.74
+        if inland < 0.0 { return sea - (l.height * 0.5).max(1.0) * rise_from(0.0, 0.3, -inland) }
+        return sea * (1.0 - rise_from(0.0, 0.16, inland)) + l.height * l.rolling(x, y) * rise_from(0.1, 0.55, inland) * free
+    }
+    let up = match l.kind { 1 => l.ridges(x, y), 2 => l.sand(x, y), _ => l.rolling(x, y) }
+    if l.lake > 0.0 {
+        let (cx, cy) = l.lake_middle()
+        let d = ((x - cx) * (x - cx) * 0.7 + (y - cy) * (y - cy)).sqrt() / (1.0 + swell(x / l.lake * 1.3, y / l.lake * 1.3, l.seed.wrapping_add(501)).0 * 0.35)
+        if d < l.lake { return -(l.lake * 0.22).max(0.6).min(8.0) * rise_from(0.0, 1.0, 1.0 - d / l.lake) }
+        free = free.min(rise_from(l.lake, l.lake + (w * 0.55).max(l.lake * 0.4), d))
+    }
+    l.height * up * free
+}
+/// Its squares, about as wide as long.
+pub fn Land.squares(l: Land) -> (u64, u64) {
+    let long = l.size[0].max(l.size[1])
+    (std.num.max((l.cells.to_f32() * l.size[0] / long).round().to_u64(), 2), std.num.max((l.cells.to_f32() * l.size[1] / long).round().to_u64(), 2))
+}
+pub fn Land.mesh(l: Land) -> Mesh {
+    let (nx, ny) = l.squares()
+    let points: Vec<Vec3> = Vec.with_capacity((nx + 1) * (ny + 1))
+    for j in 0..ny + 1 { for i in 0..nx + 1 {
+        let (x, y) = ((i.to_f32() / nx.to_f32() - 0.5) * l.size[0], (j.to_f32() / ny.to_f32() - 0.5) * l.size[1])
+        points.push(at3(x, y, l.high(x, y)))
+    } }
+    // Its highest place is as high as was asked for, whatever the seed.
+    let top: f32 = 0.0
+    for p in points { top = top.max(p.z) }
+    if top > l.height * 0.02 { for p in mut points { if p.z > 0.0 { p.z = p.z * l.height / top } } }
+    let m = Mesh { points, starts: Vec.with_capacity(nx * ny + 1), corners: Vec.with_capacity(nx * ny * 4) }
+    m.starts.push(0)
+    for j in 0..ny { for i in 0..nx {
+        let o = j * (nx + 1) + i
+        add_face(mut m, [o, o + 1, o + nx + 2, o + nx + 1])
+    } }
+    m
+}
+
+// ---- what it looks like
+/// Its colours by height, in metres from its flat place, and that of its rock. The first ones are those below the water.
+priv fn Land.stops(l: Land) -> Vec<(f32, [f32; 3])> {
+    let h = l.height.max(0.5)
+    let out: Vec<(f32, [f32; 3])> = []
+    if l.has_water() {
+        let sea = l.water_at()
+        let sand = if l.look == 2 { lit(0.62, 0.64, 0.66) } else { lit(0.80, 0.70, 0.49) }
+        out.push((sea - 1.5, lit(0.30, 0.31, 0.24)))
+        out.push((sea - 0.1, sand))
+        out.push((sea * (if l.kind == ISLAND { 0.3f32 } else { 0.5 }), sand))
+    }
+    let tall = l.kind == MOUNTAINS
+    match l.look {
+        1 => {
+            out.push((0.0, lit(0.47, 0.46, 0.20)))
+            out.push((h * 0.3, lit(0.58, 0.40, 0.15)))
+            out.push((h * 0.55, lit(0.52, 0.27, 0.12)))
+        }
+        2 => {
+            out.push((0.0, lit(0.88, 0.91, 0.95)))
+            out.push((h * 0.6, lit(0.95, 0.96, 0.98)))
+        }
+        3 => {
+            out.push((0.0, lit(0.83, 0.65, 0.41)))
+            out.push((h * 0.5, lit(0.88, 0.70, 0.45)))
+            out.push((h, lit(0.91, 0.75, 0.51)))
+        }
+        _ => {
+            out.push((0.0, lit(0.33, 0.48, 0.16)))
+            out.push((h * 0.25, lit(0.28, 0.43, 0.14)))
+            out.push((h * 0.5, lit(0.40, 0.46, 0.20)))
+        }
+    }
+    if tall && l.look < 2 {
+        out.push((h * 0.44, lit(0.38, 0.38, 0.27)))
+        out.push((h * 0.5, lit(0.45, 0.43, 0.40)))
+        out.push((h * 0.58, lit(0.50, 0.48, 0.46)))
+        out.push((h * 0.62, lit(0.93, 0.95, 0.98)))
+    }
+    for i in 1..out.len() { let k = i; while k > 0 && out[k - 1].0 > out[k].0 { out.swap(k - 1, k); k -= 1 } }
+    out
+}
+/// Grass, sand, rock and snow where they belong by how high and how steep it is, in metres of its own.
+pub fn Land.net(l: Land) -> NodeNet {
+    let none: [(str, f32); 0] = []
+    let n = NodeNet.new()
+    let stops = l.stops()
+    let (low, high) = (stops[0].0, stops[stops.len() - 1].0.max(stops[0].0 + 0.1))
+    let w = l.hill_to_hill()
+    let p = n.with_node(.Place, "", none)
+    let xyz = n.with_node(.Split, "", none)
+    let large = n.with_node(.Noise, "", [("Scale", 7.0 / w), ("Detail", 5.0), ("Roughness", 0.6)])
+    // Where one goes over into the other isn't the same height everywhere; at the height of the flat place and the water it is.
+    let shift = n.with_node(.Range, "Free", [("From Min", 0.3), ("From Max", 0.7), ("To Min", 0.72), ("To Max", 1.28)])
+    let times = n.with_node(.Math, "Multiply", none)
+    let part = n.with_node(.Range, "Clamped", [("From Min", low), ("From Max", high)])
+    let colors = n.with_node(.Ramp, "Linear", none)
+    let fine = n.with_node(.Noise, "", [("Scale", 0.35), ("Detail", 6.0), ("Roughness", 0.7)])
+    let shade = n.with_node(.Ramp, "Linear", none)
+    let mixed = n.with_node(.Mix, "Multiply", [("Factor", 1.0)])
+    let facing = n.with_node(.Split, "", none)
+    let steep = n.with_node(.Math, "Multiply Add", [("B", 0.25)])
+    // Snow lies where it is steeper too.
+    let snowy = n.with_node(.Range, "Clamped", [("From Min", 0.5), ("From Max", 0.95), ("To Max", if l.kind == MOUNTAINS { 0.3f32 } else { 0.0 })])
+    let holds = n.with_node(.Math, "Add", none)
+    let patches = n.with_node(.Noise, "", [("Scale", 0.07), ("Detail", 4.0), ("Roughness", 0.65)])
+    let tint = n.with_node(.Ramp, "Linear", none)
+    let tinted = n.with_node(.Mix, "Multiply", [("Factor", 1.0)])
+    let rocky = n.with_node(.Range, "Smooth", [("To Min", 1.0), ("To Max", 0.0)])
+    let rock = n.with_node(.Ramp, "Linear", none)
+    let whole = n.with_node(.Mix, "Mix", none)
+    // So steep nothing grows: how much of the way up is in the direction that it looks to, with what the noise adds to it.
+    let bare: f32 = match l.look { 2 => 0.80, 3 => 0.72, _ => if l.kind == MOUNTAINS { 0.84 } else { 0.78 } }
+    let k = n.index(rocky) ?? 0
+    n.nodes[k].ins[1].value = [bare + 0.125 - 0.06; 3]
+    n.nodes[k].ins[2].value = [bare + 0.125 + 0.05; 3]
+    n.nodes[n.index(colors) ?? 0].stops = [(held_in((s.0 - low) / (high - low)), s.1) for s in stops]
+    let pale: f32 = if l.look == 2 { 0.93 } else if l.look == 3 { 0.9 } else { 0.72 }
+    n.nodes[n.index(shade) ?? 0].stops = [(0.3, [pale * pale; 3]), (0.7, [1.0; 3])]
+    n.nodes[n.index(tint) ?? 0].stops = match l.look { 2 => [(0.35, lit(0.92, 0.95, 1.0)), (0.65, [1.0; 3])], 3 => [(0.35, lit(0.93, 0.89, 0.84)), (0.65, [1.0; 3])], _ => [(0.38, lit(0.74, 0.84, 0.72)), (0.5, lit(0.9, 0.94, 0.85)), (0.64, lit(1.0, 0.96, 0.80))] }
+    n.nodes[n.index(rock) ?? 0].stops = if l.look == 3 { [(0.3, lit(0.50, 0.30, 0.19)), (0.7, lit(0.70, 0.45, 0.29))] } else { [(0.3, lit(0.30, 0.29, 0.28)), (0.7, lit(0.52, 0.49, 0.45))] }
+    n.nodes[0].ins[2].value = [0.95; 3]
+    n.tied([(p, 1, xyz, 0), (p, 1, large, 0), (large, 0, shift, 0), (xyz, 2, times, 0), (shift, 0, times, 1), (times, 0, part, 0), (part, 0, colors, 0), (p, 1, fine, 0), (fine, 0, shade, 0), (colors, 0, mixed, 1), (shade, 0, mixed, 2)])
+    n.tied([(p, 3, facing, 0), (facing, 2, steep, 2), (fine, 0, steep, 0), (part, 0, snowy, 0), (steep, 0, holds, 0), (snowy, 0, holds, 1), (holds, 0, rocky, 0), (fine, 0, rock, 0), (rocky, 0, whole, 0), (p, 1, patches, 0), (patches, 0, tint, 0), (mixed, 0, tinted, 1), (tint, 0, tinted, 2), (tinted, 0, whole, 1), (rock, 0, whole, 2), (whole, 0, 0, 0)])
+    n.tidy()
+    n
+}
+/// Water: dark, smooth, and with small waves.
+priv fn water_net() -> NodeNet {
+    let none: [(str, f32); 0] = []
+    let n = NodeNet.new()
+    let p = n.with_node(.Place, "", none)
+    let waves = n.with_node(.Noise, "", [("Scale", 0.9), ("Detail", 3.0)])
+    let b = n.with_node(.Bump, "Out", [("Strength", 0.25), ("Distance", 0.06)])
+    n.nodes[0].ins[0].value = lit(0.09, 0.27, 0.33)
+    n.nodes[0].ins[2].value = [0.06; 3]
+    n.tied([(p, 1, waves, 0), (waves, 0, b, 2), (b, 0, 0, 3)])
+    n.tidy()
+    n
+}
+/// What its material is called, which says what steps on it sound like.
+priv fn Land.stuff(l: Land) -> str { match l.look { 2 => "snow", 3 => "sand", _ => "grass" } }
+
+// ---- in a scene
+/// The numbers that an object was made of, if it is a landscape.
+pub fn Scene.land(s: Scene, i: u64) -> Option<Land> { if s.objects[i].land is .Some(l) && l.kind != WATER { .Some(l) } else { .None } }
+/// Nobody has shaped it by hand since it was made.
+pub fn Scene.is_as_made(s: Scene, i: u64) -> bool { if s.land(i) is .Some(l) { s.meshes[s.objects[i].mesh].mark() == l.mark } else { false } }
+/// A new landscape, selected alone.
+pub fn Scene.add_land(mut s: Scene, name: str, l: Land, at: Vec3) -> u64 {
+    let i = s.add("Plane", name, at)
+    s.objects[i].smooth = true
+    s.objects[i].looks = [Look { color: [0.35, 0.47, 0.2], roughness: 0.95 }]
+    s.objects[i].called = ["${s.objects[i].name} ${l.stuff()}"]
+    s.set_land(i, l)
+    s.select_only([i])
+    i
+}
+/// It is made anew of these numbers, with its water. Its colours stay if somebody has changed them.
+pub fn Scene.set_land(mut s: Scene, i: u64, l: Land) {
+    let old = s.land(i)
+    let m = l.mesh()
+    let new = Land { mark: m.mark(), ..l }
+    if old.is_none() || old is .Some(o) && o.mark != new.mark || !s.is_as_made(i) {
+        put_mesh(mut s, i, move m)
+        s.stamp += 1
+    }
+    for k in s.sharing(i) {
+        s.touch(k)
+        s.objects[k].land = .Some(new)
+        s.objects[k].chosen = .None
+        s.objects[k].picked = []
+        fill(mut s, k, new)
+        if s.objects[k].looks.is_empty() { continue }
+        let own = match (old, s.net_at(k, 0)) { (.Some(o), .Some(had)) => had == o.net(), (.None, _) => true, _ => false }
+        if !own { continue }
+        s.put_net(k, 0, .Some(new.net()))
+        // As its material was called by itself, it is called so still.
+        if old is .Some(o) && o.look != new.look && !s.objects[k].called.is_empty() && s.objects[k].called[0].ends_with(" ${o.stuff()}") { s.objects[k].called[0] = "${s.objects[k].called[0][..s.objects[k].called[0].len() - o.stuff().len()]}${new.stuff()}" }
+    }
+}
+fn Scene.waters_of(s: Scene, i: u64) -> Vec<u64> { [k for k in 0..s.objects.len() if s.is_there(k) && s.objects[k].land is .Some(l) && l.kind == WATER && s.objects[k].hung is .Some(h) && h.to == i] }
+/// Its water comes, goes, or gets another size and height.
+priv fn fill(mut s: Scene, i: u64, l: Land) {
+    let had = s.waters_of(i)
+    if !l.has_water() {
+        if !had.is_empty() { s.remove(had) }
+        return
+    }
+    // The sea goes on to where the sky begins; a lake only to its shore.
+    let (x, y, a, b) = if l.kind == ISLAND { (0.0f32, 0.0f32, l.size[0].max(l.size[1]) * 12.0, l.size[0].max(l.size[1]) * 12.0) } else { let c = l.lake_middle(); (c.0, c.1, l.lake * 4.0, l.lake * 3.4) }
+    let w = if had.is_empty() {
+        let n = s.add("Plane", "${s.objects[i].name} water", Vec3.zero())
+        s.objects[n].looks = [Look { color: [0.09, 0.27, 0.33], roughness: 0.06 }]
+        s.objects[n].called = ["${s.objects[i].name} water"]
+        s.objects[n].land = .Some(Land { kind: WATER })
+        s.objects[n].folder = s.objects[i].folder
+        s.objects[n].sounds = SILENCE
+        s.objects[n].at = s.objects[i].place.point(Vec3.zero())
+        s.put_net(n, 0, .Some(water_net()))
+        let _ = s.hang(n, i)
+        n
+    } else { had[0] }
+    let m = Mesh.empty()
+    m.points = [at3(-0.5 * a, -0.5 * b, 0.0), at3(0.5 * a, -0.5 * b, 0.0), at3(0.5 * a, 0.5 * b, 0.0), at3(-0.5 * a, 0.5 * b, 0.0)]
+    add_face(mut m, [0, 1, 2, 3])
+    if !is_same_shape(m, s.meshes[s.objects[w].mesh]) {
+        put_mesh(mut s, w, move m)
+        s.stamp += 1
+    }
+    s.touch_place(w)
+    s.objects[w].hung = .Some(Hung { to: i, fix: Mat4.identity() })
+    s.objects[w].at = at3(x, y, l.water_at())
+    s.objects[w].turn = Vec3.zero()
+    s.objects[w].scale = at3(1.0, 1.0, 1.0)
+}
+/// The highest place of an object above or below a place of the scene.
+pub fn Scene.top_of(s: Scene, i: u64, x: f32, y: f32) -> Option<f32> {
+    let m: view Mesh = s.meshes[s.objects[i].shown]
+    let to = s.objects[i].place
+    let all = [to.point(p) for p in m.points]
+    let best: Option<f32> = .None
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        let c = face(m, f)
+        let (a, b, d, e) = (1.0e30f32, -1.0e30f32, 1.0e30f32, -1.0e30f32)
+        for k in c {
+            let p = all[k.to_u64()]
+            a = a.min(p.x)
+            b = b.max(p.x)
+            d = d.min(p.y)
+            e = e.max(p.y)
+        }
+        if x < a || x > b || y < d || y > e { continue }
+        let _ = m.cut(f, mut cut)
+        for t in cut {
+            let (p, q, r) = (all[c[t[0].to_u64()].to_u64()], all[c[t[1].to_u64()].to_u64()], all[c[t[2].to_u64()].to_u64()])
+            let (g, h) = (q.minus(p), r.minus(p))
+            let det = g.x * h.y - g.y * h.x
+            if det.abs() < 1.0e-12 { continue }
+            let (u, v) = (((x - p.x) * h.y - (y - p.y) * h.x) / det, (g.x * (y - p.y) - g.y * (x - p.x)) / det)
+            if u < -1.0e-4 || v < -1.0e-4 || u + v > 1.0001 { continue }
+            let z = p.z + g.z * u + h.z * v
+            if best is .Some(had) && had >= z { continue }
+            best = .Some(z)
+        }
+    }
+    best
+}
+/// The landscapes that there are.
+pub fn Scene.lands(s: Scene) -> Vec<u64> { [i for i in 0..s.objects.len() if s.is_there(i) && s.objects[i].what == .Mesh && s.land(i).is_some()] }
+/// Where a landscape lies best around these: below the lowest of them, and flat as far as they go. A backdrop: behind them, and flat below them.
+pub fn Scene.land_around(s: Scene, ids: [u64], l: Land) -> Option<(Land, Vec3)> {
+    let .Some(b) = s.extent(ids) else { return .None }
+    let (x, y) = ((b.0.x + b.1.x) * 0.5, (b.0.y + b.1.y) * 0.5)
+    // A hair lower, so that two floors don't lie in each other.
+    let z = b.0.z - 0.02
+    if l.kind == BACKDROP {
+        // It begins at their front, so that there is ground beside them too.
+        let deep = b.1.y - b.0.y
+        return .Some((Land { flat: deep + 2.0, size: [l.size[0].max((b.1.x - b.0.x) * 4.0), l.size[1] + deep], ..l }, at3(x, b.0.y + (l.size[1] + deep) * 0.5, z)))
+    }
+    let (w, d) = (b.1.x - b.0.x, b.1.y - b.0.y)
+    .Some((Land { flat: (w * w + d * d).sqrt() * 0.5, ..l }, at3(x, y, z)))
+}
+
+// ---- in a file
+priv const LAND_FORM: u32 = 1
+fn Land.words(l: Land) -> Vec<u32> { [LAND_FORM, l.kind, l.seed, l.size[0].to_bits(), l.size[1].to_bits(), l.height.to_bits(), l.apart.to_bits(), l.flat.to_bits(), l.lake.to_bits(), l.rough.to_bits(), l.cells, l.look, (l.mark & 0xffff_ffff).to_u32(), (l.mark >> 32).to_u32()] }
+priv fn land_of_words(w: [u32]) -> Option<Land> {
+    if w.len() < 14 || w[0] != LAND_FORM { return .None }
+    let r = [std.f32.from_bits(v) for v in w]
+    let l = Land { kind: w[1], seed: w[2], size: [r[3], r[4]], height: r[5], apart: r[6], flat: r[7], lake: r[8], rough: r[9], cells: w[10], look: w[11], mark: w[12].to_u64() | (w[13].to_u64() << 32) }
+    if l.kind == WATER || l.is_sound() { .Some(l) } else { .None }
+}
+priv fn load_lands(mut s: Scene, f: bee_files.File) {
+    let odd: u64 = 0
+    for t in f.lands {
+        let i = t.thing.to_u64()
+        let l = land_of_words(t.words)
+        if i < s.objects.len() && s.objects[i].what == .Mesh && l is .Some(own) { s.objects[i].land = .Some(own) } else { odd += 1 }
+    }
+    tell(mut s, odd, "values of landscapes, whose shapes are here")
+}
+priv fn keep_lands(s: Scene, to: [Option<u32>], mut f: bee_files.File) {
+    f.lands.clear()
+    for i in 0..s.objects.len() { if to[i] is .Some(thing) && s.objects[i].land is .Some(l) { f.lands.push(bee_files.Sketch { thing, words: l.words() }) } }
+}
