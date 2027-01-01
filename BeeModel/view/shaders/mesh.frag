@@ -28,6 +28,7 @@ vec3 studio(vec3 d, float rough) {
     return c + vec3(1.0, 0.96, 0.9) * 3.8 * lamp(d, vec3(-0.55, -0.6, 0.75), 0.93, rough) + vec3(0.8, 0.9, 1.0) * 2.4 * lamp(d, vec3(0.85, -0.15, 0.35), 0.95, rough) + vec3(1.0) * 2.5 * lamp(d, vec3(0.1, 0.9, 0.5), 0.95, rough);
 }
 #include "heaven.glsl"
+#include "haze.glsl"
 // What is all around: the sky, if it has a time of day, or else the studio.
 vec3 mirrored(vec3 d, float rough) { return cam.sun.w > 0.5 ? heaven(d, rough) : studio(d, rough); }
 vec3 covered(vec3 base) {
@@ -123,7 +124,9 @@ void main() {
             vec3 right = normalize(vec3(cam.vp[0][0], cam.vp[1][0], cam.vp[2][0])), up = normalize(vec3(cam.vp[0][1], cam.vp[1][1], cam.vp[2][1]));
             view = cam.eye.xyz - 0.35 * (p.x * right + p.y * up);
         }
-        o = vec4(material(m, normalize(view), behind), 1); return;
+        const vec3 off = at - cam.eye.xyz;
+        const float far = length(off);
+        o = vec4(hazed(material(m, normalize(view), behind), haze(cam.eye.xyz, off / max(far, 1e-9), far)), 1); return;
     }
     float key = max(dot(m, normalize(vec3(-0.4, -0.55, 0.75))), 0.0);
     float fill = max(dot(m, normalize(vec3(0.7, 0.3, 0.2))), 0.0);

@@ -29,7 +29,7 @@ typedef struct {
     bool fresh; // it has to begin anew
     uint64_t tried; // the frame in which there was no room for it
 } Job;
-typedef struct { uint64_t tree, things, matters, lamps, numbers, sky, parts, rows, nets, spare; float eye[4], right[4], up[4], back[4], plain[4], turn[4]; uint32_t size[4], grid[4], flags[4]; } Said; // as in trace.glsl
+typedef struct { uint64_t tree, things, matters, lamps, numbers, sky, parts, rows, nets, spare; float eye[4], right[4], up[4], back[4], plain[4], turn[4]; uint32_t size[4], grid[4], flags[4]; float fog[4], mist[4]; } Said; // as in trace.glsl
 typedef struct { uint64_t job, grains; uint32_t first, count, row, rows, step, wide, high, fresh; uint64_t calm; } Go;
 
 static VkDevice dev; static VkPhysicalDevice phys; static bool rays, fast;
@@ -44,7 +44,7 @@ static Tree *blas; static uint32_t blas_n; static Room scratch;
 static Gone *gone; static uint32_t gone_n, gone_room;
 // The scene, as it was given.
 typedef struct {
-    uint32_t *things, *nets; float *matters, *lamps, *numbers; uint32_t nets_n, things_n, matters_n, lamps_n, numbers_n, version, built, full /* the version there was no room for */; float plain[3], turn[4]; bool thin; uint32_t bounces, samples;
+    uint32_t *things, *nets; float *matters, *lamps, *numbers; uint32_t nets_n, things_n, matters_n, lamps_n, numbers_n, version, built, full /* the version there was no room for */; float plain[3], turn[4], fog[8]; bool thin; uint32_t bounces, samples;
     struct { BeeBuf dots, tables; uint32_t grid[4]; bool light, there; } sky;
     struct { BeeBuf things, matters, lamps, numbers, nets, instances, jobs; uint32_t version; } frame[FRAMES];
     Tree tree;
@@ -121,10 +121,10 @@ static void *copied(const void *p, size_t bytes) { void *q = malloc(bytes + 4); 
 // 0 no; 1 yes; 2 faster than the processor would.
 int32_t bee_trace_can(void) { return rays ? 1 + fast : 0; }
 // The scene in numbers. `how`: plain sky, sine, cosine, strength and mean of the photograph, whether light can pass
-// something, bounces, samples. 1 fine; 0 it isn't sound, or there is no room.
+// something, bounces, samples, and the fog in 8 numbers. 1 fine; 0 it isn't sound, or there is no room.
 int32_t bee_trace_scene(uint32_t k, const uint32_t *t, size_t tn, const float *m, size_t mn, const float *l, size_t ln, const float *n, size_t nn, const uint32_t *w, size_t wn, const float *how, size_t hn) {
     Scene *x = which(k);
-    if (!rays || tn % THING || mn % MATTER || ln % LAMP || hn != 10 || tn / THING > 1u << 22 || mn > 1u << 28 || ln > 1u << 28 || nn > 1u << 29 || nn < TABLES || !net_sound(w, wn, t + 42, tn / THING, THING)) return 0;
+    if (!rays || tn % THING || mn % MATTER || ln % LAMP || hn != 18 || tn / THING > 1u << 22 || mn > 1u << 28 || ln > 1u << 28 || nn > 1u << 29 || nn < TABLES || !net_sound(w, wn, t + 42, tn / THING, THING)) return 0;
     for (size_t i = 0; i < tn; i += THING) {
         BeeShape s;
         if (!bee_view_shape(t[i + 24], &s) || t[i + 28] >= mn / MATTER || (t[i + 29] != UINT32_MAX && t[i + 29] >= ln / LAMP) || (t[i + 36] & 0xffffu) > BEE_PICTURES || (t[i + 36] >> 16 == 3 && !s.map)) return 0;
@@ -140,7 +140,7 @@ int32_t bee_trace_scene(uint32_t k, const uint32_t *t, size_t tn, const float *m
     free(x->things); free(x->matters); free(x->lamps); free(x->numbers);
     x->things = a; x->matters = b; x->lamps = c; x->numbers = d;
     x->things_n = (uint32_t)(tn / THING); x->matters_n = (uint32_t)mn; x->lamps_n = (uint32_t)(ln / LAMP); x->numbers_n = (uint32_t)nn;
-    memcpy(x->plain, how, 12); memcpy(x->turn, how + 3, 16);
+    memcpy(x->plain, how, 12); memcpy(x->turn, how + 3, 16); memcpy(x->fog, how + 10, 32);
     x->thin = how[7] > 0.5f; x->bounces = how[8] < 64 ? (uint32_t)how[8] : 64; x->samples = how[9] >= 1 && how[9] < 1e6f ? (uint32_t)how[9] : 1;
     x->version++; again(x);
     return 1;
@@ -372,7 +372,7 @@ static void told(unsigned f, uint32_t i, const Scene *x, const Job *j) {
     const float *v = j->camera;
     Said s = {x->tree.at, address(x->frame[f].things.b), address(x->frame[f].matters.b), address(x->frame[f].lamps.b), address(x->frame[f].numbers.b), x->sky.there ? address(x->sky.dots.b) : 0, x->sky.there ? address(x->sky.tables.b) : 0, x->sky.there ? address(x->sky.tables.b) + (uint64_t)x->sky.grid[2] * x->sky.grid[3] * 4 : 0, address(x->frame[f].nets.b), fine,
         .size = {j->w, j->h, x->bounces, x->lamps_n}, .flags = {x->sky.there, x->sky.light, x->thin}};
-    memcpy(s.eye, v, 64); memcpy(s.plain, x->plain, 12); s.plain[3] = v[16]; memcpy(&s.flags[3], v + 17, 4); memcpy(s.turn, x->turn, 16); memcpy(s.grid, x->sky.grid, 16);
+    memcpy(s.eye, v, 64); memcpy(s.plain, x->plain, 12); s.plain[3] = v[16]; memcpy(&s.flags[3], v + 17, 4); memcpy(s.turn, x->turn, 16); memcpy(s.grid, x->sky.grid, 16); memcpy(s.fog, x->fog, 32);
     memcpy((uint8_t *)x->frame[f].jobs.p + i * 512, &s, sizeof s);
 }
 // Rays for so many pixels across and down, by the pipeline that is bound.

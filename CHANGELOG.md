@@ -2,6 +2,28 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.40.0] - 2027-01-01
+
+Characters from a drawing: a picture of somebody becomes a 3D character with bones, who walks, waves, jumps and talks by the ready actions. `./run.sh robin` shows a boy beside the drawing that he is from.
+
+- In the Library, From a drawing… asks for a PNG or JPEG of one whole figure, a name, a height and what to do about the face: as it is drawn, with a mouth that moves, or a new one. After some minutes they are in the library and in the film.
+- Two free programs do the work on your own graphics card, one after the other: TRELLIS.2 of Microsoft makes the body, and SkinTokens finds the bones. Their makers say that 16 GB are enough for the body. `./run.sh get-drawing` fetches 17.7 GB once and builds both, and `./run.sh get-drawing small` 11.2 GB. Nothing of a drawing leaves your computer, and films with such characters may earn money.
+- GLB and glTF files bring their bones now, with what hangs on them and how they move.
+- Put bones in what is selected gives somebody from elsewhere, who has bones of other names and numbers, the standard ones in their places, so that all ready actions fit. The skin keeps how it follows, and fingers go with the hand. `character.bones` does so for scripts and the assistant.
+- `character.draw path=robin.png name=Robin face=Mouth` and `character.draw_stop` for scripts of the window.
+- The credits for YouTube name what made the body, and that it was an AI.
+- Not yet: shapes of a face that a GLB file brings. Faces come from Give a face.
+
+## [0.39.0] - 2027-01-01
+
+Fog, halos and beams of light. `./run.sh fog` shows mist that rises in a street, a lamp at night, and an attic where the sun comes in through a window.
+
+- Add, Fog, or Fog over the scene in Properties, Render. It gets thicker with distance, lies on the ground as high as you say, and has a colour. It shows in the 3D view, in drafts and in final pictures, on a cartoon as well.
+- In final pictures lamps have a halo in it, and the sun comes through a window in beams, on the processor and on the graphics card. A draft has both, more roughly. Beams says how much they shine: 1 is as in the world.
+- Amount, Height and Beams can have keys, so mist can rise. Fog, in Properties, Film, Shot, gives a shot its own, or none.
+- A picture with fog took a quarter to two thirds longer in three tries, and had less grain than the same one without.
+- `render.fog amount=0.02 height=3`, `render.fog off=true`, `shot.set fog=0.05` and `key.insert what=Amount` for scripts and the assistant.
+
 ## [0.38.0] - 2027-01-01
 
 Animals on four legs, and birds that fly. `./run.sh animals` opens a little film in which a dog walks up to a child and sits down, a horse goes by, and a bird flies from a branch to a hand.

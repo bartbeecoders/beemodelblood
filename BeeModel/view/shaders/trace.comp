@@ -409,7 +409,7 @@ void add(vec3 l, bool deep) { float m = max(l.x, max(l.y, l.z)); if (isnan(m) ||
 // noise finer than that are left out.
 // `Cone` in stage.rt, which also says how much of that being scattered on the way made: all that counts for noise that
 // bends a surface.
-struct Walk { vec4 aim; vec3 from, dir, left, base, looks; float often, least, away, wide, spread; bool first, open, low; uint rays, bounce; Odds last; } walk;
+struct Walk { vec4 aim; vec3 from, dir, left, base, looks; float often, least, away, wide, spread, seen; bool first, open, low; uint rays, bounce; Odds last; } walk;
 // How wide a pixel is, one metre away; or as it is, if the camera is flat. 0 with all detail asked for.
 float pixel_(vec2 size) { return (job.spare.x & 1u) != 0u ? 0.0 : 2.0 * job.right.w / size.x * float(go.step_); }
 // The ray through a place on the picture, from -1 to 1 across and up, and one on the lens.
@@ -431,7 +431,7 @@ void begin(vec2 pixel, vec2 size) {
     vec3 from, dir;
     aimed(walk.aim, from, dir);
     walk.from = from; walk.dir = dir; walk.left = vec3(1); walk.often = 0.0; walk.least = FAR; walk.first = true; walk.open = true; walk.low = false; walk.rays = CAMERA; walk.bounce = 0;
-    walk.base = vec3(1); walk.looks = vec3(0); walk.away = 0.0; sum = vec3(0);
+    walk.base = vec3(1); walk.looks = vec3(0); walk.away = 0.0; walk.seen = 1.0; sum = vec3(0);
     const float one_ = pixel_(size);
     walk.wide = job.eye.w > 0.5 ? one_ : 0.0; walk.spread = job.eye.w > 0.5 ? 0.0 : one_;
 }
@@ -489,6 +489,82 @@ bool inked(Spot h, Matter m, vec3 dir) {
     }
     return false;
 }
+// ---- fog.blood: what a ray that the camera sees loses in fog, and the light it gets there
+const float THICKEST = 40.0, ONWARD = 0.5, HAZE_FAR = 1e5;
+vec2 layers(vec3 from, vec3 dir) { // how thick it is where the ray begins, and how fast it gets thinner
+    if (!(job.mist.x > 0.0)) return vec2(job.fog.w, 0);
+    return vec2(job.fog.w * exp(clamp(-(from.z - job.mist.y) / job.mist.x, -20.0, 6.0)), dir.z / job.mist.x);
+}
+float fog_to(vec2 l, float far) { const float t = min(far, HAZE_FAR), k = l.y * t; return clamp(abs(k) < 1e-4 ? l.x * t : l.x * (1.0 - exp(min(-k, 60.0))) / l.y, 0.0, THICKEST); }
+float fog_place(vec2 l, float much) { const float k = much * l.y / l.x; return abs(k) < 1e-4 ? much / l.x : -log(max(1.0 - k, 1e-12)) / l.y; }
+float fog_at(vec2 l, float t) { return l.x * exp(clamp(-l.y * t, -60.0, 60.0)); }
+float onwards(float c) { const float k = max(1.0 + ONWARD * ONWARD - 2.0 * ONWARD * c, 1e-4); return (1.0 - ONWARD * ONWARD) / (4.0 * PI * k * sqrt(k)); }
+float strong(Lamp l) {
+    const uint kind = uint(l.at.w);
+    const float c = max(l.color.x, max(l.color.y, l.color.z));
+    if (kind == 4u) return c * l.dir.w * 0.25;
+    if (kind == 3u) return c * l.y.w * l.dir.w * 0.5;
+    return c * (l.x.w > 0.0 ? l.y.w * PI * l.x.w * l.x.w : l.y.w);
+}
+// How far the lamp is from the ray, where it is nearest, and the angles of the ray's ends seen from there.
+vec4 passing(Lamp l, vec3 from, vec3 dir, float far) {
+    const vec3 d = l.at.xyz - from;
+    const float at = dot(d, dir), near = max(max(sqrt(max(dot(d, d) - at * at, 0.0)), l.x.w * 0.5), 1e-3);
+    return vec4(near, at, atan(-at / near), atan((min(far, HAZE_FAR) - at) / near));
+}
+vec3 capped(vec3 l) { const float m = max(l.x, max(l.y, l.z)); return isnan(m) || isinf(m) ? vec3(0) : m > MOST ? l * (MOST / m) : l; }
+float fogged(vec3 from, vec3 dir, float far, out vec3 own) {
+    const vec2 l = layers(from, dir);
+    const float all = fog_to(l, far), left = exp(-all);
+    own = vec3(0);
+    if (all < 1e-5) return 1.0;
+    const vec2 a = two(), c = two(), e = two(), g = two();
+    const float gone = 1.0 - left;
+    const vec3 p = from + dir * fog_place(l, -log(max(1.0 - a.x * gone, 1e-30)));
+    if (bright(job.plain.xyz) > 0.0) {
+        const float r = sqrt(max(1.0 - c.x * c.x, 0.0)), t = c.y * 2.0 * PI;
+        own += capped(job.plain.xyz * (gone * passes(p, vec3(r * cos(t), r * sin(t), c.x), FAR)));
+    }
+    Lamps lamp = Lamps(job.lamps);
+    const uint lamps = min(job.size.w, MANY);
+    uint suns = 0u;
+    float whole = 0.0;
+    for (uint i = 0u; i < lamps; i++) {
+        const Lamp one_ = lamp.v[i];
+        const uint kind = uint(one_.at.w);
+        if (kind == 5u) continue;
+        if (kind == 1u) {
+            Way w;
+            if (suns++ >= 4u || !lamp_sample(one_, p, e, w)) continue;
+            own += capped(w.light * (job.mist.z * gone * onwards(dot(w.dir, dir)) * (w.often > 0.0 ? 1.0 / w.often : 1.0) * passes(p, w.dir, FAR)));
+        } else { const vec4 q = passing(one_, from, dir, far); whole += strong(one_) * max(q.w - q.z, 0.0) / q.x; }
+    }
+    if (whole > 0.0 && !isinf(whole)) {
+        float u = a.y * whole, mine = 0.0;
+        uint i = 0u;
+        for (uint n = 0u; n < lamps; n++) {
+            const uint kind = uint(lamp.v[n].at.w);
+            if (kind == 5u || kind == 1u) continue;
+            const vec4 q = passing(lamp.v[n], from, dir, far);
+            const float k = strong(lamp.v[n]) * max(q.w - q.z, 0.0) / q.x;
+            if (!(k > 0.0)) continue;
+            i = n; mine = k;
+            if (u >= k) u -= k; else break;
+        }
+        const Lamp one_ = lamp.v[i];
+        const vec4 q = passing(one_, from, dir, far);
+        const float wide = max(q.w - q.z, 0.0), t = max(q.y + q.x * tan(q.z + wide * g.x), 0.0), off = t - q.y, often = q.x / (wide * (q.x * q.x + off * off)) * mine / whole;
+        const vec3 o = from + dir * t;
+        Way w;
+        if (often > 0.0 && lamp_sample(one_, o, vec2(g.y, e.x), w)) {
+            float through = passes(o, w.dir, w.far * 0.9999);
+            if (through > 0.0 && (uint(one_.cone.w) & 1u) != 0u) through -= passes(o, w.dir, w.far * 1.0001);
+            if (through > 0.0) own += capped(w.light * (job.mist.z * fog_at(l, t) * exp(-(fog_to(l, t) + fog_to(layers(o, w.dir), w.far))) * onwards(dot(w.dir, dir)) * (w.often > 0.0 ? 1.0 / w.often : 1.0) / often * through));
+        }
+    }
+    own *= job.fog.xyz;
+    return left;
+}
 // To where it next meets something, and on from there. True: it ends here.
 bool onward() {
     vec3 from = walk.from, dir = walk.dir, left = walk.left;
@@ -501,6 +577,7 @@ bool onward() {
     Spot h;
     bool met = sees(from, dir, rays, h);
     float far = met ? h.far : FAR;
+    if (open && job.fog.w > 0.0) { vec3 own; const float k = fogged(from, dir, far, own); add(left * own, true); left *= k; if (first) walk.seen = k; }
     if (!first) for (uint i = 0; i < lamps; i++) { vec3 c; float p; if (lamp_hit(lamp.v[i], from, dir, far, c, p)) add(left * c * part(often, p * odds_of(last, i)), bounce > 1); }
     if (!met) {
         vec3 sky = job.flags.x != 0u ? (first || open ? sky_light(dir) : vec3(0)) : job.plain.xyz;
@@ -527,7 +604,7 @@ bool onward() {
     vec3 color = m.base.xyz * h.tint;
     bool glows = m.glow.x + m.glow.y + m.glow.z > 0.0;
     if (first) walk.away = min(h.far, 6e4);
-    if (first && m.toon.z > 0.0 && inked(h, m, dir)) { sum = m.ink.xyz; walk.base = m.ink.xyz; walk.looks = h.looks; return true; }
+    if (first && m.toon.z > 0.0 && inked(h, m, dir)) { sum += m.ink.xyz * walk.seen; walk.base = m.ink.xyz; walk.looks = h.looks; return true; }
     const bool open_here = open; const vec3 before = walk.base;
     if (open) { walk.base *= glows ? vec3(1) : color; walk.looks = h.looks; open = bounce < 4 && m.glow.w < 0.2 && max(m.base.w, m.clear.y) > 0.5; }
     if (glows) add(left * m.glow.xyz * (!first && h.lamp != NONE ? part(often, h.far * h.far / (max(abs(dot(h.flat_, dir)), 1e-6) * lamp.v[h.lamp].dir.w) * odds_of(last, h.lamp)) : 1.0), bounce > 1);
@@ -597,6 +674,7 @@ void main() {
         begin(where, size);
         while (true) {
             if (!onward()) continue;
+            if (walk.seen < 1.0) walk.base = walk.base * walk.seen + (1.0 - walk.seen);
             light += vec4(sum, 1);
             float n = 1.0 / light.w, y = bright(sum);
             b += (walk.base - b) * n; l += (walk.looks - l) * n; lum += (min(y * y, 6e4) - lum) * n; far += (walk.away - far) * n;

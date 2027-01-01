@@ -9,7 +9,8 @@ layout(set=0, binding=1, std140) uniform Camera {
     vec4 sun;   // towards the sun or the moon of the sky; and which picture that sky is, + 1, or 0: there is none
     vec4 sunlight; // what it gives; and 1 if the sky is drawn
     vec4 air;   // what comes from all around on the whole
-    vec4 fog, mist;
+    vec4 fog;   // its colour, and how thick it is, or 0
+    vec4 mist;  // how high it lies, from where on, and how much the sun shines in it
 } cam;
 // How something is drawn: in how many steps, or 0; how light the darkest is; how broad its line, in pixels of a picture of 1080 lines.
 vec3 toon_of(uint w) { return vec3(float(w & 7u), float(w >> 3 & 1023u) / 1023.0, float(w >> 16) / 1024.0); }

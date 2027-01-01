@@ -15,6 +15,7 @@
 #   ./run.sh animals            a dog walks up to a child and sits down, a horse goes by, and a bird flies from a branch to a hand: Space plays it
 #   ./run.sh sky                one day in a street: morning, noon, evening, sunset and night, each shot with its own time, and then a day that goes by. Space plays it
 #   ./run.sh cartoonsky         the same as a cartoon, with a sky of a few flat colours
+#   ./run.sh fog                mist that rises in a street, a lamp at night with a halo, and an attic with the sun in beams: F12 makes a picture, which shows all of it
 #   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
 #   ./run.sh mistakes           a little film with a mistake in each shot but the first: Check, in the Film, finds them, and Repair puts them right
 #   ./run.sh versions           one shot in three versions side by side, playing in step: Use takes one, Keep only drops the others, and Another version begins the next
@@ -84,6 +85,7 @@
 #   ./run.sh creatures          test animals on four legs and birds, without a window (tools/test_animals.sh)
 #   ./run.sh skies              test the sky by the time of day, without a window (tools/test_sky.sh)
 #   ./run.sh portraying         test characters from drawings, with a stand-in for the programs that make them, without a window (tools/test_drawing.sh)
+#   ./run.sh fogs               test fog, halos and beams of light, without a window (tools/test_fog.sh)
 #   ./run.sh blurring           test motion blur in pictures and films, without a window (tools/test_blur.sh)
 #   ./run.sh checking           test the check and the repair of shots, by hand and by an AI, without a window (tools/test_checks.sh)
 #   ./run.sh titling            test titles, balloons, subtitles and credits, without a window (tools/test_titles.sh)
@@ -165,7 +167,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -183,6 +185,7 @@ case "$what" in
     staging) build_model; tools/test_sets.sh ;;
     sounding) build_model; tools/test_sound.sh ;;
     stepping) build_model; tools/test_effects.sh ;;
+    fogs) build_model; tools/test_fog.sh ;;
     driving) build_model; tools/test_paths.sh ;;
     blurring) build_model; tools/test_blur.sh ;;
     skies) build_model; tools/test_sky.sh ;;

@@ -273,6 +273,23 @@ own, select its shapes and click Put bones in what is selected: its bones are gu
 `run character.add like=Miso name=Tom height=1.2 top=0.1,0.3,0.8`, `run character.list`, `run character.bones name=Tom`, `run character.save`, which takes its keys along with `moves=true`, and `run view.bones`, which hides the
 bones or shows them. `./run.sh casting` tests all this.
 
+### Characters from a drawing
+
+`./run.sh robin` opens a boy beside the drawing that he is from: he walks, waves, talks and jumps. To make somebody of your own, View, With the library, and From a drawing… below the pictures. Choose a PNG or JPEG of one whole figure on an empty ground, give a
+name and a height, and say what to do about the face: As drawn leaves it, A mouth that moves puts one over it that can speak, and A new one has eyes and brows too. Best is a figure on two legs that looks at you, with the arms a little away from the body and, for a new mouth, none
+drawn. Quick, under Detail, takes less time and less memory of the graphics card. It takes some minutes, in which you can go on, and then they are in the library and in the film, with the standard bones.
+
+The programs for it have to be fetched once: `./run.sh get-drawing`, 17.7 GB, or `./run.sh get-drawing small`, 11.2 GB. They are Microsoft's TRELLIS.2, run by [trellis.cpp](https://github.com/pwilkin/trellis.cpp), which makes the body, and SkinTokens, run by
+[skin-tokens.cpp](https://github.com/localai-org/skin-tokens.cpp), which finds the bones. Both are built on your computer, and want git, CMake, Ninja, a C++ compiler and what Vulkan programs are built with; the script says what is missing, and tries both with the drawing of the boy. They need a
+graphics card: the maker of trellis.cpp names cards with 16 GB for full detail. Nothing of a drawing leaves your computer.
+
+TRELLIS.2, SkinTokens and BiRefNet, which cuts the figure out, are under the MIT licence, and DINOv3, which looks at the picture, under Meta's DINOv3 License. None of them forbids films that earn money, or claims anything of what is made. A drawing by somebody else still needs their permission. The
+body of the boy in the sample was made by a stand-in, `tools/fake_drawing.py`, from round shapes, so he shows what BeeModel does with a body, and not how good the real ones are.
+
+In a script of the window that is `run character.draw path=robin.png name=Robin height=1.2 detail=Fine face=Mouth`, and `run character.draw_stop`. `./run.sh portraying` tests all this with the stand-in.
+
+Somebody from another program, as a GLB file with bones of any names, can act too: import it, select its body, and Put bones in what is selected gives it the standard bones in the places of its own. That works for whoever stands on two legs, with two arms.
+
 ### Sets and props
 
 `./run.sh sets` opens a little film, "Where is Teddy?", through a kitchen, a street and a forest of the library, which is beside it: Shift+Space plays it. View, With the library and
@@ -503,6 +520,19 @@ the values of a light, says it otherwise. In the Film each shot can have an hour
 In a script that is `run render.sky time=18:30 haze=2 clouds=0.3`, `run render.sky time=Night`, `run render.sky off=true`, `run shot.set name=Home time=21:15`, `run light.set shines=At_night` and `run key.insert name=Sky what=Time value=20 frame=100`.
 `./run.sh skies` tests all this.
 
+### Fog and beams of light
+
+`./run.sh fog` opens three shots: mist that rises, a lamp at night, and an attic with the sun in beams. F12 makes a picture of them, which shows it best.
+
+Add, Fog lays fog over the scene, as does Fog over the scene in Properties, Render. How thick has a haze, a mist, a fog, a thick fog and smoke, and says how far one sees in each; Amount is how much of the light a metre of it takes.
+Height of the fog is where it is down to a third, and 0 has it as thick everywhere, also in front of the sky. Lies at is the height of its ground. Amount, Height and Beams can have keys. In the Film each shot can have a fog of its own, among its values in Properties.
+
+In a Final picture each ray asks at one place in the fog what comes from the sun and the sky, and at one near a lamp what comes from that. So a lamp has a halo, and things throw shadows through the fog. Light is scattered once, and fog is only seen by the camera,
+also in mirrors and through glass: it takes no light from a lamp on its way to a wall. Beams is how much lamps and the sun shine in it, 1 as in the world and up to 10 for the cinema. A Draft asks fewer places and gives lamps a halo without shadows; the 3D view shows
+only the haze.
+
+In a script that is `run render.fog amount=0.02 height=3 color=0.9,0.95,1 beams=2`, `run render.fog off=true`, `run shot.set name=Attic fog=0.07` and `run key.insert name=Fog what=Amount value=0.05 frame=90`. `./run.sh fogs` tests all this.
+
 ### Drafts
 
 `./run.sh draft` opens that drawn film with its pictures set to Draft: F12 makes one in about a second, and Render, Film… the whole film.
@@ -650,8 +680,8 @@ they point at, as Rhino's have no watts. `./run.sh FILE.3dm` opens one, and `./r
 and listed: points, dimensions and text, hatches, pages for printing, history and what plug-ins put in. Files of Rhino 1 are refused.
 
 GLB and glTF files (.glb, .gltf) bring a whole scene too: meshes, materials, pictures, lights, cameras, and what moves, with a key for each
-frame. Data beside a .gltf comes along if it is in the same folder. `./run.sh toys` opens a sample from Blender. Not yet: bones that bend
-a mesh, shape keys, normals set by hand, and packed meshes (Draco, meshopt).
+frame. Data beside a .gltf comes along if it is in the same folder. `./run.sh toys` opens a sample from Blender. Bones come along with what they bend,
+what hangs on them and how they move; Put bones in what is selected then gives somebody on two legs the standard ones. Not yet: shape keys, normals set by hand, and packed meshes (Draco, meshopt).
 
 `BeeModel/exchange` reads OBJ and STL, `BeeModel/gltf` GLB and glTF, `BeeModel/step` STEP, `BeeModel/rhino` Rhino and `BeeModel/blend` Blender files, on another thread, so the window goes on. `./run.sh importing`
 tests it, and `./run.sh exchange` reads thousands of files, whole and damaged, here and in beemodelrt, and compares what was
