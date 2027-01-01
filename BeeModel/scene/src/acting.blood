@@ -13,15 +13,17 @@ struct Move {
     way: Vec<Stretch> = []
     gait: Gait
     seat: Option<Vec3> = .None
-    feet: [Vec3; 2] = [Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 2]
-    toes: [f32; 2] = [0.0, 0.0]
+    feet: [Vec3; 4] = [Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 4]
+    toes: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     /// How high its way is at each half step: see `heights_along`.
     high: Vec<f32> = []
+    /// Through the air: see `birds.blood`.
+    flight: Flight = Flight {}
 }
 /// Everything that somebody does, and on what ground.
 struct Part { b: Build, rate: f32, moves: Vec<Move>, signs: Vec<bee_files.Act>, grips: Vec<Hands> = [], touches: Vec<Feels> = [], mouth: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }, ground: Ground = Ground {} }
 
-priv fn gait_of(kind: u32) -> Gait { match kind { RUN => RUNS, SNEAK => SNEAKS, _ => WALKS } }
+priv fn gait_of(body: Body, kind: u32) -> Gait { match body { .Beast => beast_gait(kind), .Bird => bird_gait(kind), .Person => match kind { RUN => RUNS, SNEAK => SNEAKS, _ => WALKS } } }
 /// Small ones take quick steps.
 priv fn steps_a_second(b: Build, g: Gait) -> f32 { g.rate * (0.42 / (b.leg() * b.k)).sqrt().max(0.75).min(1.5) }
 
@@ -76,7 +78,8 @@ priv fn stop_at(s: Scene, b: Build, a: bee_files.Act, from: Stance, f: i32) -> O
         let away = at3(here.x - there.x, here.y - there.y, 0.0)
         let size = b.tall * b.k
         // As one stands before somebody to talk.
-        let gap = (size * 0.35 + 0.35 * (if s.build_of(s.somebody_of(i) ?? 0) is .Ok(o) { o.tall * o.k } else { size })).max(0.05)
+        let other = if s.build_of(s.somebody_of(i) ?? 0) is .Ok(o) { o.tall * o.k * 0.35 + o.nose() * o.k * way_ahead(heading_at(at)).dot(away.unit()).abs() } else { size * 0.35 }
+        let gap = (size * 0.35 + other + b.nose() * b.k).max(0.05)
         if away.length() <= gap { return .Some((here, .Some(a.facing ?? heading_of(away.times(-1.0))))) }
         return .Some((at3(there.x, there.y, here.z).plus(away.unit().times(gap)), .Some(a.facing ?? heading_of(away.times(-1.0)))))
     }
@@ -90,7 +93,7 @@ priv fn stop_at(s: Scene, b: Build, a: bee_files.Act, from: Stance, f: i32) -> O
     let out = at3(here.x - near.x, here.y - near.y, 0.0)
     // What lies flat, or hangs above, is no hindrance.
     if p.top - here.z < b.ankle * b.k * 1.5 || p.low - here.z > b.tall * b.k { return .Some((at3(p.mid.x, p.mid.y, here.z), a.facing)) }
-    let gap = b.leg() * b.k * 0.5
+    let gap = (b.leg() * 0.5 + b.nose()) * b.k
     if out.length() <= gap { return .Some((here, .Some(a.facing ?? (if out.length() > 1.0e-4 { heading_of(out.times(-1.0)) } else { from.yaw })))) }
     .Some((at3(near.x, near.y, here.z).plus(out.unit().times(gap)), a.facing))
 }
@@ -147,6 +150,7 @@ priv fn Move.step_at(m: Move, b: Build, rate: f32, f: f32) -> f32 {
 priv fn flown(m: Move, f: f32) -> f32 { ((f - m.act.start.to_f32()) / lasts(m.act) - 0.3) / 0.42 }
 priv fn Part.spot(p: Part, k: u64, f: f32) -> Stance {
     let m: view Move = p.moves[k]
+    if is_air(m.act.kind) { return m.flown_to(p.b, p.rate, f) }
     if m.act.kind == JUMP {
         let u = flown(m, f)
         return Stance { at: between_places(m.from.at, m.to.at, u.max(0.0).min(1.0)), yaw: mix_of(m.from.yaw, m.to.yaw, smooth(u / 0.7 + 1.0)) }
@@ -177,6 +181,10 @@ priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
     let b: view Build = p.b
     let at = p.spot(k, f)
     let fig = b.stands(at.at, at.yaw)
+    if is_air(m.act.kind) {
+        flies(p, k, f, mut fig)
+        return fig
+    }
     if m.way.is_empty() && m.act.kind != JUMP { b.plants(p.ground, mut fig, 1.0) }
     let t = (f - m.act.start.to_f32()) / p.rate
     let u = ((f - m.act.start.to_f32()) / lasts(m.act)).max(0.0).min(1.0)
@@ -191,9 +199,9 @@ priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
         }
         WALK | RUN | SNEAK | TURN => {
             if m.way.is_empty() { return fig }
-            fig = b.goes(m.way, p.ground, m.high, m.step_at(b, p.rate, f), lively(m.gait, much))
+            fig = b.moves_on(m.way, p.ground, m.high, m.step_at(b, p.rate, f), lively(m.gait, much), m.act.kind)
             fig.stretch = paced(m.act, m.step_at(b, p.rate, f), steps_in(m.way))
-            if m.act.kind == SNEAK {
+            if m.act.kind == SNEAK && b.body == .Person {
                 // The hands before the chest, as if to feel the way.
                 let e = smooth(u * 6.0) * smooth((1.0 - u) * 6.0)
                 let bob = 0.02 * swings(m.step_at(b, p.rate, f) * 0.5)
@@ -203,10 +211,10 @@ priv fn Part.does(p: Part, k: u64, f: f32) -> Figure {
         }
         JUMP => jumps(p, k, f, mut fig)
         SIT => {
-            if !m.way.is_empty() { fig = b.goes(m.way, p.ground, m.high, m.step_at(b, p.rate, f), m.gait) }
+            if !m.way.is_empty() { fig = b.moves_on(m.way, p.ground, m.high, m.step_at(b, p.rate, f), m.gait, WALK) }
             let gone = f - m.act.start.to_f32() - m.walks_for(b, p.rate)
             let w = smooth(gone / (p.rate * 0.7).min((lasts(m.act) - m.walks_for(b, p.rate)).max(1.0)))
-            sits(b, mut fig, m.seat ?? at3(0.0, 0.0, b.tall * 0.07), w, t)
+            if b.body == .Beast { b.sits_down(mut fig, w, t, gone / p.rate) } else { sits(b, mut fig, m.seat ?? at3(0.0, 0.0, b.tall * 0.07), w, t) }
             fig.stretch = seated_down(m.act, gone / p.rate)
         }
         DANCE => {
@@ -266,8 +274,12 @@ priv fn jumps(p: Part, k: u64, f: f32, mut fig: Figure) {
     for e in ends { if e.1 > 0.0 {
         let on = b.stands(e.0.at, e.0.yaw)
         b.plants(p.ground, mut on, 1.0)
-        for side in 0..2u64 { fig.feet[side].z += (on.feet[side].z - b.foot_at(e.0.at, e.0.yaw, side).z) * e.1 }
+        fig.lift = fig.lift.plus(on.lift.times(e.1))
+        fig.hip = fig.hip.plus(on.hip.times(e.1))
+        for side in 0..b.paws() { fig.feet[side].z += (on.feet[side].z - b.foot_at(e.0.at, e.0.yaw, side).z) * e.1 }
     } }
+    if b.body != .Person { leaps_up(b, mut fig, u, down, air * high, tuck) }
+    if b.body == .Beast { return }
     for side in 0..2u64 {
         fig.toes[side] = 32.0 * tuck
         fig.feet[side] = fig.feet[side].plus(at3(0.0, 0.0, (air * high + 0.16 * leg * tuck * tuck) * b.k))
@@ -423,13 +435,15 @@ fn Part.body(p: Part, n: u64, home: Stance, f: f32) -> Figure {
     p.b.plants(p.ground, mut fig, 1.0)
     for k in 0..n {
         let a = p.moves[k].act
-        if a.start.to_f32() > f || act_end(a).to_f32() + a.blend.to_f32() < f { continue }
+        // In the air it stays as it is, until what comes next is there.
+        let stays = (p.moves[k].flight.stays || p.moves[k].flight.goes_on) && !(k + 1 < n && p.moves[k + 1].act.start.to_f32() <= f && comes(p.moves[k + 1].act, f) >= 1.0)
+        if a.start.to_f32() > f || (act_end(a).to_f32() + a.blend.to_f32() < f && !stays) { continue }
         let on = comes(a, f)
-        let left = remains(a, f)
+        let left = if stays { 1.0 } else { remains(a, f) }
         // Where it stops it stays.
         let g = p.does(k, f)
         fig.toward(g, on * left)
-        for side in 0..2 {
+        for side in 0..4 {
             let off = p.moves[k].feet[side].times(1.0 - on)
             let mine = g.feet[side].plus(off)
             fig.feet[side] = between_places(fig.feet[side], mine, left)
@@ -450,7 +464,8 @@ priv fn moves_of_player(s: Scene, p: bee_files.Player) -> Result<(Part, Stance),
     let home = Stance { at: Vec3.of(p.at), yaw: p.facing }
     let mouth = s.mouth_of(b)
     let part = Part { b: move b, rate: s.film.rate, moves: [], signs: [], ground: ground_for(s, p), mouth }
-    for a in s.acts_of(p.folder) {
+    let all = s.acts_of(p.folder)
+    for a in all {
         if is_face(a.kind) { continue }
         if !whole_body(a.kind) {
             part.signs.push(a)
@@ -459,11 +474,16 @@ priv fn moves_of_player(s: Scene, p: bee_files.Player) -> Result<(Part, Stance),
         let n = part.moves.len()
         let from = part.spot_at(n, home, a.start.to_f32())
         let m = move_for(s, part.b, a, from, part.rate, act_end(a), part.ground)
+        if is_air(a.kind) {
+            let before = n > 0 && is_air(part.moves[n - 1].act.kind) && !part.moves[n - 1].flight.ends && act_end(part.moves[n - 1].act) + 2 >= a.start
+            let after = a.kind != LAND && all.any({ o => is_air(o.kind) && o.start > a.start && o.start <= act_end(a) + 2 })
+            take_wing(s, part.b, mut m, part.rate, part.ground, before, after)
+        }
         part.moves.push(move m)
         // How far the feet are from where it has them.
         let was = part.body(n, home, a.start.to_f32())
         let now = part.does(n, a.start.to_f32())
-        for side in 0..2 {
+        for side in 0..4 {
             part.moves[n].feet[side] = was.feet[side].minus(now.feet[side])
             part.moves[n].toes[side] = was.toes[side] - now.toes[side]
         }
@@ -479,7 +499,7 @@ priv fn ground_for(s: Scene, p: bee_files.Player) -> Ground {
     let far = b.tall * b.k * 1.5
     for a in s.acts_of(p.folder) {
         let i = aim_of(s, a)
-        if i is .Some(k) { all.push(place_at(s, k, act_end(a)).point(Vec3.zero())) } else if a.at is .Some(v) { all.push(Vec3.of(v)) } else if a.kind == WALK || a.kind == RUN || a.kind == SNEAK { far += a.length.to_f32() / s.film.rate * b.leg() * b.k * gait_of(a.kind).long * steps_a_second(b, gait_of(a.kind)) }
+        if i is .Some(k) { all.push(place_at(s, k, act_end(a)).point(Vec3.zero())) } else if a.at is .Some(v) { all.push(Vec3.of(v)) } else if a.kind == WALK || a.kind == RUN || a.kind == SNEAK { far += a.length.to_f32() / s.film.rate * b.leg() * b.k * gait_of(b.body, a.kind).long * steps_a_second(b, gait_of(b.body, a.kind)) } else if is_air(a.kind) { far += a.length.to_f32() / s.film.rate * b.air_speed() }
         if a.kind == HOLD && a.at is .Some(v) { all.push(Vec3.of(v)) }
     }
     for v in all {
@@ -490,7 +510,7 @@ priv fn ground_for(s: Scene, p: bee_files.Player) -> Ground {
 }
 /// `f`: the frame at which what it is about counts.
 priv fn move_for(s: Scene, b: Build, a: bee_files.Act, from: Stance, rate: f32, f: i32, ground: Ground) -> Move {
-    let g = gait_of(a.kind)
+    let g = gait_of(b.body, a.kind)
     let m = Move { act: a, from, to: from, gait: g }
     match a.kind {
         WALK | RUN | SNEAK => {
@@ -510,7 +530,12 @@ priv fn move_for(s: Scene, b: Build, a: bee_files.Act, from: Stance, rate: f32, 
             }
             if a.facing is .Some(y) { m.to.yaw = from.yaw + turn_between(from.yaw, y) }
         }
-        SIT => {
+        FLY | GLIDE | LAND => aims_air(s, b, a, from, rate, f, mut m)
+        SIT => if b.body == .Beast {
+            // It sits down where it is, or before what it is about.
+            let to: (Vec3, Option<f32>) = stop_at(s, b, a, from, f) ?? (from.at, a.facing)
+            m.way = way_to(b, from, to.0, if to.1.is_none() && sight_of(s, a, f) is .Some(v) && a.to.is_some() { .Some(heading_of(v.minus(to.0))) } else { to.1 }, g)
+        } else {
             let (to, seat) = seat_at(s, b, a, from, f)
             m.way = way_to(b, from, to.at, .Some(to.yaw), g)
             m.seat = .Some(seat)
@@ -532,6 +557,7 @@ priv fn move_for(s: Scene, b: Build, a: bee_files.Act, from: Stance, rate: f32, 
 pub fn Scene.act_wants(s: Scene, folder: u32, a: bee_files.Act) -> i32 {
     let usual = (ACTIONS[a.kind.to_u64()].seconds * s.film.rate).round().max(1.0).to_i32()
     if !(ACTIONS[a.kind.to_u64()].goes || a.kind == TURN || a.kind == SIT) { return usual }
+    let air = is_air(a.kind)
     let p = if s.player_of(folder) is .Some(k) { s.movie.players[k].clone() } else { bee_files.Player { folder } }
     if s.player_of(folder).is_none() && s.root_of(folder) is .Some(r) {
         let own = own_at(s.objects[r], s.now)
@@ -543,6 +569,7 @@ pub fn Scene.act_wants(s: Scene, folder: u32, a: bee_files.Act) -> i32 {
     let n: u64 = 0
     while n < part.moves.len() && (part.moves[n].act.start < a.start || (part.moves[n].act.start == a.start && part.moves[n].act.id != a.id)) { n += 1 }
     let m = move_for(s, part.b, bee_files.Act { length: usual, ..a }, part.spot_at(n, home, a.start.to_f32()), part.rate, a.start, part.ground)
+    if air { return m.air_wants(part.b, part.rate, usual) }
     if m.way.is_empty() || (a.kind != SIT && a.kind != TURN && a.to.is_none() && a.at.is_none()) { return usual }
     let frames = (steps_in(m.way) / steps_a_second(part.b, m.gait) * part.rate).round().max(1.0).min(ACT_LASTS.to_f32()).to_i32()
     if a.kind == SIT { std.num.min(frames + usual, ACT_LASTS) } else { frames }

@@ -247,7 +247,7 @@ it as long as they take. The characters and sets of a script are empty folders a
 ### Characters
 
 `./run.sh characters` opens a scene with all characters of the library, who move alike: Space plays it. View, With the library shows the library beside any scene, and so does
-Add, Character…. There are eight to begin with. Click one, give it a name, a height and colours, and Add to the film puts it on the floor, beside whoever is there. Who is "still to be made" in a script can
+Add, Character…. There are eleven to begin with, of which two are on four legs and one is a bird. Click one, give it a name, a height and colours, and Add to the film puts it on the floor, beside whoever is there. Who is "still to be made" in a script can
 be chosen from the library too, with the button at their name on the script page or on the page Film of Properties.
 
 Every character is a folder of the Outliner with the same seventeen bones: Root, Hip, Chest, Neck and Head, and Arm, Forearm, Hand, Thigh, Shin and Foot with `.L` or `.R`, each behind
@@ -344,6 +344,16 @@ Properties, Film, Cartoon movement has both for all of the film. Drawing says fo
 thing has its own Squash besides: 0 is none, 1 usual, and 2 wild. Of characters it becomes ordinary keys of the size of their bone Root; things keep their size, and are only shown otherwise. When nothing plays, every frame is shown as it is, and not the drawing that would stay there.
 
 In a script that is `run film.motion squash=1 every=2`, `run action.set who=Mika id=2 squash=1.5`, `run object.set name=Ball squash=1`, or `run shot.set name=One every=1`. `./run.sh squashing` tests all this.
+
+### Animals on four legs, and birds
+
+`./run.sh animals` opens a film made with commands only: a dog walks up to a child and sits down, a horse goes by behind a fence, and a bird takes a turn through the air from its branch to a hand, and stays there. Space plays it.
+
+Bruno the dog, Juno the horse and Kiki the bird are in the library. They have standard bones as the others do, with names of their own: an animal has `Foreleg`, `Foreshin` and `Forefoot` where somebody on two legs has `Arm`, `Forearm` and `Hand`, and a bird has `Wing`, `Forewing` and `Wingtip`. Which body somebody has follows from that, and so which actions fit. On four legs that is Stand, Walk, Run, Sneak, Turn, Jump, Sit, Nod, Shake, Look, Talk and Glance; a bird has Fly, Glide and Land, and neither sneaks nor sits. Faces and speech are for all.
+
+Fly and Glide go to a place, to somebody, or on top of a thing, and come down there. If another of them or Land begins where one ends, the bird goes on through the air. Land stays on what it is about as long as it lasts, and goes along with it. For a hand that is the bone: `run action.add who=Kiki act=Land to="Nora Hand.R" seconds=6`, while `run action.add who=Nora act=Reach at=0.1,-0.1,1 side=Right seconds=8` holds it out. To a character it goes on the shoulder.
+
+An animal of your own gets its bones with the same button as anybody: it has to look along -Y and stand, and a bird has to have its wings stretched out. `run character.bones name=Rex body=Four` says what it is if that is guessed wrong. `./run.sh creatures` tests all this. The code is in `kinds.blood`, `beasts.blood`, `birds.blood` and `creatures.blood` of `BeeModel/scene/src`.
 
 ### Tails, ears and scarves that swing along
 

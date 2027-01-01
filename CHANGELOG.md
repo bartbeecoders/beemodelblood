@@ -2,6 +2,16 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.34.0] - 2027-01-01
+
+Animals on four legs, and birds that fly. `./run.sh animals` opens a little film in which a dog walks up to a child and sits down, a horse goes by, and a bird flies from a branch to a hand.
+
+- Three new characters in the library: Bruno, a dog; Juno, a horse; and Kiki, a small bird.
+- On four legs they walk, run, sneak, turn, jump, sit and look about. Each foot has its own time, and stays where it is put, on steps and hills too.
+- Birds have three actions of their own. Fly and Glide go somewhere through the air and come down there; one after the other they go on without landing. Land comes down on a branch, a shoulder or a hand, and stays on it while it moves.
+- The menus of actions show only what a body can do, and a command for anything else says what there is. `character.list` tells the assistant which actions fit whom.
+- "Put bones in what is selected" sees whether your own figure stands on two legs, on four, or is a bird with its wings stretched out. `character.bones` takes `body` if it guesses wrong.
+
 ## [0.33.0] - 2027-01-01
 
 Tails, ears, hair and scarves swing along with what somebody does. `./run.sh swing` opens a scene with a cat, a rabbit, a robot and a woman with long hair.
