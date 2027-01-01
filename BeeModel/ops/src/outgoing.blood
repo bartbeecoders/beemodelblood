@@ -1,9 +1,9 @@
-/// The scene in the files of other programs: GLB, OBJ, STL, STEP, 3MF and USDZ. BeeModel's Z is up and a unit is a metre; in GLB, and mostly
+/// The scene in the files of other programs: GLB, OBJ, STL, STEP, 3MF, USDZ and a web page. BeeModel's Z is up and a unit is a metre; in GLB, and mostly
 /// in OBJ, Y is up.
 namespace bee_ops
 
 /// How the names of files end that can be written.
-pub const EXPORTS: [(str, str); 6] = [("GLB", ".glb"), ("OBJ", ".obj"), ("STL", ".stl"), ("STEP", ".step"), ("3MF", ".3mf"), ("USDZ", ".usdz")]
+pub const EXPORTS: [(str, str); 7] = [("GLB", ".glb"), ("OBJ", ".obj"), ("STL", ".stl"), ("STEP", ".step"), ("3MF", ".3mf"), ("USDZ", ".usdz"), ("Web page", ".html")]
 /// What is written, and what it can't hold.
 pub struct Exported {
     pub data: Vec<u8>
@@ -37,6 +37,8 @@ pub struct Exported {
     pub rough: u64 = 0
     /// How many have flat faces there, as they aren't made of sketches, or it isn't sure how their true sides meet. Only for STEP.
     pub flat: u64 = 0
+    /// Which shot it is of. Only for a web page.
+    pub shot: str = ""
 }
 /// Which objects go into a file, and how many are left out because others are cut with them.
 priv fn to_write(s: bee_scene.Scene, selected: bool) -> (Vec<u64>, u64) {
@@ -73,8 +75,29 @@ pub fn export(mut s: bee_scene.Scene, had: [bee_files.Picture], form: Form, how:
     // What is edited stands still otherwise.
     s.editing = .None
     let _ = s.show_frame(s.frame(), std.u64.MAX)
+    // What is scattered goes along, each copy as an object of its own.
+    let n = s.spread_out()
+    if form != .Glb && form != .Page {
+        let all: u64 = 0
+        for i in n..s.objects.len() { all += s.meshes[s.objects[i].shown].corners_in_all() }
+        if all > MOST_SPREAD {
+            s.take_in(n)
+            return .Err("so many copies are too much for a file that has each of them in full: export it as GLB or as a web page, or with fewer copies")
+        }
+    }
+    let r = export_all(mut s, had, form, how, selected, name, when, stop)
+    s.take_in(n)
+    r
+}
+/// Corners of faces that copies may have together in a file that has each in full.
+const MOST_SPREAD: u64 = 30_000_000
+priv fn export_all(mut s: bee_scene.Scene, had: [bee_files.Picture], form: Form, how: How, selected: bool, name: str, when: str, stop: () -> bool) -> Result<Exported, str> {
     let out = Exported { data: [] }
     let (ids, cutters) = to_write(s, selected)
+    if form == .Page {
+        seen_now(s, mut ids)
+        if !selected && s.shot_now() is .Some(k) { out.shot = s.movie.shots[k].name.clone() }
+    }
     out.cutters = cutters
     if ids.is_empty() { return .Err(if selected { "nothing with a shape is selected" } else { "there is nothing to export" }) }
     out.objects = ids.len()
@@ -83,7 +106,7 @@ pub fn export(mut s: bee_scene.Scene, had: [bee_files.Picture], form: Form, how:
     // What bones bend there as here, or whose face has its shapes there.
     let held: Set<u64> = Set.new()
     let done: Result<(), str> = match form {
-        .Glb => write_glb(mut s, had, ids, how, mut out, mut slanted, mut held, stop)
+        .Glb => write_glb(mut s, had, ids, how, false, mut out, mut slanted, mut held, stop)
         .Obj => {
             write_obj(s, had, ids, how, name, mut out)
             .Ok(())
@@ -92,13 +115,14 @@ pub fn export(mut s: bee_scene.Scene, had: [bee_files.Picture], form: Form, how:
         .Step => write_step_file(s, ids, how, name, when, mut out, stop)
         .Print => write_print(s, ids, how, name, mut out, stop)
         .Usdz => write_usdz(s, had, ids, mut out, stop)
+        .Page => write_glb(mut s, had, ids, how, true, mut out, mut slanted, mut held, stop)
         _ => .Err("this kind of file can only be read")
     }
     if done is .Err(why) { return .Err(why.clone()) }
     if stop() { return .Err("it was stopped") }
     for i in ids {
         let o: view bee_scene.Object = s.objects[i]
-        let other = o.motion.tracks.find_index({ t => form != .Glb || t.prop > 8 }).is_some()
+        let other = o.motion.tracks.find_index({ t => (form != .Glb && form != .Page) || t.prop > 8 }).is_some()
         if slanted.contains(i) || other || s.bends(i) || s.sprays(i) || s.is_bent_later(i) && !held.contains(i) { out.unmoved += 1 }
         if form == .Stl || form == .Step { continue }
         let (netted, bare) = (false, false)
@@ -110,11 +134,13 @@ pub fn export(mut s: bee_scene.Scene, had: [bee_files.Picture], form: Form, how:
         if netted { out.netted += 1 }
         if bare { out.bare += 1 }
     }
+    if form == .Page { out.data = page_of(s, out.data, how.more.page, selected, name) }
     .Ok(out)
 }
 /// What became of it. `name`: of the file.
 pub fn Exported.says(e: Exported, form: Form, name: str) -> str {
     let out = "Exported ${many(e.objects)} to $name"
+    if form == .Page { out.push(", ${large_told(e.data.len())}: it opens in any browser") }
     if e.moving > 0 { out.push(". Movement of ${e.moving} of them is in it, frame by frame") }
     if e.boned > 0 { out.push(". ${if e.boned == 1 { "Its bones are" } else { "The bones of ${e.boned} of them are" }} in it too, and bend it there") }
     if !e.clips.is_empty() {
@@ -130,6 +156,8 @@ pub fn Exported.notes(e: Exported, form: Form) -> Vec<str> {
     let out: Vec<str> = []
     let (it, they) = ("it", "they")
     for f in e.faults { out.push(f.clone()) }
+    if !e.shot.is_empty() { out.push("Only the shot ${e.shot} is in it, which is the one that you look at, and seen from where you are now") }
+    if form == .Page && e.data.len() > 20_000_000 { out.push("It is ${large_told(e.data.len())}, which is more than most mail takes, and much for a phone: fewer things, or smaller pictures on them, help") }
     if e.turned > 0 { out.push("${e.turned} of them ${if e.turned == 1 { "was" } else { "were" }} inside out, and ${if e.turned == 1 { "isn't" } else { "aren't" }} there") }
     if e.flat > 0 { out.push("${e.flat} of them ${if e.flat == 1 { "has" } else { "have" }} flat faces there, instead of round ones or everywhere: exact are only solids of sketches, also when they are cut by others, joined or shared, but with no other modifiers, scaled as much every way, and not where round sides only just touch or miss something, or where a cut rounds an edge that is neither straight nor a circle") }
     if e.rough > 0 { out.push("${e.rough} of them ${if e.rough == 1 { "has" } else { "have" }} faces with no width that a cut left, so a CAD program may refuse ${if e.rough == 1 { "it" } else { "them" }}: moving the cut a little may help") }
@@ -144,6 +172,8 @@ pub fn Exported.notes(e: Exported, form: Form) -> Vec<str> {
     out
 }
 
+/// How large a file is.
+priv fn large_told(n: u64) -> str { if n >= 950_000 { "${std.text.fmt_f32_fixed_ties_even(n.to_f32() / 1.0e6, 1)} MB" } else { "${(n + 999) / 1000} KB" } }
 priv fn short_speed(v: f32) -> str { std.text.fmt_f32_fixed_ties_even(v, 2) }
 fn to_y(v: bee_scene.Vec3) -> bee_scene.Vec3 { bee_scene.Vec3.new(v.x, v.z, -v.y) }
 /// Colours are kept as the screen shows them; other programs calculate with light.

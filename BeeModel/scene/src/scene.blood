@@ -114,6 +114,8 @@ pub struct Object {
     pub coat: Option<u64> = .None
     /// How much larger than its mesh it was when they grew.
     priv coat_size: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// And how large it was when a Deform of it was worked out.
+    priv bent_size: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
     /// Why each modifier did nothing, if so.
     pub said: Vec<Option<str>> = []
     /// From its own space to the scene.
@@ -204,6 +206,11 @@ pub struct Scene {
     priv moved: Vec<u64> = []
     priv remade: Vec<u64> = []
     priv late: Vec<u64> = []
+    /// Where the copies on each object are that has any, and those for which that waits too: see `scatter.blood`. Never saved.
+    priv spread: Map<u64, Vec<Mat4>> = Map.new()
+    priv sown_late: Vec<u64> = []
+    /// The copies are objects for a while, for a file, so nothing is sown: see `spread_out`.
+    priv sown_out: bool = false
     /// Of what bones bend: how those were then, and how much each has of each point, one for each modifier. Never saved.
     priv rigs: Map<u64, Vec<Option<Result<Rig, str>>>> = Map.new()
     priv fleshes: Map<u64, Vec<Option<Flesh>>> = Map.new()
@@ -222,7 +229,10 @@ const SWIFT: u64 = 60_000
 /// Works out what follows from what was changed: where objects are, and what they show. `all`: also what takes long.
 pub fn Scene.settle(mut s: Scene, all: bool) {
     unspring(mut s)
+    let by = s.moved.clone()
+    by.append_copy(s.remade)
     settle_places(mut s, all)
+    if !s.sown_out && (!by.is_empty() || (all && !s.sown_late.is_empty())) { strew(mut s, by, all) }
     spring(mut s)
 }
 priv fn settle_places(mut s: Scene, all: bool) {
@@ -252,6 +262,7 @@ priv fn bring_along(mut s: Scene, moved: [u64], remade: [u64], all: bool) {
     let due: Vec<bool> = Vec.filled(n, false)
     // Strands stay as long as they are, however large that gets on which they grow.
     for i in 0..n { if went[i] && s.objects[i].coat.is_some() && !is_as_large(s.objects[i].place.lengths(), s.objects[i].coat_size) { due[i] = true } }
+    for i in 0..n { if went[i] && deforms(s.objects[i]) && !is_as_large(s.objects[i].place.lengths(), s.objects[i].bent_size) { due[i] = true } }
     for i in remade { due[i] = true }
     for i in s.late { due[i] = true }
     s.late = []
@@ -300,8 +311,8 @@ priv fn is_slow(s: Scene, due: [bool]) -> bool {
         if s.objects[k].modifiers.any({ m => m.on && m.kind == SKELETON }) && !s.fleshes.contains(k) { sum += own * 20 }
         for m in s.objects[k].modifiers { if m.on && m.object is .Some(o) && o < due.len() {
             let more = s.meshes[s.objects[o].shown].corners.len()
-            // To round the edges takes about ten times as long as the cut.
-            sum += if m.rounds() { more * 10 + own * 9 } else { more }
+            // To round the edges takes about ten times as long as the cut. What flows together is worth a slower drag: it is shaped by looking at it.
+            sum += if m.rounds() { more * 10 + own * 9 } else if m.kind == FLOW { more / 8 } else { more }
         } }
     }
     sum > SWIFT
@@ -356,10 +367,14 @@ pub fn Scene.needs(s: Scene, i: u64, what: u64) -> bool {
 }
 /// What a modifier of an object gets of the other one. `None` if there is none, or it can't be used.
 priv fn other_of(s: Scene, i: u64, m: Modifier) -> Option<Other> {
+    if m.on && m.kind == DEFORM && m.object.is_none() { return .Some(Other { mesh: Mesh.empty(), to: Mat4.identity(), off: Vec3.zero(), size: s.objects[i].place.lengths() }) }
     let .Some(k) = shape_from(m) else { return .None }
-    if k >= s.objects.len() || !s.objects[k].is_there() || s.objects[k].what != .Mesh || s.needs(k, i) { return .None }
+    if k >= s.objects.len() || !s.objects[k].is_there() || (s.objects[k].what != .Mesh && m.kind != LATTICE) || s.needs(k, i) { return .None }
     let .Some(to) = s.objects[i].place.to_other(s.objects[k].place) else { return .None }
-    .Some(Other { mesh: s.meshes[s.objects[k].shown].clone(), to, off: off_by(s, i, k), slots: s.objects[i].slots_for(s.objects[k]) })
+    // Only its numbers or its points are asked for.
+    if m.kind == LATTICE { return if s.objects[k].is_cage() { .Some(Other { mesh: Mesh.empty(), to, off: Vec3.zero(), cage: cage_in(s, k) }) } else { .None } }
+    if m.kind == DEFORM { return .Some(Other { mesh: Mesh.empty(), to, off: Vec3.zero(), bends: [b for b in s.objects[k].modifiers if b.on && b.kind == DEFORM && b.object.is_none()], size: s.objects[k].place.lengths() }) }
+    .Some(Other { mesh: s.meshes[s.objects[k].shown].clone(), to, off: off_by(s, i, k), slots: s.objects[i].slots_for(s.objects[k]), size: s.objects[i].place.lengths() })
 }
 priv fn longest(m: Mat4) -> f32 { m.direction(Vec3.axis(0)).length().max(m.direction(Vec3.axis(1)).length()).max(m.direction(Vec3.axis(2)).length()) }
 /// Each of its axes is along one of the scene's.
@@ -421,13 +436,15 @@ priv fn work_out(mut s: Scene, i: u64, waits: [bool]) {
     if !any || s.objects[i].gone || s.objects[i].what != .Mesh { return }
     // Copies with the same modifiers share one; but another object is elsewhere beside each.
     if alone { for k in 0..s.objects.len() {
-        if k == i || waits[k] || s.objects[k].mesh != s.objects[i].mesh || s.objects[k].shown == s.objects[k].mesh || s.objects[k].modifiers != s.objects[i].modifiers || (s.objects[k].coat.is_some() && !is_as_large(s.objects[i].place.lengths(), s.objects[k].coat_size)) { continue }
+        if k == i || waits[k] || s.objects[k].mesh != s.objects[i].mesh || s.objects[k].shown == s.objects[k].mesh || s.objects[k].modifiers != s.objects[i].modifiers || (s.objects[k].coat.is_some() && !is_as_large(s.objects[i].place.lengths(), s.objects[k].coat_size)) || (deforms(s.objects[i]) && !is_as_large(s.objects[i].place.lengths(), s.objects[k].bent_size)) { continue }
         s.objects[i].shown = s.objects[k].shown
         s.objects[i].said = s.objects[k].said.clone()
         s.objects[i].coat = s.objects[k].coat
         s.objects[i].coat_size = s.objects[k].coat_size
+        s.objects[i].bent_size = s.objects[k].bent_size
         return
     } }
+    s.objects[i].bent_size = s.objects[i].place.lengths()
     let others: Vec<Option<Other>> = []
     for m in s.objects[i].modifiers { others.push(other_of(s, i, m)) }
     let looks = faces_of(s, i)
@@ -616,6 +633,7 @@ pub fn Scene.of(f: bee_files.File) -> Scene {
     tell(mut s, empty, "pictures in nodes (they are no HDR, EXR, PNG or JPEG, or damaged)")
     tell(mut s, odd_tracks.len(), "animated values")
     for l in odd { s.missing.push(l.clone()) }
+    strew(mut s, [], true)
     s
 }
 priv fn links_of(t: bee_files.Thing) -> Vec<Option<u64>> {
@@ -633,7 +651,7 @@ pub fn Scene.ball(s: Scene, only: Option<[u64]>) -> (Vec3, f32) {
     for i in all {
         let o = s.objects[i]
         if !o.is_there() { continue }
-        let points: Vec<Vec3> = if o.what == .Mesh || (o.is_path() && !s.meshes[o.shown].points.is_empty()) { [o.place.point(p) for p in s.meshes[o.shown].points] } else { [o.place.point(Vec3.zero())] }
+        let points: Vec<Vec3> = if o.what == .Mesh || (o.is_dotted() && !s.meshes[o.shown].points.is_empty()) { [o.place.point(p) for p in s.meshes[o.shown].points] } else { [o.place.point(Vec3.zero())] }
         for q in points {
             if !any {
                 low = q

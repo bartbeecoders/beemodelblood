@@ -1,0 +1,307 @@
+/// Shapes that flow into each other: one skin of even squares around several, which is round where they meet, as the parts of a body are.
+///
+/// How far each place of a grid is from the surface of each shape is worked out near that surface only, and the smaller one of two counts; but where both
+/// are about as near, it is a little less than either, and that fills up the edge between them.
+namespace bee_scene
+
+pub const FLOW_ROUND: u64 = 0
+pub const FLOW_SIZE: u64 = 1
+/// Places that a skin may be made in.
+const FLOW_CELLS: u64 = 40_000_000
+/// As far as the widest fillet is round, two shapes have to do with each other.
+const FLOW_REACH: f32 = 1.2
+
+priv fn flow_params() -> Vec<Param> {
+    [
+        number("Flows over", FLOW_ROUND, 0.0, 1000.0, 0.1, 0.002, "how round it is where the two meet: the radius, in metres"),
+        number("Size", FLOW_SIZE, 0.0005, 1000.0, 0.03, 0.001, "of the squares that the skin is made of, in metres. That of the first of several counts; smaller ones take longer"),
+    ]
+}
+/// How far places around a shape are from it, below 0 inside, in a part of the whole grid.
+priv struct Hull { from: [u64; 3], n: [u64; 3], far: Vec<f32>, of: Vec<u32> }
+
+/// What an object is with the others of the first of these modifiers, and what is said of each: of all up to the first of another kind.
+priv fn flow(on: Mesh, l: [Modifier], others: [Option<Other>]) -> (Option<Mesh>, Vec<Option<str>>) {
+    let said: Vec<Option<str>> = []
+    let all: u64 = 0
+    while all < l.len() && (l[all].kind == FLOW || !l[all].on) { all += 1 }
+    let ready: Vec<u64> = []
+    for k in 0..all {
+        if l[k].kind != FLOW || !l[k].on { continue }
+        said.push(match others[k] {
+            .Some(o) => if !holds_water(o.mesh) { .Some("the other object isn't closed: only what has an inside flows") } else if !(o.size.x.min(o.size.y).min(o.size.z) > 1.0e-7) { .Some("it is flat: a scale is 0") } else {
+                ready.push(k)
+                .None
+            }
+            .None => .Some(if l[k].object.is_some() { "the other object is gone, needs this one, or one of the two is flat: a scale is 0" } else { "choose the other object" })
+        })
+    }
+    if ready.is_empty() { return (.None, said) }
+    let bad: Option<str> = if !holds_water(on) { .Some("it isn't closed itself: only what has an inside flows") } else { .None }
+    if bad.is_none() {
+        match flowed_skin(on, l, others, ready) {
+            .Ok(r) => return (.Some(r.clone()), said)
+            .Err(why) => bad = .Some(why.clone())
+        }
+    }
+    for w in 0..said.len() { if said[w].is_none() { said[w] = bad.clone() } }
+    (.None, said)
+}
+priv fn flowed_skin(on: Mesh, l: [Modifier], others: [Option<Other>], ready: [u64]) -> Result<Mesh, str> {
+    let size = Vec3.new(1.0, 1.0, 1.0)
+    if others[ready[0]] is .Some(o) { size = o.size }
+    // All of it in metres, whatever its own scale is.
+    let parts: Vec<Mesh> = [resized(on, Mat4.placed(Vec3.zero(), Vec3.zero(), size))]
+    let round: Vec<f32> = [0.0]
+    let makings: Vec<Vec<u32>> = [[slot_of(on, f).to_u32() for f in 0..on.count()]]
+    for k in ready { if others[k] is .Some(o) {
+        let p = put_beside(o)
+        parts.push(resized(p.0, Mat4.placed(Vec3.zero(), Vec3.zero(), size)))
+        round.push(l[k].values[FLOW_ROUND].max(0.0) * FLOW_REACH)
+        makings.push([slot_there(o.slots, slot_of(o.mesh, f)).to_u32() for f in 0..o.mesh.count()])
+    } }
+    let s = l[ready[0]].values[FLOW_SIZE]
+    let low = Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let high = low.times(-1.0)
+    for m in parts { for p in m.points {
+        low = lowest_of(low, p)
+        high = highest_of(high, p)
+    } }
+    let most: f32 = 0.0
+    for r in round { most = most.max(r) }
+    let g = Grid { n: [0; 3], low: [0.0; 3], size: s.to_f64() }
+    // Not in step with what has round numbers, and with room for what swells.
+    let shift: [f64; 3] = [0.6180339887, 0.7548776662, 0.5698402910]
+    let all: f64 = 1.0
+    for k in 0..3u64 {
+        g.low[k] = low.get(k).to_f64() - g.size * (2.0 + shift[k]) - most.to_f64() * 0.5
+        g.n[k] = ((high.get(k).to_f64() + most.to_f64() * 0.5 - g.low[k]) / g.size).ceil().max(1.0).min(1.0e6).to_u64() + 3
+        all *= g.n[k].to_f64()
+    }
+    if all > FLOW_CELLS.to_f64() { return .Err("the size of its squares is too small for so large a shape") }
+    let count = g.n[0] * g.n[1] * g.n[2]
+    let band = most * 1.3 + s * 2.5
+    let far: Vec<f32> = Vec.filled(count, band)
+    let near: Vec<f32> = Vec.filled(count, band)
+    let of: Vec<u32> = Vec.filled(count, 0)
+    for k in 0..parts.len() {
+        let f = field_around(g, parts[k], makings[k], band)
+        let r = round[k]
+        for z in 0..f.n[2] { for y in 0..f.n[1] {
+            let a = ((f.from[2] + z) * g.n[1] + f.from[1] + y) * g.n[0] + f.from[0]
+            let b = (z * f.n[1] + y) * f.n[0]
+            for x in 0..f.n[0] {
+                let d = f.far[b + x]
+                if d < near[a + x] {
+                    near[a + x] = d
+                    of[a + x] = f.of[b + x]
+                }
+                let e = far[a + x]
+                let h = r - (d - e).abs()
+                far[a + x] = d.min(e) - (if h > 0.0 && d < band && e < band { h * h / (r * 4.0) } else { 0.0 })
+            }
+        } }
+    }
+    let inside: Vec<u8> = [if d < 0.0 { 3u8 } else { 0u8 } for d in far]
+    let lines: Vec<(Vec<u32>, Vec<Hit>)> = []
+    for axis in 0..3u64 { lines.push(crossed(g, far, of, axis)) }
+    let slots: Vec<u32> = []
+    for m in makings { for k in m { if k.to_u64() >= slots.len() { for n in slots.len()..k.to_u64() + 1 { slots.push(n.to_u32() << 1) } } } }
+    let none: Vec<[u32; 3]> = []
+    match skin_of(g, lines, inside, on, none, if slots.len() > 1 { slots } else { [] }, false) {
+        .Ok(r) => .Ok(resized(with_even_borders(r), Mat4.placed(Vec3.zero(), Vec3.zero(), Vec3.new(1.0 / size.x, 1.0 / size.y, 1.0 / size.z))))
+        .Err(why) => .Err(why.clone())
+    }
+}
+/// Where two colours meet they do so in steps, along the squares: those points are evened out along that line.
+priv fn with_even_borders(m: Mesh) -> Mesh {
+    if m.slots.is_empty() { return m.clone() }
+    // Of each edge the colour on one side of it; then those with another one on the other side.
+    let sides: Map<(u32, u32), u16> = Map.new()
+    let next: Vec<[u32; 2]> = Vec.filled(m.points.len(), [NIL; 2])
+    let many: Vec<bool> = Vec.filled(m.points.len(), false)
+    for f in 0..m.count() {
+        let c = face(m, f)
+        for k in 0..c.len() {
+            let (a, b) = (c[k], c[(k + 1) % c.len()])
+            let key = if a < b { (a, b) } else { (b, a) }
+            let .Some(had) = sides.remove(key) else {
+                sides.insert(key, slot_of(m, f))
+                continue
+            }
+            if had == slot_of(m, f) { continue }
+            for e in [(a, b), (b, a)] {
+                let p = e.0.to_u64()
+                let n = next[p]
+                if n[0] == NIL { n[0] = e.1 } else if n[1] == NIL { n[1] = e.1 } else { many[p] = true }
+                next[p] = n
+            }
+        }
+    }
+    let on = [p for p in 0..next.len() if next[p][1] != NIL && !many[p]]
+    let out = m.clone()
+    for _ in 0..12 {
+        let new = [out.points[p].times(0.5).plus(out.points[next[p][0].to_u64()].plus(out.points[next[p][1].to_u64()]).times(0.25)) for p in on]
+        for k in 0..on.len() { out.points[on[k]] = new[k] }
+    }
+    out
+}
+priv fn resized(m: Mesh, to: Mat4) -> Mesh {
+    let out = m.clone()
+    for i in 0..out.points.len() { out.points[i] = to.point(out.points[i]) }
+    out.leans = []
+    out
+}
+/// Where the lines along an axis go through the skin.
+priv fn crossed(g: Grid, far: Vec<f32>, of: Vec<u32>, axis: u64) -> (Vec<u32>, Vec<Hit>) {
+    let u = (axis + 1) % 3
+    let v = (axis + 2) % 3
+    let step: [u64; 3] = [1, g.n[0], g.n[0] * g.n[1]]
+    let starts: Vec<u32> = Vec.with_capacity(g.n[u] * g.n[v] + 1)
+    let all: Vec<Hit> = []
+    starts.push(0)
+    for j in 0..g.n[v] { for i in 0..g.n[u] {
+        let at = i * step[u] + j * step[v]
+        for w in 0..g.n[axis] - 1 {
+            let a = far[at]
+            let b = far[at + step[axis]]
+            if (a < 0.0) != (b < 0.0) {
+                let t = (a / (a - b)).max(0.001).min(0.999)
+                all.push(Hit { at: w.to_f32() + t, up: if b < 0.0 { 1 } else { -1 }, of: if t < 0.5 { of[at] } else { of[at + step[axis]] } })
+            }
+            at += step[axis]
+        }
+        starts.push(all.len().to_u32())
+    } }
+    (starts, all)
+}
+/// `made`: what each face is made of; `of` of a place is that of the face that is nearest to it.
+priv fn field_around(g: Grid, m: Mesh, made: Vec<u32>, band: f32) -> Hull {
+    let low: [f64; 3] = [std.f64.INFINITY; 3]
+    let high: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+    for p in m.points { let w = wide_of(p); for k in 0..3 { low[k] = low[k].min(w[k]); high[k] = high[k].max(w[k]) } }
+    let f = Hull { from: [0; 3], n: [0; 3], far: [], of: [] }
+    for k in 0..3 {
+        f.from[k] = ((low[k] - band.to_f64() - g.low[k]) / g.size).floor().max(0.0).to_u64()
+        f.n[k] = std.num.min(((high[k] + band.to_f64() - g.low[k]) / g.size).ceil().max(0.0).to_u64() + 2, g.n[k]) - f.from[k]
+    }
+    let own = Grid { n: f.n, low: g.low, size: g.size }
+    for k in 0..3 { own.low[k] += f.from[k].to_f64() * g.size }
+    // All in squares of the grid from here on, seen from the corner of this part.
+    let size = g.size.to_f32()
+    let points: Vec<Vec3> = []
+    for p in m.points {
+        let w = wide_of(p)
+        points.push(Vec3.new(((w[0] - own.low[0]) / g.size).to_f32(), ((w[1] - own.low[1]) / g.size).to_f32(), ((w[2] - own.low[2]) / g.size).to_f32()))
+    }
+    let tri = triangles_of(m)
+    let count = f.n[0] * f.n[1] * f.n[2]
+    f.far = Vec.filled(count, std.f32.INFINITY)
+    f.of = Vec.filled(count, NIL)
+    let queue: Vec<u32> = []
+    for t in 0..tri.len() { close_to_triangle(mut f, points, tri[t], t.to_u32(), mut queue) }
+    // From there on outwards, each asks for the triangles of those beside it.
+    let most = band / size
+    let step: [u64; 3] = [1, f.n[0], f.n[0] * f.n[1]]
+    let at: u64 = 0
+    while at < queue.len() {
+        let q = queue[at].to_u64()
+        at += 1
+        let t = f.of[q]
+        let c: [u64; 3] = [q % f.n[0], q / f.n[0] % f.n[1], q / step[2]]
+        for k in 0..3u64 { for side in 0..2u64 {
+            if side == 0 { if c[k] == 0 { continue } } else if c[k] + 1 == f.n[k] { continue }
+            let r = if side == 0 { q - step[k] } else { q + step[k] }
+            if f.of[r] == t { continue }
+            let p = Vec3.new((r % f.n[0]).to_f32(), (r / f.n[0] % f.n[1]).to_f32(), (r / step[2]).to_f32())
+            let d = gap_to(points, tri[t.to_u64()], p)
+            if d < f.far[r] - 1.0e-4 && d <= most {
+                f.far[r] = d
+                f.of[r] = t
+                queue.push(r.to_u32())
+            }
+        } }
+    }
+    let lines: Vec<(Vec<u32>, Vec<Hit>)> = []
+    for axis in 0..3u64 { lines.push(hits(own, m, tri, axis)) }
+    let votes = votes_of(own, lines)
+    let whose = face_of_each(m)
+    for i in 0..count {
+        let d = (f.far[i] * size).min(band)
+        f.far[i] = if votes[i] >= 2 { -d } else { d }
+        f.of[i] = if f.of[i] == NIL { 0 } else { made[whose[f.of[i].to_u64()].to_u64()] }
+    }
+    f
+}
+/// Of each triangle of `triangles_of` the face that it is a part of.
+priv fn face_of_each(m: Mesh) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for f in 0..m.count() { for _ in 2..face(m, f).len() { out.push(f.to_u32()) } }
+    out
+}
+priv fn gap_to(points: [Vec3], t: [u32; 3], p: Vec3) -> f32 { nearest_to_middle(points[t[0].to_u64()].minus(p), points[t[1].to_u64()].minus(p), points[t[2].to_u64()].minus(p)).length() }
+/// The places beside a triangle know how far it is. It is gone over seen from where it is largest, so that even a large one is only a few deep.
+priv fn close_to_triangle(mut f: Hull, points: [Vec3], t: [u32; 3], id: u32, mut queue: Vec<u32>) {
+    let a = points[t[0].to_u64()]
+    let b = points[t[1].to_u64()]
+    let c = points[t[2].to_u64()]
+    let n = b.minus(a).cross(c.minus(a))
+    let axis: u64 = 0
+    for k in 1..3u64 { if n.get(k).abs() > n.get(axis).abs() { axis = k } }
+    let u = (axis + 1) % 3
+    let v = (axis + 2) % 3
+    let low = lowest_of(lowest_of(a, b), c)
+    let high = highest_of(highest_of(a, b), c)
+    let step: [u64; 3] = [1, f.n[0], f.n[0] * f.n[1]]
+    let flat = n.get(axis).abs() < 1.0e-12
+    for j in (low.get(v) - 1.0).max(0.0).ceil().to_u64()..std.num.min((high.get(v) + 1.0).max(0.0).floor().to_u64() + 1, f.n[v]) {
+        for i in (low.get(u) - 1.0).max(0.0).ceil().to_u64()..std.num.min((high.get(u) + 1.0).max(0.0).floor().to_u64() + 1, f.n[u]) {
+            let (from, to) = (low.get(axis) - 1.0, high.get(axis) + 1.0)
+            if !flat {
+                let w = a.get(axis) - (n.get(u) * (i.to_f32() - a.get(u)) + n.get(v) * (j.to_f32() - a.get(v))) / n.get(axis)
+                from = from.max(w - 1.8)
+                to = to.min(w + 1.8)
+            }
+            if to < 0.0 || from > to { continue }
+            for w in from.max(0.0).ceil().to_u64()..std.num.min(to.floor().to_u64() + 1, f.n[axis]) {
+                let p = Vec3.zero().with(u, i.to_f32()).with(v, j.to_f32()).with(axis, w.to_f32())
+                let d = nearest_to_middle(a.minus(p), b.minus(p), c.minus(p)).length()
+                let at = i * step[u] + j * step[v] + w * step[axis]
+                if d < f.far[at] {
+                    if f.of[at] == NIL { queue.push(at.to_u32()) }
+                    f.far[at] = d
+                    f.of[at] = id
+                }
+            }
+        }
+    }
+}
+/// One that fits these shapes: what flows over is a part of how large they are, and so are the squares.
+pub fn Scene.flow_like(s: Scene, i: u64, ids: [u64]) -> Modifier {
+    let m = Modifier.new(FLOW)
+    let low = Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let high = low.times(-1.0)
+    let slim = std.f32.INFINITY
+    let all: Vec<u64> = [i]
+    for k in ids { all.push(k) }
+    for k in all {
+        let (l, h) = (Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY), Vec3.new(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY))
+        for p in s.meshes[s.objects[k].shown].points {
+            let q = s.objects[k].place.point(p)
+            l = lowest_of(l, q)
+            h = highest_of(h, q)
+        }
+        if !l.is_finite() || !h.is_finite() { continue }
+        let d = h.minus(l)
+        slim = slim.min(d.x.min(d.y).min(d.z))
+        low = lowest_of(low, l)
+        high = highest_of(high, h)
+    }
+    if !low.is_finite() { return m }
+    let wide = high.minus(low).length()
+    // Thin limbs want small squares, but not too many of them.
+    m.values[FLOW_SIZE] = (slim / 7.0).max(wide / 160.0).min(wide / 50.0)
+    m.values[FLOW_ROUND] = (slim * 0.5).max(wide / 60.0).min(wide / 10.0)
+    m.bound()
+    m
+}

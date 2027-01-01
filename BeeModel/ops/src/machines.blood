@@ -1,0 +1,128 @@
+/// Gears, bolts and nuts by command, and placing one so that it fits another.
+namespace bee_ops
+
+const GEAR_WORDS: [(str, u64); 6] = [("teeth", bee_scene.GEAR_TEETH), ("module", bee_scene.GEAR_MODULE), ("height", bee_scene.GEAR_HEIGHT), ("bore", bee_scene.GEAR_BORE), ("slant", bee_scene.GEAR_ANGLE), ("play", bee_scene.GEAR_PLAY)]
+const THREAD_WORDS: [(str, u64); 4] = [("wide", bee_scene.THREAD_WIDE), ("pitch", bee_scene.THREAD_PITCH), ("long", bee_scene.THREAD_LONG), ("room", bee_scene.THREAD_ROOM)]
+
+/// The modifier that makes this object a machine part of that kind, by its place in the stack.
+priv fn machine_part(s: bee_scene.Scene, i: u64, kind: u64) -> Option<u64> { s.objects[i].modifiers.find_index({ m => m.kind == kind }) }
+/// The part that `with` names.
+priv fn first_part(s: bee_scene.Scene, g: bee_commands.Given, kind: u64, what: str) -> Result<Option<(u64, bee_scene.Modifier)>, str> {
+    let .Some(n) = g.text("with") else { return .Ok(.None) }
+    let .Some(i) = s.named(n) else { return .Err("no object \"$n\"") }
+    let .Some(k) = machine_part(s, i, kind) else { return .Err("$n isn't $what") }
+    .Ok(.Some((i, s.objects[i].modifiers[k])))
+}
+priv fn machine_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Result<str, str> { if id == "object.gear" { gear_order(mut s, g) } else { thread_order(mut s, g) } }
+/// Which one to change: the one with this name, if it is there already. `None`: a new one.
+priv fn one_to_change(s: bee_scene.Scene, g: bee_commands.Given, kind: u64, what: str) -> Result<Option<u64>, str> {
+    let .Some(n) = g.text("name") else { return .Ok(.None) }
+    let .Some(i) = s.named(n) else { return .Ok(.None) }
+    if machine_part(s, i, kind).is_none() { return .Err("$n is there already, and isn't $what: give the new one another name") }
+    .Ok(.Some(i))
+}
+/// It is made, or changed, and placed.
+priv fn put_part(mut s: bee_scene.Scene, g: bee_commands.Given, old: Option<u64>, m: bee_scene.Modifier, name: str, place: Option<bee_scene.Mat4>) -> Result<u64, str> {
+    if (if m.kind == bee_scene.GEAR { bee_scene.Gear.of(m).why_not() } else { bee_scene.Screw.of(m).why_not() }) is .Some(why) { return .Err(why.clone()) }
+    let i = if old is .Some(i) { i } else {
+        let i = s.add("Cube", name, bee_scene.Vec3.zero())
+        s.objects[i].looks = [bee_scene.Look { color: [0.62, 0.64, 0.67], metallic: 1.0, roughness: 0.35 }]
+        s.objects[i].smooth = true
+        s.touch_shape(i)
+        s.objects[i].modifiers = [m, bee_scene.Modifier.new(bee_scene.BY_ANGLE)]
+        i
+    }
+    if old.is_some() {
+        s.touch_shape(i)
+        s.objects[i].modifiers[machine_part(s, i, m.kind) ?? 0] = m
+    }
+    if color_in(g, "color") is .Some(c) {
+        s.touch(i)
+        s.objects[i].looks[0].color = c
+    }
+    if place is .Some(p) { s.stand_at(i, p.parted(s.stand(i).turn)) } else if g.vector("at").is_some() || g.vector("turn").is_some() {
+        let now = s.stand(i)
+        if g.vector("at") is .Some(v) { now.at = bee_scene.Vec3.new(v[0], v[1], v[2]) }
+        if g.vector("turn") is .Some(v) { now.turn = bee_scene.Vec3.new(v[0], v[1], v[2]) }
+        s.stand_at(i, now)
+    }
+    s.settle(true)
+    for w in s.objects[i].said { if w is .Some(why) { return .Err("${s.objects[i].name}: $why") } }
+    .Ok(i)
+}
+priv fn only_one_place(g: bee_commands.Given) -> Result<(), str> { if g.text("with").is_some() && (g.vector("at").is_some() || g.vector("turn").is_some()) { .Err("with says where it goes: leave out at and turn") } else { .Ok(()) } }
+/// An angle around a gear, however that is turned itself: 0 is toward the scene's X, and 90 away from it, up for one that stands.
+priv fn side_in(place: bee_scene.Mat4, side: f32) -> f32 {
+    let out = place.direction(bee_scene.Vec3.axis(2)).unit()
+    let x = bee_scene.Vec3.axis(0)
+    if out.dot(x).abs() > 0.9 { x = bee_scene.Vec3.axis(1) }
+    let along = x.minus(out.times(x.dot(out))).unit()
+    let (sin, cos) = (side / 57.29578).sin_cos()
+    let to = along.times(cos).plus(out.cross(along).times(sin))
+    let .Some(back) = place.inverse() else { return side }
+    let d = back.direction(to)
+    d.y.atan2(d.x) * 57.29578
+}
+priv fn gear_order(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    only_one_place(g)?
+    let old = one_to_change(s, g, bee_scene.GEAR, "a gear")?
+    let first = first_part(s, g, bee_scene.GEAR, "a gear")?
+    let m = if old is .Some(i) { s.objects[i].modifiers[machine_part(s, i, bee_scene.GEAR) ?? 0] } else { bee_scene.Modifier.new(bee_scene.GEAR) }
+    if first is .Some(f) {
+        if old == .Some(f.0) { return .Err("a gear doesn't turn itself: with is another one") }
+        for w in ["module", "slant"] { if g.number(w).is_some() { return .Err("$w is that of the gear it fits: leave it out") } }
+        let same: Vec<u64> = [bee_scene.GEAR_MODULE, bee_scene.GEAR_ANGLE]
+        // A new one is as thick, and has as much room.
+        if old.is_none() { for k in [bee_scene.GEAR_HEIGHT, bee_scene.GEAR_PLAY, bee_scene.GEAR_BORE] { same.push(k) } }
+        for k in same { m.values[k] = f.1.values[k] }
+    } else if g.number("side").is_some() { return .Err("side says on which side of another gear it is: say with= too") }
+    if old.is_none() && first.is_none() && g.number("module") is .Some(v) {
+        // What isn't said suits how large its teeth are.
+        for w in [(bee_scene.GEAR_HEIGHT, 4.0f32), (bee_scene.GEAR_BORE, 2.5), (bee_scene.GEAR_PLAY, 0.05)] { m.values[w.0] = v * w.1 }
+    }
+    with_values(mut m, g, GEAR_WORDS[..])?
+    let place: Option<bee_scene.Mat4> = .None
+    if first is .Some(f) {
+        let its = s.stand(f.0).place()
+        let (at, turn) = bee_scene.gears_meet(bee_scene.Gear.of(f.1), bee_scene.Gear.of(m), side_in(its, g.number("side") ?? 0.0).to_f64())
+        place = .Some(its.times(bee_scene.Mat4.placed(at, bee_scene.Vec3.new(0.0, 0.0, turn.to_f32()), bee_scene.Vec3.new(1.0, 1.0, 1.0))))
+    }
+    let i = put_part(mut s, g, old, m, g.text("name") ?? "Gear", place)?
+    let r = bee_scene.Gear.of(m)
+    let turns = if first is .Some(f) { ". It fits ${s.objects[f.0].name}, and turns ${in_short(f.1.values[bee_scene.GEAR_TEETH] / m.values[bee_scene.GEAR_TEETH])} times as fast, the other way" } else { "" }
+    .Ok("${s.objects[i].name} has ${r.teeth} teeth and is ${in_short((r.tip() * 2000.0).to_f32())} mm wide$turns")
+}
+priv fn thread_order(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    only_one_place(g)?
+    let old = one_to_change(s, g, bee_scene.THREAD, "a bolt or a nut")?
+    let first = first_part(s, g, bee_scene.THREAD, "a bolt or a nut")?
+    let m = if old is .Some(i) { s.objects[i].modifiers[machine_part(s, i, bee_scene.THREAD) ?? 0] } else { bee_scene.Modifier.new(bee_scene.THREAD) }
+    if g.text("kind") is .Some(k) { m.values[bee_scene.THREAD_SORT] = (bee_scene.THREAD_SORTS.find_index({ n => n == k }) ?? 0).to_f32() } else if old.is_none() && first.is_some() { m.values[bee_scene.THREAD_SORT] = 1.0 }
+    let sort = m.values[bee_scene.THREAD_SORT].to_u64()
+    if first is .Some(f) {
+        if old == .Some(f.0) { return .Err("it doesn't go on itself: with is another one") }
+        for w in ["wide", "pitch"] { if g.number(w).is_some() { return .Err("$w is that of what it fits: leave it out") } }
+        for k in [bee_scene.THREAD_WIDE, bee_scene.THREAD_PITCH] { m.values[k] = f.1.values[k] }
+    } else {
+        if g.number("along").is_some() { return .Err("along says how far along another one it is: say with= too") }
+        // A width says which pitch is usual.
+        if g.number("wide") is .Some(w) { m.values[bee_scene.THREAD_PITCH] = bee_scene.usual_pitch(w) }
+    }
+    if old.is_none() && g.number("long").is_none() {
+        let w = g.number("wide") ?? m.values[bee_scene.THREAD_WIDE]
+        m.values[bee_scene.THREAD_LONG] = if sort == 1 { w * 0.8 } else if sort == 0 { w * 3.0 } else if first is .Some(f) { f.1.values[bee_scene.THREAD_LONG] } else { w * 4.0 }
+    }
+    with_values(mut m, g, THREAD_WORDS[..])?
+    let t = bee_scene.Screw.of(m)
+    let place: Option<bee_scene.Mat4> = .None
+    if first is .Some(f) {
+        let b = bee_scene.Screw.of(f.1)
+        let up = if g.number("along") is .Some(v) { v.to_f64() * bee_scene.MILLI } else { (b.long - t.long) * 0.5 }
+        // So far along it is turned as the thread is there, so that one goes in the grooves of the other.
+        place = .Some(s.stand(f.0).place().times(bee_scene.Mat4.placed(bee_scene.Vec3.new(0.0, 0.0, up.to_f32()), bee_scene.Vec3.new(0.0, 0.0, ((up / t.pitch - (up / t.pitch).floor()) * 360.0).to_f32()), bee_scene.Vec3.new(1.0, 1.0, 1.0))))
+    }
+    let kind = bee_scene.THREAD_SORTS[sort].clone()
+    let i = put_part(mut s, g, old, m, g.text("name") ?? kind, place)?
+    let room = if sort == 1 || sort == 3 { ", with ${in_short(m.values[bee_scene.THREAD_ROOM])} mm of room" } else { "" }
+    .Ok("${s.objects[i].name} has a thread ${in_short(m.values[bee_scene.THREAD_WIDE])} mm wide and ${in_short(m.values[bee_scene.THREAD_LONG])} mm long, ${in_short(m.values[bee_scene.THREAD_PITCH])} mm in each turn$room")
+}

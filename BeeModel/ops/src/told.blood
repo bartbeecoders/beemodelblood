@@ -169,7 +169,7 @@ priv fn one_told(s: bee_scene.Scene, i: u64, all: bool, f: Option<view Fact>) ->
     let falls = physics_told(s, i)
     if !falls.is_empty() { m.push(("physics", bee_mcp.Json.text(falls))) }
     if all {
-        let t = s.stand(i)
+        let t = if s.is_fallen() { s.lies_at(i).parted(o.turn) } else { s.stand(i) }
         m.push(("at", v3_json(t.at)))
         if t.turn != bee_scene.Vec3.zero() { m.push(("turn", v3_json(t.turn))) }
         m.push(("scale", v3_json(t.scale)))
@@ -185,7 +185,7 @@ priv fn one_told(s: bee_scene.Scene, i: u64, all: bool, f: Option<view Fact>) ->
                 if !l.is_empty() { m.push(("slots", .List([bee_mcp.Json.text(t) for t in l]))) }
             }
         }
-        if o.is_path() { m.push(("is", bee_mcp.Json.text(path_told(s, i)))) } else if o.what != .Mesh && s.joint(i).is_none() && o.field.is_none() { m.push(("is", bee_mcp.Json.text(kind_told(s, o)))) }
+        if o.is_path() { m.push(("is", bee_mcp.Json.text(path_told(s, i)))) } else if o.is_cage() { m.push(("is", bee_mcp.Json.text(cage_told(s, i)))) } else if o.what != .Mesh && s.joint(i).is_none() && o.field.is_none() { m.push(("is", bee_mcp.Json.text(kind_told(s, o)))) }
         if !o.follows.is_empty() { m.push(("goesAlong", .List([bee_mcp.Json.text(follow_told(s, w)) for w in o.follows]))) }
         if o.rolls.is_some() { m.push(("rolls", yes.clone())) }
         if !o.modifiers.is_empty() { m.push(("modifiers", .List([bee_mcp.Json.text(stack_told(s, k)) for k in o.modifiers]))) }
@@ -194,7 +194,7 @@ priv fn one_told(s: bee_scene.Scene, i: u64, all: bool, f: Option<view Fact>) ->
         if !keys.is_empty() { m.push(("keys", .List([bee_mcp.Json.text(k) for k in keys]))) }
         if o.what == .Mesh {
             for w in o.said { if w is .Some(why) {
-                m.push((if why.starts_with(bee_scene.SHARP) { "modifierSays" } else { "modifierFailed" }, bee_mcp.Json.text(why)))
+                m.push((if bee_scene.is_done(why) { "modifierSays" } else { "modifierFailed" }, bee_mcp.Json.text(why)))
                 break
             } }
             m.push(("faces", .Number(s.meshes[o.shown].count().to_f64())))
@@ -375,7 +375,7 @@ const CHANGED_SINCE: str = "The user changed the scene since you were here last.
 pub fn Editor.looked(mut e: Editor, given: bee_mcp.Json) -> Result<str, str> {
     let m = match move at_frame(e.scene, given) {
         .Err(why) => return .Err(why)
-        .Ok(other) => if other is .Some(c) { seen_in(e, c, given) } else { seen_in(e, e.scene, given) }
+        .Ok(other) => if given.says("happened") { happened(e.scene, given) } else if other is .Some(c) { seen_in(e, c, given) } else { seen_in(e, e.scene, given) }
     }
     match move m {
         .Err(why) => .Err(why)
@@ -409,18 +409,28 @@ priv fn seen_in(e: Editor, s: bee_scene.Scene, given: bee_mcp.Json) -> Result<Ve
     m.push(("objects", told_all(s, these, true, given.says("facts"))))
     .Ok(m)
 }
+/// The commands of a call; with "each", all of them once for everything in that.
+priv fn asked_orders(given: bee_mcp.Json) -> Result<Vec<bee_mcp.Order>, str> {
+    let list = (given.get("commands") ?? .Null).as_list()
+    if list.is_empty() || list.len() > 1000 { return .Err("1 to 1000 commands at once") }
+    let all = for_agents()
+    let each = given.get("each") ?? .Null
+    if each == .Null { return .Ok([bee_mcp.order_with(j, all, []) for j in list]) }
+    let rounds = match bee_mcp.rounds(each) { .Ok(r) => r.clone(), .Err(why) => return .Err(why.clone()) }
+    if rounds.is_empty() || rounds.len() * list.len() > 1000 { return .Err("1 to 1000 commands at once: \"each\" has ${rounds.len()} values, for ${list.len()} commands") }
+    let out: Vec<bee_mcp.Order> = []
+    for r in 0..rounds.len() { for n in 0..list.len() {
+        let o = bee_mcp.order_with(list[n], all, rounds[r])
+        o.called = "${n + 1} for $$i=${r + 1}"
+        out.push(o)
+    } }
+    .Ok(out)
+}
 /// For the tool that changes the scene: runs what is asked, and tells what came of it. What the user reads of it is said.
 pub fn Editor.changed_by(mut e: Editor, given: bee_mcp.Json) -> Result<str, str> {
     let step = given.word("step")
     if step.trim().is_empty() { return .Err("\"step\" should say in a few words what this work is") }
-    let list = (given.get("commands") ?? .Null).as_list()
-    if list.is_empty() || list.len() > 1000 { return .Err("1 to 1000 commands at once") }
-    let all = for_agents()
-    let orders: Vec<bee_mcp.Order> = []
-    for n in 0..list.len() { match bee_mcp.order(list[n], all) {
-        .Ok(o) => orders.push(o.clone())
-        .Err(why) => return .Err("Command ${n + 1}: $why. Nothing was changed.")
-    } }
+    let orders = match asked_orders(given) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
     let since = e.changed_since()
     let before = ""
     if e.verdict() is .Some(v) { before = verdict_told(v.0, v.1) }
@@ -432,14 +442,20 @@ pub fn Editor.changed_by(mut e: Editor, given: bee_mcp.Json) -> Result<str, str>
             return .Err(if before.is_empty() { why } else { "$why $before" })
         }
     }
+    let sets = orders.any({ o => bee_commands.parted(o.text).0 == "set.add" })
     let m: Vec<(str, bee_mcp.Json)> = []
     if d.proposed { m.push(("proposed", text_json("This would change or delete what isn't yours, so nothing is done yet. The user sees it in the window, and accepts or rejects it. Wait for that with `proposal`, or say what you propose and end your turn. This is what would be:"))) }
-    if d.proposed && e.proposal() is .Some(p) { tell_done(mut m, p.scene, d) } else { tell_done(mut m, e.scene, d) }
+    if d.proposed && e.proposal() is .Some(p) { tell_done(mut m, p.scene, d, sets) } else { tell_done(mut m, e.scene, d, sets) }
     // What those that tell something had to say, such as a list; and why something does nothing.
     let said: Vec<bee_mcp.Json> = []
     for n in 0..std.num.min(d.said.len(), orders.len()) { if !d.said[n].is_empty() && !d.said[n].starts_with("Added ") && said.len() < 100 { said.push(text_json("${bee_commands.parted(orders[n].text).0}: ${shorter(d.said[n], 20_000)}")) } }
     if !said.is_empty() { m.push(("said", .List(said))) }
     if m.is_empty() { m.push(("changed", text_json("no object"))) }
+    if given.says("happened") {
+        let none = bee_mcp.Json.empty()
+        let r = if d.proposed && e.proposal() is .Some(p) { happened(p.scene, none) } else { happened(e.scene, none) }
+        if r is .Ok(l) { for x in l { m.push(x.clone()) } }
+    }
     if !before.is_empty() { m.push(("proposal", text_json(before))) }
     if since { m.push(("note", text_json(CHANGED_SINCE))) }
     let name = on_a_line(step, 60)
@@ -447,8 +463,39 @@ pub fn Editor.changed_by(mut e: Editor, given: bee_mcp.Json) -> Result<str, str>
     e.say(if d.proposed { "AI proposes: $name. Accept or reject it below" } else { "AI: $name${if what.is_empty() { "" } else { ": $what" }}" }, false)
     .Ok(bee_mcp.Json.Map(m).write())
 }
-priv fn tell_done(mut m: Vec<(str, bee_mcp.Json)>, s: bee_scene.Scene, d: Done) {
-    if !d.added.is_empty() { m.push(("added", told_all(s, d.added, false, true))) }
+/// What of these came with a set, set by set, and the others. All of a set is in the folder of its name, and called after it.
+priv fn parts_of_sets(s: bee_scene.Scene, ids: [u64]) -> (Vec<bee_mcp.Json>, Vec<u64>) {
+    let names: Vec<str> = []
+    let holds: Vec<Vec<u64>> = []
+    let alone: Vec<u64> = []
+    for i in ids {
+        let f = ""
+        if s.is_there(i) && s.folder(s.objects[i].folder) is .Some(k) { f = s.folders[k].name.clone() }
+        if f.is_empty() || !s.objects[i].name.starts_with("$f ") { alone.push(i); continue }
+        if names.find_index({ n => n == f }) is .Some(k) { holds[k].push(i) } else { names.push(f); holds.push([i].to_vec()) }
+    }
+    let out: Vec<bee_mcp.Json> = []
+    for k in 0..names.len() {
+        let (low, high) = box_around(s, holds[k][0])
+        let parts: Vec<bee_mcp.Json> = []
+        for i in holds[k] {
+            let (l, h) = box_around(s, i)
+            low = bee_scene.Vec3.new(low.x.min(l.x), low.y.min(l.y), low.z.min(l.z))
+            high = bee_scene.Vec3.new(high.x.max(h.x), high.y.max(h.y), high.z.max(h.z))
+            parts.push(text_json(s.objects[i].name[names[k].len() + 1..].clone()))
+        }
+        out.push(bee_mcp.Json.map([("name", text_json(names[k])), ("low", v3_json(low)), ("high", v3_json(high)), ("parts", .List(parts))]))
+    }
+    (out, alone)
+}
+/// With `sets`, a ready set that was brought is told of by its name, the box around it and what is in it: to tell all of every cup in a
+/// kitchen takes ten times as long, and nobody asked for it.
+priv fn tell_done(mut m: Vec<(str, bee_mcp.Json)>, s: bee_scene.Scene, d: Done, sets: bool) {
+    let none: Vec<u64> = []
+    let (ready, alone) = parts_of_sets(s, if sets { d.added.clone() } else { none })
+    if !sets { alone = d.added.clone() }
+    if !ready.is_empty() { m.push(("sets", .List(ready))) }
+    if !alone.is_empty() { m.push(("added", told_all(s, alone, false, true))) }
     if !d.changed.is_empty() { m.push(("changed", told_all(s, d.changed, false, true))) }
     if !d.removed.is_empty() { m.push(("removed", .List([bee_mcp.Json.text(n) for n in d.removed[..std.num.min(d.removed.len(), MANY_TOLD)]]))) }
     if !d.film.is_empty() { m.push(("film", .List([bee_mcp.Json.text(t) for t in d.film]))) }
@@ -456,7 +503,23 @@ priv fn tell_done(mut m: Vec<(str, bee_mcp.Json)>, s: bee_scene.Scene, d: Done) 
     all.append_copy(d.changed)
     let groups = groups_of(s, all)
     if !groups.is_empty() { m.push(("groups", .List(groups))) }
-    if d.added.len() > MANY_TOLD || d.changed.len() > MANY_TOLD || d.removed.len() > MANY_TOLD { m.push(("more", bee_mcp.Json.text("These lists are cut off at $MANY_TOLD."))) }
+    if alone.len() > MANY_TOLD || d.changed.len() > MANY_TOLD || d.removed.len() > MANY_TOLD { m.push(("more", bee_mcp.Json.text("These lists are cut off at $MANY_TOLD."))) }
+}
+/// The picture that `change` was asked for with what it changed: what `picture` is given for it, with "ids" for what is new or changed.
+pub fn Editor.picture_of_change(e: Editor, given: bee_mcp.Json) -> Option<bee_mcp.Json> {
+    let from = given.word("picture")
+    if from.is_empty() { return .None }
+    let m: Vec<(str, bee_mcp.Json)> = [("from", text_json(from)), ("wide", .Number(640.0)), ("proposed", .Bool(e.has_proposal()))]
+    if given.get("frame") is .Some(f) { m.push(("frame", f)) }
+    let ids: Vec<u64> = if e.agent.proposal is .Some(p) { seen_of(p.scene, p.done) } else { [i for i in e.agent.last if e.scene.is_there(i) && e.scene.objects[i].visible] }
+    m.push(("ids", .List([bee_mcp.Json.Number(i.to_f64()) for i in ids])))
+    .Some(.Map(m))
+}
+/// What there is to see of what was done.
+fn seen_of(s: bee_scene.Scene, d: Done) -> Vec<u64> {
+    let out = [i for i in d.added if s.is_there(i) && s.objects[i].visible]
+    for i in d.changed { if s.is_there(i) && s.objects[i].visible { out.push(i) } }
+    out
 }
 /// What the user said to a proposal, for who made it.
 pub fn verdict_told(step: str, v: Verdict) -> str {
@@ -475,6 +538,7 @@ pub fn Editor.camera_for(e: Editor, s: bee_scene.Scene, given: bee_mcp.Json) -> 
     if FROM.find_index({ f => f == from }).is_none() { return .Err("\"from\" is one of ${std.text.join(FROM.to_vec(), ", ")}") }
     let names = names_given(given, "of")
     let of = match named_all(s, names) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    for j in (given.get("ids") ?? .Null).as_list() { if j.as_number() is .Some(n) && n >= 0.0 && s.is_there(n.to_u64()) { of.push(n.to_u64()) } }
     let c = e.camera
     if from != "here" { c = bee_scene.Camera.new() }
     let (yaw, pitch, flat): (f32, f32, bool) = match from { "front" => (-90.0, 0.0, true), "back" => (90.0, 0.0, true), "right" => (0.0, 0.0, true), "left" => (180.0, 0.0, true), "top" => (-90.0, 90.0, true), "bottom" => (-90.0, -90.0, true), _ => (c.yaw, c.pitch, c.flat) }

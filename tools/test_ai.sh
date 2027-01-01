@@ -2,14 +2,14 @@
 # Lets an AI into BeeModel's window, by scripts and without a real one: a program from outside, by `beemodel --mcp`, and a stand-in for
 # Claude Code (tools/fake_claude.py) that the assistant starts. The parts work at the same time, each in a folder of its own.
 #
-#   tools/test_ai.sh [PART...]    outside, limits, files, film, assistant, script, trouble
+#   tools/test_ai.sh [PART...]    outside, proof, limits, files, film, assistant, script, trouble
 set -euo pipefail
 cd "$(dirname "$0")/.."
 top="$PWD"; model="$PWD/build/beemodel"
 fail() { head -c 5000 <<<"FAIL: ${part:-}: $*" >&2; exit 1; }
 if (($# != 1)); then
     here="$(mktemp -d)"; trap 'rm -rf "$here"' EXIT
-    (($#)) && parts=("$@") || parts=(outside limits files film assistant script trouble)
+    (($#)) && parts=("$@") || parts=(outside proof limits files film assistant script trouble)
     pids=()
     for p in "${parts[@]}"; do "$0" "$p" >"$here/$p" 2>&1 & pids+=($!); done
     bad=0
@@ -84,6 +84,24 @@ look {\"names\":[\"Sphere\"]}" --do "run app.ai may=Edit; run select.none; shot 
     has 'label "AI: deletes Torus   (Less)"'; has 'button "Accept" off'; has 'button "Accept"  ['
     for k in was:some after:none before:some done:none undone:some; do [[ "$(torus "${k%:*}.ppm")" == "${k#*:}" ]] || fail "the Torus in ${k%:*}: $(torus "${k%:*}.ppm")"; done
     echo "ok: what isn't its own is a proposal, which is seen, accepted and rejected"
+    ;;
+proof)
+    # A box with a lid that opens by 100 degrees, proven without a picture, and twice the same.
+    lid='change {"step":"Lid","happened":true,"commands":[{"do":"object.add","kind":"Cube","name":"Box","at":[0,3,0.25],"size":[1,0.6,0.5]},{"do":"physics.add","kind":"Passive"},{"do":"object.add","kind":"Cube","name":"Lid","at":[0,3,0.53],"size":[1,0.6,0.04]},{"do":"joint.add","name":"Lid","to":"Box","kind":"Hinge","at":[0,3.3,0.51],"axis":[-1,0,0],"low":0,"high":100,"speed":90,"force":200}]}'
+    both "$lid
+look {\"happened\":true}
+look {\"happened\":true}
+change {\"step\":\"Wrong\",\"commands\":[{\"do\":\"object.add\",\"kind\":\"Box\"},{\"do\":\"object.ad\",\"kind\":\"Cube\"},{\"do\":\"object.add\",\"kind\":\"Cube\",\"position\":[0,0,0]},{\"do\":\"object.add\",\"kind\":\"Cube\",\"size\":\"big\"},{\"do\":\"object.set\",\"on\":[\"Lit\"],\"color\":[1,0,0]}]}
+change {\"step\":\"Posts\",\"each\":[{\"h\":1},{\"h\":2}],\"picture\":\"corner\",\"commands\":[{\"do\":\"object.add\",\"kind\":\"Cube\",\"name\":\"Post \$i\",\"at\":[\"\$i*2\",-4,\"\$h/2\"],\"size\":[0.2,0.2,\"\$h\"]}]}
+change {\"step\":\"Room\",\"commands\":[{\"do\":\"joint.room\",\"name\":\"Hinge Lid\"}]}" --do "run app.ai may=Edit; run app.ai_wait count=6; dump"
+    good 1 'ends at 100 degrees'; good 2 'ends at 100 degrees'
+    [[ "$(answer 2)" == "$(answer 3)" ]] || fail "it isn't told the same twice: $(answer 2) $(answer 3)"
+    for k in 1 2 3 4 5; do bad 4 "Command $k"; done
+    good 5 '[640, 480]'; good 5 'Post 2'; good 5 '2]'; hasnt '"Cube.001"'; good 6 'from 0 to 100 degrees'
+    # Ten fixed jobs cost no more than they did.
+    said="$(timeout 110 python3 -I "$top/tools/tokens.py" "$model" 2>&1)" || fail "$said"
+    has together
+    echo "ok: it proves a lid without a picture, hears of all mistakes at once, and ten jobs cost no more than they did"
     ;;
 limits)
     # Nobody comes in before the user says so; what looks changes nothing; and off is off.

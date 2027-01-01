@@ -74,7 +74,7 @@ echo "ok: read again"
 do_it --do "run select.none; run select.object name=Sphere; run file.export path=one.glb objects=Selected" >/dev/null
 [[ "$(look one.glb)" == *"objects 1 "* ]] || fail "not only the sphere: $(look one.glb)"
 said="$(do_it --do "run select.none; try file.export path=none.stl objects=Selected; try file.export path=x.3ds; try file.export path=x.stl scale=0; try file.export path=$HOME/nowhere/x.stl; title; run file.export path=x.obj; run scene.list")"
-has "its name has to end with .glb, .obj, .stl, .step, .3mf or .usdz"; has "the scale has to be more than 0"; has '"Cube"'; hasnt "* Untitled"
+has "its name has to end with .glb, .obj, .stl, .step, .3mf, .usdz or .html"; has "the scale has to be more than 0"; has '"Cube"'; hasnt "* Untitled"
 [[ ! -e none.stl && ! -e x.stl && ! -e x.3ds && -e x.obj ]] || fail "something was written that shouldn't be, or not what should: $(ls)"
 echo "ok: only what is selected, and nothing for what can't be"
 

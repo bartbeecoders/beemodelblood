@@ -2,6 +2,65 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.52.0] - 2027-01-01
+
+Your model as a web page, to send to anybody. `./run.sh page` makes three and opens one in your browser.
+
+- File, Export… has the kind Web page: one file with the model and a small viewer. Whoever opens it turns the model with a finger or the mouse, without BeeModel and without a network.
+- What moves plays there, and a character with all its ready actions has a list to choose from.
+- The cartoon look goes with it, with its steps and its ink.
+- A tap on a part says its name and its size.
+- Seen first shows the picture that F12 made before the model, and May be saved adds a button that saves the model as a GLB.
+- In a film the page has the shot that you look at, with its light and its sky, and opens as its camera sees it.
+- The page can't load or send anything: a policy in it allows only its own script.
+- `file.export path=mika.html clips=all picture=true save=true` for scripts and the assistant.
+- Not yet: other shots in one page, cameras that move with the film, and the live scene on a phone beside you.
+
+## [0.51.0] - 2027-01-01
+
+The assistant knows what happens, and needs less to find out. `./run.sh chest` is a scene to ask it about: does the lid open all the way, and does the door go past the bookcase?
+
+- It can ask what happened when everything falls, turns and pours, and gets it in words: what hits what first and how fast, where it comes to rest, how far a hinge turns and whether it reaches its end, how far cloth stretches, and how much of a liquid is in or on what.
+- It is warned of what falls out of the scene, what is inside something else at the start, and what never comes to rest.
+- `joint.room of=Door at=0.5,0.5,1 axis=0,0,1 low=0 high=90` tells the smallest gap to everything near while something turns or slides, and changes nothing.
+- All mistakes of a call are told at once, with what was probably meant. Before, it heard only of the first, and had to try again for each.
+- The same commands can be done for a list of values, as chairs in six sizes, and a change brings its picture along if asked.
+- A ready set is told of as one, and no longer with everything about every cup in it.
+- For ten fixed jobs it reads and writes a quarter less, and calls less than half as often (estimated by the letters, without an AI): `./run.sh tokens` counts it, and fails if a job has become larger.
+- Mended: what had fallen was told of at the place where it began, when the assistant looked at a later frame.
+
+## [0.50.0] - 2027-01-01
+
+More ways to model: bend whole things, let shapes flow into each other, make gears, bolts and nuts, and cover a hill with grass and flowers.
+
+Bend whole things, as a house that dances with its door and windows. `./run.sh bend` shows it.
+
+- Object, Bend all of it, bends, twists or leans a thing with all that hangs on it, makes one end smaller, or makes it uneven. Properties, Modifiers, Deform has the values, and keys can change them over time.
+- Object, Put a cage around it, puts a net of points around one thing or several. Drag the points, and what is in it goes along.
+- A simple box bends smoothly too: it gets the points that it needs, only as it is shown. Its materials, pictures, bones and fur stay as they are.
+- `object.deform`, `object.cage`, `cage.move` and `cage.set` for scripts and the assistant.
+
+Shapes flow into each other, so a figure made of balls gets one smooth skin. `./run.sh flow` shows one, and it walks.
+
+- Select the parts, the body last, and Object, Flow together. You can still move each part, and the skin follows while you drag. Properties, Modifiers has how round it is where they meet, and how large its squares are.
+- Each part keeps its colour, and the skin is closed, of even squares, so it bends well. Put bones in makes it walk.
+- `object.flow name=Bob round=0.06`, and `done=true` for a mesh of its own, for scripts and the assistant.
+- Not yet: colours that blend into each other where two parts meet.
+
+Gears that turn each other, and bolts with nuts that fit. `./run.sh gears` shows them.
+
+- Add, Machine part… makes a gear, a bolt, a nut, a rod or a tap. Their teeth and sizes are in Properties, Modifiers, in millimetres.
+- A second gear comes beside the selected one with its teeth in the gaps, and in physics one that has a motor turns all the others, of 6 teeth or of 400.
+- A nut has as much room around the thread of its bolt as you ask for, so both can be 3D printed. Holes of gears are true cylinders in STEP files.
+- `object.gear` and `object.thread` for scripts and the assistant.
+
+Grass, flowers, stones and trees all over a hill. `./run.sh meadow` shows one with 10,000 tufts of grass.
+
+- Object, Scatter on it… puts them on the active object, from the library or what else is selected. Each is turned and sized a little differently. Properties, Modifiers changes how many, how large and where.
+- Nothing grows through a bench or a house, nor where somebody walks.
+- All copies share one mesh, in the view, in pictures, in the file and in GLB and USDZ files, so thousands cost little. Apply makes an object of each.
+- `object.scatter on=Meadow like="Tall grass" count=10000` for scripts and the assistant.
+
 ## [0.49.0] - 2027-01-01
 
 Files for games, for 3D printers and for phones. `./run.sh game` writes Mika for Godot and Blender, and `./run.sh print` a coaster in two colours for your slicer.

@@ -17,11 +17,16 @@
 #   ./run.sh cartoonsky         the same as a cartoon, with a sky of a few flat colours
 #   ./run.sh fog                mist that rises in a street, a lamp at night with a halo, and an attic with the sun in beams: F12 makes a picture, which shows all of it
 #   ./run.sh land               landscapes: somebody comes over a hill, and a lake in the mountains, dunes, an island, and hills behind a street: Shift+Space plays it; a click on one and Properties, Object changes it
+#   ./run.sh bend               a house that dances, with its door and windows, a lamp that bows, posts that are twisted or uneven, and a car in a cage of points to drag: Space plays it
+#   ./run.sh flow               somebody of thirteen basic shapes, the same as one smooth skin that follows when you move a shape, and a third one that walks: Space plays it
+#   ./run.sh gears              a motor that turns four gears by physics, and a nut that goes down a bolt: Space plays it, and Properties, Modifiers changes their teeth and sizes
+#   ./run.sh meadow             a hill with 10,000 tufts of grass, flowers, rocks and birches, a bench, and Mika for whom a way stays free: Space plays it, and Properties, Modifiers changes how many there are
 #   ./run.sh weather            a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry: Shift+Space plays it, F12 makes a picture
 #   ./run.sh buildings          a street of ten buildings with lit rooms behind their windows, by day, at night, past the windows and as a cartoon: Space plays it
 #   ./run.sh trees              every kind of tree, round and with single leaves, ivy on a wall, plants in pots, and a wood of a hundred trees in the wind: Space plays it
 #   ./run.sh game               Mika as a file for games, build/mika.glb, with bones, 26 movements and a face: it opens in Godot and in Blender, and here it plays them one after another
 #   ./run.sh print              a coaster with a bee for a 3D printer, in two colours: it is in build/coaster.3mf for your slicer, and File, Export… makes it again at another size
+#   ./run.sh page               web pages of three things, in build/pages, and opens one in your browser: turn it, play it, tap a part. They need no network, and can be sent to anybody
 #   ./run.sh fur                a dog and a cat with fur on a lawn, and a plush bear on a carpet: play it, and F12 makes a picture with all strands
 #   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
 #   ./run.sh mistakes           a little film with a mistake in each shot but the first: Check, in the Film, finds them, and Repair puts them right
@@ -48,6 +53,7 @@
 #   ./run.sh falling            a scene of things that fall and knock each other over: Space plays it
 #   ./run.sh breaking           a scene of things that break, and of joints: a wall, glass, pots, a door, a motor
 #   ./run.sh cloth              a cloth over a table, a curtain and a net: Space plays it, here and in the next ones
+#   ./run.sh chest              a chest whose lid opens, a door beside a bookcase, and a ball that falls: ask the assistant what happens (AI menu)
 #   ./run.sh soft               jelly, rubber and a cushion under a weight
 #   ./run.sh wind               a flag, a fan, a whirl that lifts leaves, and a magnet
 #   ./run.sh rain               rain, snow, sparks, leaves and a fountain
@@ -97,6 +103,7 @@
 #   ./run.sh building           test buildings and the rooms behind their windows, without a window (tools/test_buildings.sh)
 #   ./run.sh lands              test landscapes, without a window (tools/test_land.sh)
 #   ./run.sh growing            test trees, bushes and ivy, without a window (tools/test_trees.sh)
+#   ./run.sh modelling          test bending, cages and other ways to model, without a window (tools/test_models.sh)
 #   ./run.sh furs               test fur, hair and grass, without a window (tools/test_fur.sh)
 #   ./run.sh blurring           test motion blur in pictures and films, without a window (tools/test_blur.sh)
 #   ./run.sh checking           test the check and the repair of shots, by hand and by an AI, without a window (tools/test_checks.sh)
@@ -119,7 +126,9 @@
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
 #   ./run.sh importing          test importing Blender, Rhino, OBJ, STL, STEP and 3MF files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh exporting          test exporting GLB, OBJ, STL, STEP, 3MF and USDZ files from BeeModel, without a window (tools/test_exporting.sh)
+#   ./run.sh paging             test the web pages that BeeModel exports, without a window, in a browser too if node and Playwright are there (tools/test_page.sh)
 #   ./run.sh ai [PART...]       test the assistant, and other AI programs at the controls, without a window (tools/test_ai.sh)
+#   ./run.sh tokens [JOB...]    how much an AI reads and writes for ten fixed jobs, without an AI (tools/tokens.py)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
 #   ./run.sh files              compare .bee files with what beemodelrt makes of them (tools/test_files.sh)
 #   ./run.sh modifiers          compare what modifiers make with what beemodelrt makes (tools/test_modifiers.sh)
@@ -179,7 +188,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | photo | fog | weather | trees | fur | land | buildings | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    bend | flow | gears | meadow | versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | photo | fog | weather | trees | fur | land | buildings | mistakes | camera | cloth | soft | wind | rain | water | float | chest | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -194,6 +203,14 @@ case "$what" in
         build/beemodel print --do "run file.export path=build/coaster.3mf replace=true" >/dev/null
         echo "run.sh: $PWD/build/coaster.3mf is for PrusaSlicer, OrcaSlicer or Bambu Studio."
         exec build/beemodel print "$@" ;;
+    page)
+        build_model; mkdir -p build/pages
+        build/beemodel --do "run select.all; run object.delete; run character.add like=Mika; run file.export path=build/pages/mika.html clips=all save=true replace=true" >/dev/null & jobs=($!)
+        build/beemodel cartoon --do "run file.export path=build/pages/cartoon.html replace=true" >/dev/null & jobs+=($!)
+        build/beemodel BeeModel/exchange/samples/crates.obj --do "run file.export path=build/pages/crates.html save=true replace=true" >/dev/null & jobs+=($!)
+        for j in "${jobs[@]}"; do wait "$j"; done
+        echo "run.sh: these open in any browser, without a network:"; printf '  %s\n' "$PWD"/build/pages/*.html
+        if command -v xdg-open >/dev/null; then xdg-open "$PWD/build/pages/mika.html" >/dev/null 2>&1 || true; fi ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
@@ -213,6 +230,7 @@ case "$what" in
     growing) build_model; tools/test_trees.sh ;;
     building) build_model; tools/test_buildings.sh ;;
     furs) build_model; tools/test_fur.sh ;;
+    modelling) build_model; tools/test_models.sh ;;
     driving) build_model; tools/test_paths.sh ;;
     blurring) build_model; tools/test_blur.sh ;;
     skies) build_model; tools/test_sky.sh ;;
@@ -241,7 +259,9 @@ case "$what" in
     weaving) build_model; tools/test_nodes.sh "$@" ;;
     importing) build_model; tools/test_importing.sh ;;
     exporting) build_model; tools/test_exporting.sh ;;
+    paging) build_model; tools/test_page.sh ;;
     ai) build_model; tools/test_ai.sh "$@" ;;
+    tokens) build_model; python3 -I tools/tokens.py build/beemodel "$@" ;;
     together) build_model; tools/test_together.sh ;;
     files) exec tools/test_files.sh "$@" ;;
     modifiers) exec tools/test_modifiers.sh "$@" ;;
