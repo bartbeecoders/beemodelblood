@@ -15,6 +15,9 @@ any C; `BeeUi/shell` runs an app on it, in a window or from a script.
     sh install.sh --version 0.0.27
     ./run.sh                              # the other words it takes are at its top
 
+On Omarchy, `./omarchy-install.sh` builds it and puts a button for it on the bar, in the place of the Rattle version's if that is there.
+`./omarchy-install.sh --uninstall` gives the button back. The plugin is in `omarchy/`.
+
 ## Blood 0.0.27
 
 `workspace.blood` pins the compiler. Blood is in pre-alpha, promises nothing between versions before 1.0, and marks
