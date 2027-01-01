@@ -6,8 +6,8 @@ What each version of BeeModel in Blood brought. The number is in `BeeModel/app/s
 
 Faster, with the same pictures to the last dot. `./run.sh speed` measures it on your own computer.
 
-- Scenes open sooner: `sets` and `trees` in less than half the time, `fog`, `buildings` and `cartoon` in about half.
-- A film that the processor makes, and every draft film, keeps what didn't change from one frame to the next, in place of making all of it ready again.
+- Scenes open sooner: `sets` and `trees` in less than half the time, `fog`, `buildings` and `weather` in about 60%, `cartoon` and `fur` in about 80%.
+- A film that the processor makes, and every draft film, keeps what didn't change from one frame to the next, in place of making all of it ready again. That counts most for small pictures.
 - Final pictures by the processor lose their grain in about 60% of the time.
 - Drafts use many cores better, and large models and fur are ready for rays sooner.
 - `./run.sh speed` tells how long each sample takes to open, to show in the 3D view, as a draft, and as a final picture by the graphics card and by the processor. `BEEMODEL=path ./run.sh speed` does it with another version.
