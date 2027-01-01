@@ -2,6 +2,21 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.53.0] - 2027-01-01
+
+Pictures that look more real. `./run.sh photo` shows an ear with a lamp behind it, new and worn crates, and a neon sign at night: F12 makes a picture.
+
+- Light goes into skin, wax, marble, milk, jade and leaves, and comes out in another place. Properties, Material, Finish has them ready, and Light goes in, How far and its colour for your own. It looks as in Blender's Cycles, and .blend files bring it along (Subsurface).
+- The skin of the characters in the library has it. Drawn with the cartoon look they are as before.
+- Things can be worn: Round edges catch the light without a change to the mesh, Smudges make the shine uneven, Dirt lies in the corners, and Differs by copy makes each copy a little lighter or darker. "Used" sets them all.
+- The node Wear gives the same to a net of nodes: how near an edge is, what lies in corners, and a number for each copy. The ready net "Worn paint" is made with it.
+- Properties, Render, Photo look: glow around what is bright, dark corners, colour fringes, film grain and age, or ready ones: Photograph, Old film and Dream. It is put on finished pictures, so a film gets another look without a shot being made again. A shot can have its own.
+- Focus on, of a camera, keeps it sharp at the eyes of somebody, wherever they go.
+- Clear background: the picture has only what is there, with its shadow if you like, to lay on a page or over another film. In Draft and Final, as .png, and films as .webm, .mov or numbered .png. Glass is half clear, and blurred things fade out.
+- In pictures shows only somebody, or one thing. Put in a studio gives it a plain ground, soft lights and a camera at once, and Leave the studio takes them away.
+- `material.finish`, `render.look`, `render.studio`, `render.set clear=true only=Mika` and `camera.set on=Mika` for scripts and the assistant.
+- Not yet: copies inside one Array that differ, edges and corners of the node Wear in the 3D view and in drafts, a glow that comes through a clear background, and kept shots for films with a clear background.
+
 ## [0.52.0] - 2027-01-01
 
 Your model as a web page, to send to anybody. `./run.sh page` makes three and opens one in your browser.

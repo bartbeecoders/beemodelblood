@@ -633,6 +633,22 @@ only the haze.
 
 In a script that is `run render.fog amount=0.02 height=3 color=0.9,0.95,1 beams=2`, `run render.fog off=true`, `run shot.set name=Attic fog=0.07` and `run key.insert name=Fog what=Amount value=0.05 frame=90`. `./run.sh fogs` tests all this.
 
+### Pictures that look more real
+
+`./run.sh photo` opens four shots: light in an ear, a candle and balls of jade and marble; new and worn crates; a neon sign at night; and the same as an old film. F12 makes a picture, which shows all of it.
+
+Properties, Material, Finish is for what most made pictures lack. Like has ready ones: Skin, Wax, Marble, Milk, Jade, Leaf, Used and Clean. Light goes in says how much of the light goes into a thing and comes out elsewhere, and How far in metres, each colour its own part of that. It is Cycles' way, so a .blend file with Subsurface looks the same here. Round edges is how many metres wide an edge seems rounded: only the light on it changes, never the mesh. Smudges make the shine uneven, Dirt lies where little light gets to, and Differs by copy gives each object that shares a mesh its own brightness. A drawn material has none of these.
+
+For a net of nodes the node Wear gives Edges, Corners and By copy, each from 0 to 1; Size is how far from an edge, in metres. Worn paint, among the ready nets, shows how it is used. Only Final pictures work out Edges and Corners, as they need rays.
+
+Photo look in Properties, Render, is put on pictures once they are made: Glow, Dark corners, Colour fringes, Film grain and Age, each from 0 to 1, or ready ones. A film that is finished gets another look without its shots being made again. Properties, Film has Photo look for a shot of its own.
+
+Clear background leaves out the sky, so that only what is there is in the picture. Shadow is how much of their shadow on the ground below is kept. Films take it as .webm for the web, .mov (ProRes 4444) for programs that cut films, or numbered .png; .mp4 can't. In pictures chooses who or what is there alone, and Put in a studio shows one thing on a plain ground with three soft lights and a camera that has all of it.
+
+Focus on, in the values of a camera, keeps it sharp at somebody's eyes, and sets an f-stop if there is none.
+
+In a script that is `run material.finish name=Box kind=Used dirt=1`, `run render.look like=Photograph glow=0.8`, `run render.look shot=Dream like=Dream`, `run render.set clear=true shadow=0.5 only=Mika`, `run render.studio name=Mika turn=20` and `run camera.set name=Camera on=Mika stop=1.4`.
+
 ### Rain, snow and storms
 
 `./run.sh weather` opens four shots: a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry. Shift+Space plays them one after the other, and F12 makes a picture.
