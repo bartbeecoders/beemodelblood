@@ -461,6 +461,17 @@ Other computers can help with a film of shots, on the page, in the background or
 It waits for films there, makes some of their pictures and goes on with the next film, until Ctrl+C. The first computer divides nothing and waits for nobody: each takes a picture that nobody has begun, and what a computer leaves when it is turned off, another one makes. The scene goes
 along with its pictures, so a helper needs no files of yours. The film is the same as made by one. `./run.sh leaving` tests all this.
 
+### A series
+
+`./run.sh series` opens the film about the last cookie as the first episode of a series, with Properties, Film at the part Series. Give the next one a title and an idea, and press Begin episode 2. For any film, File, Next episode… leads there.
+
+The new episode is a film of its own, in a file of its own: after `cookie 1.bee` the name `cookie 2.bee` is offered, and `s01e02.bee` after `s01e01.bee`. In it are the characters with their voices, the sets, the light, the look, the languages, the shape of the picture, the music, and the cards with the title and the
+credits. Everybody stands where the first film began. Shots, actions, what was said and what moved are gone; only what always goes on stays, as the wings of a bee. Cameras that were made for one shot go with it, and those that you put there yourself stay. What is unticked doesn't come along.
+
+The story of each episode is kept in short in the ones after it, so that the assistant knows what happened when it writes the next script. Write it under Story in the Script before you go on. For YouTube the name of the series and the number stand behind the title.
+
+In a script it is `run film.next title="The red shoe" idea=".." without="Miso" cards=false music=false`, and `run film.set series="Kitchen mysteries" episode=3` says what a film is. `./run.sh episodes` tests all this.
+
 ### Ready for YouTube
 
 `./run.sh youtube` opens the film about the cookie with these two parts of Properties, Film, in sight.
