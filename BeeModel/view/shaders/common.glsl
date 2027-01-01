@@ -6,6 +6,10 @@ layout(set=0, binding=1, std140) uniform Camera {
     vec4 rect;  // of the view, in pixels
     vec4 lens;  // 1 without perspective; its reach, or what is nearest; how far the target is; the grid's normal: 0 X, 1 Y, 2 Z
     vec4 eye;   // where it is, or which way it is without perspective; below 0 wireframe, by how wide a line is, 1 solid, 2 materials
+    vec4 sun;   // towards the sun or the moon of the sky; and which picture that sky is, + 1, or 0: there is none
+    vec4 sunlight; // what it gives; and 1 if the sky is drawn
+    vec4 air;   // what comes from all around on the whole
+    vec4 fog, mist;
 } cam;
 // How something is drawn: in how many steps, or 0; how light the darkest is; how broad its line, in pixels of a picture of 1080 lines.
 vec3 toon_of(uint w) { return vec3(float(w & 7u), float(w >> 3 & 1023u) / 1023.0, float(w >> 16) / 1024.0); }

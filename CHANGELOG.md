@@ -2,6 +2,18 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.32.0] - 2027-01-01
+
+Sky and sun by the time of day: one value makes it morning, noon, evening, sunset or night. `./run.sh sky` shows a day in a street, and `./run.sh cartoonsky` the same as a cartoon.
+
+- Add, Sky, or By the time of day under Light all around in Properties, Render. Its time sets the sky, the sun or the moon, and the light that goes with them, in the 3D view, in drafts and in final pictures.
+- Haze makes the day dull and the sky pale, Clouds cover as much of it as you like, and go by as the time does. At night there are stars and a moon.
+- A cartoon gets a sky of a few flat colours, with round clouds, a sickle moon and drawn stars. Look of it has the real one or the drawn one always.
+- Street lamps go on before the sun is down, and daylight in rooms goes with the day. Shines, among the values of a light, says it for each: always, by day or at night.
+- Time, Haze and Clouds can have keys, so a day can go by in a shot.
+- Hour, in Properties, Film, Shot, gives a shot a time of its own, so that a story goes from day to night with one set.
+- `render.sky time=18:30 haze=2 clouds=0.3` or `time=Night`, `shot.set time=Sunset` and `light.set shines=At_night` for scripts and the assistant. A story that says it is night gets a night.
+
 ## [0.30.1] - 2027-01-01
 
 End puts what is selected on the ground.
