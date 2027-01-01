@@ -2,6 +2,20 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.52.0] - 2027-01-01
+
+Your model as a web page, to send to anybody. `./run.sh page` makes three and opens one in your browser.
+
+- File, Export… has the kind Web page: one file with the model and a small viewer. Whoever opens it turns the model with a finger or the mouse, without BeeModel and without a network.
+- What moves plays there, and a character with all its ready actions has a list to choose from.
+- The cartoon look goes with it, with its steps and its ink.
+- A tap on a part says its name and its size.
+- Seen first shows the picture that F12 made before the model, and May be saved adds a button that saves the model as a GLB.
+- In a film the page has the shot that you look at, with its light and its sky, and opens as its camera sees it.
+- The page can't load or send anything: a policy in it allows only its own script.
+- `file.export path=mika.html clips=all picture=true save=true` for scripts and the assistant.
+- Not yet: other shots in one page, cameras that move with the film, and the live scene on a phone beside you.
+
 ## [0.49.0] - 2027-01-01
 
 Files for games, for 3D printers and for phones. `./run.sh game` writes Mika for Godot and Blender, and `./run.sh print` a coaster in two colours for your slicer.

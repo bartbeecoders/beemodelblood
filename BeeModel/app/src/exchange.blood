@@ -10,7 +10,8 @@ enum Wanted { Model(bee_ops.Form, bee_ops.How), Picture, Glance, Voice(str), Sou
 struct Done { id: u64, path: str, got: Result<Got, str> }
 enum Got { Model(bee_ops.Incoming), Picture(bee_scene.Picture), Glance(Glimpse), Voice(str, Vec<u8>), Sound(str, bee_files.Sound, bee_files.Source), Exported(str, Vec<str>), Drawing(Vec<u8>) }
 /// The scene as it was when that was asked for, and the pictures of its file. `replace`: a file that is there may go.
-struct Parcel { scene: bee_scene.Scene, had: Vec<bee_files.Picture>, form: bee_ops.Form, how: bee_ops.How, selected: bool, replace: bool }
+/// `first`: a picture that is seen first on a web page.
+struct Parcel { first: Option<bee_render.Picture>, scene: bee_scene.Scene, had: Vec<bee_files.Picture>, form: bee_ops.Form, how: bee_ops.How, selected: bool, replace: bool }
 /// One that waits for a disk that never answers must not hold up the next import.
 const READERS: u64 = 3
 
@@ -63,9 +64,10 @@ priv fn read_one(id: u64, path: str, form: bee_ops.Form, how: bee_ops.How, d: be
 }
 priv fn write_one(id: u64, path: str, move l: Parcel, d: bee_shell.Desk) -> Result<(str, Vec<str>), str> needs { std.sys.Clock, std.sys.Fs } {
     let when = std.time.format_datetime_utc(std.time.utc(std.sys.Clock.wall()))[..19].clone()
-    let Parcel { scene, had, form, how, selected, replace } = move l
+    let Parcel { first, scene, had, form, how, selected, replace } = move l
     if !replace && is_there(path) { return .Err("it is there already, and replace=true writes over it") }
     let e = match move bee_ops.export(mut scene, had, form, how, selected, stem_of(path), when, { () -> bool => d.is_dropped(id) }) { .Ok(e) => e, .Err(why) => return .Err(why) }
+    if first is .Some(p) { e.begin_with(p) }
     let said = (e.says(form, name_of(path)), e.notes(form))
     match write_all(id, path, move e, d) { .Ok(_) => .Ok(said), .Err(why) => .Err(why.clone()) }
 }
@@ -162,7 +164,7 @@ const ROUNDS: [f32; 3] = [16.0, 32.0, 64.0]
 const ROUNDS_SHOWN: [str; 3] = ["Coarse", "Normal", "Fine"]
 /// For scripts and agents; without a path the person chooses.
 const IMPORT: bee_commands.Command = bee_commands.Command { id: "file.import", label: "Import…", args: "path:text up:Usual|Y|Z scale:number round:number", about: "adds the objects of a Blender, Rhino, GLB, glTF, OBJ, STL, STEP or 3MF file" }
-const EXPORT: bee_commands.Command = bee_commands.Command { id: "file.export", label: "Export…", args: "path:text objects:All|Selected up:Usual|Y|Z scale:number clips:text bones:BeeModel|Humanoid|Mixamo bed:vector fit:flag replace:flag", about: "writes what is shown to a GLB, OBJ, STL, STEP, 3MF or USDZ file, by how its name ends" }
+const EXPORT: bee_commands.Command = bee_commands.Command { id: "file.export", label: "Export…", args: "path:text objects:All|Selected up:Usual|Y|Z scale:number clips:text bones:BeeModel|Humanoid|Mixamo bed:vector fit:flag picture:flag save:flag replace:flag", about: "writes what is shown to a GLB, OBJ, STL, STEP, 3MF or USDZ file, or a web page (.html) that anybody can open, by how its name ends. For a page, picture: the last one of F12 is seen first; save: the model can be saved from it" }
 
 /// What of a character moves in a GLB, and what bones are called there, as `bee_ops.BONE_NAMES`.
 const MOVES_SHOWN: [str; 2] = ["As in the film", "Each ready action"]
@@ -171,6 +173,9 @@ const BONES_SHOWN: [str; 3] = ["As here", "Humanoid (Unity, Godot)", "Mixamo"]
 const BEDS: [[f32; 3]; 7] = [[0.0, 0.0, 0.0], [180.0, 180.0, 180.0], [220.0, 220.0, 250.0], [250.0, 210.0, 220.0], [256.0, 256.0, 256.0], [300.0, 300.0, 300.0], [350.0, 350.0, 350.0]]
 const BEDS_SHOWN: [str; 7] = ["Any", "180 × 180 × 180 mm", "220 × 220 × 250 mm", "250 × 210 × 220 mm", "256 × 256 × 256 mm", "300 × 300 × 300 mm", "350 × 350 × 350 mm"]
 const SIZES_SHOWN: [str; 2] = ["As it is", "As large as fits"]
+/// What is seen first on a web page, and whether it gives the model away.
+const FIRSTS_SHOWN: [str; 2] = ["The model", "The last picture (F12)"]
+const SAVES_SHOWN: [str; 2] = ["No", "Yes"]
 
 /// How files are imported, and what came of the last one.
 struct Trade {
@@ -187,9 +192,10 @@ struct Trade {
     lost: Vec<str> = []
     /// What the page for choosing a file is there for; where the last picture was; and what the next one is for.
     asks: For = .Import
-    /// How the last export was: a place in `bee_ops.EXPORTS`, whether only what is selected, and places in `UPS`, `SCALES`, `MOVES_SHOWN`, `BONES_SHOWN`, `BEDS` and `SIZES_SHOWN`.
+    /// How the last export was: a place in `bee_ops.EXPORTS`, whether only what is selected, and places in `UPS`, `SCALES`, `MOVES_SHOWN`, `BONES_SHOWN`, `BEDS`, `SIZES_SHOWN`,
+    /// `FIRSTS_SHOWN` and `SAVES_SHOWN`.
     form: u64 = 0
-    out: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    out: [u64; 9] = [0; 9]
     /// How large that would be: all that is shown, and what is selected.
     reach: [Option<bee_scene.Vec3>; 2] = [.None, .None]
     shelf: Option<str> = .None
@@ -210,9 +216,11 @@ fn Trade.carry(mut t: Trade, p: Pier) {
 fn Trade.write(t: Trade) -> str {
     let out = ""
     if t.folder is .Some(f) && !f.contains("\n") { out.push("import ${t.up} ${t.scale} ${t.round} $f\n") }
-    if t.form != 0 || t.out != [0, 0, 0, 0, 0, 0, 0] {
+    if t.form != 0 || t.out != [0; 9] {
         out.push("export ${t.form} ${t.out[0]} ${t.out[1]} ${t.out[2]}")
-        if t.out[3] + t.out[4] + t.out[5] + t.out[6] > 0 { for k in 3..7 { out.push(" ${t.out[k]}") } }
+        // As many as older versions know, if that is enough.
+        let most: u64 = if t.out[7] + t.out[8] > 0 { 9 } else if t.out[3] + t.out[4] + t.out[5] + t.out[6] > 0 { 7 } else { 3 }
+        for k in 3..most { out.push(" ${t.out[k]}") }
         out.push("\n")
     }
     if t.shelf is .Some(f) && !f.contains("\n") { out.push("pictures $f\n") }
@@ -225,10 +233,14 @@ fn Trade.read(mut t: Trade, line: str) -> bool {
     }
     if line.starts_with("export ") {
         let w = line.split(" ")
-        if w.len() == 5 || w.len() == 9 {
+        if w.len() == 5 || w.len() == 9 || w.len() == 11 {
             t.form = place(w[1], bee_ops.EXPORTS.len())
-            t.out = [place(w[2], 2), place(w[3], bee_ops.UPS.len()), place(w[4], SCALES.len()), 0, 0, 0, 0]
-            if w.len() == 9 {
+            t.out = [place(w[2], 2), place(w[3], bee_ops.UPS.len()), place(w[4], SCALES.len()), 0, 0, 0, 0, 0, 0]
+            if w.len() == 11 {
+                t.out[7] = place(w[9], 2)
+                t.out[8] = place(w[10], 2)
+            }
+            if w.len() >= 9 {
                 t.out[3] = place(w[5], MOVES_SHOWN.len())
                 t.out[4] = place(w[6], BONES_SHOWN.len())
                 t.out[5] = place(w[7], BEDS.len())
@@ -268,6 +280,8 @@ fn ask_export(mut m: Model, mut u: bee_ui.Ui) {
     // Which of them are the choice of whoever knows their program; the others are always the same way up, and in metres.
     let by_hand: Vec<u64> = [1, 2]
     let for_games: Vec<u64> = [0]
+    let moving: Vec<u64> = [0, 6]
+    let for_pages: Vec<u64> = [6]
     let for_printers: Vec<u64> = [4]
     let asks = bee_shell.Asks {
         verb: "Export", what: "model", ends: [e.1.clone() for e in bee_ops.EXPORTS], saving: true, backups: false, forms: [e.0.clone() for e in bee_ops.EXPORTS], form: m.trade.form,
@@ -275,10 +289,12 @@ fn ask_export(mut m: Model, mut u: bee_ui.Ui) {
             bee_shell.Choice { label: "Objects", values: ["All shown", "Selected"], at: m.trade.out[0], about: "What goes into the file" },
             bee_shell.Choice { label: "Up", values: UPS_SHOWN.to_vec(), at: m.trade.out[1], about: "Which axis is up in the file", forms: by_hand.clone() },
             bee_shell.Choice { label: "Scale", values: SCALES_SHOWN.to_vec(), at: m.trade.out[2], about: "One unit here is a metre", forms: by_hand },
-            bee_shell.Choice { label: "Movement", values: MOVES_SHOWN.to_vec(), at: m.trade.out[3], about: "For games: each thing that a character can do as a movement of its own, as Walk and Wave", forms: for_games.clone() },
+            bee_shell.Choice { label: "Movement", values: MOVES_SHOWN.to_vec(), at: m.trade.out[3], about: "For games: each thing that a character can do as a movement of its own, as Walk and Wave", forms: moving },
             bee_shell.Choice { label: "Bones", values: BONES_SHOWN.to_vec(), at: m.trade.out[4], about: "What the bones of somebody are called in the file, so that another program knows them", forms: for_games },
             bee_shell.Choice { label: "Printer", values: BEDS_SHOWN.to_vec(), at: m.trade.out[5], about: "How much room it has: you are told if something is too large for it", forms: for_printers.clone() },
             bee_shell.Choice { label: "Size", values: SIZES_SHOWN.to_vec(), at: m.trade.out[6], about: "All of it as it is here, or as large as the printer can make it", forms: for_printers },
+            bee_shell.Choice { label: "Seen first", values: FIRSTS_SHOWN.to_vec(), at: m.trade.out[7], about: "The page can begin with the picture that you made last: a tap on it goes on to the model", forms: for_pages.clone() },
+            bee_shell.Choice { label: "May be saved", values: SAVES_SHOWN.to_vec(), at: m.trade.out[8], about: "Yes puts a button on the page that saves the model as a GLB file", forms: for_pages },
         ],
     }
     m.trade.asks = .Export
@@ -290,8 +306,8 @@ fn tell_size(mut m: Model) {
     if m.trade.asks != .Export { return }
     let at = m.files.browser.chosen()
     let form = m.files.browser.form()
-    if at.len() != 7 { return }
-    let k = if form == 3 || form == 4 { 1000.0f32 } else if form == 0 || form == 5 { 1.0 } else { SCALES[at[2]] }
+    if at.len() != 9 { return }
+    let k = if form == 3 || form == 4 { 1000.0f32 } else if form == 0 || form == 5 || form == 6 { 1.0 } else { SCALES[at[2]] }
     if form == 4 && at[6] == 1 && m.trade.reach[at[0]] is .Some(v) { k *= bee_ops.fitting(v, BEDS[at[5]]) }
     // A printer's program takes the numbers in an STL for millimetres.
     let unit = if form == 2 { "mm in a slicer" } else if k == 1000.0 { "mm" } else { "m" }
@@ -309,13 +325,22 @@ priv fn short_number(v: f32) -> str {
     t[..n].clone()
 }
 /// Starts to write it, as the scene is now. `replace`: what is there already may go.
-fn begin_export(mut m: Model, mut u: bee_ui.Ui, path: str, selected: bool, up: str, scale: f32, replace: bool, more: bee_ops.More) -> Result<str, str> { begin_export_of(mut m, mut u, path, if selected { .Some(m.doc.ed.scene.selected()) } else { .None }, up, scale, replace, more) }
-/// `these`: only those of what is shown.
-fn begin_export_of(mut m: Model, mut u: bee_ui.Ui, path: str, these: Option<Vec<u64>>, up: str, scale: f32, replace: bool, more: bee_ops.More) -> Result<str, str> {
+fn begin_export(mut m: Model, mut u: bee_ui.Ui, path: str, selected: bool, up: str, scale: f32, replace: bool, more: bee_ops.More, picture: bool) -> Result<str, str> { begin_export_of(mut m, mut u, path, if selected { .Some(m.doc.ed.scene.selected()) } else { .None }, up, scale, replace, more, picture) }
+/// `these`: only those of what is shown. `picture`: a web page begins with the last one.
+fn begin_export_of(mut m: Model, mut u: bee_ui.Ui, path: str, these: Option<Vec<u64>>, up: str, scale: f32, replace: bool, more: bee_ops.More, picture: bool) -> Result<str, str> {
     let form = bee_ops.Form.of(path) ?? .Gltf
-    if bee_ops.EXPORTS.find_index({ e => std.text.lower(path).ends_with(e.1) }).is_none() { return .Err("its name has to end with .glb, .obj, .stl, .step, .3mf or .usdz") }
+    if bee_ops.EXPORTS.find_index({ e => std.text.lower(path).ends_with(e.1) }).is_none() { return .Err("its name has to end with .glb, .obj, .stl, .step, .3mf, .usdz or .html") }
     let how = match bee_ops.How.of(form, up, scale, 32.0) { .Ok(h) => h, .Err(why) => return .Err(why.clone()) }
+    let first: Option<bee_render.Picture> = .None
     how.more = more
+    if form == .Page {
+        // It opens as the view sees it now.
+        how.more.page.from = .Some(m.doc.ed.camera)
+        if picture {
+            first = m.render.last_of(m.doc.nth)
+            if first.is_none() { return .Err("there is no picture of this scene yet that the page could begin with: F12 makes one") }
+        }
+    }
     let .Some(id) = m.files.begin_other(mut u, mut m.doc, "Exporting ${name_of(path)}", true) else { return .Err("something else is still being done") }
     m.end_all()
     // What falls is on its way to this frame after a change.
@@ -326,7 +351,7 @@ fn begin_export_of(mut m: Model, mut u: bee_ui.Ui, path: str, these: Option<Vec<
         // Or else it would stand still, as what is changed does.
         let _ = scene.commit("Selected")
     }
-    m.trade.jobs.push(Job { id, path: path.clone(), what: .Export(Parcel { scene, had: m.doc.file.pictures.clone(), form, how, selected: these.is_some(), replace }) })
+    m.trade.jobs.push(Job { id, path: path.clone(), what: .Export(Parcel { first, scene, had: m.doc.file.pictures.clone(), form, how, selected: these.is_some(), replace }) })
     .Ok("")
 }
 /// What was said about clips, bones and a printer. `clips`: names of ready actions, or "all".
@@ -348,20 +373,21 @@ fn order_export(mut m: Model, mut u: bee_ui.Ui, rest: str) -> Result<str, str> {
         return .Ok("")
     }
     let more = match more_from(g.text("clips"), g.text("bones"), g.vector("bed"), g.flag("fit") == .Some(true)) { .Ok(v) => v, .Err(why) => return .Err(why.clone()) }
-    begin_export(mut m, mut u, p, g.text("objects") == .Some("Selected"), g.text("up") ?? "Usual", g.number("scale") ?? 1.0, g.flag("replace") == .Some(true), more)
+    more.page.save = g.flag("save") == .Some(true)
+    begin_export(mut m, mut u, p, g.text("objects") == .Some("Selected"), g.text("up") ?? "Usual", g.number("scale") ?? 1.0, g.flag("replace") == .Some(true), more, g.flag("picture") == .Some(true))
 }
 /// That file was chosen there.
 fn chosen_file(mut m: Model, mut u: bee_ui.Ui, path: str) {
     if m.trade.asks == .Export {
         let at = m.files.browser.chosen()
-        if at.len() != 7 { return }
+        if at.len() != 9 { return }
         m.trade.form = m.files.browser.form()
-        m.trade.out = [at[0], at[1], at[2], at[3], at[4], at[5], at[6]]
+        m.trade.out = [at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7], at[8]]
         m.trade.folder = .Some((try std.path.parent(path)).ok() ?? "/")
         // Those that aren't asked about it are as usual, and so is a name that ends as another kind does.
         let own = m.trade.form == 1 || m.trade.form == 2
-        let more = bee_ops.More { names: bee_ops.BoneNames.of_name(bee_ops.BONE_NAMES[at[4]]), clips: if at[3] == 1 { std.u64.MAX } else { 0 }, bed: BEDS[at[5]], fit: at[6] == 1 && at[5] > 0 }
-        if begin_export(mut m, mut u, path, at[0] == 1, if own { bee_ops.UPS[at[1]] } else { "Usual" }, if own { SCALES[at[2]] } else { 1.0 }, true, more) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
+        let more = bee_ops.More { names: bee_ops.BoneNames.of_name(bee_ops.BONE_NAMES[at[4]]), clips: if at[3] == 1 { std.u64.MAX } else { 0 }, bed: BEDS[at[5]], fit: at[6] == 1 && at[5] > 0, page: bee_ops.Page { save: at[8] == 1 } }
+        if begin_export(mut m, mut u, path, at[0] == 1, if own { bee_ops.UPS[at[1]] } else { "Usual" }, if own { SCALES[at[2]] } else { 1.0 }, true, more, at[7] == 1) is .Err(why) { m.files.over(mut u, mut m.doc, .Err(why.clone())) }
         return
     }
     if m.trade.asks == .Film {
