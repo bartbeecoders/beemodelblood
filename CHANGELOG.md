@@ -2,6 +2,17 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.27.0] - 2027-01-01
+
+Drafts: a cartoon is rendered about ten times sooner, and looks nearly the same. `./run.sh draft` opens the drawn film about the cookie with its pictures set to Draft.
+
+- Made as, in Properties, Render, Quality, is Draft or Final. A draft follows no rays of light. It has the steps, shadows, lines of ink, motion blur and depth of focus that the final picture has.
+- It needs no graphics card, and looks the same on every computer.
+- What isn't a cartoon can be made as a draft too, with simpler light: to see how a film goes before it is made in full.
+- Render, Film… asks for Draft or Final each time. The shots of both are kept apart, so that one doesn't undo the other.
+- The assistant can make a draft of the film when you ask it for a quick one.
+- `render.set quality=Draft`, and `quality=` with `render.start`, `render.film` and `render.package`.
+
 ## [0.26.0] - 2027-01-01
 
 A library of sets and props. A kitchen, a living room, a street and a forest are ready to film in, with 62 things to put in them, and what you make yourself is kept for the next film. `./run.sh sets` opens a little film through three of them, with the library beside it.

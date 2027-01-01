@@ -1,0 +1,374 @@
+/// Which triangle is seen in each pixel, without following a ray: each triangle is laid on the picture, and the nearest stays. Of one seen from a place
+/// all that says whether and where a ray meets it goes evenly across the picture, so that is added up from pixel to pixel, eight at a time. What
+/// comes out is what `Stage.nearest` finds; a shadow is the same, seen from the light.
+namespace bee_render
+
+/// Rows that a thread works at together.
+const BAND: u64 = 32
+/// So many packs of triangles are made ready at a time.
+const LOAD: u64 = 2048
+/// Nothing is there.
+const NO_TRI: u32 = 0xffffffff
+
+/// How a picture is looked at: through the pixel `x` from the left and `y` from the top goes the ray from `o` along `a + b x + c y`; or if it is `flat`, the one
+/// from `o + b x + c y` along `a`. A pixel is its middle. How far something is counts along `a`'s way.
+@derive(Copy)
+struct Gaze {
+    o: bee_scene.Vec3
+    a: bee_scene.Vec3
+    b: bee_scene.Vec3
+    c: bee_scene.Vec3
+    /// What gives for a place, seen from `o`, how far it is, and its `x` and `y`, both times that if it isn't flat.
+    far: bee_scene.Vec3
+    x: bee_scene.Vec3
+    y: bee_scene.Vec3
+    flat: bool
+    w: u64
+    h: u64
+    /// What is as near as that, or nearer, isn't seen. Nearness is one over how far something is, or less than nothing by that if it is flat.
+    limit: f32
+}
+/// `None`: it is squashed flat.
+fn Gaze.of(o: bee_scene.Vec3, a: bee_scene.Vec3, b: bee_scene.Vec3, c: bee_scene.Vec3, flat: bool, w: u64, h: u64, limit: f32) -> Option<Gaze> {
+    let n = b.cross(c)
+    let k = 1.0 / a.dot(n)
+    if !k.is_finite() { return .None }
+    .Some(Gaze { o, a, b, c, far: n.times(k), x: c.cross(a).times(k), y: a.cross(b).times(k), flat, w, h, limit })
+}
+@inline fn Gaze.from(g: Gaze, x: f32, y: f32) -> bee_scene.Vec3 { if g.flat { g.o.plus(g.b.times(x)).plus(g.c.times(y)) } else { g.o } }
+/// Not of length 1.
+@inline fn Gaze.dir(g: Gaze, x: f32, y: f32) -> bee_scene.Vec3 { if g.flat { g.a } else { g.a.plus(g.b.times(x)).plus(g.c.times(y)) } }
+/// Where that place is in the picture, and how far. It means nothing if that is less than nothing, unless it is flat.
+@inline fn Gaze.place(g: Gaze, p: bee_scene.Vec3) -> (f32, f32, f32) {
+    let q = p.minus(g.o)
+    let t = q.dot(g.far)
+    let k = if g.flat { 1.0f32 } else { 1.0 / t }
+    (q.dot(g.x) * k, q.dot(g.y) * k, t)
+}
+/// Numbers in a row: a little more than it has pixels, as there are always eight at a time.
+@inline fn Gaze.stride(g: Gaze) -> u64 { g.w + 8 }
+fn Gaze.bands(g: Gaze) -> u64 { (g.h + BAND - 1) / BAND }
+/// How near nothing is.
+fn Gaze.nothing(g: Gaze) -> f32 { if g.flat { std.f32.NEG_INFINITY } else { 0.0 } }
+
+/// A triangle on the picture: how near it is at the first pixel, and how much more that is for each one across and down; and the same for how far inside of each
+/// of its sides that is. In which pixels it can be.
+@derive(Copy)
+struct Tri { near: [f32; 3], u: [f32; 3], v: [f32; 3], w: [f32; 3], x0: i32, x1: i32, y0: i32, y1: i32, item: u32, id: u32, sheer: bool }
+
+/// Rows of a picture: how near what is there is, and if it was asked for, on which item, and which pack and place in it: that times four and this.
+struct Strip { near: Vec<f32>, item: Vec<u32>, id: Vec<u32> }
+
+/// What of an item is to be laid down: packs from `first` to before `end`.
+@derive(Copy)
+struct Load { item: u32, first: u64, end: u64 }
+
+/// Which of the items may be seen, for these kinds of rays, in portions for the threads.
+priv fn Stage.loads(s: Stage, g: Gaze, rays: u32) -> Vec<Vec<Load>> {
+    let out: Vec<Vec<Load>> = []
+    let now: Vec<Load> = []
+    let had: u64 = 0
+    for i in 0..s.items.len() {
+        let item: view Item = s.items[i]
+        if item.rays & rays == 0 { continue }
+        let body: view Body = s.bodies[item.body]
+        let n = body.packs.len()
+        if n == 0 || !may_see(g, item.to, body.tree.all) { continue }
+        let at: u64 = 0
+        while at < n {
+            let end = std.num.min(n, at + LOAD - had)
+            now.push(Load { item: i.to_u32(), first: at, end })
+            had += end - at
+            at = end
+            if had >= LOAD {
+                out.push(std.mem.replace(mut now, []))
+                had = 0
+            }
+        }
+    }
+    if !now.is_empty() { out.push(move now) }
+    out
+}
+priv fn may_see(g: Gaze, to: bee_scene.Mat4, all: Bounds) -> bool {
+    let low = (std.f32.INFINITY, std.f32.INFINITY)
+    let high = (std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    let before: u32 = 0
+    for k in 0..8u64 {
+        let (x, y, t) = g.place(to.point(all.corner(k)))
+        if g.flat || t > 0.0 {
+            before += 1
+            low = (low.0.min(x), low.1.min(y))
+            high = (high.0.max(x), high.1.max(y))
+        }
+    }
+    if before == 0 { return false }
+    // A box around who looks is always seen.
+    before < 8 || (high.0 >= -1.0 && high.1 >= -1.0 && low.0 <= g.w.to_f32() && low.1 <= g.h.to_f32())
+}
+
+@derive(Copy)
+struct Four { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4> }
+@inline(always) priv fn four(v: bee_scene.Vec3) -> Four { Four { x: std.simd.f32x4.splat(v.x), y: std.simd.f32x4.splat(v.y), z: std.simd.f32x4.splat(v.z) } }
+@inline(always) priv fn Four.cross(a: Four, b: Four) -> Four { Four { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+@inline(always) priv fn Four.dot(a: Four, b: Four) -> simd<f32, 4> { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always) priv fn Four.plus(a: Four, b: Four) -> Four { Four { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+/// A gaze in the space of an object.
+struct Inward { o: Four, a: Four, b: Four, c: Four, far: Four, x: Four, y: Four, flat: bool }
+/// A row that is asked of places in the world, as one asked of places in the object.
+priv fn asked_inside(to: bee_scene.Mat4, v: bee_scene.Vec3) -> Four {
+    let m = to.m
+    four(vec(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[4] * v.x + m[5] * v.y + m[6] * v.z, m[8] * v.x + m[9] * v.y + m[10] * v.z))
+}
+priv fn Inward.of(g: Gaze, item: Item) -> Inward {
+    Inward { o: four(item.back.point(g.o)), a: four(item.back.direction(g.a)), b: four(item.back.direction(g.b)), c: four(item.back.direction(g.c)), far: asked_inside(item.to, g.far), x: asked_inside(item.to, g.x), y: asked_inside(item.to, g.y), flat: g.flat }
+}
+
+/// Lays the triangles of a portion down: for each band those that reach into it.
+priv fn Stage.lay(s: Stage, g: Gaze, loads: [Load]) -> Vec<Vec<Tri>> {
+    let out: Vec<Vec<Tri>> = []
+    for _ in 0..g.bands() { out.push([]) }
+    for l in loads {
+        let item: view Item = s.items[l.item.to_u64()]
+        let own = Inward.of(g, item)
+        let sheer = s.sheer(item)
+        let packs: view Vec<Pack> = s.bodies[item.body].packs
+        for k in l.first..l.end { lay_four(own, packs[k], g, l.item, k.to_u32() * 4, sheer, mut out) }
+    }
+    out
+}
+/// Some of it may be seen through.
+fn Stage.sheer(s: Stage, item: Item) -> bool {
+    let m: view Matter = s.matters[item.matter]
+    clearness(m) < 1.0 || (if item.cover is .Some(c) && s.pictures[c.picture] is .Some(p) { p.holes } else { false })
+}
+/// How much of what is behind something is hidden by it. Where no ray is bent, glass is a thin pane.
+fn clearness(m: Matter) -> f32 { m.alpha * (if m.steps > 0.0 { 1.0 } else { 1.0 - 0.8 * m.glass * (1.0 - m.metallic) }) }
+priv fn lay_four(w: Inward, k: Pack, g: Gaze, item: u32, id: u32, sheer: bool, mut out: Vec<Vec<Tri>>) {
+    let no = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let e = Four { x: k.v[3], y: k.v[4], z: k.v[5] }
+    let r = Four { x: k.v[6], y: k.v[7], z: k.v[8] }
+    // From who looks to its first corner.
+    let q = Four { x: k.v[0] - w.o.x, y: k.v[1] - w.o.y, z: k.v[2] - w.o.z }
+    let t0 = q.dot(w.far)
+    let t1 = t0 + e.dot(w.far)
+    let t2 = t0 + r.dot(w.far)
+    let x0 = q.dot(w.x)
+    let y0 = q.dot(w.y)
+    let x1 = x0 + e.dot(w.x)
+    let y1 = y0 + e.dot(w.y)
+    let x2 = x0 + r.dot(w.x)
+    let y2 = y0 + r.dot(w.y)
+    let whole: u32 = 15
+    let some: u32 = 15
+    if !w.flat {
+        let least = std.simd.f32x4.splat(1.0e-9)
+        let a = least < t0
+        let b = least < t1
+        let c = least < t2
+        whole = (a & b & c).bitmask()
+        some = (a | b | c).bitmask()
+        if some == 0 { return }
+        x0 = x0 / t0
+        y0 = y0 / t0
+        x1 = x1 / t1
+        y1 = y1 / t1
+        x2 = x2 / t2
+        y2 = y2 / t2
+    }
+    // A little more, for what rounding takes.
+    let bit = std.simd.f32x4.splat(0.002)
+    let left = (std.simd.f32x4.min(std.simd.f32x4.min(x0, x1), x2) - bit).to_array()
+    let right = (std.simd.f32x4.max(std.simd.f32x4.max(x0, x1), x2) + bit).to_array()
+    let top = (std.simd.f32x4.min(std.simd.f32x4.min(y0, y1), y2) - bit).to_array()
+    let low = (std.simd.f32x4.max(std.simd.f32x4.max(y0, y1), y2) + bit).to_array()
+    let wide = g.w.to_f32() - 1.0
+    let high = g.h.to_f32() - 1.0
+    let box: [[i32; 4]; 4] = [[0; 4]; 4]
+    let keep: u32 = 0
+    for i in 0..4u64 {
+        let bit = 1u32 << i.to_u32()
+        if some & bit == 0 { continue }
+        let a: f32 = 0.0
+        let b = wide
+        let c: f32 = 0.0
+        let d = high
+        // One that reaches behind who looks may be anywhere.
+        if whole & bit != 0 {
+            if !(left[i] <= wide && right[i] >= 0.0 && top[i] <= high && low[i] >= 0.0) { continue }
+            a = left[i].max(0.0).ceil()
+            b = right[i].min(wide).floor()
+            c = top[i].max(0.0).ceil()
+            d = low[i].min(high).floor()
+            // Between two pixels.
+            if a > b || c > d { continue }
+        }
+        box[i] = [a.to_i32(), b.to_i32(), c.to_i32(), d.to_i32()]
+        keep = keep | bit
+    }
+    if keep == 0 { return }
+    // Möller and Trumbore: one way, `n` times the ray, `gs` and `se` times it, and `t`, which doesn't change.
+    let s = Four { x: no - q.x, y: no - q.y, z: no - q.z }
+    let n = r.cross(e)
+    let near: [simd<f32, 4>; 3] = [no; 3]
+    let u: [simd<f32, 4>; 3] = [no; 3]
+    let v: [simd<f32, 4>; 3] = [no; 3]
+    let rest: [simd<f32, 4>; 3] = [no; 3]
+    if w.flat {
+        let by = one / w.a.dot(n)
+        let p = w.a.cross(r)
+        let o = e.cross(w.a)
+        near = [s.dot(n) * by, w.b.dot(n) * by, w.c.dot(n) * by]
+        u = [s.dot(p) * by, w.b.dot(p) * by, w.c.dot(p) * by]
+        v = [s.dot(o) * by, w.b.dot(o) * by, w.c.dot(o) * by]
+        rest = [one - u[0] - v[0], no - u[1] - v[1], no - u[2] - v[2]]
+    } else {
+        let gs = r.cross(s)
+        let se = s.cross(e)
+        let by = one / r.dot(se)
+        near = [w.a.dot(n) * by, w.b.dot(n) * by, w.c.dot(n) * by]
+        u = [w.a.dot(gs) * by, w.b.dot(gs) * by, w.c.dot(gs) * by]
+        v = [w.a.dot(se) * by, w.b.dot(se) * by, w.c.dot(se) * by]
+        for j in 0..3 { rest[j] = near[j] - u[j] - v[j] }
+    }
+    let n0 = near[0].to_array()
+    let n1 = near[1].to_array()
+    let n2 = near[2].to_array()
+    let u0 = u[0].to_array()
+    let u1 = u[1].to_array()
+    let u2 = u[2].to_array()
+    let v0 = v[0].to_array()
+    let v1 = v[1].to_array()
+    let v2 = v[2].to_array()
+    let w0 = rest[0].to_array()
+    let w1 = rest[1].to_array()
+    let w2 = rest[2].to_array()
+    for i in 0..4u64 {
+        if keep & 1u32 << i.to_u32() == 0 { continue }
+        if !(n0[i] + n1[i] + n2[i] + u0[i] + u1[i] + u2[i] + v0[i] + v1[i] + v2[i]).is_finite() { continue }
+        let b = box[i]
+        let t = Tri { near: [n0[i], n1[i], n2[i]], u: eased(u0[i], u1[i], u2[i], wide, high), v: eased(v0[i], v1[i], v2[i], wide, high), w: eased(w0[i], w1[i], w2[i], wide, high), x0: b[0], x1: b[1], y0: b[2], y1: b[3], item, id: id + i.to_u32(), sheer }
+        for j in b[2].to_u64() / BAND..b[3].to_u64() / BAND + 1 { out[j].push(t) }
+    }
+}
+/// So little further out that no pixel between two triangles is missed by both.
+@inline(always) priv fn eased(a: f32, b: f32, c: f32, w: f32, h: f32) -> [f32; 3] { [a + (a.abs() + b.abs() * w + c.abs() * h) * 1.0e-6, b, c] }
+
+const LANES: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+/// From where to where a row can be inside of a side.
+@inline(always) priv fn narrowed(mut a: f32, mut b: f32, at: f32, by: f32) {
+    if by > 0.0 { a = a.max(-at / by) } else if by < 0.0 { b = b.min(-at / by) } else if at < 0.0 { b = -1.0 }
+}
+/// The rows from band `j`. `names`: also which triangle it is. `hides`: whether something that may be seen through is there, at a pixel.
+priv fn fill(g: Gaze, j: u64, laid: [Vec<Vec<Tri>>], names: bool, hides: (Tri, u64, u64) -> bool) -> Strip {
+    let wide = g.stride()
+    let first = j * BAND
+    let rows = std.num.min(BAND, g.h - first)
+    let n = wide * rows
+    let out = Strip { near: Vec.filled(n, g.nothing()), item: if names { Vec.filled(n, NO_TRI) } else { [] }, id: if names { Vec.filled(n, 0) } else { [] } }
+    let lanes = std.simd.f32x8.from_array(LANES)
+    let no = std.simd.f32x8.splat(0.0)
+    let limit = std.simd.f32x8.splat(g.limit)
+    for part in laid { for t in part[j] {
+        let item = std.simd.u32x8.splat(t.item)
+        let id = std.simd.u32x8.splat(t.id)
+        let nx = std.simd.f32x8.splat(t.near[1])
+        let ux = std.simd.f32x8.splat(t.u[1])
+        let vx = std.simd.f32x8.splat(t.v[1])
+        let wx = std.simd.f32x8.splat(t.w[1])
+        let end = std.num.min(t.y1.to_u64() + 1, first + rows)
+        for y in std.num.max(t.y0.to_u64(), first)..end {
+            let fy = y.to_f32()
+            let na = t.near[0] + t.near[2] * fy
+            let ua = t.u[0] + t.u[2] * fy
+            let va = t.v[0] + t.v[2] * fy
+            let wa = t.w[0] + t.w[2] * fy
+            let x0 = t.x0.to_u64()
+            let x1 = t.x1.to_u64() + 1
+            if x1 > x0 + 16 {
+                let a = x0.to_f32()
+                let b = x1.to_f32()
+                narrowed(mut a, mut b, ua, t.u[1])
+                narrowed(mut a, mut b, va, t.v[1])
+                narrowed(mut a, mut b, wa, t.w[1])
+                if !(a <= b + 1.0) || b < 0.0 { continue }
+                let from = a.min(1.0e6).to_u64()
+                x0 = std.num.max(x0, if from > 0 { from - 1 } else { 0 })
+                x1 = std.num.min(x1, b.to_u64() + 2)
+            }
+            let x = x0
+            let row = (y - first) * wide
+            while x < x1 {
+                let fx = std.simd.f32x8.splat(x.to_f32()) + lanes
+                let z = std.simd.f32x8.fma(nx, fx, std.simd.f32x8.splat(na))
+                let had = std.simd.f32x8.load_slice(out.near, row + x)
+                let yes = (no <= std.simd.f32x8.fma(ux, fx, std.simd.f32x8.splat(ua))) & (no <= std.simd.f32x8.fma(vx, fx, std.simd.f32x8.splat(va))) & (no <= std.simd.f32x8.fma(wx, fx, std.simd.f32x8.splat(wa))) & (had < z) & (z < limit)
+                let bits = yes.bitmask()
+                if bits != 0 {
+                    if t.sheer {
+                        let on: [bool; 8] = [false; 8]
+                        for i in 0..8u64 { if bits >> i.to_u32() & 1 == 1 && x + i < g.w && hides(t, x + i, y) { on[i] = true } }
+                        yes = std.simd.boolx8.from_array(on)
+                    }
+                    std.simd.f32x8.store_slice(std.simd.f32x8.select(yes, z, had), mut out.near, row + x)
+                    if names {
+                        std.simd.u32x8.store_slice(std.simd.u32x8.select(yes, item, std.simd.u32x8.load_slice(out.item, row + x)), mut out.item, row + x)
+                        std.simd.u32x8.store_slice(std.simd.u32x8.select(yes, id, std.simd.u32x8.load_slice(out.id, row + x)), mut out.id, row + x)
+                    }
+                }
+                x += 8
+            }
+        }
+    } }
+    out
+}
+/// A number from 0 to 1 for each pixel, spread so that near ones differ (Jimenez); each `turn` has others.
+@inline priv fn speck(x: u64, y: u64, turn: f32) -> f32 {
+    let v = 52.9829189 * (0.06711056 * x.to_f32() + 0.00583715 * y.to_f32()).fract()
+    (v + turn).fract()
+}
+/// All that there is, for these kinds of rays, with so many threads. What hides only a part of what is behind it is there in as many pixels; `turn`: in which.
+fn Stage.drawn(s: Stage, g: Gaze, rays: u32, names: bool, turn: f32, hands: u64) -> Vec<Strip> needs { std.tasks.Tasks } {
+    let loads = s.loads(g, rays)
+    let laid = std.tasks.for_n_bounded(loads.len(), hands, { i => s.lay(g, loads[i]) })
+    std.tasks.for_n_bounded(g.bands(), hands, { j => fill(g, j, laid, names, { (t: Tri, x: u64, y: u64) -> bool => speck(x, y, turn + t.item.to_f32() * 0.7548777) < s.hiding(g, t, x, y) }) })
+}
+/// How much of what is behind it a triangle hides at a pixel.
+priv fn Stage.hiding(s: Stage, g: Gaze, t: Tri, x: u64, y: u64) -> f32 {
+    let item: view Item = s.items[t.item.to_u64()]
+    let m: view Matter = s.matters[item.matter]
+    let a = clearness(m)
+    if a <= 0.0 || item.cover.is_none() { return a }
+    let (met, dir) = s.met(g, t.item, t.id, x, y)
+    let h = s.spot_of(met, dir)
+    // The alpha of the material is in that already.
+    if m.alpha > 0.0 { a * h.alpha / m.alpha } else { 0.0 }
+}
+/// Where the ray through a pixel meets that triangle, and which way it goes.
+fn Stage.met(s: Stage, g: Gaze, item: u32, id: u32, x: u64, y: u64) -> (Met, bee_scene.Vec3) {
+    let i: view Item = s.items[item.to_u64()]
+    let pack = id / 4
+    let slot = (id % 4).to_u64()
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    let long = g.dir(fx, fy)
+    let o = i.back.point(g.from(fx, fy))
+    let d = i.back.direction(long)
+    let k: view Pack = s.bodies[i.body].packs[pack.to_u64()]
+    let e = lane_three(k, 3, slot)
+    let r = lane_three(k, 6, slot)
+    let q = o.minus(lane_three(k, 0, slot))
+    let p = d.cross(r)
+    let by = 1.0 / e.dot(p)
+    let u = (q.dot(p) * by).max(0.0).min(1.0)
+    let c = q.cross(e)
+    let v = (d.dot(c) * by).max(0.0).min(1.0)
+    if u + v > 1.0 {
+        let all = u + v
+        u = u / all
+        v = v / all
+    }
+    let len = long.length()
+    (Met { far: r.dot(c) * by * len, item, pack, slot: slot.to_u32(), u, v }, long.times(1.0 / len))
+}

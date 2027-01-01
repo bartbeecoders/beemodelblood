@@ -13,6 +13,7 @@
 #   ./run.sh voices             the same film to be heard: spoken lines, somebody who tells it, and music; Shift+Space plays it
 #   ./run.sh effects            a little film of footsteps on five floors and of things that fall, heard by themselves, with music that makes room: Shift+Space plays it
 #   ./run.sh cartoon            the same film, drawn: flat colours and lines of ink; Properties, Material, Cartoon changes that
+#   ./run.sh draft              that drawn film again, as a draft: F12 makes a picture in about a second, and Render, Film… the whole film many times sooner
 #   ./run.sh youtube            the same film, with Properties at the folder for YouTube: Make the folder makes it, with all that goes with it
 #   ./run.sh titles             that film with a title, balloons, subtitles and credits in its pictures
 #   ./run.sh get-voices [small] fetch the program and the voices that speak new lines, 0.4 GB, into your home (tools/voices.sh)
@@ -68,6 +69,7 @@
 #   ./run.sh sounding           test voices, sounds and films with sound, without a window (tools/test_sound.sh)
 #   ./run.sh stepping           test footsteps, bumps and music that makes room, without a window (tools/test_effects.sh)
 #   ./run.sh drawing            test the cartoon look, without a window (tools/test_cartoon.sh)
+#   ./run.sh drafting           test drafts in pictures and films, and compare them with what rays make, without a window (tools/test_draft.sh)
 #   ./run.sh publishing         test where things come from, credits and the folder for YouTube, without a window (tools/test_youtube.sh)
 #   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
 #   ./run.sh boning             test bones in BeeModel, without a window (tools/test_bones.sh)
@@ -132,7 +134,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | faces | voices | effects | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -157,6 +159,7 @@ case "$what" in
     checking) build_model; tools/test_checks.sh "$@" ;;
     shooting) build_model; tools/test_camera.sh ;;
     titling) build_model; tools/test_titles.sh "$@" ;;
+    drafting) build_model; tools/test_draft.sh ;;
     drawing) build_model; tools/test_cartoon.sh ;;
     talking) build_model; tools/test_faces.sh ;;
     acting) build_model; tools/test_actions.sh ;;

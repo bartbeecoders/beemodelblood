@@ -1,0 +1,197 @@
+/// Shadows without rays: what each light sees of the scene is laid on sheets, and a place that lies farther from it than what is on the sheet there is in its
+/// shadow. A sheet shows only as much as the picture needs of it, so its dots are about as fine as those of the picture.
+namespace bee_render
+
+/// The most dots that a sheet has on a side.
+const WIDEST_SHEET: f32 = 4096.0
+/// A light far away has up to so many sheets: one for what is near who looks, and others for what is farther.
+const SLICES: u64 = 4
+
+struct Seen { g: Gaze, near: Vec<f32>, dot: f32 }
+/// Of one light: the ways in which it looks, and the sheets there are for these.
+struct Beam {
+    /// It is a sun, or else it is there.
+    sun: bool
+    at: bee_scene.Vec3
+    x: bee_scene.Vec3
+    y: bee_scene.Vec3
+    /// Where it looks.
+    z: bee_scene.Vec3
+    sheets: Vec<Option<Seen>> = []
+}
+/// How far what is in the picture is from who looks: the nearest, and how the rest is shared out.
+@derive(Copy)
+struct Slices { first: f32, by: f32, many: u64 }
+@inline priv fn Slices.at(s: Slices, far: f32) -> u64 { if s.many < 2 { 0 } else { std.num.min(((far / s.first).max(1.0).log2() * s.by).to_u64(), s.many - 1) } }
+
+/// From where a light shines as far as shadows go.
+priv fn Beam.of(l: Lit) -> Beam {
+    let (x, y) = frame(l.dir)
+    let at = l.at
+    if !l.sums.is_empty() {
+        // The place that `sample_middle` takes.
+        let k = l.whole() * 0.5
+        let i = std.num.min(first_over(l.sums, k), l.tris.len() - 1)
+        let before: f32 = if i > 0 { l.sums[i - 1] } else { 0.0 }
+        let a = ((k - before) / (l.sums[i] - before).max(1.0e-30)).max(0.0).min(1.0)
+        let b: f32 = 0.5
+        if a + b > 1.0 {
+            a = 1.0 - a
+            b = 1.0 - b
+        }
+        at = l.tris[i][0].plus(l.tris[i][1].times(a)).plus(l.tris[i][2].times(b))
+    }
+    Beam { sun: l.kind == .Sun && l.sums.is_empty(), at, x, y, z: l.dir }
+}
+/// The ways that go across, down and along one of the six sides to which a light at a place looks.
+priv fn Beam.side(b: Beam, k: u64) -> (bee_scene.Vec3, bee_scene.Vec3, bee_scene.Vec3) {
+    match k {
+        0 => (b.x, b.y, b.z)
+        1 => (b.x, b.y, b.z.times(-1.0))
+        2 => (b.y, b.z, b.x)
+        3 => (b.y, b.z, b.x.times(-1.0))
+        4 => (b.z, b.x, b.y)
+        _ => (b.z, b.x, b.y.times(-1.0))
+    }
+}
+/// On which of its sheets a place is, where there, and how far along. `far`: from who looks.
+@inline priv fn Beam.on(b: Beam, s: Slices, p: bee_scene.Vec3, far: f32) -> (u64, f32, f32, f32) {
+    if b.sun { return (s.at(far), p.dot(b.x), p.dot(b.y), 1.0) }
+    let q = p.minus(b.at)
+    let x = q.dot(b.x)
+    let y = q.dot(b.y)
+    let z = q.dot(b.z)
+    let (k, t, u, v) = if z.abs() >= x.abs() && z.abs() >= y.abs() { (if z >= 0.0 { 0u64 } else { 1 }, z.abs(), x, y) } else if x.abs() >= y.abs() { (if x >= 0.0 { 2u64 } else { 3 }, x.abs(), y, z) } else { (if y >= 0.0 { 4u64 } else { 5 }, y.abs(), z, x) }
+    let n = 1.0 / t.max(1.0e-20)
+    (k, u * n, v * n, t)
+}
+/// How much of a sheet is needed.
+@derive(Copy)
+struct Patch { x0: f32, x1: f32, y0: f32, y1: f32, far: f32 }
+const NO_PATCH: Patch = Patch { x0: 1.0e30, x1: -1.0e30, y0: 1.0e30, y1: -1.0e30, far: 0.0 }
+priv fn Patch.join(mut p: Patch, o: Patch) { p = Patch { x0: p.x0.min(o.x0), x1: p.x1.max(o.x1), y0: p.y0.min(o.y0), y1: p.y1.max(o.y1), far: p.far.max(o.far) } }
+
+/// Of every so many pixels one is asked where it is.
+const EVERY: u64 = 2
+/// Where what is seen in some pixels of a band is, and how far along.
+priv fn each_place(g: Gaze, j: u64, strip: Strip, take: (bee_scene.Vec3, f32) -> ()) {
+    let wide = g.stride()
+    let y: u64 = 0
+    while y * wide < strip.near.len() {
+        let x: u64 = 0
+        while x < g.w {
+            if strip.item[y * wide + x] != NO_TRI {
+                let near = strip.near[y * wide + x]
+                let t = if g.flat { -near } else { 1.0 / near }
+                let fx = x.to_f32()
+                let fy = (j * BAND + y).to_f32()
+                take(g.from(fx, fy).plus(g.dir(fx, fy).times(t)), t)
+            }
+            x += EVERY
+        }
+        y += EVERY
+    }
+}
+/// The nearest and the farthest that is seen.
+fn reach_of(g: Gaze, strips: [Strip], hands: u64) -> (f32, f32) needs { std.tasks.Tasks } {
+    let all = std.tasks.for_n_bounded(strips.len(), hands, { j =>
+        let low = std.f32.INFINITY
+        let high: f32 = 0.0
+        each_place(g, j, strips[j], { _, t =>
+            low = low.min(t)
+            high = high.max(t)
+        })
+        (low, high)
+    })
+    let low = std.f32.INFINITY
+    let high: f32 = 0.0
+    for a in all {
+        low = low.min(a.0)
+        high = high.max(a.1)
+    }
+    (low, high)
+}
+/// The shadows for what is seen there, one for each light of the stage. `fine`: about how many dots the sheets of a light may have on a side.
+fn Stage.beams(s: Stage, g: Gaze, strips: [Strip], fine: f32, hands: u64) -> (Vec<Beam>, Slices) needs { std.tasks.Tasks } {
+    let beams: Vec<Beam> = [Beam.of(l) for l in s.lamps]
+    let (low, high) = reach_of(g, strips, hands)
+    let wide = (high.max(1.0e-6) / low.max(high * 1.0e-3).max(1.0e-6)).log2().max(0.0)
+    let many = std.num.clamp((wide * 0.5).ceil().to_u64(), 1, SLICES)
+    let slices = Slices { first: low.max(high * 1.0e-3).max(1.0e-6), by: if wide > 0.0 { many.to_f32() / wide } else { 0.0 }, many }
+    let asked = std.num.min(beams.len(), DRAWN_BY)
+    let parts = std.tasks.for_n_bounded(strips.len(), hands, { j =>
+        let own: Vec<Patch> = Vec.filled(asked * 6, NO_PATCH)
+        each_place(g, j, strips[j], { p, far =>
+            for i in 0..asked {
+                if s.lamps[i].around { continue }
+                let (k, x, y, t) = beams[i].on(slices, p, far)
+                let at: Patch = own[i * 6 + k]
+                own[i * 6 + k] = Patch { x0: at.x0.min(x), x1: at.x1.max(x), y0: at.y0.min(y), y1: at.y1.max(y), far: at.far.max(t) }
+            }
+        })
+        own
+    })
+    for i in 0..asked {
+        let sides: Vec<Patch> = []
+        let area: f32 = 0.0
+        for k in 0..6u64 {
+            let all = NO_PATCH
+            for p in parts { all.join(p[i * 6 + k]) }
+            sides.push(all)
+            if all.x0 <= all.x1 { area += (all.x1 - all.x0) * (all.y1 - all.y0) }
+        }
+        for k in 0..6u64 {
+            let all = sides[k]
+            // All sheets of a lamp together have no more dots than one would. Of a sun those farther off show more with as many.
+            let fine = if beams[i].sun || area <= 0.0 { fine } else { fine * ((all.x1 - all.x0).max(0.0) * (all.y1 - all.y0).max(0.0) / area).sqrt() }
+            let sheet: Option<Seen> = .None
+            if all.x0 <= all.x1 && !s.lamps[i].around && gaze_for(beams[i], k, all, fine) is .Some(q) {
+                let near: Vec<f32> = Vec.with_capacity(q.stride() * q.h)
+                for r in s.drawn(q, SHADOW, false, 0.0, hands) { near.append_copy(r.near) }
+                sheet = .Some(Seen { g: q, near: move near, dot: q.b.length().max(q.c.length()) })
+            }
+            beams[i].sheets.push(move sheet)
+        }
+    }
+    (beams, slices)
+}
+/// Through a sheet that shows this much.
+priv fn gaze_for(b: Beam, k: u64, p: Patch, fine: f32) -> Option<Gaze> {
+    // A little around it, for what the next turns see.
+    let least = (p.x0.abs().max(p.x1.abs()).max(p.y0.abs()).max(p.y1.abs()) * 1.0e-5).max(1.0e-6)
+    let w = (p.x1 - p.x0).max(least)
+    let h = (p.y1 - p.y0).max(least)
+    let x0 = p.x0 - w * 0.02
+    let y0 = p.y0 - h * 0.02
+    let w = w * 1.04
+    let h = h * 1.04
+    let dot = ((w * h).sqrt() / fine.max(16.0)).max(w / WIDEST_SHEET).max(h / WIDEST_SHEET)
+    let nx = (w / dot).ceil().max(8.0)
+    let ny = (h / dot).ceil().max(8.0)
+    let dx = w / nx
+    let dy = h / ny
+    if b.sun { return Gaze.of(b.x.times(x0 + dx * 0.5).plus(b.y.times(y0 + dy * 0.5)), b.z, b.x.times(dx), b.y.times(dy), true, nx.to_u64(), ny.to_u64(), std.f32.INFINITY) }
+    let (r, u, f) = b.side(k)
+    Gaze.of(b.at, f.plus(r.times(x0 + dx * 0.5)).plus(u.times(y0 + dy * 0.5)), r.times(dx), u.times(dy), false, nx.to_u64(), ny.to_u64(), 1.0 / (p.far * 1.0e-4).max(1.0e-9))
+}
+/// Whether the light gets to a place on a surface that looks to `n`. `off`: so far beside it is looked, in dots: each turn another way, so that all together have smooth
+/// edges. `slack`: what rounding may have moved it by.
+fn Beam.reaches(b: Beam, s: Slices, p: bee_scene.Vec3, n: bee_scene.Vec3, far: f32, slack: f32, off: (f32, f32)) -> bool {
+    let k = b.on(s, p, far).0
+    if k >= b.sheets.len() { return true }
+    let .Some(l) = b.sheets[k] else { return true }
+    let g: view Gaze = l.g
+    let (x, y, t) = g.place(p)
+    let fx = (x + off.0).round().max(0.0).min(g.w.to_f32() - 1.0)
+    let fy = (y + off.1).round().max(0.0).min(g.h.to_f32() - 1.0)
+    let near = l.near[fy.to_u64() * g.stride() + fx.to_u64()]
+    if near == g.nothing() { return true }
+    // The middle of that dot is beside the place: as far as the surface goes on evenly, it is there so much nearer or farther.
+    let dot = l.dot * (if g.flat { 1.0 } else { t })
+    let d = g.dir(fx, fy)
+    let here = n.dot(p.minus(g.from(fx, fy))) / n.dot(d)
+    let most = dot * 6.0
+    let want = if here.is_finite() { here.max(t - most).min(t + most) } else { t }
+    let seen = if g.flat { -near } else { 1.0 / near }
+    seen >= want - dot * 0.8 - slack * 8.0
+}

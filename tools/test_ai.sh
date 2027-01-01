@@ -172,10 +172,10 @@ film {\"do\":\"start\",\"path\":\"~/its.gif\"}
 film {\"do\":\"wait\"}
 $start
 film {\"do\":\"wait\"}
-$start
+film {\"do\":\"start\",\"path\":\"~/its.mp4\",\"quality\":\"Draft\"}
 film {\"do\":\"stop\"}" --do "$small; run app.ai may=Edit; run app.ai_wait count=4 proposal=true; dump; try app.ai_accept; run app.ai_wait count=6 proposal=true; dump; click No; run app.ai_wait count=7; dump"
     bad 1 "whole path"; bad 2 "has to end with .mp4"; bad 3 "No film of yours"; good 4 "The user agreed, and the film is being made to $HOME/its.mp4"; good 5 "The film is ready: $HOME/its.mp4 with 10 frames"; good 6 "doesn't want the film"; bad 7 "No film of yours"
-    has 'label "AI asks to make the film: 2 shots, 0:00.4, 64 × 36, to ~/its.mp4"'; has 'in place of the file ~/its.mp4"'; has 'fact "One" done'
+    has 'label "AI asks to make the film: 2 shots, 0:00.4, 64 × 36, to ~/its.mp4"'; has 'in place of the file ~/its.mp4"'; has 'AI asks to make the film as a quick draft: 2 shots'; has 'fact "One" done'
     [[ -s its.mp4 ]] || fail "no film: $(ls)"
     # The folder for YouTube, asked for in the same way.
     both 'film {"do":"start","youtube":true,"path":"~/up.mp4"}

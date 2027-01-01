@@ -395,6 +395,17 @@ far away don't turn black. The 3D view shows it in Material and Rendered. With F
 
 In a script that is `run material.cartoon all=true steps=3 darkest=0.35 ink=4`, `run material.cartoon all=true off=true`, or for one thing `run object.set name=Cup steps=2 ink=6 ink_color=0.2,0,0`. `./run.sh drawing` tests all this.
 
+### Drafts
+
+`./run.sh draft` opens that drawn film with its pictures set to Draft: F12 makes one in about a second, and Render, Film… the whole film.
+
+Made as, in Properties, Render, Quality, is Draft or Final. Final follows every ray of light, as ever. A Draft is drawn without following any, by the processor and on every computer alike. A cartoon looks nearly the same in both, with its
+steps, shadows and lines of ink, and is there about ten times sooner; motion blur and a camera's lens are in it too. What isn't a cartoon gets simpler light: shadows have hard edges, nothing is lit by what is beside it, mirrors show only the sky, and glass is
+a thin pane. It is good enough to see how a film goes.
+
+The page for a film asks for it as well, for that film alone. The shots of a draft are kept in a folder of their own, `NAME.draft.parts`, so a final film doesn't have to be made again after a draft, nor the other way round. In a script that is
+`run render.set quality=Draft`, and `quality=Draft` or `Final` with `render.start`, `render.film` and `render.package` is for that one alone. `./run.sh drafting` tests all this.
+
 ### Ready for YouTube
 
 `./run.sh youtube` opens the film about the cookie with these two parts of Properties, Film, in sight.

@@ -19,6 +19,21 @@ pub fn step_of(part: f32, steps: f32, dark: f32) -> f32 {
 }
 /// What is seen of something with steps: `color`, its own.
 fn Stage.toon(s: Stage, h: Spot, m: Matter, color: bee_scene.Vec3, mut room: Room) -> bee_scene.Vec3 {
+    s.toon_by(h, m, color, { (i: u64, w: Way, low: bool) -> f32 =>
+        let from = if low { h.round.plus(h.looks.times(h.slack * 4.0)) } else { h.round.plus(h.flat.times(h.slack * 4.0)) }
+        let less = h.round.minus(h.at).length()
+        let through = s.passes(from, w.dir, w.far * 0.9999 - h.slack * 8.0 - less, mut room)
+        if through > 0.0 && s.lamps[i].holes { through -= s.passes(from, w.dir, w.far * 1.0001 + h.slack * 8.0 + less, mut room) }
+        through
+    })
+}
+/// Towards a light whose middle stands for all of it: so a shadow has a sharp edge.
+@inline fn Stage.sample_middle(s: Stage, i: u64, from: bee_scene.Vec3) -> Option<Way> {
+    let wide = s.lamps[i].kind == .Area || !s.lamps[i].sums.is_empty()
+    s.sample_lamp(i, from, if wide { (0.5, 0.5) } else { (0.0, 0.0) })
+}
+/// `through`: how much of the light with that number gets there. `low`: over the edge of its triangle.
+@inline fn Stage.toon_by(s: Stage, h: Spot, m: Matter, color: bee_scene.Vec3, through: (u64, Way, bool) -> f32) -> bee_scene.Vec3 {
     // The sky counts as a light from above.
     let sky = if s.around is .Some(a) { grey(a.0.mean()) } else { s.sky }
     let all = sky.times(PI)
@@ -29,9 +44,7 @@ fn Stage.toon(s: Stage, h: Spot, m: Matter, color: bee_scene.Vec3, mut room: Roo
     let start = h.at.plus(h.flat.times(h.slack * 4.0))
     for i in 0..std.num.min(s.lamps.len(), DRAWN_BY) {
         if s.lamps[i].around || s.lamps[i].rays & MATT == 0 { continue }
-        // Its middle stands for all of it: so a shadow has a sharp edge.
-        let wide = s.lamps[i].kind == .Area || !s.lamps[i].sums.is_empty()
-        let .Some(w) = s.sample_lamp(i, start, if wide { (0.5, 0.5) } else { (0.0, 0.0) }) else { continue }
+        let .Some(w) = s.sample_middle(i, start) else { continue }
         let there = if w.often > 0.0 { w.light.times(1.0 / w.often) } else { w.light }
         let b = bright(there)
         if !(b > 0.0 && b.is_finite()) { continue }
@@ -41,13 +54,10 @@ fn Stage.toon(s: Stage, h: Spot, m: Matter, color: bee_scene.Vec3, mut room: Roo
         let above = w.dir.dot(h.flat) > 0.0
         let low = h.curved && !above
         if !(c > 0.0) || !(above || low) { continue }
-        let from = if low { h.round.plus(h.looks.times(h.slack * 4.0)) } else { h.round.plus(h.flat.times(h.slack * 4.0)) }
-        let less = h.round.minus(h.at).length()
-        let through = s.passes(from, w.dir, w.far * 0.9999 - h.slack * 8.0 - less, mut room)
-        if through > 0.0 && s.lamps[i].holes { through -= s.passes(from, w.dir, w.far * 1.0001 + h.slack * 8.0 + less, mut room) }
-        if !(through > 0.0) { continue }
-        got += b * c * through
-        lit = lit.plus(there.times(c * through))
+        let k = through(i, w, low)
+        if !(k > 0.0) { continue }
+        got += b * c * k
+        lit = lit.plus(there.times(c * k))
     }
     if !(most > 0.0) { return grey(0.0) }
     // In what colour: mostly that of the light that gets here. How bright that is only counts where there is little.
@@ -101,22 +111,21 @@ fn Stage.inked(s: Stage, h: Spot, m: Matter, aim: Aim, size: (u32, u32), dir: be
         let (y, x) = ((n.to_f32() + 0.5) * 0.78539816).sin_cos()
         let e = s.look.aimed(Aim { u: aim.u + 2.0 * wide * x / size.0.to_f32(), v: aim.v + 2.0 * wide * y / size.1.to_f32(), ..aim })
         let .Some(q) = s.glimpse(e.from, e.dir, mut dice, mut room) else { return true }
-        let d = q.at.minus(h.at)
-        if d.dot(h.flat).abs().max(d.dot(q.flat).abs()) > across * 3.0 {
-            if h.far < q.far { return true }
-            continue
-        }
-        if q.matter != h.matter {
-            // Where two with lines touch, one of them has it.
-            if !(s.matters[q.matter].ink > 0.0) || h.matter < q.matter { return true }
-            continue
-        }
-        if h.looks.dot(q.looks) < BENT {
-            // At a bend the side that is seen best has it.
-            let a = -h.looks.dot(dir)
-            let b = -q.looks.dot(dir)
-            if a > b || (a == b && h.looks.z >= q.looks.z) { return true }
-        }
+        if s.ends_at(h, q, across, dir) { return true }
+    }
+    false
+}
+/// Whether something ends there, or bends, at `q` beside `h`, so that `h` has the line: one that is so broad, in metres.
+fn Stage.ends_at(s: Stage, h: Spot, q: Spot, across: f32, dir: bee_scene.Vec3) -> bool {
+    let d = q.at.minus(h.at)
+    if d.dot(h.flat).abs().max(d.dot(q.flat).abs()) > across * 3.0 { return h.far < q.far }
+    // Where two with lines touch, one of them has it.
+    if q.matter != h.matter { return !(s.matters[q.matter].ink > 0.0) || h.matter < q.matter }
+    if h.looks.dot(q.looks) < BENT {
+        // At a bend the side that is seen best has it.
+        let a = -h.looks.dot(dir)
+        let b = -q.looks.dot(dir)
+        return a > b || (a == b && h.looks.z >= q.looks.z)
     }
     false
 }
