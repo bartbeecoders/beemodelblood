@@ -12,9 +12,9 @@ layout(set=0, binding=1, std140) uniform Camera {
     vec4 fog;   // its colour, and how thick it is, or 0
     vec4 mist;  // how high it lies, from where on, and how much the sun shines in it
 } cam;
-// How something is drawn: in how many steps, or 0; how light the darkest is; how broad its line, in pixels of a picture of 1080 lines.
+// How something is drawn: in how many steps, or 0; how light the darkest is; how broad its line, in pixels of a picture of 1080 lines. Two bits between say how much rain and snow do to it.
 vec3 toon_of(uint w) { return vec3(float(w & 7u), float(w >> 3 & 1023u) / 1023.0, float(w >> 16) / 1024.0); }
-bool is_fur(Object o) { return (floatBitsToUint(o.wear.y) & 8192u) != 0u; } // thin strips that look as they were told, from both sides
+bool is_fur(Object o) { return (floatBitsToUint(o.wear.y) & 32768u) != 0u; } // thin strips that look as they were told, from both sides
 vec3 ink_of(uint w) { return vec3(float(w & 1023u), float(w >> 10 & 1023u), float(w >> 20 & 1023u)) / 1023.0; }
 vec3 placed(Object o, vec3 p) { vec4 q = vec4(p, 1); return vec3(dot(o.row0, q), dot(o.row1, q), dot(o.row2, q)); }
 float away(float depth) { return cam.lens.x > 0.5 ? (0.5 - depth) * 2.0 * cam.lens.y : cam.lens.y / max(depth, 1e-9); }

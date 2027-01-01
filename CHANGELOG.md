@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.41.0] - 2027-01-01
+## [0.45.0] - 2027-01-01
 
 Fur, hair and grass: a furry cat, a plush bear, a carpet or a lawn by one setting on an object. `./run.sh fur` shows a dog, a cat and a girl with hair on a lawn, and a plush bear on a carpet.
 
@@ -12,6 +12,19 @@ Fur, hair and grass: a furry cat, a plush bear, a carpet or a lawn by one settin
 - A final picture with fur took about three times as long as the same one without, in two tries; the README has the times.
 - `fur.add who=Bruno look=Fur`, `fur.add name=Lawn look=Grass top=true`, `fur.set` and `fur.remove` for scripts and the assistant.
 - Not yet: wind that moves fur, strands in files for other programs, and painting where it grows.
+
+## [0.43.0] - 2027-01-01
+
+Rain, snow and storms for whole films. `./run.sh weather` shows a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry.
+
+- Add, Weather, or Weather over the scene in Properties, Render: Rain, Snow or Storm, and how much falls. It falls around whoever looks, from any camera and in the view, so you never say where or how large it is.
+- Roofs, awnings and trees keep it out. Nothing falls into a room, which is a folder with two walls or more, as the ready kitchen and living room are, though they have no ceiling.
+- What faces up gets wet: darker and smoother, with puddles that mirror the houses. Or snow lies there, on roofs, trees and the road. It shows in the 3D view, in drafts and in final pictures, on the processor and on the graphics card.
+- A cartoon gets fewer and larger drops and flakes, and puddles of one flat colour.
+- Rain and storm are heard in the film, by themselves, and muffled in a room. Loudness of it says how loud.
+- It brings clouds and a little haze, and its wind also moves flags, hair and cloth. Amount and Lying can have keys, so rain can begin and snow can pile up. Weather, in Properties, Film, Shot, gives a shot its own, or none.
+- `render.weather kind=Snow amount=1 lying=0.8 wind=3`, `render.weather off=true` and `shot.set weather=Storm` for scripts and the assistant.
+- Not yet: wet or white clothes that stay so, footprints in snow, rain that runs down windows, and lightning.
 
 ## [0.40.0] - 2027-01-01
 

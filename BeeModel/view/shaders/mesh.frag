@@ -3,6 +3,7 @@
 #include "common.glsl"
 #include "pictures.glsl"
 #define NET(i) nets[i]
+#include "soak.glsl"
 #define NET_SMALL
 #include "net.glsl"
 #ifdef INK
@@ -62,6 +63,8 @@ vec3 material(vec3 m, vec3 view, bool behind) {
         base = f.color; metal = f.metallic; rough = f.roughness;
     }
     base = covered(base);
+    const uint drawn_ = floatBitsToUint(objects[which].wear.y);
+    soak(drawn_ >> 13 & 3u, surface.w, (drawn_ & 7u) != 0u, at, m, base, metal, rough);
     const uint glow = floatBitsToUint(surface.z);
     const vec3 shines = vec3(glow & 1023u, glow >> 10 & 1023u, glow >> 20 & 1023u) * 0.003, toon = toon_of(floatBitsToUint(objects[which].wear.y));
     if (toon.x > 0.0) {
