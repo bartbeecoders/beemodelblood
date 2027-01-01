@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Tries sound in BeeModel by scripts, without a window: effects and music as blocks, lines that are spoken, and films with sound. Needs ffmpeg.
-# What speaks here is a stand-in, which only hums: the true voices are 0.4 GB. BEE_VOICES=/their/folder tries those as well.
+# What speaks and makes music here are stand-ins, which only hum: the true voices are 0.4 GB, and GroovaMusic is 19. BEE_VOICES=/their/folder and BEE_MUSIC=/its/folder try those as well.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 model="$PWD/build/beemodel"
-true_voices="${BEE_VOICES:-}"
+true_voices="${BEE_VOICES:-}" true_music="${BEE_MUSIC:-}"
 fail() { head -c 6000 <<<"FAIL: $*" >&2; exit 1; }
 HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME XDG_DATA_HOME
 trap 'rm -rf "$HOME"' EXIT
@@ -66,6 +66,60 @@ said="$(do_it script "${size[@]}" --do 'wait 1; reveal Say all the lines; click 
 [[ -s "$asked" ]] || fail "the Script doesn't have them spoken: $said"
 echo "ok: the Script has them spoken too"
 
+# Atlas, here one that hums too: it is chosen in the settings, kept, and speaks for whom nobody chose a voice.
+mkdir -p "$HOME/small/atlas"
+touch "$HOME/small/atlas/"{weights.bin,front.bin,size.txt}
+cat >"$HOME/small/atlas/atlas" <<'P'
+#!/usr/bin/env python3
+import math, os, struct, sys
+n = struct.unpack("<I", sys.stdin.buffer.read(4))[0]
+text = sys.stdin.buffer.read()
+assert len(text) == n and sys.argv[2] == sys.argv[1] + "/front.bin"
+open(sys.argv[1] + "/asked", "ab").write(text + b"\n")
+for k in range(n):
+    sys.stdout.buffer.write(struct.pack("<I", 2400) + b"".join(struct.pack("<h", int(9000 * math.sin((k * 1200 + i) * 0.05))) for i in range(1200)))
+sys.stdout.buffer.write(bytes(4))
+P
+chmod +x "$HOME/small/atlas/atlas"
+export BEE_VOICES="$HOME/small"
+said="$(do_it faces "${size[@]}" --preferences "$HOME/prefs" --do "wait 1; bench 2; click Edit; click Settings…; wait 1; reveal Voices; click Voices; click Atlas TTS; wait 1; dump; run voice.list; run voice.speak all=true; run render.film path=$HOME/small.wav; run film.credits; run voice.all with=Kokoro; run voice.list; run voice.speak all=true")"
+has 'menu "Voices" Atlas TTS'; has 'who="Otto" name=Atlas'; has "5 lines are being spoken"; has "Atlas TTS by devpatel19"; has 'who="Otto" name=George'; has "./run.sh get-voices brings them"
+[[ "$(wc -l <"$HOME/small/atlas/asked")" == 5 ]] || fail "not all is spoken: $(cat "$HOME/small/atlas/asked")"
+grep -qx "speech Atlas" "$HOME/prefs" || fail "the choice isn't kept"
+[[ "$(ls -A "$HOME/small")" == atlas ]] || fail "something was left behind: $(ls -A "$HOME/small")"
+said="$(do_it faces "${size[@]}" --preferences "$HOME/prefs" --do "wait 1; bench 2; run voice.list")"
+has 'who="Otto" name=Atlas'
+echo "ok: Atlas is chosen in the settings, kept, and speaks"
+export BEE_VOICES="$HOME/voices"
+
+# Music, by a stand-in that hums for as long as it is asked to.
+export BEE_MUSIC="$HOME/music"
+said="$(do_it voices "${size[@]}" --do 'wait 1; run music.make words=calm')"
+has "./run.sh get-music"
+mkdir -p "$BEE_MUSIC/env/bin"
+touch "$BEE_MUSIC/ready"
+ln -s "$(command -v python3)" "$BEE_MUSIC/env/bin/python"
+cat >"$BEE_MUSIC/music.py" <<'P'
+import math, struct, sys, wave
+folder, to, seconds, seed, words, sung = sys.argv[1:]
+open(folder + "/asked", "a").write(f"{seconds} {words} {sung}\n")
+if words == "nothing": sys.exit("no such music")
+for k in range(5): print(k / 5, flush=True)
+f = wave.open(to, "wb"); f.setnchannels(2); f.setsampwidth(2); f.setframerate(8000)
+f.writeframes(b"".join(struct.pack("<hh", *[int(9000 * math.sin(i * 0.1))] * 2) for i in range(int(float(seconds) * 8000)))); f.close()
+P
+said="$(do_it faces "${size[@]}" --do "wait 1; bench 2; run app.layout kind=Film; wait 1; click Add to Music; click Make music…; wait 1; reveal What it is like; click Begin with; click Sneaky; wait 1; click Make it; run render.film path=$HOME/tune.wav; bench 2; run sound.list; dump; run film.credits; reveal Another like it; click Another like it; run render.film path=$HOME/tune.wav; run sound.list; key ctrl+z; wait 1; run sound.list")"
+has 'track=Film start=1'; hasnt "Music by GroovaMusic"; has 'menu "Begin with" Sneaky'
+[[ "$(wc -l <"$BEE_MUSIC/asked")" == 2 && "$(grep -c "sneaky cartoon music" "$BEE_MUSIC/asked")" == 2 ]] || fail "it was asked for something else: $(cat "$BEE_MUSIC/asked"); $said"
+loud="$(ffmpeg -hide_banner -i "$HOME/tune.wav" -af volumedetect -f null - 2>&1 | grep -oE 'max_volume: -[0-9]+' | grep -oE '[0-9]+$')"
+((loud < 25)) || fail "the music isn't heard: $said"
+said="$(do_it faces "${size[@]}" --preferences "$HOME/prefs" --do "wait 1; bench 2; run app.layout kind=Film; wait 1; click Add to Music; click Make music…; wait 1; click I have Ant Group's permission; wait 1; run music.make words=folk sung=\"Oh cookie / where are you\" seconds=12; run sound.list; run film.credits; run music.make words=nothing; run music.make words=quick; run sound.list")"
+has 'sound="folk" track=Film start=1 end=288'; has "Music by GroovaMusic"; has 'sound="quick"'
+grep -q "folk Oh cookie / where are you$" "$BEE_MUSIC/asked" || fail "the song wasn't asked for: $(cat "$BEE_MUSIC/asked")"
+grep -qx "music permission" "$HOME/prefs" || fail "the permission isn't kept"
+! compgen -G "$BEE_MUSIC/.made*" || fail "something was left behind"
+echo "ok: music is made of words, for the whole film, anew, and as a song"
+
 # Films: what is heard is as long as what is seen, and a part of it has the sound of that part.
 small='wait 1; run render.set width=160 height=90 samples=1'
 do_it voices --do "$small; run render.film path=$HOME/a.mp4 start=80 end=103" >/dev/null &
@@ -101,4 +155,19 @@ if [[ -x "$true_voices/engine/bin/sherpa-onnx-offline-tts" ]]; then
     loud="$(ffmpeg -hide_banner -i "$HOME/true.wav" -af volumedetect -f null - 2>&1 | grep -oE 'max_volume: -[0-9]+' | grep -oE '[0-9]+$')"
     ((loud < 25)) || fail "nothing is heard: $said"
     echo "ok: the true voices speak, also French"
+fi
+if [[ -x "$true_voices/atlas/atlas" ]]; then
+    export BEE_VOICES="$true_voices"
+    do_it faces "${size[@]}" --do "wait 1; bench 2; run app.speech with=Atlas; run voice.speak all=true; run render.film path=$HOME/atlas.wav" >/dev/null
+    loud="$(ffmpeg -hide_banner -i "$HOME/atlas.wav" -af volumedetect -f null - 2>&1 | grep -oE 'max_volume: -[0-9]+' | grep -oE '[0-9]+$')"
+    ((loud < 25)) || fail "nothing is heard of the true Atlas"
+    echo "ok: the true Atlas speaks"
+fi
+if [[ -e "$true_music/ready" ]]; then
+    export BEE_MUSIC="$true_music"
+    said="$(timeout 3000 "$model" faces "${size[@]}" --do "wait 1; bench 2; run sound.effects steps=0 bumps=0; run music.make words=\"playful, marimba\" seconds=10; run render.film path=$HOME/true_tune.wav end=240; run sound.list" 2>&1 || true)"
+    has 'sound="playful, marimba"'
+    loud="$(ffmpeg -hide_banner -i "$HOME/true_tune.wav" -af volumedetect -f null - 2>&1 | grep -oE 'max_volume: -[0-9]+' | grep -oE '[0-9]+$')"
+    ((loud < 25)) || fail "nothing is heard of the true music"
+    echo "ok: the true GroovaMusic makes music"
 fi

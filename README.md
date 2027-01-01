@@ -372,10 +372,28 @@ key at this frame. While an action has the face, the sliders say how it looks be
 with `small`) into `~/.local/share/beemodel-blood/voices`. They work on the processor, without a network, and need a few seconds for each line.
 
 Say all the lines on the script page then speaks them, or `run voice.speak all=true`: with the voice of whom says it, and with a longer shot where there isn't enough time. In Properties, Film, are the voices of the characters and the
-narrator, with their pitch, pace and loudness: `run voice.set who=Otto name=George pitch=-2`, and `voice.list` tells all forty. Speak anew is for lines that were spoken before that.
+narrator, with their pitch, pace and loudness: `run voice.set who=Otto name=George pitch=-2`, and `voice.list` tells all voices. Speak anew is for lines that were spoken before that.
+
+Which program speaks is chosen in Edit, Settings, Text to speech, or with `run app.speech with=Atlas`, and is kept for all films. It holds for everybody whose voice nobody chose yet, and was heard yet; Use it for everybody in this film changes the others too (`run voice.all with=Atlas`).
+
+- **Kokoro 1.0**, the usual one: forty voices, which sound the most natural.
+- **Supertonic 3**: ten voices, and each speaks all 31 languages. `./run.sh get-voices languages`
+- **Atlas TTS**: one small English voice, which BeeModel makes higher or lower for each character. A line is done at once. `./run.sh get-voices atlas` fetches it from [Hugging Face](https://huggingface.co/devpatel19/atlas-tts), 10 MB, Apache 2.0; it needs an x86-64 processor with AVX2. In other languages Supertonic speaks.
 
 The + at Sounds in the Actions, and at Music in the Film, takes a file: `run file.sound path=door.wav start=48`, or `track=Film` for music, which goes on over the cuts. WAV files need nothing else, and MP3, OGG, FLAC and M4A need ffmpeg.
 Their blocks can be dragged, made shorter and removed with X; loudness and fading are in Properties. It is heard through PulseAudio or PipeWire, or else ALSA. `./run.sh sounding` tests all this.
+
+### Music and songs made of words
+
+The + at Music in the Film also has Make music…: say what it is like, as "sneaky, pizzicato strings, clarinet, slow", or begin with one of eight moods. Write what is sung for a song, with a / after each line, or leave that empty. It is made while you go on working, for the whole film or the
+shot that is shown, and lies in the line Music then. Another like it, among its values in Properties, makes a new one in its place, and Ctrl+Z brings the old one back. By commands: `run music.make words="calm piano" start=1 seconds=20`, with `sung="[verse] / Oh cookie / where are you"` for a song, and `music.stop`.
+The assistant can do it too.
+
+[GroovaMusic](https://github.com/inclusionAI/GroovaMusic) of Ant Group makes it, on your own computer. `./run.sh get-music` fetches it once into `~/.local/share/beemodel-blood/music`: 16 GB, and 19 GB on the disk. It needs Linux on an x86-64 processor, and a graphics card of NVIDIA with 8 GB free. Without one it
+works too, but takes about a minute and a half for each second of music, and 16 GB of memory.
+
+**Its licence is for academic research that earns nothing.** To use it for your films you need the permission of Ant Group. If you have that, tick I have Ant Group's permission in the form: new music is listed as used with permission then. Otherwise the list of sources says that it isn't for publishing. As with all
+music made by an AI, YouTube wants to be told.
 
 ### Other languages
 
