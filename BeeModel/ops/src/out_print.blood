@@ -1,0 +1,245 @@
+/// 3MF, for 3D printers: how large all is, what the parts are called and their colours are in it, so a slicer asks nothing. Before that each part is looked
+/// through: whether it is closed, whether it fits on the printer, and whether its walls are thick enough.
+namespace bee_ops
+
+/// Walls thinner than two lines of a usual nozzle come out badly, in millimetres.
+pub const THIN_WALL: f32 = 0.8
+/// So many faults are told one by one.
+priv const FAULTS_TOLD: u64 = 6
+
+/// An object as triangles whose corners are shared, in millimetres.
+priv struct Cast { of: u64, points: Vec<[f32; 3]>, order: Vec<[u32; 3]>, slots: Vec<u16>, closed: bool, content: f64 }
+/// What an edge that isn't between two faces is, how many there are, and where the first is, in the file's numbers.
+priv struct Gap { holes: u64, crowds: u64, at: [f32; 3] }
+
+fn escaped(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if c == '&' { out.push("&amp;") } else if c == '<' { out.push("&lt;") } else if c == '>' { out.push("&gt;") } else if c == '"' { out.push("&quot;") } else if c < ' ' { out.push(" ") } else { out.push_char(c) } }
+    out
+}
+priv fn cast_of_one(s: bee_scene.Scene, i: u64, how: How) -> Cast {
+    let (points, turned) = placed(s, i, how)
+    let m: view bee_scene.Mesh = s.meshes[s.objects[i].shown]
+    let weld = bee_exchange.Weld.new()
+    // Corners at one place are one point there, or else no two faces would meet.
+    let at: Vec<u32> = [weld.find([p.x, p.y, p.z]) for p in points]
+    let out = Cast { of: i, points: [], order: [], slots: [], closed: false, content: 0.0 }
+    let cut: Vec<[u32; 3]> = []
+    for f in 0..m.count() {
+        let c = m.around(f)
+        let _ = m.cut(f, mut cut)
+        for t in cut {
+            let (a, b, d) = (at[c[t[0].to_u64()].to_u64()], at[c[t[1].to_u64()].to_u64()], at[c[t[2].to_u64()].to_u64()])
+            if a == b || b == d || a == d { continue }
+            out.order.push(if turned { [a, d, b] } else { [a, b, d] })
+            out.slots.push(m.slot(f).to_u16())
+        }
+    }
+    out.points = weld.points.clone()
+    for t in out.order {
+        let (a, b, d) = (out.points[t[0].to_u64()], out.points[t[1].to_u64()], out.points[t[2].to_u64()])
+        out.content += (a[0].to_f64() * (b[1].to_f64() * d[2].to_f64() - b[2].to_f64() * d[1].to_f64()) - a[1].to_f64() * (b[0].to_f64() * d[2].to_f64() - b[2].to_f64() * d[0].to_f64()) + a[2].to_f64() * (b[0].to_f64() * d[1].to_f64() - b[1].to_f64() * d[0].to_f64())) / 6.0
+    }
+    out
+}
+/// The edges that don't have one face on each side.
+priv fn gaps_of(c: Cast) -> Gap {
+    let sides: Map<(u32, u32), u32> = Map.new()
+    for t in c.order { for k in 0..3 {
+        let (a, b) = (t[k], t[(k + 1) % 3])
+        let key = if a < b { (a, b) } else { (b, a) }
+        sides.insert(key, (sides.lookup(key) ?? 0) + (if a < b { 1u32 } else { 0x10000 }))
+    } }
+    let out = Gap { holes: 0, crowds: 0, at: [0.0, 0.0, 0.0] }
+    // In the order of the faces, so that the same is always told.
+    for t in c.order { for k in 0..3 {
+        let (a, b) = (t[k], t[(k + 1) % 3])
+        let n = sides.lookup(if a < b { (a, b) } else { (b, a) }) ?? 0
+        if n == 0x10001 { continue }
+        let (one, other) = (n & 0xffff, n >> 16)
+        // As many one way as the other: two solids that touch along an edge, which slicers put up with.
+        if one == other { continue }
+        if out.holes + out.crowds == 0 {
+            let (p, q) = (c.points[a.to_u64()], c.points[b.to_u64()])
+            out.at = [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5, (p[2] + q[2]) * 0.5]
+        }
+        if one + other == 1 { out.holes += 1 } else { out.crowds += 1 }
+    } }
+    out
+}
+priv fn vec_of(p: [f32; 3]) -> bee_scene.Vec3 { bee_scene.Vec3.new(p[0], p[1], p[2]) }
+/// How thick it is where it is thinnest, in some places spread over it, and where that is; `None` if it is thick enough everywhere. Where two sides meet at an edge
+/// it is always thin: only what faces straight away counts.
+priv fn thin_in(c: Cast) -> Option<(f32, [f32; 3])> {
+    let n = c.order.len()
+    if n == 0 { return .None }
+    let ups: Vec<bee_scene.Vec3> = Vec.with_capacity(n)
+    for t in c.order {
+        let a = vec_of(c.points[t[0].to_u64()])
+        ups.push(vec_of(c.points[t[1].to_u64()]).minus(a).cross(vec_of(c.points[t[2].to_u64()]).minus(a)).unit())
+    }
+    let most = std.num.min(n, std.num.max(4_000_000 / n, 24))
+    let (least, found) = (THIN_WALL, 0u64)
+    let where_at: [f32; 3] = [0.0, 0.0, 0.0]
+    for k in 0..std.num.min(most, 400) {
+        let f = k * n / std.num.min(most, 400)
+        let t = c.order[f]
+        let from = vec_of(c.points[t[0].to_u64()]).plus(vec_of(c.points[t[1].to_u64()])).plus(vec_of(c.points[t[2].to_u64()])).times(1.0 / 3.0)
+        let way = ups[f].times(-1.0)
+        if way.length() < 0.5 { continue }
+        let near = THIN_WALL
+        for g in 0..n {
+            // Only one that looks the other way ends the wall.
+            let down = ups[g].dot(way)
+            if g == f || down < 0.7 { continue }
+            let u = c.order[g]
+            let a = vec_of(c.points[u[0].to_u64()])
+            let far = a.minus(from).dot(ups[g]) / down
+            if far < 0.0 || far >= near { continue }
+            let p = from.plus(way.times(far))
+            let (b, d) = (vec_of(c.points[u[1].to_u64()]), vec_of(c.points[u[2].to_u64()]))
+            if b.minus(a).cross(p.minus(a)).dot(ups[g]) < 0.0 || d.minus(b).cross(p.minus(b)).dot(ups[g]) < 0.0 || a.minus(d).cross(p.minus(d)).dot(ups[g]) < 0.0 { continue }
+            near = far
+        }
+        if near < THIN_WALL { found += 1 }
+        if near < least {
+            least = near
+            where_at = [from.x, from.y, from.z]
+        }
+    }
+    if found == 0 { .None } else { .Some((least, where_at)) }
+}
+priv fn short_mm(v: f32) -> str { let t = std.text.fmt_f32_fixed_ties_even(v, if v >= 100.0 { 0 } else if v >= 10.0 { 1 } else { 2 })
+    t }
+/// A place in the file's numbers as one here.
+priv fn spot_in_scene(p: [f32; 3], k: f32) -> str {
+    let l: Vec<str> = [std.text.fmt_f32_fixed_ties_even(v / k, 3) for v in p]
+    "${l[0]}, ${l[1]}, ${l[2]}"
+}
+priv fn color_word(l: bee_scene.Look) -> str {
+    let out = "#"
+    let digits = std.bytes.of_str("0123456789ABCDEF")
+    for k in 0..3 {
+        let v = (l.color[k].max(0.0).min(1.0) * 255.0 + 0.5).to_u32()
+        for d in [v >> 4, v & 15] { out.push_char(std.text.Char(digits[d.to_u64()].to_u32())) }
+    }
+    out
+}
+
+fn write_print(s: bee_scene.Scene, ids: [u64], given: How, name: str, mut e: Exported, stop: () -> bool) -> Result<(), str> {
+    let bed = given.more.bed
+    let how = given
+    how.y_up = false
+    how.scale = 1000.0
+    let ours: Vec<bee_scene.Vec3> = []
+    for i in ids { for p in placed(s, i, how).0 { ours.push(p) } }
+    let (low, high) = ends_of(ours)
+    let reach = high.minus(low)
+    if given.more.fit { how.scale = 1000.0 * fitting(reach.times(0.001), bed) }
+    let k = how.scale / 1000.0
+    let size = reach.times(k)
+    e.size = .Some([size.x, size.y, size.z])
+    if k != 1.0 { e.faults.push("All of it is ${if k > 1.0 { "larger" } else { "smaller" }} than here, by ${short_mm(k)} times, so that it fills the printer") }
+    if is_too_large(size.times(0.001), bed) { e.faults.push("It is larger than the printer, which has room for ${short_mm(bed[0])} × ${short_mm(bed[1])} × ${short_mm(bed[2])} mm: make it smaller, cut it in parts, or export it as large as fits") }
+    // It stands on the bed, in the middle of it, or in the corner where nothing is less than 0. Its points say so themselves: PrusaSlicer moves only the
+    // first part by the place that the file gives the whole.
+    let to: [f32; 3] = [0.0; 3]
+    for a in 0..3 { to[a] = if a < 2 && bed[a] > 0.0 { bed[a] * 0.5 - (low.get(a) + high.get(a)) * 0.5 * k } else { 0.0 - low.get(a) * k } }
+    // The colours, each once.
+    let bases = ""
+    let known: Map<str, u64> = Map.new()
+    let corners = ""
+    let faces = ""
+    let volumes = ""
+    let (before, triangles) = (0u64, 0u64)
+    let faults: Vec<str> = []
+    for i in ids {
+        if stop() { return .Err("it was stopped") }
+        let o: view bee_scene.Object = s.objects[i]
+        let c = cast_of_one(s, i, how)
+        if c.order.is_empty() { continue }
+        let g = gaps_of(c)
+        if g.holes + g.crowds > 0 {
+            e.open += 1
+            let at = spot_in_scene(g.at, how.scale)
+            faults.push(if g.holes > 0 { "${o.name} isn't closed: ${g.holes} of its edges ${if g.holes == 1 { "has" } else { "have" }} a face on one side only, the first at $at" } else { "${o.name} has ${if g.crowds == 1 { "an edge" } else { "${g.crowds} edges" }} where its faces don't meet rightly, the first at $at" })
+        } else {
+            // One that looks inward is turned, so that the printer fills it and not what is around it.
+            if c.content < 0.0 {
+                for n in 0..c.order.len() { c.order[n] = [c.order[n][0], c.order[n][2], c.order[n][1]] }
+                e.turned += 1
+            }
+            if thin_in(c) is .Some(t) { faults.push("${o.name} is only ${short_mm(t.0)} mm thick at ${spot_in_scene(t.1, how.scale)}: less than ${short_mm(THIN_WALL)} mm may not print") }
+        }
+        // The place among the colours of each of its materials.
+        let mine: Vec<u64> = []
+        for n in 0..o.looks.len() {
+            let called = if n < o.called.len() && !o.called[n].is_empty() { o.called[n].clone() } else { "Color" }
+            let color = color_word(o.looks[n])
+            let key = "$color"
+            if !known.contains(key) {
+                known.insert(key.clone(), known.len())
+                bases.push("   <base name=\"${escaped(if called == "Color" { "Color ${known.len()}" } else { called })}\" displaycolor=\"$color\"/>\n")
+            }
+            mine.push(known.lookup(key) ?? 0)
+        }
+        let last = mine.len() - 1
+        // Most of it has one of them, and only the other faces say so.
+        let first = mine[std.num.min(c.slots[0].to_u64(), last)]
+        for p in c.points {
+            corners.push("     <vertex x=\"")
+            bee_exchange.spell(mut corners, p[0] + to[0])
+            corners.push("\" y=\"")
+            bee_exchange.spell(mut corners, p[1] + to[1])
+            corners.push("\" z=\"")
+            bee_exchange.spell(mut corners, p[2] + to[2])
+            corners.push("\"/>\n")
+        }
+        for n in 0..c.order.len() {
+            let t = c.order[n]
+            faces.push("     <triangle v1=\"${before + t[0].to_u64()}\" v2=\"${before + t[1].to_u64()}\" v3=\"${before + t[2].to_u64()}\"")
+            let own = mine[std.num.min(c.slots[n].to_u64(), last)]
+            if own != 0 { faces.push(" pid=\"1\" p1=\"$own\"") }
+            if own != first { faces.push(painted_face(own)) }
+            faces.push("/>\n")
+        }
+        volumes.push("  <volume firstid=\"$triangles\" lastid=\"${triangles + c.order.len() - 1}\">\n   <metadata type=\"volume\" key=\"name\" value=\"${escaped(o.name)}\"/>\n   <metadata type=\"volume\" key=\"extruder\" value=\"${first + 1}\"/>\n  </volume>\n")
+        triangles += c.order.len()
+        before += c.points.len()
+    }
+    if triangles == 0 { return .Err("nothing in it has a face with an area") }
+    e.colors_there = known.len()
+    for f in faults.slice(0, std.num.min(faults.len(), FAULTS_TOLD)) { e.faults.push(f.clone()) }
+    if faults.len() > FAULTS_TOLD { e.faults.push("${faults.len() - FAULTS_TOLD} more of them aren't closed or are too thin") }
+    // All of it is one thing, or a slicer asks whether its parts belong together, or puts each on the bed by itself. What its parts are, PrusaSlicer's own list says.
+    let model = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" xmlns:slic3rpe=\"http://schemas.slic3r.org/3mf/2017/06\">\n <metadata name=\"Title\">${escaped(name)}</metadata>\n <metadata name=\"Application\">BeeModel</metadata>\n <resources>\n  <basematerials id=\"1\">\n"
+    model.push(bases)
+    model.push("  </basematerials>\n")
+    model.push("  <object id=\"2\" type=\"model\" name=\"${escaped(name)}\" pid=\"1\" pindex=\"0\">\n   <mesh>\n    <vertices>\n")
+    model.push(corners)
+    model.push("    </vertices>\n    <triangles>\n")
+    model.push(faces)
+    model.push("    </triangles>\n   </mesh>\n  </object>\n </resources>\n <build>\n  <item objectid=\"2\"/>\n </build>\n</model>\n")
+    let config = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n <object id=\"2\" instances_count=\"1\">\n  <metadata type=\"object\" key=\"name\" value=\"${escaped(name)}\"/>\n$volumes </object>\n</config>\n"
+    let types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n <Default Extension=\"config\" ContentType=\"text/xml\"/>\n</Types>\n"
+    let links = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n</Relationships>\n"
+    let all: Vec<(str, Vec<u8>)> = [("[Content_Types].xml", std.bytes.of_str(types)), ("_rels/.rels", std.bytes.of_str(links)), ("3D/3dmodel.model", std.bytes.of_str(model)), ("Metadata/Slic3r_PE_model.config", std.bytes.of_str(config))]
+    e.data = bee_exchange.zip(all, 1, true)
+    .Ok(())
+}
+priv fn ends_of(l: [bee_scene.Vec3]) -> (bee_scene.Vec3, bee_scene.Vec3) {
+    let big = std.f32.INFINITY
+    let low = bee_scene.Vec3.new(big, big, big)
+    let high = low.times(-1.0)
+    for q in l {
+        low = bee_scene.Vec3.new(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z))
+        high = bee_scene.Vec3.new(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z))
+    }
+    (low, high)
+}
+/// The same for PrusaSlicer, which takes the colour of a face only as if it was painted there: by the number of the filament.
+priv fn painted_face(k: u64) -> str {
+    if k > 15 { return "" }
+    let words: [str; 16] = ["4", "8", "0C", "1C", "2C", "3C", "4C", "5C", "6C", "7C", "8C", "9C", "AC", "BC", "CC", "DC"]
+    " slic3rpe:mmu_segmentation=\"${words[k]}\""
+}

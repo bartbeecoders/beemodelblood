@@ -1,0 +1,326 @@
+/// 3MF: what programs for 3D printers read, a ZIP with its parts in XML. It knows what it is measured in, what its parts are called, and their colours.
+namespace bee_exchange
+
+/// What stands between two of its < and >: the name without what is before a colon, its attributes, and whether it ends there, or is an end itself.
+priv struct Tag { name: [u8], rest: [u8], ends: bool, closes: bool }
+priv struct Xml { at: u64 = 0 }
+priv fn after_colon(d: [u8]) -> [u8] {
+    for i in 0..d.len() { if d[i] == ':' { return d[i + 1..] } }
+    d
+}
+priv fn is_gap(b: u8) -> bool { is_space(b) || b == '\n' }
+/// The next one from `at` on, and where what follows it begins.
+priv fn tag_at(d: [u8], from: u64) -> Option<(Tag, u64)> {
+    let i = from
+    while i < d.len() {
+        if d[i] != '<' {
+            i += 1
+            continue
+        }
+        // A remark ends where it says so, whatever is in it.
+        if i + 4 <= d.len() && same(d[i..i + 4], "<!--") {
+            i += 4
+            while i + 3 <= d.len() && !same(d[i..i + 3], "-->") { i += 1 }
+            continue
+        }
+        let end = i + 1
+        let quote: u8 = 0
+        while end < d.len() && (quote != 0 || d[end] != '>') {
+            if quote != 0 { if d[end] == quote { quote = 0 } } else if d[end] == '"' || d[end] == '\'' { quote = d[end] }
+            end += 1
+        }
+        if end >= d.len() { return .None }
+        let body = d[i + 1..end]
+        if body.is_empty() || body[0] == '?' || body[0] == '!' {
+            i = end + 1
+            continue
+        }
+        let closes = body[0] == '/'
+        let ends = body[body.len() - 1] == '/'
+        let (a, b) = (if closes { 1u64 } else { 0 }, body.len() - (if ends && body.len() > 1 { 1u64 } else { 0 }))
+        let n = a
+        while n < b && !is_gap(body[n]) { n += 1 }
+        return .Some((Tag { name: after_colon(body[a..n]), rest: body[n..b], ends, closes }, end + 1))
+    }
+    .None
+}
+/// What it says of `name`, whatever stands before a colon; empty if nothing.
+priv fn said(t: Tag, name: str) -> [u8] {
+    let d = t.rest
+    let i: u64 = 0
+    while i < d.len() {
+        while i < d.len() && is_gap(d[i]) { i += 1 }
+        let a = i
+        while i < d.len() && d[i] != '=' && !is_gap(d[i]) { i += 1 }
+        let word = after_colon(d[a..i])
+        while i < d.len() && d[i] != '"' && d[i] != '\'' { i += 1 }
+        if i >= d.len() { break }
+        let q = d[i]
+        let b = i + 1
+        i = b
+        while i < d.len() && d[i] != q { i += 1 }
+        if same(word, name) { return d[b..i] }
+        i += 1
+    }
+    d[0..0]
+}
+priv fn unquoted(d: [u8]) -> str {
+    let t = name(d)
+    if !t.contains("&") { return t }
+    t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&").clone()
+}
+priv fn count_in(d: [u8]) -> Option<u64> {
+    if d.is_empty() || d.len() > 18 { return .None }
+    let v: u64 = 0
+    for c in d {
+        if !is_digit(c) { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    .Some(v)
+}
+priv fn hex_value(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+/// #RRGGBB, and how much is seen of it if there are two more. It is as a screen shows it, and a `Paint` is light.
+priv fn paint_of(d: [u8]) -> Option<Paint> {
+    if (d.len() != 7 && d.len() != 9) || d[0] != '#' { return .None }
+    let all: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    for k in 0..(d.len() - 1) / 2 {
+        let .Some(a) = hex_value(d[1 + k * 2]) else { return .None }
+        let .Some(b) = hex_value(d[2 + k * 2]) else { return .None }
+        all[k] = (a * 16 + b).to_f32() / 255.0
+    }
+    for k in 0..3 { all[k] = if all[k] <= 0.04045 { all[k] / 12.92 } else { ((all[k] + 0.055) / 1.055).pow(2.4) } }
+    .Some(Paint { color: [all[0], all[1], all[2]], alpha: all[3] })
+}
+
+/// Rows of three numbers: three for how it is turned, and where it goes.
+priv const SAME: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+priv fn twelve(d: [u8]) -> [f32; 12] {
+    let out = SAME
+    let left = d
+    for k in 0..12 {
+        let (w, after) = word(left)
+        if w.is_empty() { return SAME }
+        let v = number(w)
+        if !v.is_finite() { return SAME }
+        out[k] = v
+        left = after
+    }
+    out
+}
+priv fn then(a: [f32; 12], b: [f32; 12]) -> [f32; 12] {
+    let out: [f32; 12] = [0.0; 12]
+    for r in 0..4 { for c in 0..3 { out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c] + (if r == 3 { b[9 + c] } else { 0.0 }) } }
+    out
+}
+priv fn went(m: [f32; 12], p: [f32; 3]) -> [f32; 3] {
+    let out: [f32; 3] = [0.0; 3]
+    for c in 0..3 { out[c] = p[0] * m[c] + p[1] * m[3 + c] + p[2] * m[6 + c] + m[9 + c] }
+    out
+}
+/// A thing of the file: a mesh, or others together. `colors`: of each triangle a place among the materials of all, or `NO`.
+priv struct Solid { file: str, id: str, name: str, points: Vec<[f32; 3]> = [], order: Vec<u32> = [], colors: Vec<u32> = [], of: Vec<(str, str, [f32; 12])> = [] }
+/// What is known of colours: of each group and its place the number of the material.
+priv struct Stuffs { all: Vec<(str, Paint)> = [], groups: Map<str, Vec<u32>> = Map.new() }
+priv fn Stuffs.at(s: Stuffs, group: str, k: [u8]) -> u32 {
+    let .Some(l) = s.groups.get_view(group) else { return NO }
+    let n = count_in(k) ?? 0
+    if n < l.len() { l[n] } else { NO }
+}
+priv fn Stuffs.add(mut s: Stuffs, group: str, called: str, p: Paint) {
+    let n = called.clone()
+    if n.is_empty() || s.all.any({ a => a.0 == n }) { n = "${if called.is_empty() { "Color" } else { called }} ${s.all.len() + 1}" }
+    let l = s.groups.remove(group) ?? []
+    l.push(s.all.len().to_u32())
+    s.groups.insert(group.clone(), l)
+    s.all.push((n.clone(), p.clone()))
+}
+/// Reads one of its models. `file`: its path in the ZIP. Gives how long its unit is in millimetres, and what is to be printed.
+priv fn read_model(d: [u8], file: str, mut solids: Vec<Solid>, mut stuffs: Stuffs, mut build: Vec<(str, str, [f32; 12])>, mut lost: Vec<str>) -> f32 {
+    let at: u64 = 0
+    let unit: f32 = 1.0
+    let group = ""
+    let usual = NO
+    let usual_group = ""
+    while tag_at(d, at) is .Some((t, next)) {
+        at = next
+        if t.closes { continue }
+        let n = t.name
+        if same(n, "vertex") {
+            if solids.is_empty() { continue }
+            let k = solids.len() - 1
+            solids[k].points.push([number(said(t, "x")), number(said(t, "y")), number(said(t, "z"))])
+        } else if same(n, "triangle") {
+            if solids.is_empty() { continue }
+            let k = solids.len() - 1
+            let (a, b, c) = (count_in(said(t, "v1")) ?? 0xffff_ffff, count_in(said(t, "v2")) ?? 0xffff_ffff, count_in(said(t, "v3")) ?? 0xffff_ffff)
+            for v in [a, b, c] { solids[k].order.push(std.num.min(v, 0xffff_fffe).to_u32()) }
+            let of = said(t, "pid")
+            let which = said(t, "p1")
+            solids[k].colors.push(if which.is_empty() { usual } else if of.is_empty() { stuffs.at(usual_group, which) } else { stuffs.at("$file ${name(of)}", which) })
+        } else if same(n, "model") {
+            unit = if same(said(t, "unit"), "micron") { 0.001 } else if same(said(t, "unit"), "centimeter") { 10.0 } else if same(said(t, "unit"), "inch") { 25.4 } else if same(said(t, "unit"), "foot") { 304.8 } else if same(said(t, "unit"), "meter") { 1000.0 } else { 1.0 }
+        } else if same(n, "basematerials") || same(n, "colorgroup") || same(n, "texture2dgroup") || same(n, "compositematerials") || same(n, "multiproperties") {
+            group = "$file ${name(said(t, "id"))}"
+            if same(n, "texture2dgroup") { lose(mut lost, "pictures on surfaces") }
+            if same(n, "compositematerials") || same(n, "multiproperties") { lose(mut lost, "materials that are mixed") }
+        } else if same(n, "base") {
+            stuffs.add(group, unquoted(said(t, "name")), paint_of(said(t, "displaycolor")) ?? Paint {})
+        } else if same(n, "color") {
+            stuffs.add(group, "", paint_of(said(t, "color")) ?? Paint {})
+        } else if same(n, "object") {
+            usual_group = "$file ${name(said(t, "pid"))}"
+            usual = if said(t, "pid").is_empty() { NO } else { stuffs.at(usual_group, said(t, "pindex")) }
+            solids.push(Solid { file: file.clone(), id: name(said(t, "id")), name: unquoted(said(t, "name")) })
+        } else if same(n, "component") || same(n, "item") {
+            let path = name(said(t, "path"))
+            let one = (if path.is_empty() { file.clone() } else { inner_path(path) }, name(said(t, "objectid")), twelve(said(t, "transform")))
+            if same(n, "item") { build.push(one) } else if !solids.is_empty() {
+                let k = solids.len() - 1
+                solids[k].of.push(one)
+            }
+        } else if same(n, "beamlattice") { lose(mut lost, "lattices of beams") } else if same(n, "slicestack") { lose(mut lost, "slices") }
+    }
+    unit
+}
+priv fn inner_path(p: str) -> str { if p.starts_with("/") { p[1..].clone() } else { p.clone() } }
+/// As many copies and levels as one may ask for.
+priv const MOST_SOLIDS: u64 = 100_000
+
+/// `called`: for things without a name. Its places are in metres, Z up. With it what its materials look like, by their names.
+pub fn read_3mf(data: [u8], called: str) -> Result<(Found, Vec<(str, Paint)>), str> {
+    let list = match zipped_in(data) { .Ok(l) => l, .Err(why) => return .Err(why.clone()) }
+    let lost: Vec<str> = []
+    let solids: Vec<Solid> = []
+    let stuffs = Stuffs {}
+    let build: Vec<(str, str, [f32; 12])> = []
+    let shares: Vec<Share> = []
+    let units: Map<str, f32> = Map.new()
+    let all: u64 = 0
+    // Those that others take parts of come first, so that what is to be printed is that of the main one.
+    let main = ""
+    for z in list { if z.name.ends_with(".rels") && !z.name.contains("3D/") && z.open(data) is .Some(d) { main = main_model(d) } }
+    if main.is_empty() || !list.any({ z => z.name == main }) { if list.find_index({ z => z.name.ends_with(".model") }) is .Some(k) { main = list[k].name.clone() } }
+    if main.is_empty() { return .Err("it isn't a 3MF file") }
+    for z in list {
+        if z.name == "Metadata/Slic3r_PE_model.config" && z.open(data) is .Some(d) { shares = shares_in(d) }
+        if !z.name.ends_with(".model") { continue }
+        all += z.long
+        if all > 2_000_000_000 { return .Err("it is larger than what can be read") }
+        let .Some(d) = z.open(data) else { return .Err("it is damaged") }
+        let mine: Vec<(str, str, [f32; 12])> = []
+        units.insert(z.name.clone(), read_model(d, z.name, mut solids, mut stuffs, mut mine, mut lost))
+        if z.name == main { build = mine }
+    }
+    let unit = (units.lookup(main) ?? 1.0) * 0.001
+    let at: Map<(str, str), u64> = Map.new()
+    for i in 0..solids.len() { if !at.contains((solids[i].file.clone(), solids[i].id.clone())) { at.insert((solids[i].file.clone(), solids[i].id.clone()), i) } }
+    // One that says nothing of what is to be printed has all that nothing else takes.
+    if build.is_empty() {
+        let taken: Set<(str, str)> = Set.new()
+        for s in solids { for c in s.of { let _ = taken.insert((c.0.clone(), c.1.clone())) } }
+        for s in solids { if !taken.contains((s.file.clone(), s.id.clone())) { build.push((s.file.clone(), s.id.clone(), SAME)) } }
+    }
+    let parts: Vec<Part> = []
+    let todo: Vec<(u64, [f32; 12], str, u64)> = []
+    for b in 0..build.len() {
+        let one = build[build.len() - 1 - b].clone()
+        if at.lookup((one.0, one.1)) is .Some(i) { todo.push((i, one.2, "", 0)) } else { lose(mut lost, "things that aren't in it") }
+    }
+    while todo.try_pop() is .Some(t) {
+        let s: view Solid = solids[t.0]
+        let called_here = if !s.name.is_empty() { s.name.clone() } else { t.2.clone() }
+        if t.3 > 50 || parts.len() >= MOST_SOLIDS { return .Err("its things are inside themselves, or too many") }
+        for k in 0..s.of.len() {
+            let c = s.of[s.of.len() - 1 - k].clone()
+            if at.lookup((c.0, c.1)) is .Some(i) && todo.len() < MOST_SOLIDS { todo.push((i, then(c.2, t.1), called_here.clone(), t.3 + 1)) } else { lose(mut lost, "things that aren't in it") }
+        }
+        if s.order.is_empty() { continue }
+        let own = if called_here.is_empty() { called.clone() } else { called_here }
+        let mine: Vec<Share> = if s.file == main { [h.clone() for h in shares if h.id == s.id && h.first <= h.last] } else { [] }
+        // Only if they are all of it.
+        let count: u64 = 0
+        for h in mine { count += h.last - h.first + 1 }
+        if mine.len() < 2 || count != s.order.len() / 3 { mine = [Share { id: "", first: 0, last: s.order.len() / 3 - 1, name: "" }] }
+        for h in mine { if part_of_solid(s, h.first, h.last, t.1, unit, if h.name.is_empty() { own } else { h.name }, stuffs, mut lost) is .Some(p) { parts.push(tidied(p)) } }
+    }
+    if parts.is_empty() { return .Err("nothing in it has a shape") }
+    .Ok((Found { parts, lost }, stuffs.all))
+}
+/// Without the points that none of its faces has.
+priv fn tidied(p: Part) -> Part {
+    let to: Vec<u32> = Vec.filled(p.points.len(), NO)
+    let out = Part { points: [], corners: [], ..p.clone() }
+    for c in p.corners {
+        let k = c.to_u64()
+        if to[k] == NO {
+            to[k] = out.points.len().to_u32()
+            out.points.push(p.points[k])
+        }
+        out.corners.push(to[k])
+    }
+    out
+}
+/// What the file says is its model.
+priv fn main_model(d: [u8]) -> str {
+    let at: u64 = 0
+    while tag_at(d, at) is .Some((t, next)) {
+        at = next
+        if same(t.name, "Relationship") && name(said(t, "Type")).ends_with("/3dmodel") { return inner_path(name(said(t, "Target"))) }
+    }
+    ""
+}
+/// PrusaSlicer has all parts of a thing in one mesh, and a list beside it: of which thing, from which of its triangles up to which one each is, and what it is called.
+priv struct Share { id: str, first: u64, last: u64, name: str }
+priv fn shares_in(d: [u8]) -> Vec<Share> {
+    let out: Vec<Share> = []
+    let id = ""
+    let inside = false
+    let at: u64 = 0
+    while tag_at(d, at) is .Some((t, next)) {
+        at = next
+        if same(t.name, "volume") {
+            inside = !t.closes && !t.ends
+            if !t.closes { out.push(Share { id: id.clone(), first: count_in(said(t, "firstid")) ?? 1, last: count_in(said(t, "lastid")) ?? 0, name: "" }) }
+        } else if same(t.name, "object") && !t.closes { id = name(said(t, "id")) } else if inside && same(t.name, "metadata") && same(said(t, "key"), "name") && !out.is_empty() {
+            let k = out.len() - 1
+            out[k].name = unquoted(said(t, "value"))
+        }
+    }
+    out
+}
+/// `first`, `last`: only those of its triangles.
+priv fn part_of_solid(s: Solid, first: u64, last: u64, m: [f32; 12], unit: f32, called: str, stuffs: Stuffs, mut lost: Vec<str>) -> Option<Part> {
+    let out = Part { name: called.clone(), materials: [] }
+    for p in s.points {
+        let q = went(m, p)
+        out.points.push([q[0] * unit, q[1] * unit, q[2] * unit])
+    }
+    // A mirrored one is so that its faces still look outward.
+    let turned = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]) < 0.0
+    let used: Vec<u32> = []
+    for f in first..std.num.min(last + 1, s.order.len() / 3) {
+        let (a, b, c) = (s.order[f * 3], s.order[f * 3 + 1], s.order[f * 3 + 2])
+        let n = s.points.len()
+        if a.to_u64() >= n || b.to_u64() >= n || c.to_u64() >= n || !sound(out.points[a.to_u64()]) || !sound(out.points[b.to_u64()]) || !sound(out.points[c.to_u64()]) {
+            lose(mut lost, "faces with corners that aren't there")
+            continue
+        }
+        if !close(mut out.starts, mut out.corners, if turned { [a, c, b] } else { [a, b, c] }) {
+            lose(mut lost, "faces without an area")
+            continue
+        }
+        let k = used.find_index({ u => u == s.colors[f] }) ?? used.len()
+        if k == used.len() { used.push(s.colors[f]) }
+        out.slots.push(k.to_u16())
+    }
+    if out.corners.is_empty() { return .None }
+    for i in 0..out.points.len() { if !sound(out.points[i]) { out.points[i] = [0.0, 0.0, 0.0] } }
+    for u in used { out.materials.push(if u == NO { "" } else { stuffs.all[u.to_u64()].0.clone() }) }
+    if used.len() < 2 { out.slots = [] }
+    .Some(out)
+}
