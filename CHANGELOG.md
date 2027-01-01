@@ -16,6 +16,17 @@ Buildings for the streets of your films, each one different, with rooms behind e
 - `building.add style=Brick floors=5 width=12 seed=2`, `building.set`, `building.again` and `building.list` for scripts and the assistant.
 - Not yet: rooms that light the street outside, and doors that open.
 
+## [0.45.0] - 2027-01-01
+
+Pages for each kind of work, as tabs at the top of the window, as in Blender and the earlier BeeModel.
+
+- Beside the menus: Modeling, Sculpting, CAD, UV, Painting, Shading, Animation, Film, Rendering and AI. Each divides the window in its own way and shows its own tab in Properties. Sculpting and Painting put the brush in your hand, and other pages put it away.
+- The view goes along from page to page. What you change on a page stays there, also for the next time.
+- Ctrl+PageUp and Ctrl+PageDown go from one to the next. + adds a page, like the one you have or as one of the ten comes; those of your own keep their own view. The right button on a tab renames the page, puts it back as it came, or removes it.
+- The name of the file and what can be done now are in a line at the bottom of the window.
+- Samples begin on the page for them: `./run.sh film` on Film, `./run.sh paint` on Painting.
+- `app.page name=Film`, `app.page_step`, `app.page_add kind=CAD name="My parts"`, `app.page_rename` and `app.page_remove` for scripts of the window.
+
 ## [0.44.0] - 2027-01-01
 
 Trees, bushes and ivy that grow from a few numbers, each one different. `./run.sh trees` shows every kind in the wind, ivy on a wall, and a wood of a hundred trees.

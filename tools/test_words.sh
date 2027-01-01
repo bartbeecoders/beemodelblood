@@ -13,7 +13,8 @@ do_it() { timeout 120 "$model" "$@" 2>&1 || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 # Without the bar at the top, which has what was done last.
-same() { cmp -s <(tail -c +500000 "$1") <(tail -c +500000 "$2"); }
+# Without the top of the window and the line at its bottom.
+same() { cmp -s <(tail -c +500000 "$1" | head -c -120000) <(tail -c +500000 "$2" | head -c -120000); }
 
 said="$(do_it words --size 1500x900 --do 'wait 1; run action.list; click Mika: does a hip hop dance while moving around; wait 1; dump' | head -400)"
 has 'act=Do start='; has 'words="runs forward and then leaps over an obstacle in front of them"'; has 'fact "Movement" Made'; has 'button "Another way"'; hasnt 'Still being made'
