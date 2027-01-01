@@ -21,6 +21,7 @@
 #   ./run.sh youtube            the same film, with Properties at the folder for YouTube: Make the folder makes it, with all that goes with it
 #   ./run.sh titles             that film with a title, balloons, subtitles and credits in its pictures
 #   ./run.sh get-voices [small] fetch the program and the voices that speak new lines, 0.4 GB, into your home (tools/voices.sh)
+#   ./run.sh get-voices atlas   fetch Atlas TTS, one small and quick English voice, 10 MB: Edit, Settings, Text to speech chooses it
 #   ./run.sh film               a small film of a bee: four shots, two sets, two characters; Shift+Space plays it
 #   ./run.sh script             the same film with its script beside the view: change it, or let the assistant write one from an idea
 #   ./run.sh characters         the characters of the library, all with the same bones and the same movements: Space plays it

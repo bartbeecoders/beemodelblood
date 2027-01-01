@@ -66,6 +66,32 @@ said="$(do_it script "${size[@]}" --do 'wait 1; reveal Say all the lines; click 
 [[ -s "$asked" ]] || fail "the Script doesn't have them spoken: $said"
 echo "ok: the Script has them spoken too"
 
+# Atlas, here one that hums too: it is chosen in the settings, kept, and speaks for whom nobody chose a voice.
+mkdir -p "$HOME/small/atlas"
+touch "$HOME/small/atlas/"{weights.bin,front.bin,size.txt}
+cat >"$HOME/small/atlas/atlas" <<'P'
+#!/usr/bin/env python3
+import math, os, struct, sys
+n = struct.unpack("<I", sys.stdin.buffer.read(4))[0]
+text = sys.stdin.buffer.read()
+assert len(text) == n and sys.argv[2] == sys.argv[1] + "/front.bin"
+open(sys.argv[1] + "/asked", "ab").write(text + b"\n")
+for k in range(n):
+    sys.stdout.buffer.write(struct.pack("<I", 2400) + b"".join(struct.pack("<h", int(9000 * math.sin((k * 1200 + i) * 0.05))) for i in range(1200)))
+sys.stdout.buffer.write(bytes(4))
+P
+chmod +x "$HOME/small/atlas/atlas"
+export BEE_VOICES="$HOME/small"
+said="$(do_it faces "${size[@]}" --preferences "$HOME/prefs" --do "wait 1; bench 2; click Edit; click Settings…; wait 1; reveal Voices; click Voices; click Atlas TTS; wait 1; dump; run voice.list; run voice.speak all=true; run render.film path=$HOME/small.wav; run film.credits; run voice.all with=Kokoro; run voice.list; run voice.speak all=true")"
+has 'menu "Voices" Atlas TTS'; has 'who="Otto" name=Atlas'; has "5 lines are being spoken"; has "Atlas TTS by devpatel19"; has 'who="Otto" name=George'; has "./run.sh get-voices brings them"
+[[ "$(wc -l <"$HOME/small/atlas/asked")" == 5 ]] || fail "not all is spoken: $(cat "$HOME/small/atlas/asked")"
+grep -qx "speech Atlas" "$HOME/prefs" || fail "the choice isn't kept"
+[[ "$(ls -A "$HOME/small")" == atlas ]] || fail "something was left behind: $(ls -A "$HOME/small")"
+said="$(do_it faces "${size[@]}" --preferences "$HOME/prefs" --do "wait 1; bench 2; run voice.list")"
+has 'who="Otto" name=Atlas'
+echo "ok: Atlas is chosen in the settings, kept, and speaks"
+export BEE_VOICES="$HOME/voices"
+
 # Films: what is heard is as long as what is seen, and a part of it has the sound of that part.
 small='wait 1; run render.set width=160 height=90 samples=1'
 do_it voices --do "$small; run render.film path=$HOME/a.mp4 start=80 end=103" >/dev/null &
@@ -101,4 +127,11 @@ if [[ -x "$true_voices/engine/bin/sherpa-onnx-offline-tts" ]]; then
     loud="$(ffmpeg -hide_banner -i "$HOME/true.wav" -af volumedetect -f null - 2>&1 | grep -oE 'max_volume: -[0-9]+' | grep -oE '[0-9]+$')"
     ((loud < 25)) || fail "nothing is heard: $said"
     echo "ok: the true voices speak, also French"
+fi
+if [[ -x "$true_voices/atlas/atlas" ]]; then
+    export BEE_VOICES="$true_voices"
+    do_it faces "${size[@]}" --do "wait 1; bench 2; run app.speech with=Atlas; run voice.speak all=true; run render.film path=$HOME/atlas.wav" >/dev/null
+    loud="$(ffmpeg -hide_banner -i "$HOME/atlas.wav" -af volumedetect -f null - 2>&1 | grep -oE 'max_volume: -[0-9]+' | grep -oE '[0-9]+$')"
+    ((loud < 25)) || fail "nothing is heard of the true Atlas"
+    echo "ok: the true Atlas speaks"
 fi

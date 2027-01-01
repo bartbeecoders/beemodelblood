@@ -2,6 +2,18 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.31.0] - 2027-01-01
+
+Choose which program speaks in your films, now also Atlas TTS: a small English voice that is done at once.
+
+- Edit, Settings, Text to speech has Kokoro, Supertonic and Atlas. The choice is kept for all films.
+- It speaks for every character whose voice you didn't choose. Use it for everybody in this film changes the others too, and undo brings them back.
+- `./run.sh get-voices atlas` fetches Atlas once, 10 MB. It is free, also for films that earn money, and works on your own computer, without a graphics card.
+- Atlas has one voice. BeeModel makes it higher or lower for each character, so that they can be told apart. In other languages than English Supertonic speaks.
+- The credits name Atlas when it is heard in the film.
+- `app.speech` and `voice.all` for scripts, and `voice.all` for the assistant.
+- An AI can have lines spoken in other languages than English too: until now it was told that those voices were missing.
+
 ## [0.30.1] - 2027-01-01
 
 End puts what is selected on the ground.
