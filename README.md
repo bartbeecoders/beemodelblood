@@ -315,6 +315,19 @@ Properties, Film, has what is said and how large the letters are for the whole f
 
 In a script that is `run text.add kind=Title card=Night look=Rays`, `run text.add kind=Text words="The End" place=Bottom`, `run text.add kind=Credits card=Night` or `run film.text said=Balloons`. `./run.sh titling` tests all this.
 
+### Versions of a shot
+
+`./run.sh versions` opens a short film in which one shot has three versions: from afar, close, and with a jump for joy. View, With the versions (or Compare its versions in the menu Shot, in the Film) shows all versions of the shot that is looked at side by side. They play in
+step: Space, or the button in the head, plays them, and the bar above them goes through all at once. Use, or a click on a picture, takes that version into the film; Keep only keeps that one and drops the others, and Ctrl+Z brings them back.
+
+Another version keeps the shot as it is and begins one more, which is the same at first. What you change in the shot then is only in the new one: its camera and how that moves, its length, what is said and written, who is in it, and what the characters do. What has no keys
+and no actions in the shot, as a table, is the same in all versions, and so are its name and its place in the film. A version that is longer makes what comes after it later. Each can have a name and a note on what is special in it. A shot can have twenty.
+
+The scene and the film always have the version in use, and only that one is rendered. The others are kept beside it, in the .bee file too. Pictures on the page are made by the graphics card, a few at a time, and get smoother while they play.
+
+Ask the assistant, on the same page, for other ways: "from below, and closer". It makes each as a version, with a note, and looks at all of them in one picture. In a script that is `run version.add name=Crumbs as=Close note="We see the face"`, `run version.use version=Close`,
+`run version.keep version=Close`, `run version.list` and `run app.compare seconds=1.5`. `./run.sh comparing` tests all this.
+
 ### Checking the shots
 
 `./run.sh mistakes` opens a little film with a mistake in each shot but the first. Check, in the head of the Film, looks all shots through and marks them: a foot in the floor or in a thing, somebody above the floor, a face that is hidden, turned away, too small or outside the picture, a head that the edge cuts off. Properties, Film, Shot says it in words, with measures, and goes to the frame where it is worst.

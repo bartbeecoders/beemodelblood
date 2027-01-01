@@ -2,6 +2,17 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.29.0] - 2027-01-01
+
+Versions of a shot: try it in several ways, see them side by side, and keep the best. `./run.sh versions` opens a short film with one shot in three versions.
+
+- View, With the versions shows all versions of the shot side by side. They play in step, and the bar above them goes through all at once. Use takes one into the film, Keep only drops the others, and undo brings them back.
+- Another version, there or in the menu Shot, keeps the shot as it is and begins one more. Each version has its own camera, length, lines and words, and its own actions and movements. Each can have a name and a note.
+- What isn't in use is out of the way: the scene and the film have only the version in use, and a .bee file keeps them all.
+- Ask the assistant on that page for other ways. It tries each as a version, and sees all of them in one picture.
+- Shots with versions show how many in the Film, and Properties, Film, Shot has Version to choose one.
+- `version.add`, `version.use`, `version.set`, `version.keep`, `version.remove` and `version.list` for scripts and the assistant, and `check` with `versions` for an AI.
+
 ## [0.28.0] - 2027-01-01
 
 A film can be left rendering: in the background, in a terminal, or by several computers together.

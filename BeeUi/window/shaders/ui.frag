@@ -1,7 +1,7 @@
 #version 460
 layout(location=0) in vec2 uv; layout(location=1) in vec2 local; layout(location=2) flat in vec4 color;
 layout(location=3) flat in vec4 clip; layout(location=4) flat in vec4 shape; layout(location=5) flat in vec2 half_size; layout(location=6) flat in vec4 ends;
-layout(set=0, binding=0) uniform sampler2D atlas; layout(set=0, binding=1) uniform sampler2D image0; layout(set=0, binding=2) uniform sampler2D image1; layout(set=0, binding=3) uniform sampler2D image2; layout(set=0, binding=4) uniform sampler2D image3;
+layout(set=0, binding=0) uniform sampler2D atlas; layout(set=0, binding=1) uniform sampler2D image0; layout(set=0, binding=2) uniform sampler2D image1; layout(set=0, binding=3) uniform sampler2D image2; layout(set=0, binding=4) uniform sampler2D image3; layout(set=0, binding=5) uniform sampler2D image4;
 layout(location=0) out vec4 o;
 vec3 hue(float h) { return clamp(abs(mod(h * 6.0 + vec3(0, 4, 2), 6.0) - 3.0) - 1.0, 0.0, 1.0); }
 // One of the app's images: whole pixels when it is enlarged, the mean of what one covers when it isn't.
@@ -20,11 +20,11 @@ float side(vec2 a, vec2 b, vec2 p) {
 void main() {
     vec2 at = gl_FragCoord.xy;
     if (at.x < clip.x || at.y < clip.y || at.x > clip.z || at.y > clip.w) discard;
-    if (shape.y == 3.0 && shape.z > 2.5) { // pixel on pixel, or with half as many
+    if (shape.y == 3.0 && shape.z > 2.5 && shape.z < 3.5) { // pixel on pixel, or with half as many
         ivec2 size = textureSize(image3, 0);
         o = (abs(dFdx(uv.x)) * float(size.x) > 0.75 ? texelFetch(image3, clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1), 0) : texture(image3, uv)) * color; return;
     }
-    if (shape.y == 3.0) { vec2 dx = dFdx(uv), dy = dFdy(uv); o = vec4((shape.z < 0.5 ? shown(image0, dx, dy) : shape.z < 1.5 ? shown(image1, dx, dy) : shown(image2, dx, dy)) * color.rgb, color.a); return; }
+    if (shape.y == 3.0) { vec2 dx = dFdx(uv), dy = dFdy(uv); o = vec4((shape.z < 0.5 ? shown(image0, dx, dy) : shape.z < 1.5 ? shown(image1, dx, dy) : shape.z < 2.5 ? shown(image2, dx, dy) : shown(image4, dx, dy)) * color.rgb, color.a); return; }
     if (shape.y == 4.0) { o = vec4(mix(vec3(1), hue(color.r), uv.x) * (1.0 - uv.y), color.a); return; } // the tones of a hue
     if (shape.y == 5.0) { o = vec4(hue(uv.x), color.a); return; }
     if (shape.y == 6.0) { o = mix(color, ends, clamp(local.y / max(half_size.y * 2.0, 1.0) + 0.5, 0.0, 1.0)); return; }

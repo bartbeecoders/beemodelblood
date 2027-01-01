@@ -29,14 +29,7 @@ priv fn movie_of(f: bee_files.File, folders: [bee_files.Folder], n: u64) -> bee_
     let used: Set<u32> = Set.new()
     for s in from.shots {
         if m.shots.len() >= SHOTS { break }
-        let start = std.num.clamp(s.start, 0, END_OF_ALL)
-        let one = bee_files.Shot {
-            id: s.id, name: if s.name.trim().is_empty() { "Shot" } else { s.name.clone() }, camera: if s.camera is .Some(c) && c.to_u64() < n { .Some(c) } else { .None },
-            start, length: std.num.clamp(s.length, 1, END_OF_ALL - start + 1), set: if is_role(m, s.set, PLACE) { s.set } else { 0 }, absent: [a for a in s.absent if is_role(m, a, SOMEBODY)], about: s.about.clone(),
-            scene: s.scene.clone(), lines: [bee_files.Line { who: if is_role(m, l.who, SOMEBODY) { l.who } else { 0 }, words: l.words.clone() } for l in s.lines], hold: std.num.min(s.hold, HOLDS_MOST), blur: sound_within(s.blur, -1.0, BLURS, 0.0), view: view_of_file(s.view, m, n),
-            card: if s.card is .Some(c) { .Some(mended_card(c)) } else { .None }, said: std.num.min(s.said, SAID_WAYS), texts: writings_of(s.texts),
-        }
-        one.lines.truncate(LINES)
+        let one = mended_shot(s, m, n)
         if one.id == 0 || one.id == std.u32.MAX || !used.insert(one.id) {
             last += 1
             one.id = last
@@ -44,7 +37,7 @@ priv fn movie_of(f: bee_files.File, folders: [bee_files.Folder], n: u64) -> bee_
         }
         m.shots.push(move one)
     }
-    m.players = players_of(from.players, m, n)
+    m.players = players_in(from.players, m, n, false)
     m.voices = voices_of(from.voices, m)
     m.clips = clips_of(from.clips)
     m.steps = sound_within(from.steps, 0.0, LOUDEST, 1.0)
@@ -53,16 +46,36 @@ priv fn movie_of(f: bee_files.File, folders: [bee_files.Folder], n: u64) -> bee_
     m.sources = sources_of(from.sources)
     m.blurb = from.blurb.clone()
     if m.shots.any({ s => s.id == from.thumb[0] }) { m.thumb = from.thumb }
+    takes_of_file(from.takes, mut m, n)
     m
+}
+/// `m` has the roles of the film already.
+priv fn mended_shot(s: bee_files.Shot, m: bee_files.Movie, n: u64) -> bee_files.Shot {
+    let start = std.num.clamp(s.start, 0, END_OF_ALL)
+    let one = bee_files.Shot {
+        id: s.id, name: if s.name.trim().is_empty() { "Shot" } else { s.name.clone() }, camera: if s.camera is .Some(c) && c.to_u64() < n { .Some(c) } else { .None },
+        start, length: std.num.clamp(s.length, 1, END_OF_ALL - start + 1), set: if is_role(m, s.set, PLACE) { s.set } else { 0 }, absent: [a for a in s.absent if is_role(m, a, SOMEBODY)], about: s.about.clone(),
+        scene: s.scene.clone(), lines: [bee_files.Line { who: if is_role(m, l.who, SOMEBODY) { l.who } else { 0 }, words: l.words.clone() } for l in s.lines], hold: std.num.min(s.hold, HOLDS_MOST), blur: sound_within(s.blur, -1.0, BLURS, 0.0), view: view_of_file(s.view, m, n),
+        card: if s.card is .Some(c) { .Some(mended_card(c)) } else { .None }, said: std.num.min(s.said, SAID_WAYS), texts: writings_of(s.texts), take: s.take,
+    }
+    one.lines.truncate(LINES)
+    one
 }
 priv fn is_role(m: bee_files.Movie, folder: u32, kind: u32) -> bool { m.roles.any({ r => r.folder == folder && r.kind == kind }) }
 /// For a file: `to` says where the things of the objects are there.
 priv fn movie_to(m: bee_files.Movie, to: [Option<u32>]) -> bee_files.Movie {
     let out = m.clone()
-    for k in 0..out.shots.len() { if out.shots[k].camera is .Some(c) { out.shots[k].camera = thing_of(to, .Some(c.to_u64())) } }
-    for k in 0..out.shots.len() { if out.shots[k].view is .Some(v) { out.shots[k].view = .Some(view_to_file(v, to)) } }
-    for k in 0..out.players.len() { for i in 0..out.players[k].acts.len() { if out.players[k].acts[i].to is .Some(c) { out.players[k].acts[i].to = thing_of(to, .Some(c.to_u64())) } } }
+    for k in 0..out.shots.len() { shot_to_file(mut out.shots[k], to) }
+    players_to_file(mut out.players, to)
+    out.takes = [take_to_file(t, to) for t in m.takes]
     out
+}
+priv fn shot_to_file(mut s: bee_files.Shot, to: [Option<u32>]) {
+    if s.camera is .Some(c) { s.camera = thing_of(to, .Some(c.to_u64())) }
+    if s.view is .Some(v) { s.view = .Some(view_to_file(v, to)) }
+}
+priv fn players_to_file(mut all: Vec<bee_files.Player>, to: [Option<u32>]) {
+    for k in 0..all.len() { for i in 0..all[k].acts.len() { if all[k].acts[i].to is .Some(c) { all[k].acts[i].to = thing_of(to, .Some(c.to_u64())) } } }
 }
 
 /// It is going to be changed, as a part of the transaction.
@@ -148,11 +161,12 @@ pub fn Scene.set_shot(mut s: Scene, k: u64, move to: bee_files.Shot) -> bool {
     true
 }
 /// So many frames, from where it begins. As long as nothing moves yet the shots after it, in the time of the scene, go along: so each keeps
-/// frames of its own to be filled. `false`: so many can't be.
+/// frames of its own to be filled. If the shot has versions, what comes after it comes later, so that none of them runs into the next shot. `false`: so many can't be.
 pub fn Scene.set_shot_length(mut s: Scene, k: u64, length: i32) -> bool {
     let to = s.movie.shots[k].clone()
     let end = shot_end(to)
     let by = length - to.length
+    if to.take != 0 && to.card.is_none() && is_shot_sound(to.start, length) && s.moves() && !s.room_after(to, to.start + length) { return false }
     to.length = length
     if !s.set_shot(k, to) { return false }
     // A card takes no time in the scene.
@@ -178,7 +192,12 @@ priv fn push_shots(mut s: Scene, from: i32, by: i32, but: u32) {
 pub fn Scene.moves(s: Scene) -> bool { s.has_falls() || s.objects.any({ o => o.is_there() && !o.motion.is_empty() }) }
 pub fn Scene.remove_shot(mut s: Scene, k: u64) {
     s.touch_movie()
+    // What it was seen by stays, but not what was made for other versions of it.
+    let now = s.movie.shots[k].camera
+    let eyes = [c for c in take_eyes(s, k) if now != .Some(c)]
+    end_takes(mut s, k)
     let _ = try s.movie.shots.remove(k)
+    drop_eyes(mut s, eyes)
 }
 /// It comes before the one that is at `to` now, or to the end.
 pub fn Scene.move_shot(mut s: Scene, k: u64, to: u64) {

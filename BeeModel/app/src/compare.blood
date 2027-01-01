@@ -1,0 +1,486 @@
+/// The Versions: all versions of a shot beside each other, playing in step, to see which is the best and keep that one.
+/// The graphics card makes their pictures a few at a time, each from a copy of the scene with that version in use, and they are kept until the scene changes.
+namespace beemodel
+
+/// As many pictures of them a second, if there is room.
+const TRIED_RATE: f32 = 12.0
+/// So many bytes may all those pictures take together.
+const TRIED_ROOM: u64 = 268_435_456
+/// How wide one is: the first with which all find room.
+const TRIED_WIDE: [u64; 3] = [640, 480, 320]
+/// So many copies of the scene are kept at once.
+const TRIED_SCENES: u64 = 4
+/// What is below a picture: its name, its note, and what can be done with it.
+const TRIED_LOW: f32 = 82.0
+
+/// One version. `pics`: a picture for every so many frames, empty as long as there is none; `old`: it is to be made, for the first time or again.
+struct Tried {
+    id: u32
+    long: i32
+    pics: Vec<Vec<u8>> = []
+    old: Vec<bool> = []
+}
+struct Comparing {
+    /// The shot, and the state of the document that the pictures are of.
+    shot: u32 = 0
+    state: u64 = 0
+    /// Which document it is.
+    nth: u64 = 0
+    all: Vec<Tried> = []
+    /// How many frames go by from one picture to the next, and how large each is.
+    step: i32 = 2
+    w: u64 = 0
+    h: u64 = 0
+    scenes: Vec<(u32, bee_scene.Scene)> = []
+    /// Where they are, in frames from their beginning.
+    at: f32 = 0.0
+    plays: bool = false
+    /// The time is being dragged.
+    drags: bool = false
+    /// When the page was shown last, and how many pictures are made before the next time: as many as leave the window quick.
+    last: f64 = 0.0
+    batch: u64 = 1
+    /// It is in the window now, and there are pictures to make.
+    seen: bool = false
+    more: bool = false
+    /// Which pictures the GPU has.
+    sent: Vec<(u32, u64)> = []
+    stale: bool = true
+    there: bool = false
+    /// What is being typed: how another version should be.
+    wish: str = ""
+}
+const COMPARE_COMMANDS: [bee_commands.Command; 2] = [
+    bee_commands.Command { id: "app.compare", label: "Compare the versions", args: "play:flag seconds:number", about: "plays all versions of the shot in step or stops them, or shows all at that time from their beginning; without either it plays them, or stops" },
+    bee_commands.Command { id: "app.compare_ask", label: "Ask for other versions", args: "text:text! background:flag", about: "asks the assistant to try the shot in other ways, each as a version of it; background: a script doesn't wait for it" },
+]
+const COMPARE_KEYS: [(str, str); 3] = [("Space", "app.compare"), ("Left", "version.use by=-1"), ("Right", "version.use by=1")]
+const COMPARE_HOW: str = "The user compares versions of a shot and asks for others. First `check` with \"versions\" and the name of the shot: it shows all that there are side by side.\n- Each new version: version.add with a short name of what is special in it (as=\"From below\") and a note of one sentence on why it could be better. It begins as the version in use, so version.use goes first if it should begin as another. Then change the shot: what its camera shows and how it moves with shot.camera, what the characters do with action.*, its length with shot.set. Only what moves or has keys is its own in each version, and its camera.\n- If the user doesn't say how many, make two which differ clearly. Leave the versions that are there as they are.\n- At the end `check` with \"versions\" again, look whether each is good, and repair what isn't. Then say in one sentence for each what is different, and which one you would keep."
+
+/// One of `COMPARE_COMMANDS`; `None` if it is none.
+fn compare_order(mut m: Model, now: f64, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = COMPARE_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match COMPARE_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    let .Some(n) = compared_shot(m) else { return .Some(.Err("look at a shot first")) }
+    if id == "app.compare_ask" {
+        let wish = (g.text("text") ?? "").trim().clone()
+        if wish.is_empty() { return .Some(.Err("say how the shot could be otherwise")) }
+        let name = bee_commands.quoted(m.doc.ed.scene.movie.shots[n].name)
+        let r = ask_from_page(mut m, now, "Other versions of $name: $wish", "$COMPARE_HOW\nThe shot is $name. What the user would like:\n$wish")
+        m.assistant.holds = r.is_ok() && g.flag("background") != .Some(true)
+        if r.is_ok() { let _ = show_talk(mut m) }
+        return .Some(r)
+    }
+    if m.doc.ed.scene.takes_of(n).is_empty() { return .Some(.Err("${m.doc.ed.scene.movie.shots[n].name} has only one version: version.add makes another")) }
+    if g.number("seconds") is .Some(t) {
+        m.tries.at = (t * m.doc.ed.scene.film.rate).max(0.0)
+        m.tries.plays = g.flag("play") == .Some(true)
+    } else { m.tries.plays = g.flag("play") ?? !m.tries.plays }
+    .Some(.Ok(""))
+}
+/// The shot that is looked at, or that was compared last.
+priv fn compared_shot(m: Model) -> Option<u64> {
+    if m.doc.ed.scene.shot_now() is .Some(k) { return .Some(k) }
+    m.doc.ed.scene.movie.shots.find_index({ s => s.id == m.tries.shot })
+}
+/// How many of their pictures are beside each other for the GPU, and how many lines that makes.
+priv fn sheet_of(n: u64) -> (u64, u64) {
+    let across = std.num.max(std.num.min(n, 4u64), 1u64)
+    (across, std.num.max((n + across - 1) / across, 1u64))
+}
+
+// ---- which pictures there are to be
+/// The pictures belong to what the scene is now: those of something else are made again, and shown until then.
+priv fn follow_versions(mut m: Model, k: u64) {
+    let shot = m.doc.ed.scene.movie.shots[k].id
+    let ids: Vec<(u32, i32)> = [(m.doc.ed.scene.movie.takes[n].id, std.num.max(m.doc.ed.scene.take_shot(n).length, 1)) for n in m.doc.ed.scene.takes_of(k)]
+    if m.tries.shot != shot || m.tries.nth != m.doc.nth {
+        m.tries.nth = m.doc.nth
+        m.tries.all.clear()
+        m.tries.at = 0.0
+        m.tries.shot = shot
+        m.tries.state = 0
+        m.tries.scenes.clear()
+    }
+    // While something is being changed they wait for the end of it.
+    if m.doc.ed.scene.is_open() && !m.tries.all.is_empty() { return }
+    let aspect = m.doc.ed.scene.setup.aspect().max(0.2).min(5.0)
+    let first = std.num.max((m.doc.ed.scene.film.rate / TRIED_RATE).round().to_i32(), 1)
+    let (step, w, h) = (first, 0u64, 0u64)
+    let long: u64 = 0
+    for i in ids { long += i.1.to_u64() }
+    for wide in TRIED_WIDE {
+        w = wide
+        h = std.num.max((wide.to_f32() / aspect / 4.0).round().to_u64() * 4, 32)
+        if (long / step.to_u64() + ids.len()) * w * h * 3 <= TRIED_ROOM { break }
+    }
+    while (long / step.to_u64() + ids.len()) * w * h * 3 > TRIED_ROOM && step < 1000 { step += 1 }
+    let state = m.doc.ed.history.state()
+    let other = m.tries.state != state
+    if (step, w, h) != (m.tries.step, m.tries.w, m.tries.h) {
+        m.tries.all.clear()
+        m.tries.step = step
+        m.tries.w = w
+        m.tries.h = h
+        other = true
+    }
+    if other {
+        m.tries.scenes.clear()
+        m.tries.state = state
+    }
+    let alike = m.tries.all.len() == ids.len()
+    if alike { for i in 0..ids.len() { if m.tries.all[i].id != ids[i].0 || m.tries.all[i].long != ids[i].1 { alike = false } } }
+    if alike && !other { return }
+    let had = std.mem.take(mut m.tries.all)
+    for i in ids {
+        let t = Tried { id: i.0, long: i.1 }
+        for o in had { if o.id == i.0 { t = o.clone() } }
+        t.long = i.1
+        let n = ((i.1 - 1) / step + 1).to_u64()
+        while t.pics.len() > n {
+            let _ = t.pics.try_pop()
+            let _ = t.old.try_pop()
+        }
+        while t.pics.len() < n {
+            t.pics.push([])
+            t.old.push(true)
+        }
+        if other { for j in 0..n { t.old[j] = true } }
+        m.tries.all.push(move t)
+    }
+    m.tries.stale = true
+    m.tries.more = !m.blind
+}
+/// Which of its pictures a version shows at this time: the last one, when it is over.
+priv fn wanted(c: Comparing, n: u64) -> u64 { std.num.min((c.at.max(0.0).to_i64() / c.step.to_i64()).to_u64(), c.all[n].pics.len() - 1) }
+/// The one that is there nearest to it.
+priv fn nearest(t: Tried, at: u64) -> Option<u64> {
+    for d in 0..t.pics.len() {
+        if at >= d && !t.pics[at - d].is_empty() { return .Some(at - d) }
+        if at + d < t.pics.len() && !t.pics[at + d].is_empty() { return .Some(at + d) }
+    }
+    .None
+}
+/// The next one to make: what is looked at goes first; then a version that the GPU has already, from here on.
+priv fn next_tried(c: Comparing, on: Option<u32>) -> Option<(u64, u64)> {
+    for i in 0..c.all.len() {
+        let k = wanted(c, i)
+        if c.all[i].old[k] && (!c.plays || nearest(c.all[i], k).is_none()) { return .Some((i, k)) }
+    }
+    for own in [true, false] { for i in 0..c.all.len() {
+        if own != (on == .Some(c.all[i].id)) { continue }
+        let from = wanted(c, i)
+        let n = c.all[i].pics.len()
+        for d in 0..n { if c.all[i].old[(from + d) % n] { return .Some((i, (from + d) % n)) } }
+    } }
+    .None
+}
+fn Comparing.works(c: Comparing) -> bool { c.seen && (c.plays || c.more) }
+fn compare_hint(m: Model) -> str { if m.tries.all.is_empty() { "" } else { "Click a picture: use that version    Space: play them    Left, Right: use the one before or after    Drag the bar: another time" } }
+/// Makes a few pictures, and gives the GPU those that are looked at. Afterwards the views have to be shown again, if it says so.
+fn take_versions(mut m: Model) -> bool needs { bee_view.Shim, bee_window.Shim } {
+    if m.blind || m.tries.all.is_empty() { return false }
+    let on: Option<u64> = .None
+    let made = false
+    for _ in 0..m.tries.batch {
+        if m.doc.ed.scene.is_open() { break }
+        let .Some((i, k)) = next_tried(m.tries, if on is .Some(s) { .Some(m.tries.scenes[s].0) } else { .None }) else {
+            m.tries.more = false
+            break
+        }
+        let id = m.tries.all[i].id
+        m.tries.all[i].old[k] = false
+        let at: Option<u64> = m.tries.scenes.find_index({ s => s.0 == id })
+        if at.is_none() {
+            if m.tries.scenes.len() >= TRIED_SCENES {
+                // The one that the GPU has may be the oldest.
+                if on is .Some(s) { leave_version(mut m, s) }
+                on = .None
+                let _ = try m.tries.scenes.remove(0)
+            }
+            let .Some(c) = m.doc.ed.in_version(id) else { continue }
+            m.tries.scenes.push((id, move c))
+            at = .Some(m.tries.scenes.len() - 1)
+        }
+        let .Some(s) = at else { continue }
+        let f = k.to_i32() * m.tries.step
+        let .Some(eye) = bee_ops.version_seen(mut m.tries.scenes[s].1, id, f) else { continue }
+        let nudged = m.tries.scenes[s].1.take_nudged()
+        let stale = m.tries.scenes[s].1.take_stale()
+        if on == .Some(s) {
+            for n in nudged { if !stale.contains(n) { m.view.nudge(m.tries.scenes[s].1, n) } }
+            for n in stale { m.view.renew(n) }
+        } else if on is .Some(was) {
+            let _ = m.view.turn_to(m.tries.scenes[was].1, m.tries.scenes[s].1)
+        } else if m.ai.seen.is_some() && m.doc.ed.proposal() is .Some(p) {
+            let _ = m.view.turn_to(p.scene, m.tries.scenes[s].1)
+        } else { let _ = m.view.turn_to(m.doc.ed.scene, m.tries.scenes[s].1) }
+        on = .Some(s)
+        made = true
+        let (w, h) = (m.tries.w, m.tries.h)
+        let .Some(rgb) = m.view.picture(m.tries.scenes[s].1, eye, w.to_u32(), h.to_u32(), m.ai.back) else { continue }
+        let d = rgb.clone()
+        // With what is written in it.
+        if m.tries.scenes[s].1.shot_of_take(id) is .Some(n) {
+            let items = bee_ops.written(m.tries.scenes[s].1, m.letters.case, n, m.tries.scenes[s].1.movie.shots[n].start + f, w, h)
+            if !items.is_empty() { bee_letter.draw(mut m.letters.case, items, w, h).over(mut d) }
+        }
+        m.tries.all[i].pics[k] = move d
+        m.tries.stale = true
+    }
+    if on is .Some(s) { leave_version(mut m, s) }
+    send_versions(mut m)
+    made
+}
+/// The GPU has the scene again that the views show.
+priv fn leave_version(mut m: Model, s: u64) needs { bee_view.Shim } {
+    if m.ai.seen.is_some() && m.doc.ed.proposal() is .Some(p) { let _ = m.view.turn_to(m.tries.scenes[s].1, p.scene) } else { let _ = m.view.turn_to(m.tries.scenes[s].1, m.doc.ed.scene) }
+}
+priv fn send_versions(mut m: Model) needs { bee_window.Shim } {
+    let now: Vec<(u32, u64)> = []
+    for i in 0..m.tries.all.len() { now.push((m.tries.all[i].id, nearest(m.tries.all[i], wanted(m.tries, i)) ?? std.u64.MAX)) }
+    if !m.tries.stale && now == m.tries.sent { return }
+    let (across, lines) = sheet_of(now.len())
+    let (w, h) = (m.tries.w, m.tries.h)
+    let dots: Vec<u8> = []
+    let none: Vec<u8> = Vec.filled(w * 3, 0u8)
+    for y in 0..lines { for row in 0..h { for x in 0..across {
+        let i = y * across + x
+        if i < now.len() && now[i].1 != std.u64.MAX { dots.append_copy(m.tries.all[i].pics[now[i].1][row * w * 3..(row + 1) * w * 3].to_vec()) } else { dots.append_copy(none) }
+    } } }
+    m.tries.there = bee_window.image(4, dots, (across * w).to_u32(), (lines * h).to_u32()) == .Yes
+    m.tries.sent = now
+    m.tries.stale = false
+}
+
+// ---- for an AI
+/// So many versions are in one picture for an AI.
+const TRIED_TOLD: u64 = 6
+/// All versions of a shot in one picture: a line for each, with its beginning, its middle and its end.
+fn shoot_versions(mut m: Model, w: Errand, back: [f32; 3]) -> bee_link.Answer needs { bee_view.Shim, bee_window.Shim } {
+    let asked = match m.doc.ed.versions_asked(w.given) { .Ok(l) => l.clone(), .Err(why) => return bee_link.Answer.of(.Err(why.clone())) }
+    let (k, all) = move asked
+    let words = if w.given.get("picture") is .Some(j) && j is .Bool(yes) { !yes } else { false }
+    if m.blind || words { return bee_link.Answer.of(.Ok(m.doc.ed.versions_answer(k, all, 0))) }
+    let n = std.num.min(all.len(), TRIED_TOLD)
+    let aspect = m.doc.ed.scene.setup.aspect().max(0.2).min(5.0)
+    let wide: u64 = 480
+    let high = std.num.max((wide.to_f32() / aspect / 4.0).round().to_u64() * 4, 64)
+    let (all_wide, all_high) = (3 * (wide + GAP) - GAP, n * (high + GAP) - GAP)
+    let sheet: Vec<u8> = Vec.filled(all_wide * all_high * 3, 255)
+    for i in 0..n {
+        let .Some(c) = m.doc.ed.in_version(all[i]) else { continue }
+        for j in 0u64..3 {
+            let .Some(shot) = c.shot_of_take(all[i]) else { continue }
+            let long = c.movie.shots[shot].length
+            let f = if j == 0 { 0 } else if j == 1 { long / 2 } else { long - 1 }
+            let .Some(eye) = bee_ops.version_seen(mut c, all[i], f) else { continue }
+            let shown = m.ai.seen.is_some()
+            if shown && m.doc.ed.proposal() is .Some(p) { let _ = m.view.turn_to(p.scene, c) } else { let _ = m.view.turn_to(m.doc.ed.scene, c) }
+            let rgb = m.view.picture(c, eye, wide.to_u32(), high.to_u32(), back)
+            if shown && m.doc.ed.proposal() is .Some(p) { let _ = m.view.turn_to(c, p.scene) } else { let _ = m.view.turn_to(c, m.doc.ed.scene) }
+            let .Some(bare) = rgb else { return bee_link.Answer.of(.Ok(m.doc.ed.versions_answer(k, all, 0))) }
+            let d = bare.clone()
+            let items = bee_ops.written(c, m.letters.case, shot, c.movie.shots[shot].start + f, wide, high)
+            if !items.is_empty() { bee_letter.draw(mut m.letters.case, items, wide, high).over(mut d) }
+            for row in 0..high { for x in 0..wide * 3 { sheet[((i * (high + GAP) + row) * all_wide + j * (wide + GAP)) * 3 + x] = d[row * wide * 3 + x] } }
+        }
+    }
+    bee_link.Answer { text: m.doc.ed.versions_answer(k, all, n), wrong: false, picture: .Some(bee_render.Picture { w: all_wide.to_u32(), h: all_high.to_u32(), rgb: sheet }.to_png()) }
+}
+
+// ---- the page
+fn compare_head(mut m: Model, mut u: bee_ui.Ui) {
+    let .Some(k) = compared_shot(m) else { return }
+    let name = m.doc.ed.scene.movie.shots[k].name.clone()
+    u.space(6.0)
+    if u.switch("Play the versions", if m.tries.plays { .Pause } else { .Play }, m.tries.plays) { let _ = m.run(u, "app.compare") }
+    u.tip("Plays all versions in step, or stops them: Space")
+    if bar_button(mut u, "Another version", "Keeps the shot as it is now, and makes one more version that begins the same. What you change then is only in the new one") { let _ = m.run(u, "version.add name=${bee_commands.quoted(name)}") }
+    let n = m.doc.ed.scene.takes_of(k).len()
+    let told = if n == 0 { name } else { "$name, $n versions" }
+    let at = u.slot(u.text_width(told) + 12.0)
+    u.text(at, told, u.theme.dim)
+}
+fn compare_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+    let all = inner(a)
+    u.draw.rect(all, 0.0, u.theme.panel)
+    u.cover(all)
+    let .Some(k) = compared_shot(m) else {
+        u.text_middle(bee_ui.Rect.new(all.x + 8.0, all.y + all.h * 0.5 - 10.0, all.w - 16.0, 20.0), if m.doc.ed.scene.movie.shots.is_empty() { "There are no shots yet: the Film makes the first one" } else { "Look at a shot: its versions are compared here" }, u.theme.dim)
+        return
+    }
+    if m.doc.ed.scene.takes_of(k).is_empty() {
+        m.tries.plays = false
+        one_version(mut m, mut u, a, all, k)
+        return
+    }
+    // One page is enough to go on with the time.
+    if !m.tries.seen { go_on(mut m, u.now) }
+    m.tries.seen = true
+    follow_versions(mut m, k)
+    let low: f32 = 34.0
+    compare_time(mut m, mut u, bee_ui.Rect.new(all.x + 10.0, all.y + 5.0, all.w - 20.0, 22.0))
+    let r = bee_ui.Rect.new(all.x, all.y + 30.0, all.w, (all.h - 30.0 - low).max(1.0))
+    u.panel("versions${a.id}", r)
+    let n = m.tries.all.len()
+    let aspect = m.tries.w.to_f32() / m.tries.h.to_f32()
+    let (across, high) = laid(n, r.w - 24.0, r.h - 6.0, aspect)
+    let i: u64 = 0
+    while i < n {
+        let line = u.row(high + TRIED_LOW)
+        let most = (line.w - (across - 1).to_f32() * 10.0) / across.to_f32()
+        let w = (high * aspect).min(most).max(170.0f32.min(most))
+        let left = line.x + ((line.w - across.to_f32() * w - (across - 1).to_f32() * 10.0) * 0.5).max(0.0)
+        for j in 0..across { if i + j < n { one_tried(mut m, mut u, k, i + j, bee_ui.Rect.new((left + j.to_f32() * (w + 10.0)).round(), line.y, w.floor(), high + TRIED_LOW), high.min(w / aspect)) } }
+        i += across
+    }
+    u.space(6.0)
+    u.end_panel()
+    ask_versions(mut m, mut u, a, bee_ui.Rect.new(all.x + 10.0, all.y + all.h - low + 5.0, all.w - 20.0, 24.0), false)
+}
+/// How many are beside each other, and how high their pictures are, so that they are as large as they can be.
+priv fn laid(n: u64, w: f32, h: f32, aspect: f32) -> (u64, f32) {
+    let best = (1u64, 0.0f32)
+    for across in 1..n + 1 {
+        let lines = ((n + across - 1) / across).to_f32()
+        let one = ((w - (across - 1).to_f32() * 10.0) / across.to_f32()).max(1.0)
+        if one < 170.0 && across > 1 { break }
+        let high = (one / aspect).min((h / lines - TRIED_LOW - 4.0).max(90.0))
+        if high > best.1 + 0.5 { best = (across, high) }
+    }
+    (best.0, best.1.floor().max(40.0))
+}
+priv fn go_on(mut m: Model, now: f64) {
+    let gone = (now - m.tries.last).max(0.0).min(0.5).to_f32()
+    m.tries.last = now
+    // As many at once as leave the window quick.
+    if gone > 0.0 && gone < 0.03 { m.tries.batch = std.num.min(m.tries.batch + 1, 12) } else if gone > 0.06 { m.tries.batch = std.num.max(m.tries.batch / 2, 1) }
+    if !m.tries.plays { return }
+    let long: i32 = 1
+    for t in m.tries.all { long = std.num.max(long, t.long) }
+    m.tries.at += gone * m.doc.ed.scene.film.rate
+    if m.tries.at >= long.to_f32() { m.tries.at = m.tries.at % long.to_f32() }
+}
+/// Where they are, to drag through them.
+priv fn compare_time(mut m: Model, mut u: bee_ui.Ui, r: bee_ui.Rect) {
+    let long: i32 = 1
+    for t in m.tries.all { long = std.num.max(long, t.long) }
+    let rate = m.doc.ed.scene.film.rate
+    let told = "${clocked(m.tries.at, rate)} of ${clocked(long.to_f32(), rate)}"
+    let wide = u.text_width(told) + 14.0
+    let bar = bee_ui.Rect.new(r.x, r.y, (r.w - wide).max(20.0), r.h)
+    let its = u.spot(bar, "Time of the versions")
+    if its.hot && u.input.pressed[0] && !u.has_menu() { m.tries.drags = true }
+    if !u.input.down[0] { m.tries.drags = false }
+    if m.tries.drags && bar.w > 0.0 {
+        m.tries.plays = false
+        m.tries.at = ((u.input.x - bar.x) / bar.w).max(0.0).min(1.0) * (long - 1).to_f32()
+    }
+    u.tip("Drag: all versions at another time. Space plays them")
+    let mid = bee_ui.Rect.new(bar.x, bar.y + 8.0, bar.w, 6.0)
+    u.draw.rect(mid, 3.0, u.theme.widget)
+    let part = (m.tries.at / std.num.max(long - 1, 1).to_f32()).min(1.0)
+    u.draw.rect(bee_ui.Rect.new(mid.x, mid.y, mid.w * part, mid.h), 3.0, u.theme.accent)
+    u.draw.rect(bee_ui.Rect.new(mid.x + mid.w * part - 5.0, bar.y + 5.0, 10.0, 12.0), 4.0, if its.hot { u.theme.bright } else { u.theme.text })
+    u.text(bee_ui.Rect.new(r.x + r.w - wide + 10.0, r.y, wide, r.h), told, u.theme.dim)
+}
+/// One version: its picture, its name and how long it is, what is special in it, and what can be done with it.
+priv fn one_tried(mut m: Model, mut u: bee_ui.Ui, k: u64, i: u64, r: bee_ui.Rect, high: f32) {
+    let id = m.tries.all[i].id
+    let .Some(n) = m.doc.ed.scene.take_at(id) else { return }
+    let shot = m.doc.ed.scene.movie.shots[k].name.clone()
+    let t = m.doc.ed.scene.movie.takes[n].clone()
+    let used = m.doc.ed.scene.movie.shots[k].take == id
+    let of = "name=${bee_commands.quoted(shot)} version=${bee_commands.quoted(t.name)}"
+    let at = bee_ui.Rect.new(r.x, r.y, r.w, high)
+    let order = ""
+    let its = u.spot(at, "Picture of ${t.name}")
+    if m.tries.there && i < m.tries.sent.len() && m.tries.sent[i].0 == id && m.tries.sent[i].1 != std.u64.MAX && !m.blind {
+        let (across, lines) = sheet_of(m.tries.all.len())
+        u.draw.image_part(4, at, bee_ui.Rect.new((i % across).to_f32() / across.to_f32(), (i / across).to_f32() / lines.to_f32(), 1.0 / across.to_f32(), 1.0 / lines.to_f32()))
+    } else {
+        u.draw.rect(at, u.theme.radius, u.theme.widget)
+        u.icon(at, .Film, u.theme.dim)
+    }
+    u.draw.border(at, 3.0, if used { 2.0 } else { 1.0 }, if used { u.theme.accent } else if its.hot { u.theme.text.fade(0.6) } else { u.theme.outline.fade(0.6) })
+    if !used {
+        u.tip("A click puts the shot as it is in this version")
+        if its.clicked { order = "version.use $of" }
+    }
+    let told = lasting(t.shot.length, m.doc.ed.scene.film.rate)
+    if used { told = lasting(m.doc.ed.scene.movie.shots[k].length, m.doc.ed.scene.film.rate) }
+    let wide = u.text_width(told) + 8.0
+    let y = r.y + high + 4.0
+    let name = t.name.clone()
+    if u.field_in(bee_ui.Rect.new(r.x, y, (r.w - wide).max(20.0), 22.0), "Name of ${t.name}##$id", mut name, "", false) && !name.trim().is_empty() && name != t.name { order = "version.set $of rename=${bee_commands.quoted(name)}" }
+    u.text(bee_ui.Rect.new(r.x + r.w - wide + 6.0, y, wide, 22.0), told, u.theme.dim)
+    let note = t.note.clone()
+    if u.field_in(bee_ui.Rect.new(r.x, y + 25.0, r.w, 22.0), "Note on ${t.name}##$id", mut note, "What is special in it?", false) && note != t.note { order = "version.set $of note=${bee_commands.quoted(note)}" }
+    let third = (r.w - 8.0) / 3.0
+    let b = bee_ui.Rect.new(r.x, y + 50.0, third, 22.0)
+    if used {
+        u.draw.rect(b, u.theme.radius, u.theme.soft)
+        u.text_middle(b, "In use", u.theme.name)
+    } else {
+        if u.button_in(b, "Use##$id") { order = "version.use $of" }
+        u.tip("The shot is as in this version from now on. The others stay")
+    }
+    if u.button_in(bee_ui.Rect.new(b.x + third + 4.0, b.y, third, b.h), "Keep only##$id") { order = "version.keep $of" }
+    u.tip("This is the best: the shot stays as in it, and the other versions go. Ctrl+Z brings them back")
+    if u.button_in(bee_ui.Rect.new(b.x + (third + 4.0) * 2.0, b.y, third, b.h), "Remove##$id") { order = "version.remove $of" }
+    u.tip("This version goes, with the camera that it has for itself")
+    if order.is_empty() { return }
+    // None of that changes what a version looks like, so their pictures stay.
+    let fresh = m.tries.state == m.doc.ed.history.state()
+    if m.run(u, order).is_ok() && fresh { m.tries.state = m.doc.ed.history.state() }
+}
+/// What there is to do before there is something to compare.
+priv fn one_version(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, all: bee_ui.Rect, k: u64) {
+    let name = m.doc.ed.scene.movie.shots[k].name.clone()
+    let mid = all.y + all.h * 0.5
+    u.text_middle(bee_ui.Rect.new(all.x + 8.0, mid - 66.0, all.w - 16.0, 20.0), "$name has only one version. Make another, change it, and see both side by side.", u.theme.text)
+    let b = bee_ui.Rect.new(all.x + all.w * 0.5 - 90.0, mid - 36.0, 180.0, 26.0)
+    if u.main_button_in(b, "Another version##${a.id}", true) { let _ = m.run(u, "version.add name=${bee_commands.quoted(name)}") }
+    u.text_middle(bee_ui.Rect.new(all.x + 8.0, mid + 2.0, all.w - 16.0, 20.0), "Each has its own camera and length, and its own actions and movements.", u.theme.dim)
+    let w = (all.w - 40.0).min(560.0)
+    ask_versions(mut m, mut u, a, bee_ui.Rect.new(all.x + (all.w - w) * 0.5, mid + 32.0, w, 24.0), true)
+}
+priv fn ask_versions(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, r: bee_ui.Rect, first: bool) {
+    let wide = (r.w * 0.35).min(140.0)
+    let wish = m.tries.wish.clone()
+    if u.field_in(bee_ui.Rect.new(r.x, r.y, r.w - wide - 6.0, r.h), "How else##${a.id}", mut wish, if first { "Or ask for some: from below, and closer…" } else { "Another one: closer, and they jump for joy…" }, true) { m.tries.wish = wish.clone() }
+    if u.button_in(bee_ui.Rect.new(r.x + r.w - wide, r.y, wide, r.h), "Ask the assistant##${a.id}") && m.run(u, "app.compare_ask text=${bee_commands.quoted(wish)} background=true").is_ok() { m.tries.wish = "" }
+    u.tip("It tries the shot in other ways, each as a version of it")
+}
+/// In Properties: which version the shot is in, and the way to the others.
+fn version_values(mut m: Model, mut u: bee_ui.Ui, k: u64) {
+    let all = m.doc.ed.scene.takes_of(k)
+    let now = bee_ops.version_name(m.doc.ed.scene, m.doc.ed.scene.movie.shots[k].take)
+    let order = ""
+    if u.named_chooser("Version", if all.is_empty() { "The only one" } else { bee_ops.versions_in_short(m.doc.ed.scene, k) }) {
+        for n in all {
+            let t = m.doc.ed.scene.movie.takes[n].name.clone()
+            if u.item_if("$t##take$n", "", true, t == now) { order = "version.use version=${bee_commands.quoted(t)}" }
+        }
+        if !all.is_empty() { u.group("") }
+        if u.item("Another version", "") { order = "version.add" }
+        if u.item("Compare the versions", "") { order = "app.layout kind=Versions" }
+        u.end_menu()
+    }
+    u.tip("The shot can be tried in several ways: each version has its own camera, length, actions and movements. Compare them side by side and keep the best")
+    if !order.is_empty() { let _ = m.run(u, order) }
+}
+/// How many versions a shot has, in its corner in the Film. Gives how much room that takes.
+fn version_mark(m: Model, mut u: bee_ui.Ui, k: u64, b: bee_ui.Rect, used: f32) -> f32 {
+    let n = m.doc.ed.scene.takes_of(k).len()
+    if n == 0 || b.w < 60.0 { return 0.0 }
+    let told = "$n"
+    let w = u.text_width(told) + 24.0
+    let at = bee_ui.Rect.new(b.x + b.w - used - w - 4.0, b.y + 4.0, w, 16.0)
+    u.draw.rect(at, 4.0, u.theme.text.fade(0.14))
+    u.icon(bee_ui.Rect.new(at.x + 2.0, at.y, 16.0, at.h), .Duplicate, u.theme.text.fade(0.8))
+    u.text(bee_ui.Rect.new(at.x + 19.0, at.y, w - 19.0, at.h), told, u.theme.text)
+    w + 4.0
+}
