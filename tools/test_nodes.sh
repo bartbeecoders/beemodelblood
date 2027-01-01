@@ -9,7 +9,8 @@ top="$PWD"
 fail() { head -c 6000 <<<"FAIL: $*" >&2; exit 1; }
 home="$HOME"; HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME
 trap 'rm -rf "$HOME"' EXIT
-do_it() { (cd "$HOME" && timeout 120 "$model" "$@" 2>&1) || true; }
+# As high as the places in the scripts below are for, with the line at the bottom of the window.
+do_it() { local s=(--size 1280x824); [[ " $* " != *" --size "* ]] || s=(); (cd "$HOME" && timeout 120 "$model" "$@" "${s[@]}" 2>&1) || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 is() { [[ "$2" == "$3" ]] || fail "$1: '$2' and not '$3' in: $said"; }
@@ -38,7 +39,7 @@ is "undone" "$(node 2 2)" "2 Voronoi way=\"Nearest\" \"Vector\"=<1.Object \"Scal
 python3 -I - "$HOME" <<'P' || fail "the view doesn't follow the nodes"
 import sys
 def view(n):
-    d = open(sys.argv[1] + "/" + n, "rb").read(); i = len(d) - 1280 * 800 * 3
+    d = open(sys.argv[1] + "/" + n, "rb").read(); i = len(d) - 1280 * 824 * 3
     return [d[i + (y * 1280 + 60) * 3:i + (y * 1280 + 900) * 3] for y in range(110, 400)]
 a, b, c = view("a.ppm"), view("b.ppm"), view("c.ppm")
 raise SystemExit(0 if a != b and a == c else 1)
@@ -68,7 +69,7 @@ echo "ok: nodes are moved, copied, chosen and taken away"
 # A ramp's marks and colours; the wheel, the menus, and what is typed.
 said="$(do_it nodes --do "click Add a colour; run node.list; key ctrl+z; click Remove the colour; run node.list; key ctrl+z")"
 [[ "$(node 3 1 | tr -cd ':' | wc -c)" == 4 && "$(node 3 2 | tr -cd ':' | wc -c)" == 2 ]] || fail "colours of a ramp: $said"
-said="$(do_it nodes --do "move $empty; wheel -4; dump; key Home; dump; key shift+A; dump; type check; key Enter; run node.list; move $empty; click Node; click Tidy; run app.fill; dump; run app.node_select how=None; try app.node_delete; run app.layout kind=Standard; try app.node_fit; run app.layout kind=Four; dump")"
+said="$(do_it nodes --do "move $empty; wheel -4; dump; key Home; dump; key shift+A; dump; type check; key Enter; run node.list; move $empty; click Node; click Tidy; run app.fill; dump; run app.node_select how=None; try app.node_delete; run app.page name=Modeling; try app.node_fit; run app.layout kind=Four; dump")"
 [[ "$(grep 'mark "Surface 0" ' <<<"$said" | sort -u | wc -l)" -ge 3 ]] || fail "the wheel and Home: $said"
 has 'item "Checker"'; has "6 Checker"; has "select a node first"; has "no node editor is open"
 echo "ok: ramps, the wheel, menus and commands"

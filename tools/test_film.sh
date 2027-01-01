@@ -7,7 +7,8 @@ fail() { head -c 6000 <<<"FAIL: $*" >&2; exit 1; }
 HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME
 trap 'rm -rf "$HOME"' EXIT
 cd "$HOME"
-do_it() { timeout 120 "$model" "$@" 2>&1 || true; }
+# As high as the places in the strip of shots below are for.
+do_it() { local s=(--size 1280x824); [[ " $* " != *" --size "* ]] || s=(); timeout 120 "$model" "$@" "${s[@]}" 2>&1 || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 is() { [[ "$2" == "$3" ]] || fail "$1: '$2' and not '$3' in: $said"; }
