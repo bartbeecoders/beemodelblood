@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tries ways of modelling by scripts, without a window: bending whole things and cages.
+# Tries ways of modelling by scripts, without a window: bending whole things, cages, and shapes that flow together.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 model="$PWD/build/beemodel"
@@ -38,3 +38,14 @@ said="$(do_it --size 1280x1100 --do 'wait 1; run object.add kind=Cylinder name=M
 has 'Points along X'; has 'In it" Mug'; has 'dragged'
 ! same d.ppm e.ppm || fail "the cage does nothing: $said"
 echo "ok: a cage is put around a thing, and its points are dragged in the view"
+
+# Shapes that flow together: by the menu, and the skin follows a part while it is dragged.
+said="$(do_it --size 1280x1100 --do 'wait 1; run object.add kind=Sphere name=Body at=0,0,1; run object.add kind=Sphere name=Head at=0,0,2.1; run object.set size=1.2,1.2,1.2; run select.object name=Head; run select.object name=Body extend=true; wait 1; click Object; wait 1; reveal Flow together; click Flow together; wait 1; run app.tab name=Modifiers; wait 1; dump; run select.object name=Head; wait 1; bench 2; shot f.ppm; move 400 300; key g; move 460 300; bench 2; shot g.ppm; key Escape; bench 2; shot h.ppm')"
+has 'number "Flows over"'; has 'menu "With" Head'
+! same f.ppm g.ppm || fail "the skin doesn't follow: $said"
+same f.ppm h.ppm || fail "Escape doesn't bring it back: $said"
+# One that is made so walks.
+said="$(do_it flow --size 1000x800 --do 'wait 1; run action.list who=Walker; run time.go to=1; bench 2; shot i.ppm; run time.go to=40; bench 2; shot j.ppm; run object.flow name=Skin')"
+has 'act=Walk'
+! same i.ppm j.ppm || fail "nobody walks: $said"
+echo "ok: shapes flow into one skin that follows them, and a figure of it walks"

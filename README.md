@@ -207,6 +207,19 @@ behind the angle (of Taper behind the end, of Noise behind how uneven) makes key
 Put a cage around it, in the same menu, puts a net of points around one thing or several. Tab, and drag them: what is in it goes along, smoothly. Properties, Cage has how many
 there are along each side, and Straight again.
 
+### Shapes that flow into each other
+
+`./run.sh flow` opens somebody made of thirteen basic shapes, the same as one smooth skin, and a third one that walks.
+
+Select the parts and the body last, and Object, Flow together. Each part has to be closed and to reach into another one. The result is one closed skin of even squares, round
+where the parts meet, and each part keeps its colour. The parts are still there, in the Outliner: select one and move it, and the skin follows while you drag. Flow together in
+Properties, Modifiers has "Flows over", how round it is, and Size, that of the squares; the first one's counts for all. Smaller squares show more and take longer.
+
+To let it walk, apply the modifiers and use Put bones in, if it stands with its arms stretched out to the sides. An assistant does all that with `object.flow name=Bob
+round=0.06 done=true`, `character.bones name=Bob` and `action.add who=Bob act=Walk`. Not yet: colours that blend where parts meet.
+
+### Bending by commands
+
 In scripts: `run object.deform name=House way=Bend angle=40`, `run modifier.set name=House index=1 angle=-20`, `run key.insert what=Bend name=House frame=25 value=30`,
 `run object.cage name=Car points=4,2,3`, `run cage.move name="Car cage" at=4,0,3 by=0,0,0.3`. `./run.sh modelling` tests all this.
 

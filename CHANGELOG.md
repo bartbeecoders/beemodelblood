@@ -4,12 +4,21 @@ What each version of BeeModel in Blood brought. The number is in `BeeModel/app/s
 
 ## [0.50.0] - 2027-01-01
 
+More ways to model: bend whole things, and let shapes flow into each other.
+
 Bend whole things, as a house that dances with its door and windows. `./run.sh bend` shows it.
 
 - Object, Bend all of it, bends, twists or leans a thing with all that hangs on it, makes one end smaller, or makes it uneven. Properties, Modifiers, Deform has the values, and keys can change them over time.
 - Object, Put a cage around it, puts a net of points around one thing or several. Drag the points, and what is in it goes along.
 - A simple box bends smoothly too: it gets the points that it needs, only as it is shown. Its materials, pictures, bones and fur stay as they are.
 - `object.deform`, `object.cage`, `cage.move` and `cage.set` for scripts and the assistant.
+
+Shapes flow into each other, so a figure made of balls gets one smooth skin. `./run.sh flow` shows one, and it walks.
+
+- Select the parts, the body last, and Object, Flow together. You can still move each part, and the skin follows while you drag. Properties, Modifiers has how round it is where they meet, and how large its squares are.
+- Each part keeps its colour, and the skin is closed, of even squares, so it bends well. Put bones in makes it walk.
+- `object.flow name=Bob round=0.06`, and `done=true` for a mesh of its own, for scripts and the assistant.
+- Not yet: colours that blend into each other where two parts meet.
 
 ## [0.47.0] - 2027-01-01
 
