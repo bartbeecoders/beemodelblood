@@ -7,7 +7,8 @@ fail() { head -c 6000 <<<"FAIL: $*" >&2; exit 1; }
 HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME
 trap 'rm -rf "$HOME"' EXIT
 cd "$HOME"
-do_it() { timeout 120 "$model" "$@" 2>&1 || true; }
+# As high as the places in the scripts below are for, with the line at the bottom of the window.
+do_it() { local s=(--size 1280x824); [[ " $* " != *" --size "* ]] || s=(); timeout 120 "$model" "$@" "${s[@]}" 2>&1 || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 # The N-th list of the keys of a number, as in `keys "Location X" 2`; and where an object is in the N-th list of all.

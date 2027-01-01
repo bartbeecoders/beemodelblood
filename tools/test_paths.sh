@@ -12,7 +12,8 @@ do_it() { timeout 120 "$model" "$@" 2>&1 || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 # Without the bar at the top, which has the number of the frame.
-same() { cmp -s <(tail -c +500000 "$1") <(tail -c +500000 "$2"); }
+# Without the top of the window and the line at its bottom.
+same() { cmp -s <(tail -c +500000 "$1" | head -c -100000) <(tail -c +500000 "$2" | head -c -100000); }
 
 said="$(do_it path --size 1300x1000 --do 'wait 1; run time.go to=1; run scene.list; run time.go to=288; run scene.list; run action.list; run path.list name=Road; run select.object name=Car; wait 1; dump')"
 has '"Car" at=-15.000,2.500,0.000'; has '"Car" at=13.000,2.500,0.000'; has 'look="Car"'; has 'act=Walk start=1 end=275 to="Around the table"'; has 'goes along it: "Car"'
@@ -21,13 +22,13 @@ has 'section "Along a path" open'; has 'menu "Path" Road'
 echo "ok: the sample drives, and Properties says along which path"
 
 # The point in the middle, dragged in the view.
-said="$(do_it path --size 1300x850 --do 'wait 1; click Change points; run time.go to=150; wait 1; run path.list name=Road; shot a.ppm; move 535 387; press left; move 540 380; move 600 300; wait 1; shot b.ppm; release left; wait 1; run path.list name=Road; key ctrl+z; wait 1; run path.list name=Road; shot c.ppm')"
+said="$(do_it path --size 1300x874 --do 'wait 1; click Change points; run time.go to=150; wait 1; run path.list name=Road; shot a.ppm; move 535 387; press left; move 540 380; move 600 300; wait 1; shot b.ppm; release left; wait 1; run path.list name=Road; key ctrl+z; wait 1; run path.list name=Road; shot c.ppm')"
 [[ "$(grep -c 'points="-15.000,2.500,0.000 .* 2.000,0.600,0.000 ' <<<"$said")" == 2 ]] || fail "a drag doesn't move a point, or undo doesn't bring it back: $said"
 grep '^"Road"' <<<"$said" | sed -n 2p | grep -Eq ',0\.000 [0-9.]+,[0-9.]+,0\.000 5\.000,-0\.600,0\.000' || fail "the point left the ground: $said"
 ! same a.ppm b.ppm || fail "nothing is seen of the drag"
 echo "ok: a point is dragged along the ground, and the car goes another way at once"
 
-said="$(do_it path --size 1300x850 --do 'wait 1; click Change points; wait 1; key E; move 700 480; press left; release left; wait 1; run path.list name=Road; key X; run path.list name=Road; key ctrl+r; run path.list name=Road; key F; wait 1; dump; key Tab; run scene.list; run time.go to=100; wait 1; dump')"
+said="$(do_it path --size 1300x874 --do 'wait 1; click Change points; wait 1; key E; move 700 480; press left; release left; wait 1; run path.list name=Road; key X; run path.list name=Road; key ctrl+r; run path.list name=Road; key F; wait 1; dump; key Tab; run scene.list; run time.go to=100; wait 1; dump')"
 [[ "$(grep '^"Road" round' <<<"$said" | sed 's/.*points="\([^"]*\)".*/\1/' | wc -w | tr -d ' ')" == $((10 + 9 + 17)) ]] || fail "E, X and Ctrl+R don't add and delete points: $said"
 has 'checkbox "Closed" true'
 echo "ok: keys add points, delete them and close the path"

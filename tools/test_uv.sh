@@ -7,7 +7,8 @@ fail() { head -c 6000 <<<"FAIL: $*" >&2; exit 1; }
 HOME="$(mktemp -d)"; export HOME; unset XDG_CONFIG_HOME
 trap 'rm -rf "$HOME"' EXIT
 cd "$HOME"
-do_it() { timeout 120 "$model" "$@" 2>&1 || true; }
+# As high as the places in the scripts below are for, with the line at the bottom of the window.
+do_it() { local s=(--size 1280x824); [[ " $* " != *" --size "* ]] || s=(); timeout 120 "$model" "$@" "${s[@]}" 2>&1 || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 is() { [[ "$2" == "$3" ]] || fail "$1: '$2' and not '$3' in: $said"; }
 # What the N-th uv.told says; and the N-th place of a name, as in `place Picture 2`: x y w h.
@@ -42,7 +43,7 @@ do_it --do "$six; run uv.squares; $pick; move 700 700; shot a.ppm; move 90 430; 
 same a.ppm c.ppm || fail "Escape doesn't put it back"
 python3 - <<'P' || fail "the picture on the cube doesn't follow the map"
 def right(n):
-    d = open(n, "rb").read(); i = len(d) - 1280 * 800 * 3
+    d = open(n, "rb").read(); i = len(d) - 1280 * 824 * 3
     return [d[i + (y * 1280 + 485) * 3:i + (y * 1280 + 955) * 3] for y in range(60, 790)]
 a, b, c = right("a.ppm"), right("b.ppm"), right("c.ppm")
 raise SystemExit(0 if a != b and a == c else 1)

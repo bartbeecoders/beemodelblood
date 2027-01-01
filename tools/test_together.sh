@@ -61,7 +61,7 @@ said="$(do_it apart.bee --size 1280x1200 --do "run app.tab name=Physics; run sel
 [[ "$(grep '^fact "Parts"' <<<"$said")" == "$parts" ]] || fail "from the file it breaks differently ($parts): $said"
 has 'menu "Joint" Rope'; has 'menu "Holds" Weight'
 # The bar at the top has the name of the file.
-cmp -i $((30 * 1280 * 3 + 17)) "$tmp/apart.ppm" "$tmp/again.ppm" || fail "from the file it falls differently"
+cmp -i $((30 * 1280 * 3 + 17)) -n $((1140 * 1280 * 3)) "$tmp/apart.ppm" "$tmp/again.ppm" || fail "from the file it falls differently"
 echo "ok: pieces and joints are saved, and fall the same"
 
 # A crate with pictures looks the same when it is cut into pieces; with a joint beside it, all of that comes back after a crash.

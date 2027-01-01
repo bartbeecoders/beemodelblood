@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.45.0] - 2027-01-01
+## [0.46.0] - 2027-01-01
 
 Fur, hair and grass: a furry cat, a plush bear, a carpet or a lawn by one setting on an object. `./run.sh fur` shows a dog, a cat and a girl with hair on a lawn, and a plush bear on a carpet.
 
@@ -12,6 +12,17 @@ Fur, hair and grass: a furry cat, a plush bear, a carpet or a lawn by one settin
 - A final picture with fur took about three times as long as the same one without, in two tries; the README has the times.
 - `fur.add who=Bruno look=Fur`, `fur.add name=Lawn look=Grass top=true`, `fur.set` and `fur.remove` for scripts and the assistant.
 - Not yet: wind that moves fur, strands in files for other programs, and painting where it grows.
+
+## [0.45.0] - 2027-01-01
+
+Pages for each kind of work, as tabs at the top of the window, as in Blender and the earlier BeeModel.
+
+- Beside the menus: Modeling, Sculpting, CAD, UV, Painting, Shading, Animation, Film, Rendering and AI. Each divides the window in its own way and shows its own tab in Properties. Sculpting and Painting put the brush in your hand, and other pages put it away.
+- The view goes along from page to page. What you change on a page stays there, also for the next time.
+- Ctrl+PageUp and Ctrl+PageDown go from one to the next. + adds a page, like the one you have or as one of the ten comes; those of your own keep their own view. The right button on a tab renames the page, puts it back as it came, or removes it.
+- The name of the file and what can be done now are in a line at the bottom of the window.
+- Samples begin on the page for them: `./run.sh film` on Film, `./run.sh paint` on Painting.
+- `app.page name=Film`, `app.page_step`, `app.page_add kind=CAD name="My parts"`, `app.page_rename` and `app.page_remove` for scripts of the window.
 
 ## [0.44.0] - 2027-01-01
 

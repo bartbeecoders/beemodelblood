@@ -28,12 +28,12 @@ hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 
 case "$part" in
 film)
-    said="$(do_it mistakes --size 1500x1000 --do 'wait 1; click Shot Crumbs; run app.tab name=Film; wait 1; click Camera; wait 1; dump; click Over the shoulder; wait 1; run shot.list; click Camera; wait 1; click Moves in; wait 1; run shot.list; dump')"
+    said="$(do_it mistakes --size 1500x1024 --do 'wait 1; click Shot Crumbs; run app.tab name=Film; wait 1; click Camera; wait 1; dump; click Over the shoulder; wait 1; run shot.list; click Camera; wait 1; click Moves in; wait 1; run shot.list; dump')"
     has "Close-up"; has "Through the eyes"
     has "shows=\"Over Otto's shoulder at Mika\""; has "shows=\"Over Otto's shoulder at Mika, moves in\""
     has 'menu "Shows" Over the shoulder'; has 'menu "Of" Mika'; has 'menu "Past" Otto'; has 'menu "Movement" Moves in'
     echo "ok: the menu Camera gives a shot a view and a movement, and Properties has them"
-    said="$(do_it camera --size 1500x1000 --do 'wait 1; click Shot Miso; run app.tab name=Film; wait 1; click Shows; wait 1; click Close-up; wait 1; run shot.list; reveal Turns to; click Turns to; wait 1; click Mika; wait 1; run shot.list; key ctrl+z; key ctrl+z; wait 1; run shot.list')"
+    said="$(do_it camera --size 1500x1024 --do 'wait 1; click Shot Miso; run app.tab name=Film; wait 1; click Shows; wait 1; click Close-up; wait 1; run shot.list; reveal Turns to; click Turns to; wait 1; click Mika; wait 1; run shot.list; key ctrl+z; key ctrl+z; wait 1; run shot.list')"
     has 'shows="Close-up of Otto, pans to Miso"'; has 'shows="Close-up of Otto, pans to Mika"'
     [[ "$(grep -cF 'shows="Medium shot of Otto, pans to Miso"' <<<"$said")" == 1 ]] || fail "undo: $said"
     echo "ok: the values in Properties change it, and undo takes that back"
