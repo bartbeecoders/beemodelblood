@@ -17,7 +17,7 @@
 #define DEPTH VK_FORMAT_D32_SFLOAT
 #define VERTEX 16u
 #define OBJECT 28u // floats
-#define CAMERA 44u // floats
+#define CAMERA 64u // floats
 #define VIEWS 32u
 #define STEP 256u // from one camera to the next: no GPU asks for more
 #define CHUNK 64u // objects that are looked at together, as in cull.comp
@@ -54,7 +54,7 @@ static bool rays; // meshes are followed by rays too
 static bool worn; // something has nodes
 static bool inky; // something has lines of ink
 static BeeImg there; // what is where, for those: made when they are first needed
-static VkPipeline depth_pipe, seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, there_pipe, ink_pipe, edit_pipe[2][3]; // tints, lines and dots; the first without depth
+static VkPipeline depth_pipe, seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, sky_pipe, wire_pipe, cull_pipe, there_pipe, ink_pipe, edit_pipe[2][3]; // tints, lines and dots; the first without depth
 
 static void *grown(void *p, uint32_t *room, uint32_t want, size_t each) {
     if (want <= *room) return p;
@@ -429,6 +429,8 @@ static void record(VkCommandBuffer c, VkImageView target, const float clear[4], 
         const float top = limits.lineWidthRange[1], w = !wide || !(line_width > 1) ? 1 : line_width < top ? line_width : top;
         if (wire) vkCmdSetLineWidth(c, w);
         objects(c, f, i, wire ? WIRE : SOLID);
+        // Behind all of it the sky, if it has a time of day.
+        if (!wire && !light && camera[i][43] > 1.5f && camera[i][36] < 0.5f && camera[i][47] > 0.5f) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pipe); vkCmdDraw(c, 3, 1, 0, 0); }
         if (!wire && chunks_of(EDGED)) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, wire_pipe); vkCmdSetLineWidth(c, w); objects(c, f, i, EDGED); }
         if (!no_grid) { vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, grid_pipe); vkCmdDraw(c, 3, 1, 0, 0); }
         edited(c, edit.through || wire);
@@ -478,7 +480,7 @@ static void close_(void) {
     bee_img_free(&there); inky = false;
     for (uint32_t i = 0; i < pages; i++) { bee_buf_free(&page[i].b); bee_buf_free(&page[i].map); free(page[i].free); }
     for (int i = 0; i < FRAMES; i++) { bee_buf_free(&frame[i].objects); bee_buf_free(&frame[i].nets); bee_buf_free(&frame[i].cmds); bee_buf_free(&frame[i].chunks); bee_buf_free(&frame[i].seen); bee_buf_free(&frame[i].camera); bee_buf_free(&frame[i].patches); bee_buf_free(&frame[i].edit); }
-    VkPipeline p[] = {seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, depth_pipe, there_pipe, ink_pipe};
+    VkPipeline p[] = {sky_pipe, seen_pipe, mesh_pipe, grid_pipe, mask_pipe, outline_pipe, wire_pipe, cull_pipe, depth_pipe, there_pipe, ink_pipe};
     for (size_t i = 0; i < sizeof p / sizeof p[0]; i++) vkDestroyPipeline(dev, p[i], 0);
     for (int i = 0; i < 6; i++) vkDestroyPipeline(dev, edit_pipe[i / 3][i % 3], 0);
     bee_trace_close();
@@ -488,7 +490,7 @@ static void close_(void) {
     ball = 0; copy = 0; dirty = 0; copy_n = copy_room = dirty_n = dirty_room = 0; version++;
     mesh = 0; old = 0; patch = 0; patch_data = 0; object = 0; run = 0; pages = meshes = 0; open_ = false;
     old_n = old_room = patch_n = patch_room = object_n = run_n = views = 0; patch_size = patch_data_room = 0; iw = ih = 0;
-    depth_pipe = seen_pipe = mesh_pipe = grid_pipe = mask_pipe = outline_pipe = wire_pipe = cull_pipe = there_pipe = ink_pipe = 0; layout = 0; pool = 0; dsl = 0;
+    sky_pipe = depth_pipe = seen_pipe = mesh_pipe = grid_pipe = mask_pipe = outline_pipe = wire_pipe = cull_pipe = there_pipe = ink_pipe = 0; layout = 0; pool = 0; dsl = 0;
     free(edit.words); memset(&edit, 0, sizeof edit); memset(edit_pipe, 0, sizeof edit_pipe);
     memset(frame, 0, sizeof frame);
 }
@@ -512,6 +514,8 @@ static const uint32_t mesh_vs[] = {
 #include "view/grid.vert.inc"
 }, grid_fs[] = {
 #include "view/grid.frag.inc"
+}, sky_fs[] = {
+#include "view/sky.frag.inc"
 }, outline_fs[] = {
 #include "view/outline.frag.inc"
 }, tint_vs[] = {
@@ -592,6 +596,7 @@ int32_t bee_view_open(void) {
         pipeline(&depth_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, false, true}) &&
         pipeline(&seen_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, false, false, false, false}) &&
         pipeline(&grid_pipe, grid_vs, sizeof grid_vs, grid_fs, sizeof grid_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false, false}) &&
+        pipeline(&sky_pipe, full_vs, sizeof full_vs, sky_fs, sizeof sky_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, false, false, false}) &&
         pipeline(&mask_pipe, mask_vs, sizeof mask_vs, mask_fs, sizeof mask_fs, (Kind){VK_FORMAT_R32_UINT, one, true, true, true, false, false, false}) &&
         pipeline(&there_pipe, mesh_vs, sizeof mesh_vs, there_fs, sizeof there_fs, (Kind){VK_FORMAT_R32G32_UINT, one, true, true, true, false, false, false}) &&
         pipeline(&ink_pipe, full_vs, sizeof full_vs, ink_fs, sizeof ink_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false, false}) &&

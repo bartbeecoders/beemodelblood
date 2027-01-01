@@ -1,0 +1,183 @@
+/// The sky by the time of day: one object of the scene says what time it is, how hazy the air and how many clouds there are, and from
+/// that come the light from all around, the sun or the moon, and which lamps are on. As an object it has keys, is undone and is saved as
+/// all others are. What it looks like is worked out in `heaven.blood`.
+namespace bee_scene
+
+/// As a lamp of a file, whose values are those of `Sky` in their order.
+const SKY: u32 = 20
+/// Times that have a name, and what the sun does then.
+pub const TIMES: [(str, f32, str); 6] = [
+    ("Dawn", 5.25, "the sun is about to rise"), ("Morning", 8.0, "the sun stands low, behind the camera to its right"), ("Noon", 12.5, "the sun stands high, behind the camera to its left"),
+    ("Evening", 17.0, "golden light from the left"), ("Sunset", 18.5, "the sun is about to go down behind what is on the left, and lamps go on"), ("Night", 23.0, "moon, stars and lamps"),
+]
+pub fn time_named(name: str) -> Option<f32> {
+    let want = name.trim().lower()
+    for t in TIMES { if t.0.lower() == want { return .Some(t.1) } }
+    .None
+}
+/// How the sky is made: as the scene is, as a real one, or in a few flat colours.
+pub const SKY_LOOKS: [str; 3] = ["Automatic", "Real", "Drawn"]
+
+@derive(Copy, Eq)
+pub struct Sky {
+    /// From 0 to 24.
+    pub hour: f32 = 12.5
+    /// 0 is air as on a high mountain, 2 a clear day, 10 a thick haze.
+    pub haze: f32 = 2.0
+    /// Which part of the sky they cover, from 0 to 1.
+    pub clouds: f32 = 0.0
+    /// A place in `SKY_LOOKS`.
+    pub look: u32 = 0
+}
+pub fn Sky.is_sound(s: Sky) -> bool { within(s.hour, 0.0, 24.0) && within(s.haze, 0.0, 10.0) && within(s.clouds, 0.0, 1.0) && s.look < 3 }
+priv fn Sky.values(s: Sky) -> Vec<f32> { [s.hour, s.haze, s.clouds, s.look.to_f32()] }
+/// What time it is, as in 18:30.
+pub fn time_told(hour: f32) -> str {
+    let all = (hour * 60.0).round().max(0.0).to_u32()
+    let m = all % 60
+    "${all / 60}:${if m < 10 { "0" } else { "" }}$m"
+}
+/// The name that this time has, if it has one.
+pub fn time_called(hour: f32) -> Option<str> {
+    for t in TIMES { if (t.1 - hour).abs() < 0.01 { return .Some(t.0.clone()) } }
+    .None
+}
+
+/// `None` if it is no sky.
+pub fn Object.sky(o: Object) -> Option<Sky> {
+    let .Some(l) = o.lamp else { return .None }
+    if l.kind != SKY || l.values.len() < 4 || !(l.values[3] >= 0.0 && l.values[3] < 3.0) { return .None }
+    let s = Sky { hour: l.values[0], haze: l.values[1], clouds: l.values[2], look: l.values[3].to_u32() }
+    if s.is_sound() { .Some(s) } else { .None }
+}
+pub fn Scene.set_sky(mut s: Scene, i: u64, to: Sky) { put_lamp(mut s, i, SKY, to.values()) }
+/// `turn`: about the way up, in degrees.
+pub fn Scene.add_sky(mut s: Scene, name: str, to: Sky, at: Vec3, turn: f32) -> u64 { add_lamp(mut s, name, SKY, to.values(), at, Vec3.new(0.0, 0.0, turn)) }
+/// The one that is there now: one in a set is only there in the shots of that set, and goes before one for all.
+pub fn Scene.sky_at(s: Scene) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in s.visible() {
+        if s.objects[i].absent || s.objects[i].sky().is_none() { continue }
+        if best is .Some(b) && (s.objects[b].folder != 0 || s.objects[i].folder == 0) { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// What there is above at this frame, in the shot that is looked at.
+@derive(Copy, Eq)
+pub struct Heaven {
+    pub hour: f32
+    pub haze: f32
+    pub clouds: f32
+    /// Degrees about the way up, and whether it is drawn.
+    pub turn: f32
+    pub drawn: bool
+}
+/// With none the scene has a light from all around of its own, and its lamps are as they are.
+pub fn Scene.heaven(s: Scene) -> Option<Heaven> {
+    let asked: f32 = if s.shot_now() is .Some(k) { s.movie.shots[k].time } else { 0.0 }
+    let at = s.sky_at()
+    if at.is_none() && !(asked > 0.0) { return .None }
+    let sky = Sky {}
+    let turn: f32 = 0.0
+    if at is .Some(i) {
+        sky = s.objects[i].sky() ?? sky
+        turn = s.stand(i).turn.z
+    }
+    if asked > 0.0 { sky.hour = asked }
+    .Some(Heaven { hour: sky.hour.rem_euclid(24.0), haze: sky.haze, clouds: sky.clouds, turn, drawn: if sky.look == 0 { s.is_drawn() } else { sky.look == 2 } })
+}
+
+/// A number that another sky doesn't have.
+pub fn Heaven.state(h: Heaven) -> u64 {
+    let n: u64 = if h.drawn { 7 } else { 5 }
+    for v in [h.hour, h.haze, h.clouds, h.turn] { n = (n ^ v.to_bits().to_u64()).wrapping_mul(0x100_0000_01b3) ^ n >> 29 }
+    n
+}
+
+// ---- sun and moon
+/// The sine and cosine of how far north it is, 45 degrees, and of how far north the sun stands: that of a day in spring. And when it is highest.
+const SO_NORTH: (f32, f32) = (0.7071, 0.7071)
+const IN_SPRING: (f32, f32) = (0.1392, 0.9903)
+const HIGHEST: f32 = 12.35
+/// So far all of it is turned, so that the sun goes down in front of a camera that looks along Y, a little to the left.
+const TURNED: f32 = -50.0
+priv fn up_there(hour: f32, turn: f32) -> Vec3 {
+    let (s, c) = ((hour - HIGHEST) * 15.0 * RAD).sin_cos()
+    let z = SO_NORTH.0 * IN_SPRING.0 + SO_NORTH.1 * IN_SPRING.1 * c
+    let x = -IN_SPRING.1 * s
+    let y = IN_SPRING.0 * SO_NORTH.1 - IN_SPRING.1 * SO_NORTH.0 * c
+    turned_up(Vec3.new(x, y, z), turn + TURNED)
+}
+priv fn turned_up(v: Vec3, degrees: f32) -> Vec3 {
+    let (s, c) = (degrees * RAD).sin_cos()
+    Vec3.new(v.x * c - v.y * s, v.x * s + v.y * c, v.z).unit()
+}
+/// Towards the sun.
+pub fn Heaven.sun(h: Heaven) -> Vec3 { up_there(h.hour, h.turn) }
+/// Towards the moon, which is full, and lower than the sun of the day before: so it is seen over the houses, to the right.
+pub fn Heaven.moon(h: Heaven) -> Vec3 {
+    let (s, c) = ((h.hour + 12.0) * 15.0 * RAD - 3.1415927).sin_cos()
+    turned_up(Vec3.new(0.75 + 0.35 * s, 1.0, 0.1 + 0.5 * c.max(-0.1)), h.turn)
+}
+/// How many degrees the sun stands above the horizon.
+pub fn Heaven.height(h: Heaven) -> f32 { h.sun().z.max(-1.0).min(1.0).asin() * DEG }
+@inline priv fn risen(low: f32, high: f32, v: f32) -> f32 {
+    let t = held_in((v - low) / (high - low))
+    t * t * (3.0 - 2.0 * t)
+}
+/// 1 by day, 0 by night.
+pub fn Heaven.day(h: Heaven) -> f32 { risen(-6.0, 4.0, h.height()) }
+/// How much of the lamps of a street is on: all of it from before the sun is down.
+pub fn Heaven.lamps(h: Heaven) -> f32 { if h.height() < 6.0 { 1.0 } else { 0.0 } }
+
+/// The one light from above that is as strong everywhere: the sun, or the moon. `None`: neither is up.
+pub struct Beam { pub to: Vec3, pub power: f32, pub size: f32, pub color: Vec3 }
+pub fn Heaven.beam(h: Heaven) -> Option<Beam> {
+    let up = h.height()
+    // Clouds take most of it, and make what is left wide.
+    let open = 1.0 - 0.9 * risen(0.35, 1.0, h.clouds)
+    let wide = 0.6 + h.haze * 0.25 + 12.0 * risen(0.5, 1.0, h.clouds)
+    if up > -1.5 {
+        let power = 4.2 * risen(-1.5, 24.0, up).pow(0.5) * open * (1.0 - 0.05 * (h.haze - 2.0).max(0.0))
+        return .Some(Beam { to: h.sun(), power, size: wide, color: h.sunlight() })
+    }
+    let much = risen(-4.0, -9.0, up)
+    if !(much > 0.0) { return .None }
+    .Some(Beam { to: h.moon(), power: 0.85 * much * open, size: wide, color: Vec3.new(0.52, 0.68, 1.0) })
+}
+
+// ---- lamps
+/// When a light is on while there is a sky: by itself, always, by day or at night.
+pub const SHINES: [str; 4] = ["By_itself", "Always", "By_day", "At_night"]
+priv fn Object.shines(o: Object, l: Light) -> u32 {
+    if l.when != 0 { return l.when }
+    if l.lamp == .Sun { return 2 }
+    if l.lamp == .Area && o.name.contains("Daylight") { return 2 }
+    if o.name.contains("Street lamp") { return 3 }
+    1
+}
+/// The pane of a ready window glows as the day behind it. One in a warm colour is that of a room with the light on.
+priv fn Object.shows_day(o: Object) -> bool { o.name.contains("Window") && o.looks.any({ l => l.strength > 0.0 && l.glow[2] > l.glow[0] }) }
+/// A street lamp is as bright as a night is here, which is much lighter than a real one.
+const BY_NIGHT: f32 = 4.0
+/// How much of itself each object shines with under this sky: lights, and what glows and has a light on it. `None` for the sun of a scene, whose place the one
+/// of the sky takes.
+pub fn Scene.shining(s: Scene, h: Heaven) -> Vec<Option<f32>> {
+    let out: Vec<Option<f32>> = Vec.filled(s.objects.len(), .Some(1.0))
+    let day = h.day()
+    for i in 0..s.objects.len() {
+        if s.objects[i].shows_day() { out[i] = .Some(0.03 + 0.97 * day) }
+        let .Some(l) = s.objects[i].light() else { continue }
+        let when = s.objects[i].shines(l)
+        if l.lamp == .Sun && when == 2 {
+            out[i] = .None
+            continue
+        }
+        let much: f32 = match when { 2 => day, 3 => h.lamps(), _ => 1.0 }
+        out[i] = .Some(if when == 3 && l.when == 0 { much * BY_NIGHT } else { much })
+        if when == 3 && s.objects[i].hung is .Some(on) && on.to < out.len() { out[on.to] = .Some(much) }
+    }
+    out
+}
