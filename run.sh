@@ -18,6 +18,7 @@
 #   ./run.sh fog                mist that rises in a street, a lamp at night with a halo, and an attic with the sun in beams: F12 makes a picture, which shows all of it
 #   ./run.sh land               landscapes: somebody comes over a hill, and a lake in the mountains, dunes, an island, and hills behind a street: Shift+Space plays it; a click on one and Properties, Object changes it
 #   ./run.sh weather            a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry: Shift+Space plays it, F12 makes a picture
+#   ./run.sh buildings          a street of ten buildings with lit rooms behind their windows, by day, at night, past the windows and as a cartoon: Space plays it
 #   ./run.sh trees              every kind of tree, round and with single leaves, ivy on a wall, plants in pots, and a wood of a hundred trees in the wind: Space plays it
 #   ./run.sh fur                a dog and a cat with fur on a lawn, and a plush bear on a carpet: play it, and F12 makes a picture with all strands
 #   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
@@ -91,6 +92,7 @@
 #   ./run.sh portraying         test characters from drawings, with a stand-in for the programs that make them, without a window (tools/test_drawing.sh)
 #   ./run.sh weathers           test rain, snow, storms and dry rooms, without a window (tools/test_weather.sh)
 #   ./run.sh fogs               test fog, halos and beams of light, without a window (tools/test_fog.sh)
+#   ./run.sh building           test buildings and the rooms behind their windows, without a window (tools/test_buildings.sh)
 #   ./run.sh lands              test landscapes, without a window (tools/test_land.sh)
 #   ./run.sh growing            test trees, bushes and ivy, without a window (tools/test_trees.sh)
 #   ./run.sh furs               test fur, hair and grass, without a window (tools/test_fur.sh)
@@ -175,7 +177,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | weather | trees | fur | land | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | weather | trees | fur | land | buildings | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -197,6 +199,7 @@ case "$what" in
     lands) build_model; tools/test_land.sh ;;
     weathers) build_model; tools/test_weather.sh ;;
     growing) build_model; tools/test_trees.sh ;;
+    building) build_model; tools/test_buildings.sh ;;
     furs) build_model; tools/test_fur.sh ;;
     driving) build_model; tools/test_paths.sh ;;
     blurring) build_model; tools/test_blur.sh ;;

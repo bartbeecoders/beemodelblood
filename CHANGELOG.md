@@ -2,6 +2,20 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.48.0] - 2027-01-01
+
+Buildings for the streets of your films, each one different, with rooms behind every window. `./run.sh buildings` shows a street of ten by day, at night, past its windows and as a cartoon.
+
+- Five styles: a brick building, a canal house with its gable to the street, a stucco house with shutters and balconies, a block of flats and an office tower. Floors, width and depth are in your hands, and a seed makes each another one. The floor at the street can be a shop.
+- Behind the glass are rooms with furniture, lamps, curtains and now and then somebody in them. They move as real rooms do when the camera goes by, but they have no shape, so a street of them stays light.
+- At night the lights are on in some of them, and Lit rooms says in how many. By day those lights hardly show.
+- Dirt has rain run down the walls and darkens them at the street, so that they don't look new.
+- With the cartoon look the rooms have flat colours too.
+- Add, Building… puts one in the film, and the Library has all five, with Another one like it. Properties, Modifiers changes everything later.
+- For your own models there are two more materials ready in the node editor: Rooms and Old wall. The node Rooms says how large the rooms are, how many are lit, and whether they are homes, offices or shops. The node Surface has an input Glow, so that a material can shine in places.
+- `building.add style=Brick floors=5 width=12 seed=2`, `building.set`, `building.again` and `building.list` for scripts and the assistant.
+- Not yet: rooms that light the street outside, and doors that open.
+
 ## [0.47.0] - 2027-01-01
 
 Landscapes: hills, mountains, dunes, an island in the sea, and a far row of hills for behind a street. `./run.sh land` shows five of them, with somebody in each.

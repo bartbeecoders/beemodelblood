@@ -1,0 +1,101 @@
+/// Buildings by command: each comes from its style, its size and a seed, with rooms behind its windows.
+namespace bee_ops
+
+priv fn building_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "building.add" => add_building(mut e, g)
+        "building.set" => set_building(mut e.scene, g)
+        "building.again" => building_again(mut e.scene, g)
+        "building.list" => .Ok(buildings_told(e.scene))
+        _ => .Err("no command \"$id\"")
+    }
+}
+/// What a command calls the values of a building, and where those are.
+const BUILDING_WORDS: [(str, u64); 6] = [("floors", bee_scene.BUILDING_FLOORS), ("width", bee_scene.BUILDING_WIDE), ("depth", bee_scene.BUILDING_DEEP), ("seed", bee_scene.BUILDING_SEED), ("lit", bee_scene.BUILDING_LIT), ("dirt", bee_scene.BUILDING_WORN)]
+priv fn building_values(mut m: bee_scene.Modifier, g: bee_commands.Given) -> Result<(), str> {
+    for w in BUILDING_WORDS {
+        let .Some(v) = g.number(w.0) else { continue }
+        for p in bee_scene.params(bee_scene.BUILDING) { if p.at == w.1 && !(v >= p.low && v <= p.high) { return .Err("${w.0} is from ${in_short(p.low)} to ${in_short(p.high)}") } }
+        m.values[w.1] = v
+    }
+    if g.flag("shop") is .Some(on) { m.values[bee_scene.BUILDING_SHOP] = if on { 1.0 } else { 0.0 } }
+    m.bound()
+    .Ok(())
+}
+priv fn no_style(word: str) -> str { "no building has the style $word. There are ${std.text.join(bee_scene.building_styles(), ", ")}" }
+priv fn add_building(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let word = g.text("style") ?? g.text("like") ?? "Brick"
+    let .Some(style) = bee_scene.building_named(word) else { return .Err(no_style(word)) }
+    let m = bee_scene.building_modifier(style, e.scene.new_plot())
+    if building_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
+    let title = bee_scene.building_title(style)
+    let name = (g.text("name") ?? title).trim().clone()
+    if !is_name(name) { return .Err(NO_NAME) }
+    let ways: u32 = if g.vector("at").is_some() { 1 } else { 0 }
+    for w in ["on", "beside", "in"] { if g.text(w).is_some() { ways += 1 } }
+    if ways > 1 { return .Err("give one of at, on, beside and in") }
+    if g.text("side").is_some() && g.text("beside").is_none() { return .Err("side goes with beside: of what?") }
+    let from = bee_scene.ready_building(m, title, color_in(g, "color"))
+    let .Some(b) = from.extent([0]) else { return .Err("there is nothing to see of it") }
+    let turn = g.number("facing") ?? 0.0
+    let (sin, cos) = (turn * bee_scene.RAD).sin_cos()
+    let (w, d) = (m.values[bee_scene.BUILDING_WIDE], m.values[bee_scene.BUILDING_DEEP])
+    let (at, folder, where) = match place_for(e.scene, g, bee_scene.Vec3.new(w * cos.abs() + d * sin.abs(), w * sin.abs() + d * cos.abs(), b.1.z)) { .Ok(p) => p, .Err(why) => return .Err(why.clone()) }
+    let toon = e.scene.usual_toon()
+    let called = e.scene.take_prop(move from, title, name, bee_scene.Mat4.placed(at, bee_scene.Vec3.new(0.0, 0.0, turn), bee_scene.Vec3.new(1.0, 1.0, 1.0)), folder)
+    if toon is .Some(t) { let _ = e.scene.draw_like(e.scene.selected(), t) }
+    e.scene.settle(true)
+    .Ok("$called is ${where}, at ${in_short(at.x)},${in_short(at.y)},${in_short(at.z)}: ${in_short(w)} m wide, ${in_short(d)} m deep and ${in_short(b.1.z)} m high, from seed ${m.values[bee_scene.BUILDING_SEED].to_u32()}")
+}
+/// The buildings that are meant: that one, or those that are selected.
+priv fn buildings_for(s: bee_scene.Scene, g: bee_commands.Given) -> Result<Vec<u64>, str> {
+    if g.text("name") is .Some(n) {
+        let .Some(i) = s.named(n.trim()) else { return .Err("no object \"$n\"") }
+        return if s.objects[i].building().is_some() { .Ok([i]) } else { .Err("$n is no building that was made here: building.add makes one") }
+    }
+    let ids = [i for i in s.selected() if s.objects[i].building().is_some()]
+    if ids.is_empty() { .Err("select a building first, or say its name") } else { .Ok(ids) }
+}
+priv fn set_building(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let ids = match buildings_for(s, g) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let style: Option<u64> = .None
+    if g.text("style") is .Some(w) {
+        style = bee_scene.building_named(w)
+        if style.is_none() { return .Err(no_style(w)) }
+    }
+    for i in ids {
+        let m = s.objects[i].modifiers[s.objects[i].building() ?? 0]
+        if style is .Some(k) { m.values[bee_scene.BUILDING_STYLE] = k.to_f32() }
+        if building_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
+        s.rebuild(i, m)
+        if color_in(g, "color") is .Some(c) { s.dye_building(i, c) }
+    }
+    s.settle(true)
+    .Ok("")
+}
+/// Others of the same styles and sizes.
+priv fn building_again(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let ids = match buildings_for(s, g) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    for i in ids {
+        let m = s.objects[i].modifiers[s.objects[i].building() ?? 0]
+        m.values[bee_scene.BUILDING_SEED] = s.new_plot().to_f32()
+        s.rebuild(i, m)
+    }
+    s.settle(true)
+    .Ok("")
+}
+/// Which styles there are, and the buildings of the scene as arguments of building.set.
+priv fn buildings_told(s: bee_scene.Scene) -> str {
+    let all = bee_scene.building_styles()
+    let out: Vec<str> = []
+    for k in 0..all.len() {
+        let z = bee_scene.building_size(k)
+        out.push("style=${all[k]}: ${bee_scene.building_about(k)}, usually ${in_short(z.z)} floors, ${in_short(z.x)} m wide and ${in_short(z.y)} m deep")
+    }
+    for o in s.objects { if !o.gone && o.building() is .Some(k) {
+        let v = o.modifiers[k].values
+        let words: Vec<str> = ["${w.0}=${in_short(v[w.1])}" for w in BUILDING_WORDS]
+        out.push("name=${bee_commands.quoted(o.name)} style=${all[std.num.min(v[bee_scene.BUILDING_STYLE].to_u64(), all.len() - 1)]} ${std.text.join(words, " ")} shop=${v[bee_scene.BUILDING_SHOP] >= 0.5}")
+    } }
+    std.text.join(out, "\n")
+}
