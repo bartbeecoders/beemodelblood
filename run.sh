@@ -20,6 +20,7 @@
 #   ./run.sh bend               a house that dances, with its door and windows, a lamp that bows, posts that are twisted or uneven, and a car in a cage of points to drag: Space plays it
 #   ./run.sh flow               somebody of thirteen basic shapes, the same as one smooth skin that follows when you move a shape, and a third one that walks: Space plays it
 #   ./run.sh gears              a motor that turns four gears by physics, and a nut that goes down a bolt: Space plays it, and Properties, Modifiers changes their teeth and sizes
+#   ./run.sh meadow             a hill with 10,000 tufts of grass, flowers, rocks and birches, a bench, and Mika for whom a way stays free: Space plays it, and Properties, Modifiers changes how many there are
 #   ./run.sh weather            a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry: Shift+Space plays it, F12 makes a picture
 #   ./run.sh trees              every kind of tree, round and with single leaves, ivy on a wall, plants in pots, and a wood of a hundred trees in the wind: Space plays it
 #   ./run.sh fur                a dog and a cat with fur on a lawn, and a plush bear on a carpet: play it, and F12 makes a picture with all strands
@@ -179,7 +180,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    bend | flow | gears | versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | weather | trees | fur | land | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    bend | flow | gears | meadow | versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | fog | weather | trees | fur | land | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | words | robin | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;

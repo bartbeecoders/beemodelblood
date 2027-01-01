@@ -1,0 +1,444 @@
+/// Many copies of one thing over the surface of another: grass, flowers, stones. Only the numbers are kept in files; where each copy stands follows
+/// from them. All copies show the mesh of the one that they are of.
+namespace bee_scene
+
+pub const SCATTER_MANY: u64 = 0
+pub const SCATTER_SEED: u64 = 1
+pub const SCATTER_SIZE: u64 = 2
+pub const SCATTER_SIZES: u64 = 3
+pub const SCATTER_TURNS: u64 = 4
+pub const SCATTER_UP: u64 = 5
+pub const SCATTER_SINK: u64 = 6
+pub const SCATTER_STEEP: u64 = 7
+pub const SCATTER_FLAT: u64 = 8
+pub const SCATTER_SLOT: u64 = 9
+pub const SCATTER_APART: u64 = 10
+pub const SCATTER_CLEAR: u64 = 11
+pub const SCATTER_ROOM: u64 = 12
+pub const SCATTER_WAYS: u64 = 13
+pub const SCATTER_MOST: f32 = 200000.0
+/// How a message begins that says that there are fewer than wanted.
+pub const FEWER: str = "there is only room for "
+/// So many places are tried for each copy, before it is clear that there is no more room.
+const TRIES: u64 = 6
+/// Cells along each side of the net in which what is in the way is looked up.
+const PLOTS: u64 = 160
+/// More copies than this wait for the end of a drag.
+const SOWN_AT_ONCE: f32 = 2000.0
+
+priv fn scatter_params() -> Vec<Param> {
+    [
+        whole("Copies", SCATTER_MANY, 1.0, SCATTER_MOST, 500.0, "how many there are. All show one mesh, so they cost little, also in the file"),
+        whole("Seed", SCATTER_SEED, 0.0, 999999.0, 1.0, "another one puts them elsewhere"),
+        number("Size", SCATTER_SIZE, 0.001, 1000.0, 1.0, 0.01, "how large they are, beside the one that they are copies of"),
+        number("Sizes differ", SCATTER_SIZES, 0.0, 1.0, 0.3, 0.01, "how different in size: with 0.3 some are 0.3 smaller, and others 0.3 larger"),
+        number("Turns differ", SCATTER_TURNS, 0.0, 1.0, 1.0, 0.01, "how differently they are turned: with 1 all ways, with 0 all alike"),
+        number("Upright", SCATTER_UP, 0.0, 1.0, 1.0, 0.01, "with 1 they stand upright, as trees do; with 0 straight out of the surface, as stones and hairs"),
+        number("Sunk in", SCATTER_SINK, -1.0, 1.0, 0.03, 0.01, "how deep they are in the ground, as a part of their height"),
+        number("Steepest", SCATTER_STEEP, 0.0, 180.0, 50.0, 0.5, "nothing where it is steeper, in degrees: 0 is flat ground, 90 a wall, 180 the underside"),
+        number("Flattest", SCATTER_FLAT, 0.0, 180.0, 0.0, 0.5, "nothing where it is flatter, in degrees"),
+        whole("Material", SCATTER_SLOT, 0.0, 64.0, 0.0, "only where its material with this number is, counted from 1; 0: anywhere"),
+        number("Apart", SCATTER_APART, 0.0, 10000.0, 0.0, 0.01, "how far from each other they are at least, in metres"),
+        flag("Clear of others", SCATTER_CLEAR, true, "nothing where something else stands or lies, or where a copy would reach into it. What moves isn't in the way"),
+        number("Room", SCATTER_ROOM, 0.0, 1000.0, 0.02, 0.01, "how far they are from other things, in metres"),
+        number("Clear of ways", SCATTER_WAYS, 0.0, 100.0, 0.3, 0.01, "how far they are from where somebody walks by an action, in metres; 0: they may be trodden on"),
+    ]
+}
+/// Which of its modifiers put copies on it: grass and flowers may share a meadow.
+pub fn Object.scatters(o: Object) -> Vec<u64> { if o.what != .Mesh || o.gone { [] } else { [k for k in 0..o.modifiers.len() if o.modifiers[k].on && o.modifiers[k].kind == SCATTER] } }
+priv fn spread_key(i: u64, k: u64) -> u64 { i * STACK + k }
+/// All of these that the shown objects have: the object, and which of its modifiers.
+pub fn Scene.spreads(s: Scene) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let veil = s.veil()
+    for i in 0..s.objects.len() { if !s.objects[i].modifiers.is_empty() && s.objects[i].shows(veil) { for k in s.objects[i].scatters() { out.push((i, k)) } } }
+    out
+}
+/// Where the copies of one such modifier stand, each from the space of what it is a copy of, without that one's place, to the space of the object.
+pub fn Scene.strewn(s: Scene, i: u64, k: u64) -> Vec<Mat4> {
+    let out: Vec<Mat4> = []
+    if s.spread.get_view(spread_key(i, k)) is .Some(l) { out.append_copy(l[0..l.len()].to_vec()) }
+    out
+}
+/// What a copy on this object consists of: which objects it looks like, and how each is turned and sized, and where in the copy.
+pub fn Scene.copied(s: Scene, i: u64, k: u64) -> Vec<(u64, Mat4)> {
+    if k >= s.objects[i].modifiers.len() { return [] }
+    let .Some(what) = s.objects[i].modifiers[k].object else { return [] }
+    if !s.is_there(what) || what == i { return [] }
+    let at = s.objects[what].place.point(Vec3.zero())
+    let back = Mat4.placed(at.times(-1.0), Vec3.zero(), Vec3.new(1.0, 1.0, 1.0))
+    let out: Vec<(u64, Mat4)> = []
+    for p in s.with_children([what]) {
+        let o = s.objects[p]
+        if p == i || !o.is_there() || o.what != .Mesh || o.looks.is_empty() || s.meshes[o.shown].count() == 0 { continue }
+        out.push((p, back.times(o.place)))
+    }
+    out
+}
+/// A number from 0 up to 1, for one copy and one use.
+priv fn luck_of(n: u32, seed: u32, what: u32) -> f32 { (hash_of(n, seed, what, 3) >> 8).to_f32() / 16777216.0 }
+
+/// Works the places out again where that may have changed by these. `all`: also what takes long.
+priv fn strew(mut s: Scene, by: [u64], all: bool) {
+    let any = false
+    for o in s.objects { if !o.modifiers.is_empty() && !o.scatters().is_empty() { any = true } }
+    if !any {
+        if !s.spread.is_empty() { s.spread.clear() }
+        return
+    }
+    let went: Vec<bool> = Vec.filled(s.objects.len(), false)
+    for i in s.with_children(by) { went[i] = true }
+    for i in by { went[i] = true }
+    let (shape, bone) = (false, false)
+    for i in 0..went.len() { if went[i] { if s.objects[i].what == .Mesh { shape = true } else { bone = true } } }
+    for i in 0..s.objects.len() {
+        if s.objects[i].modifiers.is_empty() && !went[i] { continue }
+        let l = s.objects[i].scatters()
+        let known = !s.sown_late.contains(i)
+        let (many, walked) = (0.0f32, false)
+        for k in l {
+            let m = s.objects[i].modifiers[k]
+            many += m.values[SCATTER_MANY]
+            if m.values[SCATTER_WAYS] > 0.0 { walked = true }
+            if !s.spread.contains(spread_key(i, k)) { known = false }
+        }
+        if known && !shape && !(bone && walked) { continue }
+        if !all && many > SOWN_AT_ONCE {
+            if !s.sown_late.contains(i) { s.sown_late.push(i) }
+            continue
+        }
+        for k in 0..STACK { let _ = s.spread.remove(spread_key(i, k)) }
+        for k in l {
+            let (places, why) = sow(s, i, k)
+            s.spread.insert(spread_key(i, k), places)
+            if k < s.objects[i].said.len() { s.objects[i].said[k] = why }
+        }
+        s.sown_late.retain({ q => q != i })
+    }
+}
+priv fn sow(s: Scene, i: u64, k: u64) -> (Vec<Mat4>, Option<str>) {
+    let none: Vec<Mat4> = []
+    let v = s.objects[i].modifiers[k].values
+    let parts = s.copied(i, k)
+    if parts.is_empty() { return (none, .Some("the other object is gone, or has no shape")) }
+    let place = s.objects[i].place
+    let .Some(back) = place.inverse() else { return (none, .Some("it is flat: a scale is 0")) }
+    // How large a copy is, around where the other object has its origin.
+    let (wide, low, high) = (0.0f32, 1.0e30f32, -1.0e30f32)
+    for p in parts { for q in s.meshes[s.objects[p.0].shown].points {
+        let a = p.1.point(q)
+        wide = wide.max(Vec3.new(a.x, a.y, 0.0).length())
+        low = low.min(a.z)
+        high = high.max(a.z)
+    } }
+    let tall = high - low
+    // Where they can be, and how much of it each triangle has.
+    let mesh: view Mesh = s.meshes[s.objects[i].shown]
+    let points: Vec<Vec3> = [place.point(p) for p in mesh.points]
+    let turned: f32 = if place.volume() < 0.0 { -1.0 } else { 1.0 }
+    let slot = v[SCATTER_SLOT].round().to_u64()
+    let ground: Vec<([u32; 3], Vec3)> = []
+    let sums: Vec<f64> = []
+    let sum: f64 = 0.0
+    for t in mesh.triangles(if slot == 0 { .None } else { .Some((slot - 1).to_u16()) }) {
+        let a = points[t.0[0].to_u64()]
+        let n = points[t.0[1].to_u64()].minus(a).cross(points[t.0[2].to_u64()].minus(a)).times(turned)
+        let size = n.length()
+        if !(size > 0.0) { continue }
+        let steep = (n.z / size).max(-1.0).min(1.0).acos() * 57.29578
+        if steep > v[SCATTER_STEEP] + 0.01 || steep < v[SCATTER_FLAT] - 0.01 { continue }
+        sum += size.to_f64()
+        ground.push((t.0, n.times(1.0 / size)))
+        sums.push(sum)
+    }
+    if ground.is_empty() { return (none, .Some(if slot > 0 && mesh.triangles(.Some((slot - 1).to_u16())).is_empty() { "nothing on it has that material" } else { "nowhere is it as steep as that" })) }
+    let many = v[SCATTER_MANY].round().max(1.0).to_u64()
+    let seed = v[SCATTER_SEED].max(0.0).to_u32()
+    let largest = v[SCATTER_SIZE] * (1.0 + v[SCATTER_SIZES])
+    let room = v[SCATTER_ROOM]
+    let way = if v[SCATTER_CLEAR] >= 0.5 { things_near(s, i, points, wide * largest + room, tall * largest + room) } else { Hurdles {} }
+    let trod = if v[SCATTER_WAYS] > 0.0 { trodden(s, points, v[SCATTER_WAYS] + wide * largest) } else { [] }
+    let apart = v[SCATTER_APART]
+    // Of each cell the last that stands in it, and for each the one before it.
+    let heads: Map<u64, u32> = Map.new()
+    let before: Vec<u32> = []
+    let stood: Vec<Vec3> = []
+    let out: Vec<Mat4> = Vec.with_capacity(many)
+    let n: u32 = 0
+    while out.len() < many && n.to_u64() < many * TRIES + 200 {
+        n += 1
+        let r = (luck_of(n, seed, 1).to_f64() + luck_of(n, seed, 2).to_f64() / 16777216.0) * sum
+        let (from, to) = (0u64, sums.len() - 1)
+        while from < to {
+            let mid = (from + to) / 2
+            if sums[mid] > r { to = mid } else { from = mid + 1 }
+        }
+        let g = ground[from]
+        let (x, y) = (luck_of(n, seed, 3), luck_of(n, seed, 4))
+        if x + y > 1.0 {
+            x = 1.0 - x
+            y = 1.0 - y
+        }
+        let a = points[g.0[0].to_u64()]
+        let p = a.plus(points[g.0[1].to_u64()].minus(a).times(x)).plus(points[g.0[2].to_u64()].minus(a).times(y))
+        let size = v[SCATTER_SIZE] * (1.0 + v[SCATTER_SIZES] * (luck_of(n, seed, 5) * 2.0 - 1.0)).max(0.05)
+        if apart > 0.0 && has_near(heads, before, stood, p, apart) { continue }
+        if trod.any({ w => is_on_way(p, w, v[SCATTER_WAYS] + wide * size * 0.5) }) { continue }
+        if way.meets(p, wide * size + room, tall * size + room, tall * size * 0.05) { continue }
+        if apart > 0.0 {
+            let key = cell_key(p, apart, 0, 0, 0)
+            before.push(heads.lookup(key) ?? NIL)
+            heads.insert(key, stood.len().to_u32())
+        }
+        stood.push(p)
+        let up = g.1.times(1.0 - v[SCATTER_UP]).plus(Vec3.new(0.0, 0.0, v[SCATTER_UP]))
+        up = if up.length() > 1.0e-4 { up.unit() } else { Vec3.axis(2) }
+        let turn = (luck_of(n, seed, 6) - 0.5) * 360.0 * v[SCATTER_TURNS]
+        let foot = Vec3.new(0.0, 0.0, (-low - tall * v[SCATTER_SINK]) * size)
+        let lie = Mat4.placed(p, Vec3.zero(), Vec3.new(1.0, 1.0, 1.0)).times(leant_to(up)).times(Mat4.placed(foot, Vec3.new(0.0, 0.0, turn), Vec3.new(size, size, size)))
+        out.push(back.times(lie))
+    }
+    let why: Option<str> = if out.len() < many { .Some("$FEWER${out.len()} of them") } else { .None }
+    (out, why)
+}
+/// What turns Z that way, by the shortest turn.
+priv fn leant_to(up: Vec3) -> Mat4 {
+    let z = Vec3.axis(2)
+    let axis = z.cross(up)
+    if axis.length() < 1.0e-6 { return if up.z > 0.0 { Mat4.identity() } else { Mat4.turned(Vec3.axis(0), 180.0) } }
+    Mat4.turned(axis.unit(), z.dot(up).max(-1.0).min(1.0).acos() * 57.29578)
+}
+priv fn cell_key(p: Vec3, size: f32, x: i64, y: i64, z: i64) -> u64 {
+    cell_part(p.x / size, x) | cell_part(p.y / size, y) << 21 | cell_part(p.z / size, z) << 42
+}
+@inline priv fn cell_part(v: f32, by: i64) -> u64 { ((v.floor().to_i64() + by) & 0x1f_ffff).to_u64() }
+priv fn has_near(heads: Map<u64, u32>, before: [u32], stood: [Vec3], p: Vec3, apart: f32) -> bool {
+    for x in -1i64..2 { for y in -1i64..2 { for z in -1i64..2 {
+        let k = heads.lookup(cell_key(p, apart, x, y, z)) ?? NIL
+        while k != NIL {
+            if stood[k.to_u64()].minus(p).length() < apart { return true }
+            k = before[k.to_u64()]
+        }
+    } } }
+    false
+}
+
+/// One copy as an object like any other, that stands where the copy did.
+priv fn one_copy(s: Scene, i: u64, of: u64, to: Mat4, name: str) -> Object {
+    let o = s.objects[of].clone()
+    o.name = name.clone()
+    o.hung = .Some(Hung { to: i, fix: to })
+    o.at = Vec3.zero()
+    o.turn = Vec3.zero()
+    o.scale = Vec3.new(1.0, 1.0, 1.0)
+    o.motion = Motion {}
+    o.follows = []
+    o.rolls = .None
+    o.rigid = .None
+    o.selected = s.objects[i].selected
+    o.visible = true
+    o.folder = s.objects[i].folder
+    o.group = ""
+    o.place = s.objects[i].place.times(to)
+    o
+}
+/// For a file, and not as a step: each copy is an object for a while, until `take_in` with the number that this gives.
+pub fn Scene.spread_out(mut s: Scene) -> u64 {
+    let n = s.objects.len()
+    for w in s.spreads() {
+        let i = w.0
+        let all = s.strewn(i, w.1)
+        if all.is_empty() { continue }
+        for p in s.copied(i, w.1) { for k in 0..all.len() {
+            let o = one_copy(s, i, p.0, all[k].times(p.1), "${s.objects[p.0].name} ${k + 1}")
+            // As it is shown, without what makes that of it.
+            o.mesh = o.shown
+            o.modifiers = []
+            o.sketch = .None
+            o.coat = .None
+            s.objects.push(o)
+        } }
+    }
+    n
+}
+pub fn Scene.take_in(mut s: Scene, n: u64) { s.objects.truncate(n) }
+/// The copies on an object become objects of their own, that share their mesh with what they are copies of, and hang on it. A part of the open transaction.
+pub fn Scene.make_copies_real(mut s: Scene, i: u64) -> Result<Vec<u64>, str> {
+    let n: u64 = 0
+    for k in s.objects[i].scatters() { n += s.strewn(i, k).len() * s.copied(i, k).len() }
+    if n > 5000 { return .Err("more than 5000 objects are too many to make of it: have fewer copies") }
+    let names = Names.of(s)
+    let out: Vec<u64> = []
+    for k in s.objects[i].scatters() {
+        let parts = s.copied(i, k)
+        for w in s.strewn(i, k) {
+            let group = if parts.len() > 1 { names.take(s.objects[parts[0].0].name) } else { "" }
+            for p in parts {
+                let o = one_copy(s, i, p.0, w.times(p.1), names.take(s.objects[p.0].name))
+                o.selected = false
+                o.group = group.clone()
+                out.push(put_in(mut s, o))
+            }
+        }
+    }
+    s.touch_shape(i)
+    s.objects[i].modifiers.retain({ m => !m.on || m.kind != SCATTER })
+    .Ok(out)
+}
+
+/// Where somebody walks, as lines on the ground, if they come near these points. `reach`: how near.
+priv fn trodden(s: Scene, points: [Vec3], reach: f32) -> Vec<(Vec3, Vec3)> {
+    let out: Vec<(Vec3, Vec3)> = []
+    let (low, high) = box_of_points(points)
+    for p in s.movie.players {
+        let .Ok(made) = part_of_player(s, p) else { continue }
+        let (part, home) = move made
+        let n = part.moves.len()
+        if n == 0 { continue }
+        let last: Option<Vec3> = .None
+        let f = part.moves[0].act.start
+        let end = f
+        for m in part.moves { end = std.num.max(end, m.act.start + m.act.length) }
+        while f <= end {
+            let now = part.spot_at(n, home, f.to_f32()).at
+            let from = last ?? now
+            if last.is_none() || from.minus(now).length() > 0.02 {
+                last = .Some(now)
+                if now.x > low.x - reach && now.x < high.x + reach && now.y > low.y - reach && now.y < high.y + reach { out.push((from, now)) }
+            }
+            f += 4
+        }
+    }
+    out
+}
+priv fn is_on_way(p: Vec3, w: (Vec3, Vec3), near: f32) -> bool {
+    if (p.z - w.0.z).abs() > 1.5 { return false }
+    let (ex, ey, dx, dy) = (w.1.x - w.0.x, w.1.y - w.0.y, p.x - w.0.x, p.y - w.0.y)
+    let t = ((dx * ex + dy * ey) / (ex * ex + ey * ey).max(1.0e-12)).max(0.0).min(1.0)
+    let (x, y) = (dx - ex * t, dy - ey * t)
+    x * x + y * y < near * near
+}
+priv fn box_of_points(points: [Vec3]) -> (Vec3, Vec3) {
+    let (a, b) = (points[0], points[0])
+    for p in points {
+        a = Vec3.new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z))
+        b = Vec3.new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z))
+    }
+    (a, b)
+}
+
+/// What is in the way, as triangles in a net of cells as seen from above. `of`: which thing each is of; `solid`: whether one can be within that.
+priv struct Hurdles { triangles: Vec<[Vec3; 3]> = [], of: Vec<u32> = [], solid: Vec<bool> = [], low: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }, step: [f32; 2] = [1.0, 1.0], starts: Vec<u32> = [], list: Vec<u32> = [] }
+/// `reach`, `tall`: how far from its place a copy can reach aside, and up.
+priv fn things_near(s: Scene, i: u64, points: [Vec3], reach: f32, tall: f32) -> Hurdles {
+    let out = Hurdles {}
+    let (low, high) = box_of_points(points)
+    let (edges, held) = (s.cutters(), s.held_things())
+    for k in 0..s.objects.len() {
+        if k == i || !is_firm_ground(s, k, edges, held) { continue }
+        let m: view Mesh = s.meshes[s.objects[k].shown]
+        if m.points.is_empty() { continue }
+        let to = s.objects[k].place
+        let all = [to.point(p) for p in m.points]
+        let (a, b) = box_of_points(all)
+        if a.x > high.x + reach || b.x < low.x - reach || a.y > high.y + reach || b.y < low.y - reach || b.z < low.z || a.z > high.z + tall { continue }
+        let n = out.solid.len().to_u32()
+        // In a room is not within its walls.
+        out.solid.push(m.is_closed() && !(a.x <= low.x && a.y <= low.y && b.x >= high.x && b.y >= high.y))
+        for t in m.triangles(.None) {
+            out.triangles.push([all[t.0[0].to_u64()], all[t.0[1].to_u64()], all[t.0[2].to_u64()]])
+            out.of.push(n)
+        }
+    }
+    if out.triangles.is_empty() { return out }
+    out.low = Vec3.new(low.x, low.y, 0.0)
+    out.step = [((high.x - low.x) / PLOTS.to_f32()).max(1.0e-6), ((high.y - low.y) / PLOTS.to_f32()).max(1.0e-6)]
+    // How many each cell has, and then which.
+    let counts: Vec<u32> = Vec.filled(PLOTS * PLOTS + 1, 0)
+    for round in 0..2u32 {
+        for k in 0..out.triangles.len() {
+            let t = out.triangles[k]
+            let (a, b) = box_of_points(t)
+            if b.z < low.z || a.x > high.x + reach || b.x < low.x - reach || a.y > high.y + reach || b.y < low.y - reach { continue }
+            let (x0, y0) = out.cell(a.x - reach, a.y - reach)
+            let (x1, y1) = out.cell(b.x + reach, b.y + reach)
+            for y in y0..y1 + 1 { for x in x0..x1 + 1 {
+                let c = y * PLOTS + x
+                if round == 0 { counts[c + 1] += 1 } else {
+                    out.list[counts[c].to_u64()] = k.to_u32()
+                    counts[c] += 1
+                }
+            } }
+        }
+        if round == 0 {
+            for c in 0..PLOTS * PLOTS { counts[c + 1] += counts[c] }
+            out.starts = counts.clone()
+            out.list = Vec.filled(counts[PLOTS * PLOTS].to_u64(), 0)
+        }
+    }
+    out
+}
+priv fn Hurdles.cell(h: Hurdles, x: f32, y: f32) -> (u64, u64) {
+    let most = (PLOTS - 1).to_f32()
+    (((x - h.low.x) / h.step[0]).floor().max(0.0).min(most).to_u64(), ((y - h.low.y) / h.step[1]).floor().max(0.0).min(most).to_u64())
+}
+/// Whether a copy that stands there would reach into something, or stands in it. What lies lower than `least` above the ground is ground itself.
+priv fn Hurdles.meets(h: Hurdles, p: Vec3, wide: f32, tall: f32, least: f32) -> bool {
+    if h.triangles.is_empty() { return false }
+    let (x, y) = h.cell(p.x, p.y)
+    let c = y * PLOTS + x
+    let (from, to) = (h.starts[c].to_u64(), h.starts[c + 1].to_u64())
+    let (low, high) = (p.z + least.min(0.005), p.z + tall)
+    for k in from..to { if reaches(h.triangles[h.list[k].to_u64()], p, wide, low, high) { return true } }
+    // Within something: what is above it is passed an odd number of times.
+    let odd: Vec<u32> = []
+    for k in from..to {
+        let t = h.list[k].to_u64()
+        if h.solid[h.of[t].to_u64()] && is_above(h.triangles[t], p.x, p.y, low) { if odd.find_index({ o => o == h.of[t] }) is .Some(n) { let _ = odd.try_remove(n) } else { odd.push(h.of[t]) } }
+    }
+    !odd.is_empty()
+}
+/// Whether something straight up from there goes through this triangle. An edge is of one side only, so that two that share it count once.
+priv fn is_above(t: [Vec3; 3], x: f32, y: f32, z: f32) -> bool {
+    let yes = false
+    let j: u64 = 2
+    for k in 0..3u64 {
+        let (a, b) = (t[k], t[j])
+        if (a.y > y) != (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x { yes = !yes }
+        j = k
+    }
+    if !yes { return false }
+    let n = t[1].minus(t[0]).cross(t[2].minus(t[0]))
+    n.z != 0.0 && t[0].z - ((x - t[0].x) * n.x + (y - t[0].y) * n.y) / n.z > z
+}
+/// Whether a triangle is nearer than `wide` to an upright line between two heights.
+priv fn reaches(t: [Vec3; 3], p: Vec3, wide: f32, low: f32, high: f32) -> bool {
+    let (a, b) = box_of_points(t)
+    if b.z < low || a.z > high || a.x > p.x + wide || b.x < p.x - wide || a.y > p.y + wide || b.y < p.y - wide { return false }
+    // What of it is between those heights.
+    let l: Vec<Vec3> = [t[0], t[1], t[2]]
+    for side in [(1.0f32, low), (-1.0, -high)] {
+        let kept: Vec<Vec3> = []
+        for k in 0..l.len() {
+            let (u, w) = (l[k], l[(k + 1) % l.len()])
+            let (du, dw) = (u.z * side.0 - side.1, w.z * side.0 - side.1)
+            if du >= 0.0 { kept.push(u) }
+            if (du >= 0.0) != (dw >= 0.0) { kept.push(u.plus(w.minus(u).times(du / (du - dw)))) }
+        }
+        l = kept
+        if l.is_empty() { return false }
+    }
+    let within = l.len() > 2
+    let (more, less) = (false, false)
+    for k in 0..l.len() {
+        let (u, w) = (l[k], l[(k + 1) % l.len()])
+        let (ex, ey, dx, dy) = (w.x - u.x, w.y - u.y, p.x - u.x, p.y - u.y)
+        let q = ((dx * ex + dy * ey) / (ex * ex + ey * ey).max(1.0e-12)).max(0.0).min(1.0)
+        let (x, y) = (dx - ex * q, dy - ey * q)
+        if x * x + y * y <= wide * wide { return true }
+        let side = ex * dy - ey * dx
+        if side > 0.0 { more = true }
+        if side < 0.0 { less = true }
+    }
+    within && more != less
+}

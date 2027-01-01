@@ -46,9 +46,9 @@ pub struct Shown { pub camera: bee_scene.Camera, pub x: f32, pub y: f32, pub w: 
 @derive(Copy)
 struct Loaded { mesh: u64, smooth: bool, part: u16, slot: u32, fits: bool }
 /// What is drawn: with which slot of the GPU, how (1: it is selected, 2: only its edges), which object and which of its looks.
-/// `tuft`: which part of the fur on it, if it is that.
+/// `tuft`: which part of the fur on it, if it is that. `spread`: it stands for many copies, by which of the lists of their places.
 @derive(Copy)
-priv struct Drawn { slot: u32, how: u32, object: u64, look: u64, tuft: Option<u64> = .None }
+priv struct Drawn { slot: u32, how: u32, object: u64, look: u64, tuft: Option<u64> = .None, spread: Option<u64> = .None }
 
 /// A picture of the scene that the GPU has, or had no room for: its place in the list of those is its slot there.
 /// `strokes`: how much had been painted when it was sent.
@@ -538,13 +538,43 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
             tufts.push(all[k].clone())
         }
     }
+    // Many copies of one thing are drawn as one, as they have one mesh.
+    let spreads: Vec<Vec<bee_scene.Mat4>> = []
+    for q in s.spreads() {
+        let i = q.0
+        // They would hide what is edited.
+        if s.editing == .Some(i) { continue }
+        let where_ = s.strewn(i, q.1)
+        if where_.is_empty() { continue }
+        for p in s.copied(i, q.1) {
+            let o = s.objects[p.0]
+            if o.shown >= s.meshes.len() { continue }
+            let all = [s.objects[i].place.times(w).times(p.1) for w in where_]
+            load(mut v, s, o.shown, o.smooth)
+            for l in v.loaded {
+                if l.mesh != o.shown || l.smooth != o.smooth || !l.fits { continue }
+                list.push(Drawn { slot: l.slot, how: 0, object: p.0, look: std.num.min(l.part.to_u64(), o.looks.len() - 1), spread: .Some(spreads.len()) })
+            }
+            if o.coat is .Some(coat) {
+                load(mut v, s, coat, true)
+                let hairs = s.tufts(p.0)
+                for l in v.loaded {
+                    if l.mesh != coat || !l.fits { continue }
+                    let .Some(k) = hairs.find_index({ t => t.part == .Some(l.part) }) else { continue }
+                    list.push(Drawn { slot: l.slot, how: 0, object: p.0, look: hairs[k].look, tuft: .Some(tufts.len()), spread: .Some(spreads.len()) })
+                    tufts.push(hairs[k].clone())
+                }
+            }
+            spreads.push(all)
+        }
+    }
     let falls = s.shower()
     if falls is .Some(f) {
         load(mut v, s, f.0, false)
         for l in v.loaded { if l.mesh == f.0 && !l.smooth && l.fits { list.push(Drawn { slot: l.slot, how: 0, object: FALLS, look: 0 }) } }
     }
     // Those with one mesh follow each other, and are drawn as one.
-    list.sort_by({ (a: Drawn, b: Drawn) -> Ordering => (a.slot.to_u64() * 4 + a.how.to_u64()).cmp(b.slot.to_u64() * 4 + b.how.to_u64()) })
+    list.sort_by({ (a: Drawn, b: Drawn) -> Ordering => in_order(a).cmp(in_order(b)) })
     v.bare = 0
     for i in 0..v.pictures.len() { if v.pictures[i] is .Some(p) { v.pictures[i] = .Some(Pictured { seen: false, ..p }) } }
     let objects: Vec<f32> = Vec.with_capacity(list.len() * 28)
@@ -556,7 +586,7 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         let d = list[i]
         if d.object == FALLS && falls is .Some(f) {
             push_object(bee_scene.Mat4.identity().m, 2, d, f.1, false, [0.0; 4], 0, 0.0, mut objects)
-            for w in [d.slot, i.to_u32(), 1u32, 0u32] { runs.push(w) }
+            for w in [d.slot, (objects.len() / 28 - 1).to_u32(), 1u32, 0u32] { runs.push(w) }
             let (c, r) = s.meshes[f.0].bounds()
             for b in [c.x, c.y, c.z, r] { balls.push(b) }
             continue
@@ -573,13 +603,22 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         let look = if tinted { bee_scene.Look { color: [1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.8 } } else { own }
         if !on.is_empty() { look.strength *= on[d.object] ?? 1.0 }
         let fine: f32 = if d.tuft.is_some() { std.f32.from_bits(skin_of(list, d, s.fur_reach(d.object))) } else if look.toon.ink > 0.0 { s.broadest_line(d.object) } else { 0.0 }
-        push_object(o.place.m, if tinted { 2 } else { s.soaks(d.object) }, d, look, s.active == .Some(d.object), cover, wear, fine, mut objects)
-        if i > 0 && list[i - 1].slot == d.slot && list[i - 1].how == d.how {
+        push_object(if d.spread is .Some(k) { spreads[k][0].m } else { o.place.m }, if tinted { 2 } else { s.soaks(d.object) }, d, look, s.active == .Some(d.object), cover, wear, fine, mut objects)
+        if d.spread is .Some(k) {
+            // The others differ in nothing but their places.
+            let first = objects.len() - 28
+            for c in 1..spreads[k].len() {
+                let m = spreads[k][c].m
+                for w in [m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14]] { objects.push(w) }
+                for w in 12..28u64 { objects.push(objects[first + w]) }
+            }
+            for w in [d.slot, (first / 28).to_u32(), spreads[k].len().to_u32(), d.how] { runs.push(w) }
+        } else if i > 0 && list[i - 1].slot == d.slot && list[i - 1].how == d.how && list[i - 1].spread.is_none() {
             let n = runs.len()
             runs[n - 2] += 1
             continue
         }
-        for w in [d.slot, i.to_u32(), 1u32, d.how] { runs.push(w) }
+        if d.spread.is_none() { for w in [d.slot, i.to_u32(), 1u32, d.how] { runs.push(w) } }
         let (c, r) = ball_of(mut v, s, if d.tuft.is_some() { o.coat ?? o.shown } else { o.shown })
         for f in [c.x, c.y, c.z, r] { balls.push(f) }
     }
@@ -592,6 +631,8 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     } }
     Shim.scene(objects, runs, balls, nets) != 0
 }
+/// Those that stand for many come last, so that the others have the places that they have in the list.
+priv fn in_order(d: Drawn) -> u64 { (if d.spread.is_some() { 1u64 << 40 } else { 0 }) | d.slot.to_u64() * 4 + d.how.to_u64() }
 /// For fur: which of all that is drawn is its skin, and how far it reaches, as `ink.frag` has it: a line goes around both as one.
 priv fn skin_of(list: [Drawn], d: Drawn, reach: f32) -> u32 {
     let k = list.find_index({ l => l.object == d.object && l.look == d.look && l.tuft.is_none() }) ?? 0xffff

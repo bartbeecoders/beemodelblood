@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tries ways of modelling by scripts, without a window: bending whole things, cages, shapes that flow together, gears and threads.
+# Tries ways of modelling by scripts, without a window: bending whole things, cages, shapes that flow together, gears, threads, and copies all over a hill.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 model="$PWD/build/beemodel"
@@ -57,3 +57,12 @@ has 'number "Teeth" 24'; has 'number "Module"'; has '0.048'; has 'Nut'; has 'Bol
 said="$(do_it gears --size 1000x800 --do 'wait 1; run time.go to=1; bench 2; shot k.ppm; run time.go to=60; bench 2; shot l.ppm')"
 ! same k.ppm l.ppm || fail "nothing turns: $said"
 echo "ok: gears come from the menu and fit, and turn each other"
+
+# Copies by the menu, as many as Properties says, and a small file.
+said="$(do_it --size 1280x1100 --do 'wait 1; run select.all; run object.delete; run object.add kind=Plane name=Field; run object.set size=30,30,1; wait 1; click Object; wait 1; reveal Scatter on it…; click Scatter on it…; wait 1; click Grass; wait 1; run app.tab name=Modifiers; wait 1; dump; bench 2; shot m.ppm; run object.scatter on=Field count=10000; wait 1; bench 2; shot n.ppm; run object.scatter on=Field; key ctrl+s; type ~/field; key Enter; wait 1')"
+has 'number "Copies" 2000'; has 'menu "Copies of" Tall grass'; has '10000 copies of Tall grass'
+! same m.ppm n.ppm || fail "more copies look the same: $said"
+[[ "$(stat -c %s field.bee)" -lt 100000 ]] || fail "the file is large: $(stat -c %s field.bee)"
+said="$(do_it field.bee --do 'run object.scatter on=Field; run render.set width=160 height=90 samples=2; run render.start device=CPU; run render.save path=~/field.png')"
+has '10000 copies'; [[ -s field.png ]] || fail "no picture: $said"
+echo "ok: copies come from the menu, 10,000 of them fit in a small file, and a picture shows them"

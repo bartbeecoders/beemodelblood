@@ -4,7 +4,7 @@ What each version of BeeModel in Blood brought. The number is in `BeeModel/app/s
 
 ## [0.50.0] - 2027-01-01
 
-More ways to model: bend whole things, let shapes flow into each other, and make gears, bolts and nuts.
+More ways to model: bend whole things, let shapes flow into each other, make gears, bolts and nuts, and cover a hill with grass and flowers.
 
 Bend whole things, as a house that dances with its door and windows. `./run.sh bend` shows it.
 
@@ -26,6 +26,13 @@ Gears that turn each other, and bolts with nuts that fit. `./run.sh gears` shows
 - A second gear comes beside the selected one with its teeth in the gaps, and in physics one that has a motor turns all the others, of 6 teeth or of 400.
 - A nut has as much room around the thread of its bolt as you ask for, so both can be 3D printed. Holes of gears are true cylinders in STEP files.
 - `object.gear` and `object.thread` for scripts and the assistant.
+
+Grass, flowers, stones and trees all over a hill. `./run.sh meadow` shows one with 10,000 tufts of grass.
+
+- Object, Scatter on it… puts them on the active object, from the library or what else is selected. Each is turned and sized a little differently. Properties, Modifiers changes how many, how large and where.
+- Nothing grows through a bench or a house, nor where somebody walks.
+- All copies share one mesh, in the view, in pictures, in the file and in GLB files, so thousands cost little. Apply makes an object of each.
+- `object.scatter on=Meadow like="Tall grass" count=10000` for scripts and the assistant.
 
 ## [0.47.0] - 2027-01-01
 

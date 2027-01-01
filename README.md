@@ -235,6 +235,22 @@ In physics a bolt is a plain pin and a nut a ring: they don't screw. Not yet: he
 In scripts: `run object.gear name=Large teeth=24 module=2 height=8 bore=5`, `run object.gear name=Small teeth=12 with=Large side=90`,
 `run object.thread kind=Bolt name=Bolt wide=8 long=25`, `run object.thread kind=Nut with=Bolt along=10 room=0.2`.
 
+### Grass, flowers and stones on a hill
+
+`./run.sh meadow` opens a hill with 10,000 tufts of grass, 900 flowers, rocks and birches, a bench, and Mika, for whom a way stays free.
+
+Select the ground, and Object, Scatter on it… has grass, flowers, mushrooms, rocks, bushes and trees from the library. To scatter something of your own, select it, then the ground with Shift,
+and choose "What else is selected"; what hangs on it goes along. Properties, Modifiers, Scatter has how many there are, how different in size and turn, how upright they are, where it
+is too steep for them, on which material of the ground, how far from each other, and the seed, which puts them elsewhere. Several things can share one ground.
+
+Nothing grows through a bench, a house or a path: a copy only stands where it has room. Nothing grows either where somebody walks by an action. What moves isn't in the way. Small flowers do
+grow under a bench that is high enough.
+
+All copies share one mesh, so 10,000 of them turn smoothly in the view, and a file keeps only the numbers. A GLB file has the mesh once too; OBJ, STL and STEP files have each copy in full.
+Apply, in Modifiers, makes an object of each copy, to move it by itself. Not yet: painting where they grow, several things in one Scatter, and grass that bends in the wind by itself.
+
+In scripts: `run object.scatter on=Meadow like="Tall grass" count=10000`, `run object.scatter on=Meadow what=Stone count=50 upright=0 sizes=0.6`, and again with other numbers to change it.
+
 ### Bending by commands
 
 In scripts: `run object.deform name=House way=Bend angle=40`, `run modifier.set name=House index=1 angle=-20`, `run key.insert what=Bend name=House frame=25 value=30`,
