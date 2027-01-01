@@ -30,7 +30,7 @@ fn parts_ending(quick: bool) -> str { if quick { ".draft.parts" } else { ".parts
 /// Videos that can be joined without being made anew: MP4 also for an MKV, whose own times are too coarse.
 priv fn Kind.piece(k: Kind) -> Kind { if k == .Webm { .Webm } else { .Mp4 } }
 priv fn Kind.ending(k: Kind) -> str { if k == .Webm { ".webm" } else { ".mp4" } }
-priv fn is_part(name: str) -> bool {
+fn is_part(name: str) -> bool {
     if name.len() < 34 || !name.is_char_boundary(32) || name[32..33] != "." { return false }
     for c in name[..32].chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
     true
@@ -38,7 +38,7 @@ priv fn is_part(name: str) -> bool {
 /// What isn't needed goes: pictures and what was left half done, and videos that end so. Files that aren't ours stay.
 priv fn clear_parts(folder: str, ending: str, needed: Vec<str>) needs { std.sys.Fs } {
     let .Ok(all) = try std.sys.Fs.list(folder) else { return }
-    for e in all { if e.kind == .File && is_part(e.name) && !needed.contains(e.name) && (e.name.ends_with(".png") || e.name.ends_with(".part") || e.name.ends_with(ending)) { let _ = try std.sys.Fs.remove("$folder/${e.name}") } }
+    for e in all { if e.kind == .File && is_part(e.name) && !needed.contains(e.name) && (e.name.ends_with(".png") || e.name.ends_with(".part") || e.name.ends_with(TAKEN) || e.name.ends_with(ending)) { let _ = try std.sys.Fs.remove("$folder/${e.name}") } }
 }
 priv fn show_queue(t: Tray, q: Vec<Batch>) needs { bee_window.Waker } {
     t.board.with { mut b => b.queue = q.clone() }
@@ -59,8 +59,12 @@ fn make_whole(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Came
     defer std.sys.Fs.close_quiet(move lock)
     if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { return .Err("another window is making the same film") }
     if w.fresh { clear_parts(folder, w.kind.ending(), []) }
+    // What is left of an earlier time, as after a crash, holds nobody back.
+    call_off(folder)
     let pieces = pieces_of(scene, how.case, w, marks)
-    make_pieces(t, id, move scene, eye, w, gpu, mut how, mut next, mut last, program, folder, pieces, heard)
+    let r = make_pieces(t, id, move scene, eye, w, gpu, mut how, mut next, mut last, program, folder, pieces, heard)
+    call_off(folder)
+    r
 }
 /// The mark of each frame of the film. Nothing is drawn for that, so it takes little. `None`: it was stopped.
 priv fn marks_of(t: Tray, id: u64, mut scene: bee_scene.Scene, eye: bee_scene.Camera, w: Wish, stop: bee_render.Halt) -> Option<Vec<str>> needs { bee_window.Waker, std.sys.Clock, std.tasks.Tasks } {
@@ -133,51 +137,73 @@ priv fn make_pieces(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scen
     let tone = scene.setup.tone.clone()
     let clean = scene.setup.denoise
     let began = std.sys.Clock.now()
-    for k in 0..pieces.len() {
-        if queue[k].stage == .Kept { continue }
-        queue[k].stage = .Works
-        queue[k].there = 0
-        show_queue(t, queue)
-        let bare = has_pictures(folder, pieces[k])
-        if bare { queue[k].there = queue[k].frames }
-        for i in 0..(if bare { 0 } else { pieces[k].marks.len() }) {
-            if stop.is_over() { break }
-            let file = "$folder/${pieces[k].marks[i]}.png"
-            if kind_of(file) != .Some(.File) {
-                reel.now = pieces[k].first + i.to_i32()
-                if !go_to_frame(mut scene, w, reel.now, stop) { break }
-                how.items = if pieces[k].sheets.is_empty() { [] } else { pieces[k].sheets[i].clone() }
-                last = expose(t, id, scene.clone(), eye, .Some(reel), gpu, mut how, mut next)
-                // Half a picture is none.
-                if stop.is_over() { break }
-                let .Some(e) = last else { break }
-                // Without what is written in it: that is laid over the video.
-                if write_picture(file, e.develop(tone, clean).to_png(), true) is .Err(why) { return .Err(why.clone()) }
-                reel.done += 1
-                let took = ((std.sys.Clock.now() - began).to_f64() / 1.0e9).to_f32()
-                reel.left = took / reel.done.to_f32() * (reel.many() - reel.kept - std.num.min(reel.done, reel.many() - reel.kept)).to_f32()
+    let who = computer()
+    call_others(folder, w.file, Call { version: VERSION.clone(), run: "${std.sys.Clock.wall().ns}-${std.sys.Process.pid()}", quick: scene.setup.quick, eye, shots: needs_of(folder, pieces, queue) })
+    // Those that are there now, also from others; and those that another was quicker to begin.
+    let got: Set<str> = Set.new()
+    let lost: Set<str> = Set.new()
+    let helpers: Vec<str> = []
+    loop {
+        let names = names_in(folder)
+        for m in due.items_view() { if names.contains("$m.png") { let _ = got.insert(m.clone()) } }
+        reel.done = got.len()
+        let all = true
+        for k in 0..pieces.len() {
+            if queue[k].stage == .Kept || queue[k].stage == .Done { continue }
+            let bare = has_pictures(folder, pieces[k])
+            queue[k].there = if bare { queue[k].frames } else { [1u8 for m in pieces[k].marks if names.contains("$m.png")].len() }
+            if queue[k].there < queue[k].frames {
+                all = false
+                continue
             }
-            queue[k].there = i + 1
+            queue[k].stage = .Works
             show_queue(t, queue)
+            if !bare && encode_piece(program, folder, pieces[k], w, scene.film.rate) is .Some(why) { return .Err("${queue[k].name}: $why") }
+            if !pieces[k].written.is_empty() {
+                how.items = []
+                if write_on_piece(t, mut how, program, folder, pieces[k], w, scene.film.rate, size) is .Some(why) { return .Err("${queue[k].name}: $why") }
+            }
+            queue[k].stage = .Done
+            show_queue(t, queue)
+            // Its pictures take much more room than it does.
+            let later: Set<str> = Set.new()
+            for o in k + 1..pieces.len() { if queue[o].stage != .Kept && queue[o].stage != .Done && !has_pictures(folder, pieces[o]) { for m in pieces[o].marks { let _ = later.insert(m.clone()) } } }
+            if !bare { for m in pieces[k].marks { if !later.contains(m) { let _ = try std.sys.Fs.remove("$folder/$m.png") } } }
         }
-        if queue[k].there < queue[k].frames {
+        if all { break }
+        for n in takers(folder, names) { if !helpers.contains(n) { helpers.push(n.clone()) } }
+        t.board.with { mut b => b.helpers = helpers.clone() }
+        let .Some((k, i)) = next_picture(pieces, queue, names, lost) else { break }
+        let mark = pieces[k].marks[i].clone()
+        let free = !names.contains("$mark$TAKEN") && !lost.contains(mark)
+        if free && !stop.is_over() && !take_frame(folder, mark, who) {
+            let _ = lost.insert(mark)
+            continue
+        }
+        for q in 0..queue.len() { if queue[q].stage == .Works { queue[q].stage = .Waits } }
+        queue[k].stage = .Works
+        show_queue(t, queue)
+        reel.now = pieces[k].first + i.to_i32()
+        let there = !stop.is_over() && go_to_frame(mut scene, w, reel.now, stop)
+        if there {
+            how.items = if pieces[k].sheets.is_empty() { [] } else { pieces[k].sheets[i].clone() }
+            last = expose(t, id, scene.clone(), eye, .Some(reel), gpu, mut how, mut next)
+        }
+        // Half a picture is none.
+        if !there || stop.is_over() || last.is_none() {
             let n = [q for q in 0..queue.len() if queue[q].stage == .Kept || queue[q].stage == .Done].len()
             queue[k].stage = .Waits
             show_queue(t, queue)
             return .Ok("Stopped at frame ${reel.now}: $n of ${pieces.len()} shots are done. To make it again goes on from there")
         }
-        if !bare && encode_piece(program, folder, pieces[k], w, scene.film.rate) is .Some(why) { return .Err("${queue[k].name}: $why") }
-        if !pieces[k].written.is_empty() {
-            how.items = []
-            if write_on_piece(t, mut how, program, folder, pieces[k], w, scene.film.rate, size) is .Some(why) { return .Err("${queue[k].name}: $why") }
-        }
-        queue[k].stage = .Done
-        show_queue(t, queue)
-        // Its pictures take much more room than it does.
-        let later: Set<str> = Set.new()
-        for o in k + 1..pieces.len() { if queue[o].stage != .Kept && !has_pictures(folder, pieces[o]) { for m in pieces[o].marks { let _ = later.insert(m.clone()) } } }
-        if !bare { for m in pieces[k].marks { if !later.contains(m) { let _ = try std.sys.Fs.remove("$folder/$m.png") } } }
+        // Without what is written in it: that is laid over the video.
+        if last is .Some(e) && write_picture("$folder/$mark.png", e.develop(tone, clean).to_png(), true) is .Err(why) { return .Err(why.clone()) }
+        if free { leave_frame(folder, mark) }
+        let _ = got.insert(mark)
+        let took = ((std.sys.Clock.now() - began).to_f64() / 1.0e9).to_f32()
+        reel.left = took / got.len().to_f32() * (due.len() - got.len()).to_f32()
     }
+    call_off(folder)
     pin(t, Progress { id, stage: .Works, reel: .Some(Reel { ends: true, ..reel }) })
     if join_pieces(program, folder, pieces, w, heard) is .Some(why) { return .Err(why.clone()) }
     let needed: Vec<str> = []
@@ -190,7 +216,24 @@ priv fn make_pieces(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scen
     }
     let n = frames_in(pieces)
     let same = if kept == 0 { "" } else if kept == pieces.len() { "; no shot looks otherwise than before" } else { "; $kept of ${pieces.len()} shots were there already" }
-    .Ok("The film is ready: ${w.path} with $n frame${if n == 1 { "" } else { "s" }}$same")
+    let helped = if helpers.is_empty() { "" } else { "; ${std.text.join(helpers, " and ")} helped" }
+    .Ok("The film is ready: ${w.path} with $n frame${if n == 1 { "" } else { "s" }}$same$helped")
+}
+/// What others may make: each shot that isn't done, and has no video.
+priv fn needs_of(folder: str, pieces: Vec<Piece>, queue: Vec<Batch>) -> Vec<Lack> needs { std.sys.Fs } { [Lack { video: pieces[k].name.clone(), first: pieces[k].first, marks: pieces[k].marks.clone() } for k in 0..pieces.len() if queue[k].stage != .Kept && !has_pictures(folder, pieces[k])] }
+/// The next picture to make: one that nobody has begun, or else one that another has, as that computer may be slow, or off. Gives its shot, and its place there.
+priv fn next_picture(pieces: Vec<Piece>, queue: Vec<Batch>, names: Set<str>, lost: Set<str>) -> Option<(u64, u64)> {
+    let taken: Option<(u64, u64)> = .None
+    for k in 0..pieces.len() {
+        if queue[k].stage == .Kept || queue[k].stage == .Done || queue[k].there == queue[k].frames { continue }
+        for i in 0..pieces[k].marks.len() {
+            let m: view str = pieces[k].marks[i]
+            if names.contains("$m.png") { continue }
+            if !names.contains("$m$TAKEN") && !lost.contains(m) { return .Some((k, i)) }
+            if taken.is_none() { taken = .Some((k, i)) }
+        }
+    }
+    taken
 }
 priv fn frames_in(pieces: Vec<Piece>) -> u64 {
     let n: u64 = 0

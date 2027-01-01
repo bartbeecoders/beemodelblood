@@ -12,6 +12,8 @@
 #   ./run.sh faces            a little film of three who talk, with moving mouths, moods and blinking: Shift+Space plays it
 #   ./run.sh voices             the same film to be heard: spoken lines, somebody who tells it, and music; Shift+Space plays it
 #   ./run.sh effects            a little film of footsteps on five floors and of things that fall, heard by themselves, with music that makes room: Shift+Space plays it
+#   ./run.sh make-film FILE.bee FILM.mp4 [quality=Draft]   make the film of that scene here in the terminal, without a window; a word as draft or film, in place of the file, takes that example
+#   ./run.sh help-film FOLDER   on another computer: make some of the pictures of a film, in a folder that both computers see
 #   ./run.sh cartoon            the same film, drawn: flat colours and lines of ink; Properties, Material, Cartoon changes that
 #   ./run.sh draft              that drawn film again, as a draft: F12 makes a picture in about a second, and Render, Film… the whole film many times sooner
 #   ./run.sh youtube            the same film, with Properties at the folder for YouTube: Make the folder makes it, with all that goes with it
@@ -70,6 +72,7 @@
 #   ./run.sh stepping           test footsteps, bumps and music that makes room, without a window (tools/test_effects.sh)
 #   ./run.sh drawing            test the cartoon look, without a window (tools/test_cartoon.sh)
 #   ./run.sh drafting           test drafts in pictures and films, and compare them with what rays make, without a window (tools/test_draft.sh)
+#   ./run.sh leaving            test films that are made in the background, and by several computers, without a window (tools/test_leaving.sh)
 #   ./run.sh publishing         test where things come from, credits and the folder for YouTube, without a window (tools/test_youtube.sh)
 #   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
 #   ./run.sh boning             test bones in BeeModel, without a window (tools/test_bones.sh)
@@ -133,6 +136,8 @@ build_model() { blood build beemodel.main -o build/beemodel; }
 case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
+    make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
+    help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
     titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | sets | actions | hands | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
@@ -160,6 +165,7 @@ case "$what" in
     shooting) build_model; tools/test_camera.sh ;;
     titling) build_model; tools/test_titles.sh "$@" ;;
     drafting) build_model; tools/test_draft.sh ;;
+    leaving) build_model; tools/test_leaving.sh ;;
     drawing) build_model; tools/test_cartoon.sh ;;
     talking) build_model; tools/test_faces.sh ;;
     acting) build_model; tools/test_actions.sh ;;

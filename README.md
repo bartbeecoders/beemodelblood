@@ -406,6 +406,29 @@ a thin pane. It is good enough to see how a film goes.
 The page for a film asks for it as well, for that film alone. The shots of a draft are kept in a folder of their own, `NAME.draft.parts`, so a final film doesn't have to be made again after a draft, nor the other way round. In a script that is
 `run render.set quality=Draft`, and `quality=Draft` or `Final` with `render.start`, `render.film` and `render.package` is for that one alone. `./run.sh drafting` tests all this.
 
+### In the background
+
+Made, on the page that Render, Make a film… opens, is In this window or In the background. In the background another program makes it, which goes on when you close BeeModel. It takes the scene as it is at that moment, so you can go on
+changing it. It uses what the computer has to spare, and several films go one after another. Properties, Render, In the background lists them and says how far they are: Stop keeps the finished pictures, Go on goes on from there, also after the computer was turned
+off, and Remove only takes the line away, never the film. The folder for YouTube has Make it in the background too. In a script that is `run render.leave path=~/x.mp4`, with the values of `render.film` and `youtube=true` for the folder;
+`render.left` lists them, and `render.left_stop`, `render.left_again` and `render.left_forget` take the number of one.
+
+A window isn't needed at all, nor a desktop or a graphics card:
+
+    ./run.sh make-film scene.bee film.mp4                  # also quality=Draft, device=CPU, start=1 end=50, youtube
+    ./run.sh make-film draft ~/cookie.mp4                  # one of the examples by its word
+
+It says how far it is. Ctrl+C keeps what is finished, and the same command goes on with it. It doesn't write over a film that is there, unless with `replace=true`.
+
+### With several computers
+
+Other computers can help with a film of shots, on the page, in the background or in the terminal. They need a folder that all of them see, by NFS, Samba or sshfs for example, and the same version of BeeModel. Start the film into that folder, and on each other computer:
+
+    ./run.sh help-film /shared/folder                      # the folder that the film goes into
+
+It waits for films there, makes some of their pictures and goes on with the next film, until Ctrl+C. The first computer divides nothing and waits for nobody: each takes a picture that nobody has begun, and what a computer leaves when it is turned off, another one makes. The scene goes
+along with its pictures, so a helper needs no files of yours. The film is the same as made by one. `./run.sh leaving` tests all this.
+
 ### Ready for YouTube
 
 `./run.sh youtube` opens the film about the cookie with these two parts of Properties, Film, in sight.

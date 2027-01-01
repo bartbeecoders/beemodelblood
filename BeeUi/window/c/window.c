@@ -66,6 +66,12 @@ void bee_wake(void) { int fd = wake_fd; uint64_t one = 1; if (fd >= 0) while (wr
 static _Atomic int was_told;
 static void told(int sig) { (void)sig; int e = errno; was_told = 1; bee_wake(); errno = e; }
 int32_t bee_told(void) { return was_told; }
+void bee_heed(void) {
+    struct sigaction a = {.sa_handler = told, .sa_flags = SA_RESETHAND | SA_RESTART};
+    const int ends[3] = {SIGTERM, SIGINT, SIGHUP};
+    // One that is ignored stays so, as under nohup.
+    for (int i = 0; i < 3; i++) { struct sigaction was; if (!sigaction(ends[i], 0, &was) && was.sa_handler != SIG_IGN) sigaction(ends[i], &a, 0); }
+}
 static int32_t ring[1024][4];
 static unsigned ring_head, ring_n;
 bool bee_push(int kind, int a, int b, int c) {
@@ -271,12 +277,7 @@ int32_t bee_open(const uint8_t *title, size_t n, int32_t w, int32_t h, int32_t h
     bee_w = w < 1 ? 1 : w > 8192 ? 8192 : w; bee_h = h < 1 ? 1 : h > 8192 ? 8192 : h;
     bee_headless = headless != 0;
     sized();
-    if (!bee_headless) {
-        struct sigaction a = {.sa_handler = told, .sa_flags = SA_RESETHAND | SA_RESTART};
-        const int ends[3] = {SIGTERM, SIGINT, SIGHUP};
-        // One that is ignored stays so, as under nohup.
-        for (int i = 0; i < 3; i++) { struct sigaction was; if (!sigaction(ends[i], 0, &was) && was.sa_handler != SIG_IGN) sigaction(ends[i], &a, 0); }
-    }
+    if (!bee_headless) bee_heed();
     signal(SIGPIPE, SIG_IGN); // who reads our clipboard may stop halfway
     if (!bee_headless) {
         bee_display = wl_display_connect(0);

@@ -1,0 +1,216 @@
+/// Several computers at one film. Who makes a film of shots puts a call into the folder of its shots: the scene, and a list of the pictures that are
+/// needed, by their marks. Another BeeModel that sees this folder makes some of them: `beemodel --help-film FOLDER`. All have a picture's mark for its name, so
+/// it doesn't matter who made it. Who begins one leaves a note beside it, so that the others take the next one. Such a note
+/// is no lock: at worst two make the same picture. So nobody waits for a computer that was turned off.
+namespace beemodel
+
+const CALL: str = "frames.txt"
+const CALLED_SCENE: str = "scene.bee"
+const TAKEN: str = ".taken"
+/// What is written there. `run`: another one with each call. `eye`: who looks where a shot has no camera.
+struct Call { version: str = "", run: str = "", quick: bool = false, eye: bee_scene.Camera, shots: Vec<Lack> = [] }
+/// A shot: what its video will be called, after which nothing is needed for it; its first frame in the film; and the marks of its frames.
+struct Lack { video: str, first: i32, marks: Vec<str> }
+
+fn Call.write(c: Call) -> str {
+    let e = c.eye
+    let out = "BeeModel ${c.version}\nrun ${c.run}\ndraft ${c.quick}\neye ${e.target.x} ${e.target.y} ${e.target.z} ${e.distance} ${e.yaw} ${e.pitch} ${e.roll} ${e.fov} ${if e.flat { 1u8 } else { 0 }} ${e.near}\n"
+    for s in c.shots {
+        out.push("shot ${s.video} ${s.first}\n")
+        for m in s.marks { out.push("$m\n") }
+    }
+    "${out}end\n"
+}
+/// `None`: it isn't one, or not all of it is there yet.
+fn Call.read(text: str) -> Option<Call> {
+    let l = text.lines()
+    if l.len() < 5 || !l[0].starts_with("BeeModel ") || !l[1].starts_with("run ") || !l[2].starts_with("draft ") || !l[3].starts_with("eye ") || l[l.len() - 1] != "end" { return .None }
+    let eye = l[3][4..].clone()
+    let n = [std.num.parse_f32(w) ?? std.f32.NAN for w in eye.split(" ")]
+    if n.len() != 10 || n.any({ v => !v.is_finite() }) { return .None }
+    let c = Call {
+        version: l[0][9..].clone(), run: l[1][4..].clone(), quick: l[2] == "draft true"
+        eye: bee_scene.Camera { target: bee_scene.Vec3.new(n[0], n[1], n[2]), distance: n[3], yaw: n[4], pitch: n[5], roll: n[6], fov: n[7], flat: n[8] != 0.0, near: n[9] }
+    }
+    for k in 4..l.len() - 1 {
+        if l[k].starts_with("shot ") {
+            let w = l[k].split(" ")
+            if w.len() != 3 || !is_part(w[1]) { return .None }
+            let .Some(first) = (try std.num.parse_i32(w[2])).ok() else { return .None }
+            c.shots.push(Lack { video: w[1].clone(), first, marks: [] })
+        } else {
+            // It becomes the name of a file.
+            if c.shots.is_empty() || !is_part("${l[k]}.png") { return .None }
+            c.shots[c.shots.len() - 1].marks.push(l[k].clone())
+        }
+    }
+    .Some(c)
+}
+
+/// What this computer is called.
+fn computer() -> str needs { std.sys.Fs } {
+    let name = (try std.sys.Fs.read_text("/proc/sys/kernel/hostname")).ok() ?? ""
+    let out = bee_ops.on_a_line(name, 60).trim().clone()
+    if out.is_empty() { "another computer" } else { out }
+}
+/// All that is in the folder now. It is asked once for each picture, as a disk of another computer is slow to tell of files one by one.
+fn names_in(folder: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    if (try std.sys.Fs.list(folder)).ok() is .Some(all) { for e in all { let _ = out.insert(e.name.clone()) } }
+    out
+}
+/// Leaves the note for that picture. `false`: another one is there.
+fn take_frame(folder: str, mark: str, who: str) -> bool needs { std.sys.Fs } {
+    match move try std.sys.Fs.open("$folder/$mark$TAKEN", .CreateNew) {
+        .Ok(f) => {
+            let _ = try std.sys.Fs.write_all(f, std.bytes.of_str(who))
+            std.sys.Fs.close_quiet(move f)
+            true
+        }
+        // Without notes it goes on as well.
+        .Err(e) => e.kind != .Exists
+    }
+}
+fn leave_frame(folder: str, mark: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove("$folder/$mark$TAKEN") }
+/// Who left notes there.
+fn takers(folder: str, names: Set<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for n in names.items_view() {
+        if !n.ends_with(TAKEN) || !is_part(n) { continue }
+        let who = (try std.sys.Fs.read_text("$folder/$n")).ok() ?? ""
+        who = bee_ops.on_a_line(who, 60)
+        if !who.is_empty() && !out.contains(who) { out.push(who) }
+    }
+    out
+}
+/// Asks others for these pictures. The scene comes first, as the list says that all is there.
+fn call_others(folder: str, scene: Vec<u8>, c: Call) needs { std.sys.Fs } {
+    if scene.is_empty() || c.shots.is_empty() { return }
+    if (try std.sys.Fs.write("$folder/$CALLED_SCENE", scene.clone())).is_err() { return }
+    let _ = write_picture("$folder/$CALL", std.bytes.of_str(c.write()), true)
+}
+/// Nobody is needed any more.
+fn call_off(folder: str) needs { std.sys.Fs } {
+    for n in [CALL, CALLED_SCENE] { let _ = try std.sys.Fs.remove("$folder/$n") }
+    for n in names_in(folder).items_view() { if n.ends_with(TAKEN) && is_part(n) { let _ = try std.sys.Fs.remove("$folder/$n") } }
+}
+/// Which call is there now, by its `run`; "": none.
+fn call_in(folder: str) -> str needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("$folder/$CALL")).ok() ?? ""
+    for l in text.lines() { if l.starts_with("run ") { return l[4..].clone() } }
+    ""
+}
+/// The folders with a call in them: this one, those in it, or those beside a film of that name.
+fn calls_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    if Kind.of(folder).is_some() {
+        let both: Vec<str> = []
+        for q in [false, true] { if kind_of("${parts_folder(folder, q)}/$CALL") == .Some(.File) { both.push(parts_folder(folder, q)) } }
+        return both
+    }
+    if kind_of("$folder/$CALL") == .Some(.File) { return [folder.clone()] }
+    let out: Vec<str> = []
+    if (try std.sys.Fs.list(folder)).ok() is .Some(all) { for e in all { if e.name.ends_with(".parts") && kind_of("$folder/${e.name}/$CALL") == .Some(.File) { out.push("$folder/${e.name}") } } }
+    out
+}
+
+/// After so many seconds in which nothing came, whoever called is taken to be gone.
+const CALLER_GONE: u64 = 600
+/// On the thread that makes pictures: makes those that nobody has begun, until none are needed. The window ends it when the call is off.
+fn help_film(t: Tray, id: u64, folder: str, gpu: Option<bool>, mut how: How, mut next: Option<Order>, mut last: Option<bee_render.Exposed>) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let said = help_with(t, id, folder, gpu, mut how, mut next, mut last)
+    let now = t.board.with { mut b =>
+        b.saved = .Some(said.clone())
+        b.now
+    }
+    now.id = id
+    now.stage = if said.is_ok() { .Done } else { .Stopped }
+    now.reel = .None
+    pin(t, now)
+}
+priv fn help_with(t: Tray, id: u64, folder: str, gpu: Option<bool>, mut how: How, mut next: Option<Order>, mut last: Option<bee_render.Exposed>) -> Result<str, str> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let text = (try std.sys.Fs.read_text("$folder/$CALL")).ok() ?? ""
+    let .Some(c) = Call.read(text) else { return .Err("there is no list of pictures in $folder") }
+    if c.version != VERSION { return .Err("that film is made by BeeModel ${c.version}, and this is $VERSION: only the same one makes the same pictures") }
+    let .Some(data) = (try std.sys.Fs.read("$folder/$CALLED_SCENE")).ok() else { return .Err("$folder/$CALLED_SCENE can't be read") }
+    let file = match try bee_files.read(data) { .Ok(f) => f.clone(), .Err(w) => return .Err("$folder/$CALLED_SCENE: ${w.says()}") }
+    let scene = bee_scene.Scene.of(file)
+    scene.setup.quick = c.quick
+    how.develop(how.turn, scene.setup.tone, scene.setup.denoise)
+    if c.quick { scene.setup = bee_render.for_drawing(scene.setup) }
+    how.items = []
+    scene.sounds = []
+    let stop = bee_render.Halt.of(t.ended, id)
+    let tone = scene.setup.tone.clone()
+    let clean = scene.setup.denoise
+    let who = computer()
+    let all: i32 = 1
+    for s in c.shots { all = std.num.max(all, s.first + s.marks.len().to_i32() - 1) }
+    let w = Wish { path: folder.clone(), kind: .Mp4, first: 1, last: all, shots: true, again: true, programs: "" }
+    let reel = Reel { first: 1, last: all, now: 1 }
+    let lost: Set<str> = Set.new()
+    let had: u64 = 0
+    let still: u64 = 0
+    while !stop.is_over() {
+        let names = names_in(folder)
+        if !names.contains(CALL) { break }
+        let .Some(f) = free_frame(c, names, lost) else {
+            // Somebody who stops may still leave one to us.
+            still = if names.len() == had { still + 1 } else { 0 }
+            had = names.len()
+            if still >= CALLER_GONE { break }
+            pin(t, Progress { id, stage: .Works, reel: .Some(Reel { looks: true, ..reel }) })
+            std.sys.Clock.sleep(std.time.millis(1000))
+            continue
+        }
+        still = 0
+        if !take_frame(folder, f.1, who) {
+            let _ = lost.insert(f.1.clone())
+            continue
+        }
+        reel.now = f.0
+        if go_to_frame(mut scene, w, f.0, stop) { last = expose(t, id, scene.clone(), eye_of_call(c), .Some(reel), gpu, mut how, mut next) }
+        // Half a picture is none, and one that isn't needed any more would only lie there.
+        let wrong: Option<str> = .None
+        if !stop.is_over() && last is .Some(e) && call_in(folder) == c.run {
+            if write_picture("$folder/${f.1}.png", e.develop(tone, clean).to_png(), true) is .Err(why) && kind_of("$folder/${f.1}.png") != .Some(.File) { wrong = .Some(why.clone()) } else { reel.done += 1 }
+        }
+        leave_frame(folder, f.1)
+        if wrong is .Some(why) { return .Err(why.clone()) }
+    }
+    .Ok("Made ${reel.done} picture${if reel.done == 1 { "" } else { "s" }} for ${name_of(folder)}")
+}
+priv fn eye_of_call(c: Call) -> bee_scene.Camera { c.eye }
+/// The next one that isn't there and that nobody has begun: its frame, and its mark. `lost`: another was quicker, though the folder didn't say so yet.
+fn free_frame(c: Call, names: Set<str>, lost: Set<str>) -> Option<(i32, str)> {
+    for s in c.shots {
+        if names.contains(s.video) { continue }
+        for i in 0..s.marks.len() { if !names.contains("${s.marks[i]}.png") && !names.contains("${s.marks[i]}$TAKEN") && !lost.contains(s.marks[i]) { return .Some((s.first + i.to_i32(), s.marks[i].clone())) } }
+    }
+    .None
+}
+
+test "a call says what it was given, and no half of one is taken" {
+    let a = bee_render.short_mark([1])
+    let b = bee_render.short_mark([2])
+    let eye = bee_scene.Camera { target: bee_scene.Vec3.new(0.1, -2.5, 1.0e-7), yaw: 12.345678, flat: true, near: 0.25, ..bee_scene.Camera.new() }
+    let c = Call { version: "1.2.3", run: "7-8", quick: true, eye, shots: [Lack { video: "$a.mp4", first: 1, marks: [a.clone(), b.clone()] }, Lack { video: "$b.mp4", first: 3, marks: [b.clone()] }] }
+    let text = c.write()
+    let .Some(r) = Call.read(text) else { assert false; return }
+    assert r.write() == text && r.eye == eye && r.quick && r.version == "1.2.3" && r.run == "7-8" && r.shots.len() == 2 && r.shots[1].first == 3
+    assert Call.read(text[..text.len() - 4]).is_none() && Call.read("").is_none()
+    // A name that leads elsewhere is none.
+    assert Call.read(text.replace("\n$b\n", "\n../../$b\n")).is_none()
+    // One after the other, and none of a shot that is done.
+    let none: Set<str> = Set.new()
+    assert free_frame(r, none, none) == .Some((1, a.clone()))
+    let some: Set<str> = Set.new()
+    let _ = some.insert("$a.png")
+    assert free_frame(r, some, none) == .Some((2, b.clone()))
+    let _ = some.insert("$b$TAKEN")
+    assert free_frame(r, some, none).is_none()
+    let done: Set<str> = Set.new()
+    let _ = done.insert("$a.mp4")
+    assert free_frame(r, done, none) == .Some((3, b.clone()))
+    let _ = done.insert("$b.mp4")
+    assert free_frame(r, done, none).is_none()
+}

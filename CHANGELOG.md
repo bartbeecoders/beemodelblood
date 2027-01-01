@@ -2,6 +2,18 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.28.0] - 2027-01-01
+
+A film can be left rendering: in the background, in a terminal, or by several computers together.
+
+- Made, on the page for a film, is In this window or In the background. In the background it goes on when BeeModel is closed, and you can go on changing the scene. Several films go one after another.
+- Properties, Render, In the background says how far each is, with Stop and Go on. One that was cut off, as by a power cut, goes on from its finished pictures.
+- The folder for YouTube can be made in the background as well.
+- `./run.sh make-film scene.bee film.mp4` makes a film in a terminal, on a computer without a desktop too.
+- `./run.sh help-film FOLDER` on another computer makes some of the pictures, when both see the folder that the film goes into. Nobody waits for a computer that is turned off.
+- `render.leave`, `render.left`, `render.left_stop`, `render.left_again` and `render.left_forget` for scripts and the assistant.
+- The cat's whiskers are whole in rendered pictures; their ends were torn. A cat that is already in a saved film stays as it is until it is added again.
+
 ## [0.27.0] - 2027-01-01
 
 Drafts: a cartoon is rendered about ten times sooner, and looks nearly the same. `./run.sh draft` opens the drawn film about the cookie with its pictures set to Draft.
