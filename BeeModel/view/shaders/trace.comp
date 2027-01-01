@@ -78,21 +78,29 @@ vec3 facet(vec3 v, float a, vec2 u) {
     return dot(h, h) > 0.0 ? normalize(h) : vec3(0, 0, 1);
 }
 bool bent(vec3 v, vec3 h, float e, out vec3 to) { float c = dot(v, h), k = 1.0 - (1.0 - c * c) / (e * e); if (k <= 0.0) return false; to = normalize(h * (c / e - sqrt(k)) - v / e); return true; }
-struct Skin { vec3 from, matt, base, metal_more, tint, odds; float a, metal, clear_more, ior, solid, glass, under, e, more, coat, coat_a, coat_more; } skin;
-void skin_of(Matter m, vec3 base, vec3 from, float blur, bool outside) {
+struct Skin { vec3 from, matt, base, metal_more, tint, odds; float deep, ask_deep, a, metal, clear_more, ior, solid, glass, under, e, more, coat, coat_a, coat_more; } skin;
+void skin_of(Matter m, vec3 base, vec3 from, float blur, bool outside, bool deep) {
     from.z = max(from.z, 1e-4);
     float a = max(alpha(m.glow.w), blur), r = sqrt(a), metal = m.base.w, glass = (1.0 - metal) * m.clear.y, solid = 1.0 - metal - glass, coat = m.clear.z, coat_a = 1.0, coat_back = 0.0;
     if (coat > 0.0) { coat_a = max(alpha(m.clear.w), blur); coat_back = coat * look(VARNISHED, from.z, sqrt(coat_a)); }
     float under = 1.0 - coat_back, clear_part = solid > 0.0 ? look(uint(m.more.y), from.z, r) : 0.0;
-    skin.matt = base * (max(solid, 0.0) * (1.0 - clear_part) * under);
+    const float body = max(solid, 0.0) * (1.0 - clear_part) * under, into = deep ? m.deep.w : 0.0;
+    skin.matt = base * (body * (1.0 - into)); skin.deep = body * into;
     skin.metal_more = metal > 0.0 ? again(from.z, r, base + (1.0 - base) / 21.0) : vec3(0);
-    float edge = pow(max(1.0 - from.z, 0.0), 5.0), s = under * (metal * (bright(base) * (1.0 - edge) + edge) + max(solid, 0.0) * clear_part), d = bright(skin.matt), g = under * glass, sum = s + d + g + coat_back;
+    float edge = pow(max(1.0 - from.z, 0.0), 5.0), s = under * (metal * (bright(base) * (1.0 - edge) + edge) + max(solid, 0.0) * clear_part), d = bright(skin.matt), g = under * glass, w = bright(base) * skin.deep, sum = s + d + g + w + coat_back;
     vec4 v = vec4(coat_back, g, s, d), odds = mix(sum <= 0.0 ? vec4(0.1) : max(v / sum, 0.1), vec4(0), lessThanEqual(v, vec4(0)));
-    float all = dot(odds, vec4(1));
+    const float in_ = w <= 0.0 ? 0.0 : sum <= 0.0 ? 0.1 : max(w / sum, 0.1);
+    float all = dot(odds, vec4(1)) + in_;
+    skin.ask_deep = all > 0.0 ? in_ / all : 0.0;
     skin.odds = all > 0.0 ? odds.xyz / all : vec3(0, 0, 1);
     skin.from = from; skin.a = a; skin.metal = metal; skin.base = base; skin.clear_more = solid > 0.0 ? again(from.z, r, vec3(clear_all(m.clear.x))).x : 1.0; skin.ior = m.clear.x; skin.solid = max(solid, 0.0); skin.glass = glass; skin.under = under;
     skin.e = outside ? m.clear.x : 1.0 / m.clear.x; skin.tint = sqrt(base); skin.more = glass > 0.0 ? 1.0 / look(uint(outside ? m.more.z : m.more.w), from.z, r) : 1.0;
     skin.coat = coat; skin.coat_a = coat_a; skin.coat_more = coat > 0.0 ? again(from.z, sqrt(coat_a), vec3(clear_all(VARNISH))).x : 1.0;
+}
+// What is seen where light comes out again.
+void paper() {
+    skin.from = vec3(0, 0, 1); skin.matt = skin.base = skin.tint = vec3(1); skin.metal_more = skin.odds = vec3(0); skin.deep = skin.ask_deep = 0.0; skin.a = skin.clear_more = skin.under = skin.more = skin.coat_a = skin.coat_more = 1.0;
+    skin.metal = skin.solid = skin.glass = skin.coat = 0.0; skin.ior = skin.e = 1.5;
 }
 vec3 shine(float c) {
     float e = pow(max(1.0 - c, 0.0), 5.0);
@@ -118,7 +126,7 @@ vec3 eval(vec3 to, out float often) {
     }
     if (!(to.z > 0.0)) return vec3(0);
     vec3 f = skin.matt * (to.z / PI);
-    often = max(1.0 - coat - glass - shiny, 0.0) * to.z / PI;
+    often = max(1.0 - coat - glass - shiny - skin.ask_deep, 0.0) * to.z / PI;
     vec3 h = normalize(from + to);
     float c = max(dot(from, h), 0.0), d = many(h, skin.a) / (4.0 * from.z), s = d * shade(from, to, skin.a), o = d * shade_one(from, skin.a);
     if (shiny > 0.0) { f += shine(c) * (s * skin.under); often += shiny * o; }
@@ -318,15 +326,11 @@ struct Spot { vec3 at, flat_, looks, round, tint; uint matter, lamp; bool outsid
 // Which rays, as in stage.rt: from the camera, on from a matt surface, to a light, back as from a mirror, through glass.
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Places { vec2 v[]; };
 const uint CAMERA = 1u, MATT = 2u, SHADOW = 4u, MIRROR = 8u, THROUGH = 16u, ANY = MATT | MIRROR | THROUGH;
-bool meet(vec3 from, vec3 dir, float far, uint rays, out Spot s) {
-    rayQueryEXT q;
-    rayQueryInitializeEXT(q, accelerationStructureEXT(job.tree), gl_RayFlagsOpaqueEXT, rays, from, 0.0, dir, far);
-    while (rayQueryProceedEXT(q)) {}
-    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
-    s.thing = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
-    Thing o = Things(job.things).v[s.thing];
-    uint t = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) * 3;
-    vec2 uv = rayQueryGetIntersectionBarycentricsEXT(q, true);
+// What is known of a place: on which thing, which triangle of that, where on it, and how far along `dir`.
+void spot_of(uint thing, uint triangle, vec2 uv, float far, vec3 dir, out Spot s) {
+    s.thing = thing;
+    Thing o = Things(job.things).v[thing];
+    uint t = triangle * 3;
     Words tri = Words(o.triangles); Vertices v = Vertices(o.vertices);
     vec4 a = v.v[tri.v[t]], b = v.v[tri.v[t + 1]], c = v.v[tri.v[t + 2]];
     vec3 e = b.xyz - a.xyz, g = c.xyz - a.xyz, local = a.xyz + e * uv.x + g * uv.y, n = cross(e, g), off = vec3(0);
@@ -350,7 +354,7 @@ bool meet(vec3 from, vec3 dir, float far, uint rays, out Spot s) {
     float k = -dot(s.looks, dir);
     if (k < 0.01) { s.looks = normalize(s.looks + dir * (k - 0.01)); if (dot(s.looks, s.flat_) <= 0.0 && o.round != 3u) s.looks = s.flat_; }
     float big = max(max(most(o.to0.xyz), most(o.to1.xyz)), most(o.to2.xyz));
-    s.matter = o.matter; s.lamp = o.lamp; s.round = s.at + off; s.far = rayQueryGetIntersectionTEXT(q, true);
+    s.matter = o.matter; s.lamp = o.lamp; s.round = s.at + off; s.far = far;
     s.slack = (most(s.at) + (most(a.xyz) + most(e) + most(g)) * big) * 1e-6 + 1e-9;
     s.alpha = Matters(job.matters).v[o.matter].more.x;
     s.tint = vec3(1);
@@ -361,6 +365,22 @@ bool meet(vec3 from, vec3 dir, float far, uint rays, out Spot s) {
         vec4 t = textureLod(pictures[nonuniformEXT(cover_picture(o.cover) - 1u)], vec2(p.x, 1.0 - p.y), 0.0);
         s.tint = t.rgb; s.alpha *= t.a;
     }
+}
+bool meet(vec3 from, vec3 dir, float far, uint rays, out Spot s) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, accelerationStructureEXT(job.tree), gl_RayFlagsOpaqueEXT, rays, from, 0.0, dir, far);
+    while (rayQueryProceedEXT(q)) {}
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
+    spot_of(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true), uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)), rayQueryGetIntersectionBarycentricsEXT(q, true), rayQueryGetIntersectionTEXT(q, true), dir, s);
+    return true;
+}
+// The same, but of one object alone.
+bool inner(vec3 from, vec3 dir, float far, uint owner, out Spot s) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, accelerationStructureEXT(job.tree), gl_RayFlagsNoOpaqueEXT, 0xffu, from, 0.0, dir, far);
+    while (rayQueryProceedEXT(q)) if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT && Things(job.things).v[rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)].own.x == owner) rayQueryConfirmIntersectionEXT(q);
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT) return false;
+    spot_of(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true), uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)), rayQueryGetIntersectionBarycentricsEXT(q, true), rayQueryGetIntersectionTEXT(q, true), dir, s);
     return true;
 }
 bool sees(vec3 from, vec3 dir, uint rays, out Spot s) {
@@ -570,6 +590,121 @@ float fogged(vec3 from, vec3 dir, float far, out vec3 own) {
     own *= job.fog.xyz;
     return left;
 }
+// ---- deep.blood: light that goes into something and comes out beside there
+const uint LONGEST = 200;
+const float SHORTEST = 0.02;
+vec3 any_way(vec2 u) { const float z = 1.0 - 2.0 * u.x, r = sqrt(max(1.0 - z * z, 0.0)), t = u.y * 2.0 * PI; return vec3(r * cos(t), r * sin(t), z); }
+vec3 walked(inout Spot h, Matter m, vec3 base, vec3 dir) {
+    const uint owner = Things(job.things).v[h.thing].own.x;
+    const float most_ = max(m.deep.x, max(m.deep.y, m.deep.z));
+    if (owner == 0u || !(most_ > 0.0)) return base;
+    const vec3 a = clamp(base, 0.0, 0.999), k4 = sqrt(sqrt(a)), thick = 1.0 / max(m.deep.xyz, most_ * SHORTEST);
+    const vec3 goes_on = clamp((1.0 - k4) * 1.8260524 * pow(atan(4.9851119 * a), vec3(1.096861)) + k4 * 0.4963102 * pow(atan(4.231903 * a), vec3(2.40603)), 0.0, 0.999999), scatters = thick * goes_on;
+    vec3 left = vec3(1), at = h.at - h.flat_ * (h.slack * 4.0), x, y, into;
+    frame(h.looks, x, y);
+    const vec3 seen = vec3(-dot(dir, x), -dot(dir, y), max(-dot(dir, h.looks), 1e-4));
+    if (!bent(seen, facet(seen, 1.0, two()), m.clear.x, into)) into = vec3(0, 0, -1);
+    vec3 to = normalize(x * into.x + y * into.y + h.looks * into.z);
+    if (dot(to, h.flat_) >= 0.0) return base;
+    for (uint n = 0u; n < LONGEST; n++) {
+        vec3 odds = left * goes_on;
+        const float all = odds.x + odds.y + odds.z;
+        if (!(all > 1e-6)) return base;
+        odds /= all;
+        const vec2 u = two();
+        const float t = u.x < odds.x ? thick.x : u.x < odds.x + odds.y ? thick.y : thick.z, far = -log(max(1.0 - u.y, 1e-12)) / t;
+        Spot o;
+        if (inner(at, to, far, owner, o)) {
+            const vec3 fade = exp(-thick * o.far);
+            left *= fade / max(dot(fade, odds), 1e-20);
+            if (dot(o.flat_, to) < 0.0) { o.flat_ = -o.flat_; o.looks = -o.looks; }
+            o.round = o.at; o.curved = false; o.outside = true;
+            h = o;
+            return left;
+        }
+        const vec3 fade = exp(-thick * far);
+        left *= fade * scatters / max(dot(fade * thick, odds), 1e-20);
+        at += to * far;
+        to = any_way(two());
+        if (n >= 8u) { const float k = min(max(left.x, max(left.y, left.z)), 1.0); if (k < 0.5) { if (one() >= k) return vec3(0); left /= k; } }
+    }
+    return base;
+}
+// ---- flaws.blood
+const uint PROBES = 4;
+uint whole_of(float v) { return uint(clamp(v + 1048576.0, 0.0, 2097152.0)); }
+float mottled(vec3 p, uint seed) {
+    const vec3 f = floor(p), d = p - f, u = d * d * (3.0 - 2.0 * d);
+    const uvec3 i = uvec3(whole_of(f.x), whole_of(f.y), whole_of(f.z));
+    float c[8];
+    for (uint n = 0u; n < 8u; n++) c[n] = part_of(both(both(both(i.x + (n & 1u), i.y + (n >> 1 & 1u)), i.z + (n >> 2)), seed));
+    const float a0 = c[0] + (c[1] - c[0]) * u.x, a1 = c[2] + (c[3] - c[2]) * u.x, b0 = c[4] + (c[5] - c[4]) * u.x, b1 = c[6] + (c[7] - c[6]) * u.x, a = a0 + (a1 - a0) * u.y, b = b0 + (b1 - b0) * u.y;
+    return a + (b - a) * u.z;
+}
+// What a material with smudges and dirt is at a place; dim: how much of what is around that is near.
+void flawed(inout Matter m, inout vec3 base, vec3 p, float large, uint luck, float dim) {
+    const vec3 q = p * (7.0 / max(large, 1e-6));
+    const float n = mottled(q, luck) * 0.6 + mottled(q * 2.7, luck ^ 1u) * 0.28 + mottled(q * 7.9, luck ^ 2u) * 0.12, s = clamp((n - 0.36) * 3.4, 0.0, 1.0), smudge = s * s * (3.0 - 2.0 * s);
+    const float lies = mottled(q * 1.9, luck ^ 3u) * 0.6 + mottled(q * 6.3, luck ^ 4u) * 0.4, metal = m.base.w, coat = m.clear.z;
+    if (m.flaws.y > 0.0) { m.glow.w = clamp(m.glow.w + m.flaws.y * (smudge * 0.3 - 0.04), 0.0, 1.0); m.clear.w = clamp(m.clear.w + m.flaws.y * smudge * 0.25, 0.0, 1.0); base *= 1.0 - 0.14 * m.flaws.y * smudge; }
+    if (m.flaws.z > 0.0) {
+        const float k = clamp(m.flaws.z * (dim * (0.7 + 1.1 * lies) + 0.16 * lies * lies), 0.0, 0.92);
+        base *= 1.0 - vec3(0.86, 0.9, 0.95) * k; m.glow.w += (0.85 - m.glow.w) * k * 0.8; m.base.w = metal * (1.0 - k * 0.8); m.clear.z = coat * (1.0 - k * 0.8);
+    }
+}
+float dimmed(Spot h, float large) {
+    const vec2 u = two();
+    const float r = sqrt(u.x), t = u.y * 2.0 * PI, reach = large * 0.14;
+    vec3 x, y; frame(h.flat_, x, y);
+    Spot o;
+    if (!meet(h.at + h.flat_ * (h.slack * 4.0), normalize(x * (r * cos(t)) + y * (r * sin(t)) + h.flat_ * sqrt(max(1.0 - u.x, 0.0))), reach, MATT, o)) return 0.0;
+    const float k = 1.0 - o.far / reach;
+    return k * (2.0 - k);
+}
+vec3 rounded(Spot h, float wide, vec3 dir) {
+    const uint owner = Things(job.things).v[h.thing].own.x;
+    if (owner == 0u) return h.looks;
+    vec3 x, y; frame(h.looks, x, y);
+    vec3 all = h.looks * 0.05;
+    for (uint i = 0u; i < PROBES; i++) {
+        const vec2 u = two(), v = two();
+        const vec3 d = u.x < 0.5 ? h.looks : u.x < 0.75 ? x : y, a = u.x < 0.5 ? x : u.x < 0.75 ? y : h.looks, b = u.x < 0.5 ? y : u.x < 0.75 ? h.looks : x, down = v.y < 0.5 ? d : -d;
+        const float r = sqrt(v.x) * wide, t = u.y * 2.0 * PI, deep = sqrt(max(wide * wide - r * r, 0.0));
+        Spot o;
+        if (!inner(h.at + a * (r * cos(t)) + b * (r * sin(t)) + down * deep, -down, deep * 2.0, owner, o)) continue;
+        const vec3 n = o.outside == h.outside ? o.looks : -o.looks, to = o.at - h.at, c = vec3(dot(to, h.looks), dot(to, x), dot(to, y)), m = vec3(0.5, 0.25, 0.25) * abs(vec3(dot(n, h.looks), dot(n, x), dot(n, y)));
+        const float l = dot(to, to), often = (l - c.x * c.x <= wide * wide ? m.x : 0.0) + (l - c.y * c.y <= wide * wide ? m.y : 0.0) + (l - c.z * c.z <= wide * wide ? m.z : 0.0), k = max(1.0 - l / (wide * wide), 0.0);
+        if (often > 0.01) all += n * (k / often);
+    }
+    if (!(length(all) > 1e-6)) return h.looks;
+    vec3 n = normalize(all);
+    const float c = -dot(n, dir);
+    if (c < 0.01) n = normalize(n + dir * (c - 0.01));
+    return dot(n, h.flat_) > 0.0 ? n : h.looks;
+}
+// Asks one light what it gives to a place. `pick` says which.
+void ask(Spot h, Odds odds, vec2 light, float pick, vec3 left, vec3 x, vec3 y, vec3 start, vec3 behind, uint bounce) {
+    const uint lamps = job.size.w;
+    Lamps lamp = Lamps(job.lamps);
+    if (lamps > 0 && (odds.sum > 0.0 || lamps > MANY)) {
+        uint i = odds_pick(odds, pick);
+        float chance = odds_of(odds, i), p;
+        Way w;
+        if (lamp_sample(lamp.v[i], start, light, w)) {
+            vec3 to = vec3(dot(w.dir, x), dot(w.dir, y), dot(w.dir, h.looks));
+            bool above = dot(w.dir, h.flat_) > 0.0, under = h.curved && !above && to.z > 0.0;
+            if ((under || above == (to.z > 0.0) && (above || skin.glass > 0.0)) && chance > 0.0) {
+                vec3 f = eval(to, p), c = left * f * w.light * (w.often > 0.0 ? part(w.often * chance, p) / (w.often * chance) : 1.0 / chance) * share(to, f, uint(lamp.v[i].cone.w) >> 1);
+                if (c.x + c.y + c.z > 0.0) {
+                    vec3 from = above || under ? h.round + (under ? h.looks : h.flat_) * (h.slack * 4.0) : behind; float less = h.slack * 8.0 + (above || under ? length(h.round - h.at) : 0.0);
+                    float k = passes(from, w.dir, w.far * 0.9999 - less);
+                    // What glows and has holes: how much of it is there.
+                    if (k > 0.0 && (uint(lamp.v[i].cone.w) & 1u) != 0u) k -= passes(from, w.dir, w.far * 1.0001 + less);
+                    if (k > 0.0) add(c * k, bounce > 0); }
+            }
+        }
+    }
+}
 // To where it next meets something, and on from there. True: it ends here.
 bool onward() {
     vec3 from = walk.from, dir = walk.dir, left = walk.left;
@@ -607,8 +742,15 @@ bool onward() {
             if (dot(w, w) > 0.0) { w = normalize(w); const float c = -dot(w, dir); if (c < 0.01) w = normalize(w + dir * (c - 0.01)); if (dot(w, h.flat_) > 0.0) h.looks = w; }
         }
     }
-    vec3 color = m.base.xyz * h.tint;
+    const Thing own = Things(job.things).v[h.thing];
+    vec3 color = m.base.xyz * h.tint * own.way.xyz;
+    m.glow.w = clamp(m.glow.w + own.way.w, 0.0, 1.0);
     soak(Things(job.things).v[h.thing].soaks & 255u, m.clear.y, m.toon.x > 0.0, h.at, h.looks, color, m.base.w, m.glow.w);
+    const bool plain = !first && rays == MATT;
+    if (!plain && m.toon.x == 0.0) {
+        if (m.flaws.x > 0.0) h.looks = rounded(h, m.flaws.x, dir);
+        if (m.flaws.y > 0.0 || m.flaws.z > 0.0) { const float large = uintBitsToFloat(own.own.y); flawed(m, color, h.own * own.size.xyz, large, own.own.z, m.flaws.z > 0.0 ? dimmed(h, large) : 0.0); }
+    }
     bool glows = m.glow.x + m.glow.y + m.glow.z > 0.0;
     if (first) walk.away = min(h.far, 6e4);
     if (first && m.toon.z > 0.0 && inked(h, m, dir)) { sum += m.ink.xyz * walk.seen; walk.base = m.ink.xyz; walk.looks = h.looks; return true; }
@@ -623,27 +765,23 @@ bool onward() {
         return true;
     }
     vec3 x, y; frame(h.looks, x, y);
-    skin_of(m, color, vec3(-dot(dir, x), -dot(dir, y), -dot(dir, h.looks)), least < 1.0 ? sqrt(1.0 - least) * 0.5 : 0.0, h.outside);
+    skin_of(m, color, vec3(-dot(dir, x), -dot(dir, y), -dot(dir, h.looks)), least < 1.0 ? sqrt(1.0 - least) * 0.5 : 0.0, h.outside, !plain && h.outside);
     vec3 start = h.at + h.flat_ * (h.slack * 4.0), behind = h.at - h.flat_ * (h.slack * 4.0);
     Odds odds = odds_at(h.at);
     vec2 light = two(), more = two();
-    if (lamps > 0 && (odds.sum > 0.0 || lamps > MANY)) {
-        uint i = odds_pick(odds, more.x);
-        float chance = odds_of(odds, i), p;
-        Way w;
-        if (lamp_sample(lamp.v[i], start, light, w)) {
-            vec3 to = vec3(dot(w.dir, x), dot(w.dir, y), dot(w.dir, h.looks));
-            bool above = dot(w.dir, h.flat_) > 0.0, under = h.curved && !above && to.z > 0.0;
-            if ((under || above == (to.z > 0.0) && (above || skin.glass > 0.0)) && chance > 0.0) {
-                vec3 f = eval(to, p), c = left * f * w.light * (w.often > 0.0 ? part(w.often * chance, p) / (w.often * chance) : 1.0 / chance) * share(to, f, uint(lamp.v[i].cone.w) >> 1);
-                if (c.x + c.y + c.z > 0.0) {
-                    vec3 from = above || under ? h.round + (under ? h.looks : h.flat_) * (h.slack * 4.0) : behind; float less = h.slack * 8.0 + (above || under ? length(h.round - h.at) : 0.0);
-                    float k = passes(from, w.dir, w.far * 0.9999 - less);
-                    // What glows and has holes: how much of it is there.
-                    if (k > 0.0 && (uint(lamp.v[i].cone.w) & 1u) != 0u) k -= passes(from, w.dir, w.far * 1.0001 + less);
-                    if (k > 0.0) add(c * k, bounce > 0); }
-            }
-        }
+    ask(h, odds, light, more.x, left, x, y, start, behind, bounce);
+    const float far_ = h.far;
+    if (skin.ask_deep > 0.0 && more.y >= 1.0 - skin.ask_deep) {
+        const float part_ = skin.deep / skin.ask_deep;
+        left *= walked(h, m, color, dir) * part_;
+        if (!(left.x + left.y + left.z > 0.0)) return true;
+        frame(h.looks, x, y);
+        paper();
+        start = h.at + h.flat_ * (h.slack * 4.0); behind = h.at - h.flat_ * (h.slack * 4.0);
+        odds = odds_at(h.at);
+        light = two();
+        ask(h, odds, light, two().x, left, x, y, start, behind, bounce);
+        more.y = 0.5;
     }
     vec3 way, w; float p;
     vec2 u = two();
@@ -659,7 +797,7 @@ bool onward() {
     walk.from = low ? h.round + h.looks * (h.slack * 4.0) : above ? start : behind; walk.dir = to; walk.left = left; walk.often = p; walk.least = min(least, p); walk.last = odds; walk.first = false;
     walk.open = open; walk.low = low; walk.rays = rays; walk.bounce = bounce + 1;
     // The less likely this way was, the more ways there are beside it that bring light to the same pixel.
-    if ((job.spare.x & 1u) == 0u) { walk.wide += h.far * walk.spread; walk.spread += wider(p); }
+    if ((job.spare.x & 1u) == 0u) { walk.wide += far_ * walk.spread; walk.spread += wider(p); }
     return bounce + 1 >= bounces + 2;
 }
 void main() {

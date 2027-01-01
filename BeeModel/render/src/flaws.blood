@@ -1,0 +1,106 @@
+/// The small flaws that make things look real, worked out where a ray of the camera comes to them: edges that are a little round though the mesh is sharp
+/// there, smudges that make the shine uneven, and dirt where little light gets to. The same is in trace.comp, and `draw.blood` has a simpler way for drafts.
+namespace bee_render
+
+/// Rays that look for the edge, each time.
+const PROBES: u32 = 4
+
+@inline priv fn whole_of(v: f32) -> u32 { (v + 1048576.0).max(0.0).min(2097152.0).to_u32() }
+/// A number from 0 to 1 for a place, smooth from one to the next, one metre apart.
+fn mottled(p: bee_scene.Vec3, seed: u32) -> f32 {
+    let (fx, fy, fz) = (p.x.floor(), p.y.floor(), p.z.floor())
+    let (x, y, z) = (p.x - fx, p.y - fy, p.z - fz)
+    let (i, j, k) = (whole_of(fx), whole_of(fy), whole_of(fz))
+    let (u, v, w) = (x * x * (3.0 - 2.0 * x), y * y * (3.0 - 2.0 * y), z * z * (3.0 - 2.0 * z))
+    let c: [f32; 8] = [0.0; 8]
+    for n in 0..8u32 { c[n.to_u64()] = unit_of(both(both(both(i.wrapping_add(n & 1), j.wrapping_add(n >> 1 & 1)), k.wrapping_add(n >> 2)), seed)) }
+    let a = (c[0] + (c[1] - c[0]) * u) + ((c[2] + (c[3] - c[2]) * u) - (c[0] + (c[1] - c[0]) * u)) * v
+    let b = (c[4] + (c[5] - c[4]) * u) + ((c[6] + (c[7] - c[6]) * u) - (c[4] + (c[5] - c[4]) * u)) * v
+    a + (b - a) * w
+}
+/// How smudged it is there, and how the dirt lies, both from 0 to 1. `p`: in the object, in metres; `large`: how large that is.
+fn blotched(p: bee_scene.Vec3, large: f32, luck: u32) -> (f32, f32) {
+    let q = p.times(7.0 / large.max(1.0e-6))
+    let n = mottled(q, luck) * 0.6 + mottled(q.times(2.7), luck ^ 1) * 0.28 + mottled(q.times(7.9), luck ^ 2) * 0.12
+    let s = ((n - 0.36) * 3.4).max(0.0).min(1.0)
+    let d = mottled(q.times(1.9), luck ^ 3) * 0.6 + mottled(q.times(6.3), luck ^ 4) * 0.4
+    (s * s * (3.0 - 2.0 * s), d)
+}
+/// How a thing looks that has smudges and dirt. `dim`: how much of what is around it is near, from 0 to 1.
+fn Matter.flawed(m: Matter, p: bee_scene.Vec3, large: f32, luck: u32, dim: f32) -> Matter {
+    let (smudge, lies) = blotched(p, large, luck)
+    let out = m
+    if m.smudges > 0.0 {
+        out.roughness = (m.roughness + m.smudges * (smudge * 0.3 - 0.04)).max(0.0).min(1.0)
+        out.coat_roughness = (m.coat_roughness + m.smudges * smudge * 0.25).max(0.0).min(1.0)
+        out.base = m.base.times(1.0 - 0.14 * m.smudges * smudge)
+    }
+    if m.dirt > 0.0 {
+        // Most of it in the corners, and a little of it everywhere.
+        let k = (m.dirt * (dim * (0.7 + 1.1 * lies) + 0.16 * lies * lies)).max(0.0).min(0.92)
+        out.base = mul(out.base, vec(1.0 - 0.86 * k, 1.0 - 0.9 * k, 1.0 - 0.95 * k))
+        out.roughness = out.roughness + (0.85 - out.roughness) * k * 0.8
+        out.metallic = m.metallic * (1.0 - k * 0.8)
+        out.coat = m.coat * (1.0 - k * 0.8)
+    }
+    out
+}
+/// How near something is over that place, by one ray: from 0 for nothing to 1.
+priv fn Stage.dimmed(s: Stage, h: Spot, large: f32, mut dice: Dice, mut room: Room) -> f32 {
+    let u = dice.two()
+    let r = u.0.sqrt()
+    let (b, a) = (u.1 * 2.0 * PI).sin_cos()
+    let (x, y) = frame(h.flat)
+    let to = x.times(r * a).plus(y.times(r * b)).plus(h.flat.times((1.0 - u.0).max(0.0).sqrt())).unit()
+    let reach = large * 0.14
+    let met = s.nearest(h.at.plus(h.flat.times(h.slack * 4.0)), to, reach, MATT, mut room)
+    if met.item == NO_ITEM { return 0.0 }
+    let k = 1.0 - met.far / reach
+    k * (2.0 - k)
+}
+/// Where a surface looks with its edges `wide` metres round: the mean of all that lies so near, each part by how large it is and how near. Rays look for that
+/// from three sides, as Blender's Bevel node does.
+priv fn Stage.rounded(s: Stage, h: Spot, wide: f32, dir: bee_scene.Vec3, mut dice: Dice, mut room: Room) -> bee_scene.Vec3 {
+    let owner = s.items[h.item].owner
+    if owner == 0 { return h.looks }
+    let (x, y) = frame(h.looks)
+    let sum = h.looks.times(0.05)
+    for _ in 0..PROBES {
+        let (pick, turn) = dice.two()
+        let (far, side) = dice.two()
+        // Half of them straight down, and the others from both sides.
+        let (d, a, b) = if pick < 0.5 { (h.looks, x, y) } else if pick < 0.75 { (x, y, h.looks) } else { (y, h.looks, x) }
+        let r = far.sqrt() * wide
+        let (q, p) = (turn * 2.0 * PI).sin_cos()
+        let deep = (wide * wide - r * r).max(0.0).sqrt()
+        let down = if side < 0.5 { d } else { d.times(-1.0) }
+        let from = h.at.plus(a.times(r * p)).plus(b.times(r * q)).plus(down.times(deep))
+        let met = s.inner(from, down.times(-1.0), deep * 2.0, owner, mut room)
+        if met.item == NO_ITEM { continue }
+        let o = s.spot_of(met, down.times(-1.0))
+        // To the side that is outside there as it is here.
+        let n = if o.out == h.out { o.looks } else { o.looks.times(-1.0) }
+        let to = o.at.minus(h.at)
+        let all = to.dot(to)
+        let often: f32 = 0.0
+        for (axis, odds) in [(h.looks, 0.5f32), (x, 0.25), (y, 0.25)] {
+            let c = to.dot(axis)
+            if all - c * c <= wide * wide { often += odds * n.dot(axis).abs() }
+        }
+        let k = (1.0 - all / (wide * wide)).max(0.0)
+        if often > 0.01 { sum = sum.plus(n.times(k / often)) }
+    }
+    if !(sum.length() > 1.0e-6) { return h.looks }
+    let n = sum.unit()
+    let c = -n.dot(dir)
+    if c < 0.01 { n = n.plus(dir.times(c - 0.01)).unit() }
+    if n.dot(h.flat) > 0.0 { n } else { h.looks }
+}
+/// The place that a ray came to and what it is made of, with the flaws of that.
+fn Stage.worn(s: Stage, mut h: Spot, m: Matter, dir: bee_scene.Vec3, mut dice: Dice, mut room: Room) -> Matter {
+    let k: view Item = s.items[h.item]
+    if m.edges > 0.0 { h.looks = s.rounded(h, m.edges, dir, mut dice, mut room) }
+    if !(m.smudges > 0.0 || m.dirt > 0.0) { return m }
+    let dim = if m.dirt > 0.0 { s.dimmed(h, k.large, mut dice, mut room) } else { 0.0 }
+    m.flawed(mul(h.own, k.size), k.large, k.luck, dim)
+}

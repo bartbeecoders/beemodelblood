@@ -1,0 +1,97 @@
+/// Light that goes into something and comes out beside where it went in, as in skin, wax, milk and marble: it is followed from one bounce to the next in
+/// there until it finds the way out, as Blender's random walk does. `walked` of trace.comp is the same.
+namespace bee_render
+
+/// After so many bounces it counts as having come out where it went in, as does what went in where there is no inside.
+const LONGEST: u32 = 200
+/// A colour that gets nowhere would take all those bounces for nothing: each goes at least this part of what the one goes that gets farthest.
+const SHORTEST: f32 = 0.02
+
+/// The nearest surface of an object before `far`, if it has one there.
+fn Stage.inner(s: Stage, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32, owner: u32, mut room: Room) -> Met {
+    let best = Met { far, item: NO_ITEM, pack: 0, slot: 0, u: 0.0, v: 0.0 }
+    let low = std.mem.take(mut room.low)
+    cross(s.top.nodes, from, dir, far, mut room.top, { first, _, _ =>
+        let which = s.top.order[first.to_u64()]
+        let item: view Item = s.items[which.to_u64()]
+        if item.owner == owner { nearest_in(s.bodies[item.body], item.back.point(from), item.back.direction(dir), which, mut best, mut low) }
+        best.far
+    })
+    room.low = move low
+    best
+}
+/// How thick it is in there for light of one colour, and which part of the light goes on at each bounce, so that something deep looks as `base` says: as
+/// Blender's Cycles has it since version 3.
+@inline priv fn thick_of(base: f32, way: f32) -> (f32, f32) {
+    let a = base.max(0.0).min(0.999)
+    let k = a.sqrt().sqrt()
+    (1.0 / way, ((1.0 - k) * 1.8260524 * (4.9851119 * a).atan().pow(1.096861) + k * 0.4963102 * (4.231903 * a).atan().pow(2.40603)).max(0.0).min(0.999999))
+}
+@inline priv fn soaked_up(t: bee_scene.Vec3, far: f32) -> bee_scene.Vec3 { vec((-t.x * far).exp(), (-t.y * far).exp(), (-t.z * far).exp()) }
+@inline priv fn any_way(u: (f32, f32)) -> bee_scene.Vec3 {
+    let z = 1.0 - 2.0 * u.0
+    let r = (1.0 - z * z).max(0.0).sqrt()
+    let (y, x) = (u.1 * 2.0 * PI).sin_cos()
+    vec(r * x, r * y, z)
+}
+/// Where light comes out that went in at `h`, and how much of each colour. It looks there to where it goes on. `dir`: the way in which it is seen.
+fn Stage.walked(s: Stage, h: Spot, m: Matter, dir: bee_scene.Vec3, mut dice: Dice, mut room: Room) -> (Spot, bee_scene.Vec3) {
+    let owner = s.items[h.item].owner
+    let most = m.way.x.max(m.way.y).max(m.way.z)
+    let least = most * SHORTEST
+    let (tx, ax) = thick_of(m.base.x, m.way.x.max(least))
+    let (ty, ay) = thick_of(m.base.y, m.way.y.max(least))
+    let (tz, az) = thick_of(m.base.z, m.way.z.max(least))
+    let thick = vec(tx, ty, tz)
+    let goes_on = vec(ax, ay, az)
+    let scatters = mul(thick, goes_on)
+    let back = (h, m.base)
+    if owner == 0 || !(most > 0.0) { return back }
+    let left = grey(1.0)
+    let at = h.at.minus(h.flat.times(h.slack * 4.0))
+    // Bent by a skin that is as rough as can be, as in Cycles.
+    let (x, y) = frame(h.looks)
+    let seen = vec(-dir.dot(x), -dir.dot(y), (-dir.dot(h.looks)).max(1.0e-4))
+    let into = bent(seen, facet(seen, 1.0, dice.two()), m.ior) ?? vec(0.0, 0.0, -1.0)
+    let dir = x.times(into.x).plus(y.times(into.y)).plus(h.looks.times(into.z)).unit()
+    if dir.dot(h.flat) >= 0.0 { return back }
+    for n in 0..LONGEST {
+        // Which colour says how far it goes: that of which most is left the most often, and each counts for what it would have said.
+        let odds = mul(left, goes_on)
+        let sum = odds.x + odds.y + odds.z
+        if !(sum > 1.0e-6) { return back }
+        odds = odds.times(1.0 / sum)
+        let (pick, k) = dice.two()
+        let t = if pick < odds.x { thick.x } else if pick < odds.x + odds.y { thick.y } else { thick.z }
+        let far = -(1.0 - k).max(1.0e-12).ln() / t
+        let met = s.inner(at, dir, far, owner, mut room)
+        if met.item != NO_ITEM {
+            let fade = soaked_up(thick, met.far)
+            left = mul(left, fade).times(1.0 / fade.dot(odds).max(1.0e-20))
+            let out = s.spot_of(met, dir)
+            // It is looked at from inside, but it goes on outside.
+            if out.flat.dot(dir) < 0.0 {
+                out.flat = out.flat.times(-1.0)
+                out.looks = out.looks.times(-1.0)
+            }
+            out.round = out.at
+            out.curved = false
+            out.out = true
+            return (out, left)
+        }
+        let fade = soaked_up(thick, far)
+        let often = mul(fade, thick).dot(odds)
+        left = mul(left, mul(fade, scatters)).times(1.0 / often.max(1.0e-20))
+        at = at.plus(dir.times(far))
+        dir = any_way(dice.two())
+        // What is nearly lost is dropped now and then, and what is left counts for it.
+        if n >= 8 {
+            let k = left.x.max(left.y).max(left.z).min(1.0)
+            if k < 0.5 {
+                if dice.one() >= k { return (h, grey(0.0)) }
+                left = left.times(1.0 / k)
+            }
+        }
+    }
+    back
+}

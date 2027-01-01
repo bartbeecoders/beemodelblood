@@ -8,8 +8,8 @@
 #include <string.h>
 
 #define FRAMES BEE_FRAMES
-#define THING 44u // words, as in plan.rt and trace.glsl
-#define MATTER 24u
+#define THING 52u // words, as in plan.rt and trace.glsl
+#define MATTER 32u
 #define LAMP 24u
 #define CAMERA 20u
 #define JOBS 8u
