@@ -49,7 +49,7 @@ echo "ok: from the page, with how it was done the last time"
 
 said="$(do_it --do "run file.import path=flat.stl scale=0.001 up=Z; run scene.list; key ctrl+z; run scene.list; try file.import path=likes; try file.import path=flat.stl scale=0")"
 [[ "$(grep -c '"flat" at=1.000,0.000,2.000' <<<"$said")" == 1 ]] || fail "by a command, and undone: $said"
-has "only Blender, Rhino, GLB, glTF, OBJ, STL and STEP files can be imported"; has "the scale has to be more than 0"
+has "only Blender, Rhino, GLB, glTF, OBJ, STL, STEP and 3MF files can be imported"; has "the scale has to be more than 0"
 echo "ok: by a command, as one step to undo"
 
 # On the command line it comes alone, with its colours, and is saved as a scene.

@@ -2,7 +2,8 @@
 # Whether BeeModel finds the same in Blender and glTF files as beemodelrt does, and makes the same scene of it: both read the
 # samples, random glTF files and some thousand damaged ones, and what they found and made is compared. Then both write some of
 # those scenes as GLB, OBJ, STL and STEP files, which have to be the same. Numbers may differ by rounding (a hundred thousandth), and
-# 1 in 50 of the damaged ones otherwise: where beemodelrt keeps nonsense, or what this version doesn't have. And random skeletons bend
+# 1 in 50 of the damaged ones otherwise: where beemodelrt keeps nonsense, or what this version doesn't have; and but for glTF files with several
+# movements, of which beemodelrt takes only the first. And random skeletons bend
 # random shapes in both.
 #
 #   tools/test_blender.sh [BEEMODELRT [FOLDER]]    beemodelrt's checkout (../beemodelrt), and a folder of more .blend, .glb and .gltf files to try
@@ -33,7 +34,7 @@ both() {
     rm -rf "$tmp"/made_*; mkdir "$tmp/made_rattle" "$tmp/made_blood"
     "$tmp/bring" scenes "$1" "$tmp/made_rattle" & one=$!; "$tmp/blood" scenes "$1" "$tmp/made_blood"; wait $one
     for by in rattle blood; do "$tmp/bring" told "$tmp/made_$by" "$tmp/scenes_$by"; done
-    python3 -I $cases compare "$tmp/scenes_rattle" "$tmp/scenes_blood" "$2"
+    python3 -I $cases compare "$tmp/scenes_rattle" "$tmp/scenes_blood" "$2" "$tmp/read_blood.more"
 }
 mkdir -p "$tmp/files/beside" "$tmp/open" "$tmp/harm"
 cp BeeModel/blend/samples/*.blend "$tmp/files/"; cp BeeModel/blend/samples/scene_53.blend "$tmp/files/beside/b.blend"
@@ -55,6 +56,6 @@ mkdir "$tmp/skeletons" "$tmp/bent_rattle" "$tmp/bent_blood"; "$tmp/blood" skelet
 cp "$tmp"/samples_rattle/bo[un]*.bee "$tmp/skeletons/"
 echo "bent by bones:"
 "$tmp/bring" exports "$tmp/skeletons" "$tmp/bent_rattle" & one=$!; "$tmp/blood" exports "$tmp/skeletons" "$tmp/bent_blood"; wait $one
-python3 -I $cases exports "$tmp/bent_rattle" "$tmp/bent_blood" 10
+python3 -I $cases exports "$tmp/bent_rattle" "$tmp/bent_blood" 10 boned
 python3 -I $made harm "$tmp/gltf" "$tmp/gltf_harm" 10
 echo "damaged glTF:"; both "$tmp/gltf_harm" 2

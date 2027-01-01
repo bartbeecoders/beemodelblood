@@ -31,8 +31,35 @@ Grass, flowers, stones and trees all over a hill. `./run.sh meadow` shows one wi
 
 - Object, Scatter on it… puts them on the active object, from the library or what else is selected. Each is turned and sized a little differently. Properties, Modifiers changes how many, how large and where.
 - Nothing grows through a bench or a house, nor where somebody walks.
-- All copies share one mesh, in the view, in pictures, in the file and in GLB files, so thousands cost little. Apply makes an object of each.
+- All copies share one mesh, in the view, in pictures, in the file and in GLB and USDZ files, so thousands cost little. Apply makes an object of each.
 - `object.scatter on=Meadow like="Tall grass" count=10000` for scripts and the assistant.
+
+## [0.49.0] - 2027-01-01
+
+Files for games, for 3D printers and for phones. `./run.sh game` writes Mika for Godot and Blender, and `./run.sh print` a coaster in two colours for your slicer.
+
+- A GLB of a character has its bones now, all ready actions as movements with a name of their own, such as Walk, Wave and Laugh, and the looks of its face as shapes: twelve of them, for the mouth, the eyes and the mood. What walks stays in one place, as games want it. Movement, in File, Export…, chooses between that and only what the film shows.
+- Bones can have the names of BeeModel, of Unity's Humanoid or of Mixamo, so that the movements you have there fit.
+- Such a GLB comes back as it went out: bones, skin, clothes and every movement, one after another in time. Its message says which frames each one has.
+- 3MF is new, for PrusaSlicer, OrcaSlicer and Bambu Studio: one thing of several parts, each with its name and its colour, in millimetres, standing on the bed. It can be imported too.
+- Before it is printed BeeModel says which part isn't closed and where, what is thinner than 0.8 mm, and whether it is larger than the printer. Printer, in File, Export…, knows common sizes, and As large as fits makes it so.
+- USDZ is new, for iPhones and Macs, which show such a file in the room as well: with materials and pictures, standing still.
+- `file.export path=mika.glb clips=all bones=Mixamo`, `clips=Walk,Wave`, `file.export path=x.3mf bed=256,256,256 fit=true` and `path=x.usdz` for scripts and the assistant.
+- Not yet: shapes of a face that a GLB file brings, and movement in USDZ.
+
+## [0.48.0] - 2027-01-01
+
+Buildings for the streets of your films, each one different, with rooms behind every window. `./run.sh buildings` shows a street of ten by day, at night, past its windows and as a cartoon.
+
+- Five styles: a brick building, a canal house with its gable to the street, a stucco house with shutters and balconies, a block of flats and an office tower. Floors, width and depth are in your hands, and a seed makes each another one. The floor at the street can be a shop.
+- Behind the glass are rooms with furniture, lamps, curtains and now and then somebody in them. They move as real rooms do when the camera goes by, but they have no shape, so a street of them stays light.
+- At night the lights are on in some of them, and Lit rooms says in how many. By day those lights hardly show.
+- Dirt has rain run down the walls and darkens them at the street, so that they don't look new.
+- With the cartoon look the rooms have flat colours too.
+- Add, Building… puts one in the film, and the Library has all five, with Another one like it. Properties, Modifiers changes everything later.
+- For your own models there are two more materials ready in the node editor: Rooms and Old wall. The node Rooms says how large the rooms are, how many are lit, and whether they are homes, offices or shops. The node Surface has an input Glow, so that a material can shine in places.
+- `building.add style=Brick floors=5 width=12 seed=2`, `building.set`, `building.again` and `building.list` for scripts and the assistant.
+- Not yet: rooms that light the street outside, and doors that open.
 
 ## [0.47.0] - 2027-01-01
 

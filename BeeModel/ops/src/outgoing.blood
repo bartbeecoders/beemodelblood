@@ -1,9 +1,9 @@
-/// The scene in the files of other programs: GLB, OBJ, STL and STEP. BeeModel's Z is up and a unit is a metre; in GLB, and mostly
+/// The scene in the files of other programs: GLB, OBJ, STL, STEP, 3MF and USDZ. BeeModel's Z is up and a unit is a metre; in GLB, and mostly
 /// in OBJ, Y is up.
 namespace bee_ops
 
 /// How the names of files end that can be written.
-pub const EXPORTS: [(str, str); 4] = [("GLB", ".glb"), ("OBJ", ".obj"), ("STL", ".stl"), ("STEP", ".step")]
+pub const EXPORTS: [(str, str); 6] = [("GLB", ".glb"), ("OBJ", ".obj"), ("STL", ".stl"), ("STEP", ".step"), ("3MF", ".3mf"), ("USDZ", ".usdz")]
 /// What is written, and what it can't hold.
 pub struct Exported {
     pub data: Vec<u8>
@@ -23,6 +23,14 @@ pub struct Exported {
     /// Those that move in it; and those that move or change in another way than it can hold.
     pub moving: u64 = 0
     pub unmoved: u64 = 0
+    /// How many skeletons are in it; and its movements, with how many seconds each has, and how fast who does it goes, in metres a second. Only for GLB.
+    pub boned: u64 = 0
+    pub clips: Vec<(str, f32, f32)> = []
+    /// How large all is together, in millimetres; what a printer may make badly, in words; those that looked inward and don't there; and how many colours. Only for 3MF.
+    pub size: Option<[f32; 3]> = .None
+    pub faults: Vec<str> = []
+    pub turned: u64 = 0
+    pub colors_there: u64 = 0
     /// What others are cut with isn't a thing of its own. Unless it was asked for.
     pub cutters: u64 = 0
     /// Those that a cut left something in with no width, which couldn't be cleaned up. Only for STEP.
@@ -89,14 +97,18 @@ priv fn export_all(mut s: bee_scene.Scene, had: [bee_files.Picture], form: Form,
     out.objects = ids.len()
     if form != .Obj { count_crossed(s, ids, mut out) }
     let slanted: Set<u64> = Set.new()
+    // What bones bend there as here, or whose face has its shapes there.
+    let held: Set<u64> = Set.new()
     let done: Result<(), str> = match form {
-        .Glb => write_glb(mut s, had, ids, mut out, mut slanted, stop)
+        .Glb => write_glb(mut s, had, ids, how, mut out, mut slanted, mut held, stop)
         .Obj => {
             write_obj(s, had, ids, how, name, mut out)
             .Ok(())
         }
         .Stl => write_stl(s, ids, how, mut out)
         .Step => write_step_file(s, ids, how, name, when, mut out, stop)
+        .Print => write_print(s, ids, how, name, mut out, stop)
+        .Usdz => write_usdz(s, had, ids, mut out, stop)
         _ => .Err("this kind of file can only be read")
     }
     if done is .Err(why) { return .Err(why.clone()) }
@@ -104,13 +116,13 @@ priv fn export_all(mut s: bee_scene.Scene, had: [bee_files.Picture], form: Form,
     for i in ids {
         let o: view bee_scene.Object = s.objects[i]
         let other = o.motion.tracks.find_index({ t => form != .Glb || t.prop > 8 }).is_some()
-        if slanted.contains(i) || other || s.bends(i) || s.sprays(i) || s.is_bent_later(i) { out.unmoved += 1 }
+        if slanted.contains(i) || other || s.bends(i) || s.sprays(i) || s.is_bent_later(i) && !held.contains(i) { out.unmoved += 1 }
         if form == .Stl || form == .Step { continue }
         let (netted, bare) = (false, false)
         for p in s.drawn_parts(i) {
             let l = o.looks[p.1]
             if l.net.is_some() || l.odd_net.is_some() { netted = true }
-            if l.odd.is_some() { bare = true }
+            if l.odd.is_some() || (form == .Print && l.cover.is_some()) { bare = true }
         }
         if netted { out.netted += 1 }
         if bare { out.bare += 1 }
@@ -121,12 +133,21 @@ priv fn export_all(mut s: bee_scene.Scene, had: [bee_files.Picture], form: Form,
 pub fn Exported.says(e: Exported, form: Form, name: str) -> str {
     let out = "Exported ${many(e.objects)} to $name"
     if e.moving > 0 { out.push(". Movement of ${e.moving} of them is in it, frame by frame") }
+    if e.boned > 0 { out.push(". ${if e.boned == 1 { "Its bones are" } else { "The bones of ${e.boned} of them are" }} in it too, and bend it there") }
+    if !e.clips.is_empty() {
+        // How fast somebody goes meanwhile, a game has to know.
+        let l: Vec<str> = [if c.2 > 0.0 { "${c.0} (${short_speed(c.2)} m/s)" } else { c.0.clone() } for c in e.clips]
+        out.push(". Its movements are ${std.text.join(l, ", ")}")
+    }
+    if e.size is .Some(v) { out.push(". It is ${short_mm(v[0])} × ${short_mm(v[1])} × ${short_mm(v[2])} mm large, in ${if e.colors_there == 1 { "one colour" } else { "${e.colors_there} colours" }}${if e.open == 0 && e.faults.is_empty() { ", closed and thick enough to print" } else { "" }}") }
     out
 }
 /// What isn't in it as it is here, or may be in the way there.
 pub fn Exported.notes(e: Exported, form: Form) -> Vec<str> {
     let out: Vec<str> = []
     let (it, they) = ("it", "they")
+    for f in e.faults { out.push(f.clone()) }
+    if e.turned > 0 { out.push("${e.turned} of them ${if e.turned == 1 { "was" } else { "were" }} inside out, and ${if e.turned == 1 { "isn't" } else { "aren't" }} there") }
     if e.flat > 0 { out.push("${e.flat} of them ${if e.flat == 1 { "has" } else { "have" }} flat faces there, instead of round ones or everywhere: exact are only solids of sketches, also when they are cut by others, joined or shared, but with no other modifiers, scaled as much every way, and not where round sides only just touch or miss something, or where a cut rounds an edge that is neither straight nor a circle") }
     if e.rough > 0 { out.push("${e.rough} of them ${if e.rough == 1 { "has" } else { "have" }} faces with no width that a cut left, so a CAD program may refuse ${if e.rough == 1 { "it" } else { "them" }}: moving the cut a little may help") }
     if e.cutters > 0 { out.push("Without ${many(e.cutters)} that others are cut with") }
@@ -136,10 +157,11 @@ pub fn Exported.notes(e: Exported, form: Form) -> Vec<str> {
     if e.crossed > 0 { out.push("${if e.crossed == 1 { "1 face crosses itself" } else { "${e.crossed} faces cross themselves" }}, and may look wrong") }
     if e.bare > 0 { out.push("The picture${if e.bare == 1 { "" } else { "s" }} on ${e.bare} of them ${if e.bare == 1 { "isn't" } else { "aren't" }} in it: this kind of file has no place for that") }
     if e.netted > 0 { out.push("The nodes on ${e.netted} of them aren't in it: ${if e.netted == 1 { "it has" } else { "they have" }} one colour there") }
-    if e.unmoved > 0 { out.push("${e.unmoved} of them ${if e.unmoved == 1 { "changes" } else { "change" }} in ways that such a file can't hold here: that isn't in it") }
+    if e.unmoved > 0 && form != .Print { out.push("${e.unmoved} of them ${if e.unmoved == 1 { "changes" } else { "change" }} in ways that such a file can't hold here: that isn't in it") }
     out
 }
 
+priv fn short_speed(v: f32) -> str { std.text.fmt_f32_fixed_ties_even(v, 2) }
 fn to_y(v: bee_scene.Vec3) -> bee_scene.Vec3 { bee_scene.Vec3.new(v.x, v.z, -v.y) }
 /// Colours are kept as the screen shows them; other programs calculate with light.
 fn light_of(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) } }
@@ -186,6 +208,18 @@ priv fn crosses(m: bee_scene.Mesh, f: u64, hair: f32) -> bool {
     let shape = bee_files.Shape { points: [[p.x, p.y, p.z] for p in l], starts: [0, l.len().to_u32()], corners: [i.to_u32() for i in 0..l.len()] }
     let cut: Vec<[u32; 3]> = []
     if bee_scene.Mesh.from_shape(shape) is .Some(one) { !one.cut(0, mut cut) } else { true }
+}
+/// By how much all is made larger or smaller, to fill the room of a printer, which is in millimetres, up to half a millimetre on each side.
+pub fn fitting(reach: bee_scene.Vec3, bed: [f32; 3]) -> f32 {
+    let k = std.f32.INFINITY
+    for a in 0..3 { if bed[a] > 0.0 && reach.get(a) > 0.0 { k = k.min((bed[a] - 1.0).max(bed[a] * 0.5) / (reach.get(a) * 1000.0)) } }
+    if k.is_finite() { k } else { 1.0 }
+}
+/// It doesn't fit in there as it stands, nor turned a quarter about Z.
+pub fn is_too_large(reach: bee_scene.Vec3, bed: [f32; 3]) -> bool {
+    if bed[0] <= 0.0 { return false }
+    let v: [f32; 3] = [reach.x * 1000.0 - 0.01, reach.y * 1000.0 - 0.01, reach.z * 1000.0 - 0.01]
+    v[2] > bed[2] || ((v[0] > bed[0] || v[1] > bed[1]) && (v[1] > bed[0] || v[0] > bed[1]))
 }
 /// Where the points of an object are in the file, and whether its faces run the other way there.
 priv fn placed(s: bee_scene.Scene, i: u64, how: How) -> (Vec<bee_scene.Vec3>, bool) {
