@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.48.0] - 2027-01-01
+## [0.50.0] - 2027-01-01
 
 Bend whole things, as a house that dances with its door and windows. `./run.sh bend` shows it.
 
