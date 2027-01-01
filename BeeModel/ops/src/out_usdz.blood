@@ -56,6 +56,27 @@ priv fn surface_text(name: str, l: bee_scene.Look, picture: Option<str>, holes: 
 }
 priv fn whole_list(l: [u32]) -> str { std.text.join(["$v" for v in l], ", ") }
 
+/// A shape in the file that others refer to, and what has to be the same for that: its mesh, its parts and where its pictures lie.
+struct Lent { of: u64, name: str, bound: Vec<(str, Option<u16>)>, map: Vec<[f32; 2]> }
+/// What brings the points of one object, as the file has them, to those of another with the same mesh. In USD a point comes before the matrix, so its rows are our columns.
+priv fn way_to(from: bee_scene.Mat4, to: bee_scene.Mat4, off: bee_scene.Vec3) -> Option<str> {
+    if (from.volume() < 0.0) != (to.volume() < 0.0) { return .None }
+    let .Some(back) = from.inverse() else { return .None }
+    let t = to.times(back)
+    // Z up, as the scene has it, from a place in the file.
+    let spot = scene_spot(off)
+    let zero = to_y(t.point(spot)).minus(off)
+    let out = ""
+    for k in 0..3u64 {
+        // The file's X, Y and Z are the scene's X, Z and -Y.
+        let d = if k == 0 { bee_scene.Vec3.new(1.0, 0.0, 0.0) } else if k == 1 { bee_scene.Vec3.new(0.0, 0.0, 1.0) } else { bee_scene.Vec3.new(0.0, -1.0, 0.0) }
+        let v = to_y(t.point(d).minus(t.point(bee_scene.Vec3.zero())))
+        out.push("(${spelled(v.x)}, ${spelled(v.y)}, ${spelled(v.z)}, 0), ")
+    }
+    .Some("$out(${spelled(zero.x)}, ${spelled(zero.y)}, ${spelled(zero.z)}, 1)")
+}
+/// A place of the file in the scene.
+priv fn scene_spot(q: bee_scene.Vec3) -> bee_scene.Vec3 { bee_scene.Vec3.new(q.x, -q.z, q.y) }
 fn write_usdz(s: bee_scene.Scene, had: [bee_files.Picture], ids: [u64], mut e: Exported, stop: () -> bool) -> Result<(), str> {
     let names = Names {}
     let paints = Names {}
@@ -74,11 +95,14 @@ fn write_usdz(s: bee_scene.Scene, had: [bee_files.Picture], ids: [u64], mut e: E
         high = bee_scene.Vec3.new(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z))
     } }
     let off = bee_scene.Vec3.new((low.x + high.x) * 0.5, low.y, (low.z + high.z) * 0.5)
+    // A mesh that several objects share is in the file once.
+    let users: Map<u64, u32> = Map.new()
+    for i in ids { users.insert(s.objects[i].shown, (users.lookup(s.objects[i].shown) ?? 0) + 1) }
+    let lent: Vec<Lent> = []
     for i in ids {
         if stop() { return .Err("it was stopped") }
         let o: view bee_scene.Object = s.objects[i]
         let m: view bee_scene.Mesh = s.meshes[o.shown]
-        let (points, turned) = placed(s, i, how)
         let me = names.of(o.name)
         let parts = s.drawn_parts(i)
         // What each part of it is made of, and which of its faces those are.
@@ -110,6 +134,15 @@ fn write_usdz(s: bee_scene.Scene, had: [bee_files.Picture], ids: [u64], mut e: E
             }
             bound.push((looks.lookup(key) ?? "", p.0))
         }
+        let shared = (users.lookup(o.shown) ?? 0) > 1
+        if shared {
+            let same = lent.find_index({ l => s.objects[l.of].shown == o.shown && s.objects[l.of].smooth == o.smooth && l.bound == bound && l.map == map })
+            if same is .Some(k) && way_to(s.objects[lent[k].of].place, o.place, off) is .Some(w) {
+                meshes.push("        def Xform \"$me\" (\n            instanceable = true\n            prepend references = </Model/Shapes/${lent[k].name}>\n        )\n        {\n            matrix4d xformOp:transform = ($w)\n            uniform token[] xformOpOrder = [\"xformOp:transform\"]\n        }\n")
+                continue
+            }
+        }
+        let (points, turned) = placed(s, i, how)
         let counts: Vec<u32> = []
         let order: Vec<u32> = []
         let normals = ""
@@ -146,6 +179,10 @@ fn write_usdz(s: bee_scene.Scene, had: [bee_files.Picture], ids: [u64], mut e: E
             }
         }
         if counts.is_empty() { continue }
+        if shared {
+            lent.push(Lent { of: i, name: me.clone(), bound: bound.clone(), map: map.clone() })
+            meshes.push("        def Xform \"$me\"\n        {\n")
+        }
         let (from, end) = (bee_scene.Vec3.new(big, big, big), bee_scene.Vec3.new(-big, -big, -big))
         let corners = ""
         for k in 0..points.len() {
@@ -159,7 +196,7 @@ fn write_usdz(s: bee_scene.Scene, had: [bee_files.Picture], ids: [u64], mut e: E
         put_three(mut extent, from)
         extent.push(", ")
         put_three(mut extent, end)
-        meshes.push("        def Mesh \"$me\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {\n            uniform bool doubleSided = 1\n            float3[] extent = [$extent]\n            int[] faceVertexCounts = [${whole_list(counts)}]\n            int[] faceVertexIndices = [${whole_list(order)}]\n            normal3f[] normals = [$normals] (\n                interpolation = \"faceVarying\"\n            )\n            point3f[] points = [$corners]\n")
+        meshes.push("        def Mesh \"${if shared { "Shape" } else { me }}\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {\n            uniform bool doubleSided = 1\n            float3[] extent = [$extent]\n            int[] faceVertexCounts = [${whole_list(counts)}]\n            int[] faceVertexIndices = [${whole_list(order)}]\n            normal3f[] normals = [$normals] (\n                interpolation = \"faceVarying\"\n            )\n            point3f[] points = [$corners]\n")
         if !map.is_empty() { meshes.push("            texCoord2f[] primvars:st = [$places] (\n                interpolation = \"faceVarying\"\n            )\n") }
         meshes.push("            uniform token subdivisionScheme = \"none\"\n            rel material:binding = </Model/Materials/${bound[0].0}>\n")
         if bound.len() > 1 {
@@ -167,6 +204,7 @@ fn write_usdz(s: bee_scene.Scene, had: [bee_files.Picture], ids: [u64], mut e: E
             for k in 0..bound.len() { if !own[k].is_empty() { meshes.push("\n            def GeomSubset \"Part_${k + 1}\" (\n                prepend apiSchemas = [\"MaterialBindingAPI\"]\n            )\n            {\n                uniform token elementType = \"face\"\n                uniform token familyName = \"materialBind\"\n                int[] indices = [${whole_list(own[k])}]\n                rel material:binding = </Model/Materials/${bound[k].0}>\n            }\n") } }
         }
         meshes.push("        }\n")
+        if shared { meshes.push("        }\n") }
     }
     let text = "#usda 1.0\n(\n    defaultPrim = \"Model\"\n    doc = \"BeeModel\"\n    metersPerUnit = 1\n    upAxis = \"Y\"\n)\n\ndef Xform \"Model\" (\n    assetInfo = {\n        string name = \"Model\"\n    }\n    kind = \"component\"\n    prepend apiSchemas = [\"Preliminary_AnchoringAPI\"]\n)\n{\n    uniform token preliminary:anchoring:type = \"plane\"\n    uniform token preliminary:planeAnchoring:alignment = \"horizontal\"\n\n    def Scope \"Shapes\"\n    {\n$meshes    }\n\n    def Scope \"Materials\"\n    {\n$materials    }\n}\n"
     files[0].1 = std.bytes.of_str(text)

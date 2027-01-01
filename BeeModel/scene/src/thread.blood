@@ -1,0 +1,181 @@
+/// Bolts, nuts and rods with a metric screw thread, and the tap that cuts one into something else.
+namespace bee_scene
+
+pub const THREAD_SORT: u64 = 0
+pub const THREAD_WIDE: u64 = 1
+pub const THREAD_PITCH: u64 = 2
+pub const THREAD_LONG: u64 = 3
+pub const THREAD_ROOM: u64 = 4
+pub const THREAD_SORTS: [str; 4] = ["Bolt", "Nut", "Rod", "Tap"]
+const NUT: u64 = 1
+const TAP: u64 = 3
+/// Columns around it.
+const TURN_STEPS: u64 = 64
+
+priv fn thread_params() -> Vec<Param> {
+    [
+        Param { label: "Kind", sort: .OneOf, at: THREAD_SORT, low: 0.0, high: 3.0, usual: [0.0; 3], step: 1.0, about: "a bolt with its head, the nut for it, a rod without a head, or a tap: what a Boolean takes out of something for a bolt to go in", names: THREAD_SORTS.to_vec() },
+        number("Wide", THREAD_WIDE, 0.5, 10000.0, 8.0, 0.1, "how wide the thread is at its crests, in millimetres: 8 for M8"),
+        number("Pitch", THREAD_PITCH, 0.05, 1000.0, 1.25, 0.01, "how far it goes in one turn, in millimetres"),
+        number("Long", THREAD_LONG, 0.1, 100000.0, 25.0, 0.5, "how long the thread is, in millimetres: of a nut how high that is"),
+        number("Room", THREAD_ROOM, 0.0, 100.0, 0.2, 0.01, "how much wider than the bolt a nut or a tap is, all around and between the threads, in millimetres. 0.2 is good for a 3D printer, 0.05 for metal"),
+    ]
+}
+/// The pitch that a metric thread of this width usually has.
+pub fn usual_pitch(wide: f32) -> f32 {
+    for p in [(1.0f32, 0.25f32), (1.6, 0.35), (2.0, 0.4), (2.5, 0.45), (3.0, 0.5), (4.0, 0.7), (5.0, 0.8), (6.0, 1.0), (8.0, 1.25), (10.0, 1.5), (12.0, 1.75), (16.0, 2.0), (20.0, 2.5), (24.0, 3.0), (30.0, 3.5), (36.0, 4.0), (42.0, 4.5), (48.0, 5.0), (56.0, 5.5), (64.0, 6.0)] { if wide <= p.0 * 1.05 { return p.1 } }
+    wide * 0.1
+}
+pub struct Screw { pub sort: u64, pub wide: f64, pub pitch: f64, pub long: f64, pub room: f64 }
+pub fn Screw.of(m: Modifier) -> Screw {
+    let v = m.values
+    Screw { sort: std.num.min(v[THREAD_SORT].max(0.0).round().to_u64(), 3), wide: v[THREAD_WIDE].to_f64() * MILLI, pitch: v[THREAD_PITCH].to_f64() * MILLI, long: v[THREAD_LONG].to_f64() * MILLI, room: v[THREAD_ROOM].to_f64() * MILLI }
+}
+pub fn Screw.is_nut(t: Screw) -> bool { t.sort == NUT }
+/// How deep the thread is.
+priv fn Screw.deep(t: Screw) -> f64 { t.pitch * 0.8660254037844386 * 0.625 }
+/// From one flat side of its head, or of a nut, to the other; and how high a head is.
+pub fn Screw.across(t: Screw) -> f64 { t.wide * 1.6 + (if t.sort == NUT { t.room * 2.0 } else { 0.0 }) }
+pub fn Screw.head(t: Screw) -> f64 { t.wide * 0.65 }
+pub fn Screw.why_not(t: Screw) -> Option<str> {
+    if t.deep() > t.wide * 0.4 { return .Some("its pitch is too large for how wide it is: at most ${(t.wide * 0.4 / 0.8660254037844386 / 0.625 / MILLI).to_f32()} mm") }
+    if t.long < t.pitch { return .Some("it is shorter than one turn of its thread") }
+    if t.sort == NUT && t.room > t.wide * 0.25 { return .Some("that is too much room for so small a nut") }
+    if t.long / t.pitch > 400.0 { return .Some("that would be more than 400 turns") }
+    .None
+}
+/// How far from the middle its surface is, that far along the thread from the middle of a crest. Between two surfaces there is the same room
+/// everywhere, at a right angle to them.
+priv fn Screw.far(t: Screw, along: f64) -> f64 {
+    let room = if t.sort == NUT || t.sort == TAP { t.room } else { 0.0 }
+    let q = along / t.pitch
+    let off = (q - q.round_ties_even()).abs() * t.pitch
+    let crest = t.wide * 0.5
+    (crest + (t.pitch / 16.0 - off) * 1.7320508075688772 + room * 2.0).min(crest + room).max(crest - t.deep() + room)
+}
+/// Where along it the surface has an edge, in one turn from a crest to the next.
+priv fn Screw.edges(t: Screw) -> [f64; 4] {
+    let room = if t.sort == NUT || t.sort == TAP { t.room } else { 0.0 }
+    let crest = t.pitch / 16.0 + room / 1.7320508075688772
+    let foot = std.num.min(crest + t.deep() / 1.7320508075688772, t.pitch * 0.4999)
+    [crest, foot, t.pitch - foot, t.pitch - crest]
+}
+pub fn Screw.mesh(t: Screw) -> Result<Mesh, str> {
+    if t.why_not() is .Some(why) { return .Err(why) }
+    let n = TURN_STEPS
+    let edges = t.edges()
+    let inward = t.sort == NUT || t.sort == TAP
+    // Flat sides of a hole would reach into it: they only touch it so.
+    let wider = if inward { 1.0 / (std.f64.PI / n.to_f64()).cos() } else { 1.0 }
+    let room = if inward { t.room } else { 0.0 }
+    let foot = t.wide * 0.5 - t.deep() + room
+    let most = t.wide * 0.5 + room
+    let points: Vec<Vec3> = []
+    let corners: Vec<u32> = []
+    let starts: Vec<u32> = [0]
+    let round: Vec<[f64; 2]> = [around_at(1.0, j.to_f64() * std.f64.PI * 2.0 / n.to_f64()) for j in 0..n]
+    // The ends of the thread are rings: narrow ones on a bolt, which lead it in, and wide ones in a nut.
+    for z in [0.0f64, t.long] { for j in 0..n {
+        let r = (if inward { most } else { foot }) * wider
+        points.push(Vec3.new((round[j][0] * r).to_f32(), (round[j][1] * r).to_f32(), z.to_f32()))
+    } }
+    let rows = ((t.long / t.pitch).ceil().to_u64() + 3) * 4
+    // In each column the edges of the thread from below to above. What would be beyond an end is on its ring.
+    let at: Vec<u32> = []
+    for j in 0..n {
+        let lift = t.pitch * (j.to_f64() / n.to_f64() - 2.0)
+        for k in 0..rows + 4 {
+            let z = lift + (k / 4).to_f64() * t.pitch + edges[k % 4]
+            if z <= t.pitch * 1.0e-4 { at.push(j.to_u32()) } else if z >= t.long - t.pitch * 1.0e-4 { at.push((n + j).to_u32()) } else {
+                let end = z.min(t.long - z)
+                let r = if inward { t.far(z - lift).max(most - end) } else { t.far(z - lift).min(foot + end) } * wider
+                at.push(points.len().to_u32())
+                points.push(Vec3.new((round[j][0] * r).to_f32(), (round[j][1] * r).to_f32(), z.to_f32()))
+            }
+        }
+    }
+    let row = rows + 4
+    for j in 0..n { for k in 0..rows - 1 {
+        // After one turn it is one pitch higher.
+        let (i, up) = if j + 1 == n { (0u64, 4u64) } else { (j + 1, 0u64) }
+        put_around(mut corners, mut starts, [at[j * row + k], at[i * row + k + up], at[i * row + k + 1 + up], at[j * row + k + 1]], t.sort == NUT)
+    } }
+    if t.sort == NUT || t.sort == 0 {
+        let first = points.len().to_u32()
+        // A nut is around it, a head below it.
+        let side = t.across() / 1.7320508075688772
+        let (low, high): (f64, f64) = if t.sort == NUT { (0.0, t.long) } else { (-t.head(), 0.0) }
+        for z in [low, high] { for k in 0..6 {
+            let p = around_at(side, k.to_f64() * std.f64.PI / 3.0)
+            points.push(Vec3.new(p[0].to_f32(), p[1].to_f32(), z.to_f32()))
+        } }
+        for k in 0..6u32 { put_around(mut corners, mut starts, [first + k, first + (k + 1) % 6, first + 6 + (k + 1) % 6, first + 6 + k], false) }
+        if t.sort == NUT {
+            hex_around(mut corners, mut starts, first, 0, n.to_u32(), true)
+            hex_around(mut corners, mut starts, first + 6, n.to_u32(), n.to_u32(), false)
+        } else {
+            for k in 0..6u32 { corners.push(first + 5 - k) }
+            starts.push(corners.len().to_u32())
+            hex_around(mut corners, mut starts, first + 6, 0, n.to_u32(), false)
+            for c in 0..n { corners.push((n + c).to_u32()) }
+            starts.push(corners.len().to_u32())
+        }
+    } else {
+        for c in 0..n { corners.push((n - 1 - c).to_u32()) }
+        starts.push(corners.len().to_u32())
+        for c in 0..n { corners.push((n + c).to_u32()) }
+        starts.push(corners.len().to_u32())
+    }
+    .Ok(used_only(Mesh { points, starts, corners }))
+}
+/// A square, or a triangle where two of its corners are one; nothing if it has no inside.
+priv fn put_around(mut corners: Vec<u32>, mut starts: Vec<u32>, l: [u32; 4], back: bool) {
+    let c: Vec<u32> = []
+    for k in 0..4u64 { if l[k] != l[(k + 1) % 4] { c.push(l[k]) } }
+    if c.len() < 3 || (c.len() == 4 && (c[0] == c[2] || c[1] == c[3])) { return }
+    for k in 0..c.len() { corners.push(c[if back { c.len() - 1 - k } else { k }]) }
+    starts.push(corners.len().to_u32())
+}
+/// What is between six corners and a ring of `n` places in them, in six pieces. `n` / 6 isn't whole, so each has those that are nearest to it.
+priv fn hex_around(mut corners: Vec<u32>, mut starts: Vec<u32>, six: u32, ring: u32, n: u32, back: bool) {
+    for k in 0..6u32 {
+        let (a, b) = ((k * n + 3) / 6, ((k + 1) * n + 3) / 6)
+        let l: Vec<u32> = [six + k, six + (k + 1) % 6]
+        for j in 0..b - a + 1 { l.push(ring + (b - j) % n) }
+        for q in 0..l.len() { corners.push(l[if back { l.len() - 1 - q } else { q }]) }
+        starts.push(corners.len().to_u32())
+    }
+}
+/// Without the points that no face has.
+priv fn used_only(m: Mesh) -> Mesh {
+    let new: Vec<u32> = Vec.filled(m.points.len(), NIL)
+    let points: Vec<Vec3> = []
+    let corners: Vec<u32> = []
+    for c in m.corners {
+        let i = c.to_u64()
+        if new[i] == NIL {
+            new[i] = points.len().to_u32()
+            points.push(m.points[i])
+        }
+        corners.push(new[i])
+    }
+    Mesh { points, starts: m.starts.clone(), corners }
+}
+/// They don't screw where they fall: a bolt is as thick as its core there, and a nut a ring that goes over it.
+pub fn Screw.solids(t: Screw) -> Vec<Vec<Vec3>> {
+    let out: Vec<Vec<Vec3>> = []
+    if t.why_not().is_some() { return out }
+    let core = t.wide * 0.5 - t.deep()
+    if t.sort == NUT {
+        ring_solids(t.across() * 0.5, core + t.room, 0.0, t.long, mut out)
+        return out
+    }
+    ring_solids(core, 0.0, 0.0, t.long, mut out)
+    if t.sort == 0 {
+        let six = [around_at(t.across() / 1.7320508075688772, k.to_f64() * std.f64.PI / 3.0) for k in 0..6u64]
+        let p: Vec<Vec3> = []
+        for z in [-t.head(), 0.0] { for q in six { p.push(Vec3.new(q[0].to_f32(), q[1].to_f32(), z.to_f32())) } }
+        out.push(p)
+    }
+    out
+}

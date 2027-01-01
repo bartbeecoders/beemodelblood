@@ -1,0 +1,100 @@
+/// Bending whole things by command, and the cages around them.
+namespace bee_ops
+
+/// What commands call the values of a Deform, and where those are.
+const DEFORM_WORDS: [(str, u64); 10] = [("angle", bee_scene.DEFORM_ANGLE), ("toward", bee_scene.DEFORM_TOWARD), ("from", bee_scene.DEFORM_FROM), ("to", bee_scene.DEFORM_TO), ("end", bee_scene.DEFORM_END), ("rough", bee_scene.DEFORM_ROUGH), ("bumps", bee_scene.DEFORM_BUMPS), ("seed", bee_scene.DEFORM_SEED), ("slices", bee_scene.DEFORM_SLICES), ("strength", bee_scene.DEFORM_ANGLE)]
+
+priv fn deform_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "object.deform" => deform_all(mut s, g)
+        "object.cage" => put_cage(mut s, g)
+        _ => cage_order(mut s, id, g)
+    }
+}
+/// The one that the others go along with, and all of them with it: what hangs on it, and what else is selected.
+priv fn bent_together(s: bee_scene.Scene, g: bee_commands.Given, what: str) -> Result<(u64, Vec<u64>), str> {
+    let ids = match shapes_for(s, g, what) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let lead = if g.text("name").is_none() && s.active is .Some(a) && ids.contains(a) { a } else { ids[0] }
+    let all: Vec<u64> = [lead]
+    if g.flag("alone") != .Some(true) { for i in s.with_children(ids) { if i != lead && s.objects[i].what == .Mesh && s.is_there(i) { all.push(i) } } }
+    for i in all { if s.objects[i].modifiers.len() >= bee_scene.STACK { return .Err("${s.objects[i].name}: $TOO_MANY") } }
+    .Ok((lead, all))
+}
+priv fn deform_all(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let (lead, all) = bent_together(s, g, "be bent")?
+    for i in all { if i != lead && s.needs(lead, i) { return .Err("${s.objects[lead].name} is itself made with ${s.objects[i].name}") } }
+    let m = s.deform_like(lead, bee_scene.DEFORM_WAYS.find_index({ w => w == (g.text("way") ?? "") }) ?? 0)
+    if g.text("axis") is .Some(a) { m.values[bee_scene.DEFORM_AXIS] = (["X", "Y", "Z"].find_index({ n => n == a }) ?? 2).to_f32() }
+    s.fit_deform(all, lead, mut m)
+    if with_values(mut m, g, DEFORM_WORDS[..]) is .Err(why) { return .Err(why.clone()) }
+    if !s.modify(lead, m) { return .Err(TOO_MANY) }
+    let along = bee_scene.Modifier.new(bee_scene.DEFORM)
+    along.object = .Some(lead)
+    for i in all { if i != lead {
+        // Once is enough: it does all that the other one has.
+        if s.objects[i].modifiers.any({ k => k.kind == bee_scene.DEFORM && k.object == .Some(lead) }) { continue }
+        let _ = s.modify(i, along)
+    } }
+    s.settle(true)
+    for i in all { for w in s.objects[i].said { if w is .Some(why) { return .Ok("${s.objects[i].name}: $why") } } }
+    .Ok("${s.objects[lead].name}: ${stack_told(s, m)}${if all.len() > 1 { ", and ${many(all.len() - 1)} along with it" } else { "" }}")
+}
+/// Whole numbers of rows, from 2 on.
+priv fn rows_asked(g: bee_commands.Given, usual: [u64; 3]) -> Result<[u64; 3], str> {
+    let .Some(v) = g.vector("points") else { return .Ok(usual) }
+    let out = usual
+    for k in 0..3u64 {
+        if !(v[k] >= 2.0 && v[k] <= bee_scene.CAGE_MOST.to_f32() && v[k].floor() == v[k]) { return .Err("points says how many there are along X, Y and Z, each from 2 to ${bee_scene.CAGE_MOST}, as 2,2,3") }
+        out[k] = v[k].to_u64()
+    }
+    .Ok(out)
+}
+priv fn put_cage(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let (lead, all) = bent_together(s, g, "have a cage")?
+    let rows = rows_asked(g, [2, 2, 3])?
+    let .Some(c) = s.add_cage(all, lead, rows) else { return .Err("it has no size") }
+    .Ok("${s.objects[c].name} is around ${if all.len() == 1 { s.objects[lead].name.clone() } else { many(all.len()) }}, with ${rows[0]}x${rows[1]}x${rows[2]} points: Tab, and drag them")
+}
+priv fn cage_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Result<str, str> {
+    let found: Option<u64> = .None
+    if g.text("name") is .Some(n) {
+        let .Some(i) = s.named(n) else { return .Err("no object \"$n\"") }
+        // The cage is meant too if what is in it is named.
+        found = if s.objects[i].is_cage() { .Some(i) } else { cage_of(s, i) }
+        if found.is_none() { return .Err("$n isn't a cage, and is in none: object.cage puts one around it") }
+    } else { for i in s.selected() { if found.is_none() { found = if s.objects[i].is_cage() { .Some(i) } else { cage_of(s, i) } } } }
+    let .Some(i) = found else { return .Err("select a cage first") }
+    let n = s.objects[i].rows()
+    if id == "cage.move" {
+        let at = g.vector("at") ?? [0.0, 0.0, 0.0]
+        for k in 0..3u64 { if !(at[k] >= 0.0 && at[k] <= n[k].to_f32() && at[k].floor() == at[k]) { return .Err("at says which points, counted from 1 along the cage's X, Y and Z, and 0 for all of a row. It has ${n[0]}x${n[1]}x${n[2]}") } }
+        let .Some(back) = s.objects[i].place.inverse() else { return .Err("the cage is flat: a scale is 0") }
+        let by = back.direction(vector(g, "by") ?? bee_scene.Vec3.zero())
+        let p = s.path_points(i)
+        let to: Vec<(u32, bee_scene.Vec3)> = []
+        for z in 0..n[2] { for y in 0..n[1] { for x in 0..n[0] {
+            let here: [u64; 3] = [x, y, z]
+            let on = true
+            for k in 0..3u64 { if at[k] != 0.0 && at[k].to_u64() != here[k] + 1 { on = false } }
+            let k = (z * n[1] + y) * n[0] + x
+            if on && k < p.len() { to.push((k.to_u32(), p[k].plus(by))) }
+        } } }
+        s.move_points(i, to)
+        s.settle(true)
+        return .Ok(points_count(to.len()))
+    }
+    let rows = rows_asked(g, n)?
+    s.set_rows(i, rows)
+    if g.flag("straight") == .Some(true) { s.straighten(i) }
+    s.settle(true)
+    .Ok("${s.objects[i].name} has ${rows[0]}x${rows[1]}x${rows[2]} points")
+}
+/// The cage that an object is in.
+pub fn cage_of(s: bee_scene.Scene, i: u64) -> Option<u64> {
+    for m in s.objects[i].modifiers { if m.kind == bee_scene.LATTICE && m.object is .Some(k) && s.is_there(k) && s.objects[k].is_cage() { return .Some(k) } }
+    .None
+}
+pub fn cage_told(s: bee_scene.Scene, i: u64) -> str {
+    let n = s.objects[i].rows()
+    "cage points=${n[0]},${n[1]},${n[2]}${if s.cage_gone(i) > 1.0e-5 { ", dragged" } else { "" }}"
+}

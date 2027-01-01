@@ -15,6 +15,38 @@ The assistant knows what happens, and needs less to find out. `./run.sh chest` i
 - For ten fixed jobs it reads and writes a quarter less, and calls less than half as often (estimated by the letters, without an AI): `./run.sh tokens` counts it, and fails if a job has become larger.
 - Mended: what had fallen was told of at the place where it began, when the assistant looked at a later frame.
 
+## [0.50.0] - 2027-01-01
+
+More ways to model: bend whole things, let shapes flow into each other, make gears, bolts and nuts, and cover a hill with grass and flowers.
+
+Bend whole things, as a house that dances with its door and windows. `./run.sh bend` shows it.
+
+- Object, Bend all of it, bends, twists or leans a thing with all that hangs on it, makes one end smaller, or makes it uneven. Properties, Modifiers, Deform has the values, and keys can change them over time.
+- Object, Put a cage around it, puts a net of points around one thing or several. Drag the points, and what is in it goes along.
+- A simple box bends smoothly too: it gets the points that it needs, only as it is shown. Its materials, pictures, bones and fur stay as they are.
+- `object.deform`, `object.cage`, `cage.move` and `cage.set` for scripts and the assistant.
+
+Shapes flow into each other, so a figure made of balls gets one smooth skin. `./run.sh flow` shows one, and it walks.
+
+- Select the parts, the body last, and Object, Flow together. You can still move each part, and the skin follows while you drag. Properties, Modifiers has how round it is where they meet, and how large its squares are.
+- Each part keeps its colour, and the skin is closed, of even squares, so it bends well. Put bones in makes it walk.
+- `object.flow name=Bob round=0.06`, and `done=true` for a mesh of its own, for scripts and the assistant.
+- Not yet: colours that blend into each other where two parts meet.
+
+Gears that turn each other, and bolts with nuts that fit. `./run.sh gears` shows them.
+
+- Add, Machine part… makes a gear, a bolt, a nut, a rod or a tap. Their teeth and sizes are in Properties, Modifiers, in millimetres.
+- A second gear comes beside the selected one with its teeth in the gaps, and in physics one that has a motor turns all the others, of 6 teeth or of 400.
+- A nut has as much room around the thread of its bolt as you ask for, so both can be 3D printed. Holes of gears are true cylinders in STEP files.
+- `object.gear` and `object.thread` for scripts and the assistant.
+
+Grass, flowers, stones and trees all over a hill. `./run.sh meadow` shows one with 10,000 tufts of grass.
+
+- Object, Scatter on it… puts them on the active object, from the library or what else is selected. Each is turned and sized a little differently. Properties, Modifiers changes how many, how large and where.
+- Nothing grows through a bench or a house, nor where somebody walks.
+- All copies share one mesh, in the view, in pictures, in the file and in GLB and USDZ files, so thousands cost little. Apply makes an object of each.
+- `object.scatter on=Meadow like="Tall grass" count=10000` for scripts and the assistant.
+
 ## [0.49.0] - 2027-01-01
 
 Files for games, for 3D printers and for phones. `./run.sh game` writes Mika for Godot and Blender, and `./run.sh print` a coaster in two colours for your slicer.

@@ -1,0 +1,94 @@
+namespace bee_ops
+
+/// The triangles of an STL file, in its own size.
+priv fn read_triangles(data: [u8]) -> Vec<[[f64; 3]; 3]> {
+    let out: Vec<[[f64; 3]; 3]> = []
+    let at: u64 = 84
+    while at + 50 <= data.len() {
+        let t: [[f64; 3]; 3] = [[0.0; 3]; 3]
+        for c in 0..3u64 { for k in 0..3u64 {
+            let p = at + 12 + c * 12 + k * 4
+            let bits = data[p].to_u32() | data[p + 1].to_u32() << 8 | data[p + 2].to_u32() << 16 | data[p + 3].to_u32() << 24
+            t[c][k] = f32.from_bits(bits).to_f64()
+        } }
+        out.push(t)
+        at += 50
+    }
+    out
+}
+priv fn minus3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+/// How far a place is from a triangle.
+priv fn from_triangle(p: [f64; 3], t: [[f64; 3]; 3]) -> f64 {
+    let n = cross3(minus3(t[1], t[0]), minus3(t[2], t[0]))
+    let size = dot3(n, n).sqrt()
+    let within = size > 1.0e-15
+    let best: f64 = 1.0e30
+    for k in 0..3u64 {
+        let (a, b) = (t[k], t[(k + 1) % 3])
+        let (e, d) = (minus3(b, a), minus3(p, a))
+        if dot3(cross3(e, d), n) < 0.0 { within = false }
+        let w = (dot3(d, e) / dot3(e, e).max(1.0e-30)).max(0.0).min(1.0)
+        let q = minus3(d, [e[0] * w, e[1] * w, e[2] * w])
+        best = best.min(dot3(q, q).sqrt())
+    }
+    if within { (dot3(minus3(p, t[0]), n) / size).abs() } else { best }
+}
+priv fn stl_of(mut e: Editor, name: str) -> Vec<[[f64; 3]; 3]> {
+    do_all(mut e, ["select.object name=$name"])
+    read_triangles(sent(mut e.scene, .Stl, true, 1000.0).data)
+}
+test "a bolt and a nut in an STL file have the room between them that was asked for" {
+    for room in [0.2f64, 0.4, 0.05] {
+        let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+        do_all(mut e, ["object.thread kind=Bolt name=Bolt wide=8 long=25 at=0.01,0.02,0.03 turn=20,30,40", "object.thread name=Nut with=Bolt along=9.3 room=$room"])
+        let back = e.scene.objects[e.scene.named("Bolt") ?? 0].place.inverse() ?? bee_scene.Mat4.identity()
+        let (bolt, nut) = (stl_of(mut e, "Bolt"), stl_of(mut e, "Nut"))
+        assert bolt.len() > 5000 && nut.len() > 2000
+        let low: f64 = 1.0e30
+        let high: f64 = 0.0
+        let many: u64 = 0
+        for t in bolt { for p in t {
+            let q = back.point(bee_scene.Vec3.new((p[0] * 0.001).to_f32(), (p[1] * 0.001).to_f32(), (p[2] * 0.001).to_f32())).times(1000.0)
+            // At a right angle to the faces it is the room, and a little more at an edge. In the middle of the nut, and a part of the way around.
+            if q.z < 11.5 || q.z > 13.7 || q.x < 0.0 || q.y < 0.0 || q.y > 0.9 { continue }
+            let near: f64 = 1.0e30
+            for w in nut { near = near.min(from_triangle(p, w)) }
+            low = low.min(near)
+            high = high.max(near)
+            many += 1
+        } }
+        dbg("$room: $many from $low to $high")
+        assert many > 20 && low > room * 0.97 - 0.002 && high < room * 1.4 + 0.006
+    }
+}
+test "the bore of a gear is a true cylinder in STEP" {
+    let s = stepped(["object.gear name=Wheel teeth=24 module=2 height=8 bore=5"])
+    assert s.is_exact(1) && s.has("CYLINDRICAL_SURFACE") >= 1 && s.text.contains(",2.5)")
+}
+test "gears by command, and what is wrong with them" {
+    let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+    let r = hears(mut e, "object.gear name=Wheel teeth=24 module=2 height=8 bore=5 at=0,0,1 turn=90,0,0")
+    dbg("$r")
+    assert r.contains("52 mm wide")
+    r = hears(mut e, "object.gear name=Small teeth=12 with=Wheel side=90")
+    dbg("$r")
+    assert r.contains("turns 2 times as fast")
+    let at = e.scene.objects[e.scene.named("Small") ?? 0].at
+    // Its first one's X and Y are the scene's X and Z.
+    dbg("${at.x} ${at.y} ${at.z}")
+    assert at.minus(bee_scene.Vec3.new(0.0, 0.0, 1.036)).length() < 1.0e-5
+    // However a gear is turned itself, a side is that of the scene.
+    do_all(mut e, ["object.gear name=Third teeth=20 with=Small side=0"])
+    let third = e.scene.objects[e.scene.named("Third") ?? 0].at
+    assert third.minus(bee_scene.Vec3.new(0.032, 0.0, 1.036)).length() < 1.0e-5
+    // Its values can change, and it stays.
+    r = hears(mut e, "object.gear name=Small bore=3")
+    assert e.scene.objects.len() == 3 && e.scene.objects[e.scene.named("Small") ?? 0].modifiers[0].values[bee_scene.GEAR_BORE] == 3.0 && e.scene.objects[e.scene.named("Small") ?? 0].at == at
+    do_all(mut e, ["object.add kind=Cube name=Box"])
+    for w in [("object.gear with=Box", "isn't a gear"), ("object.gear with=Wheel module=3", "that of the gear it fits"), ("object.gear with=Wheel at=0,0,0", "leave out at"), ("object.gear name=Box", "another name"), ("object.gear teeth=12 module=2 bore=40", "bore is wider"), ("object.gear teeth=3", "teeth should be from 6"), ("object.gear side=30", "say with="), ("object.gear name=Wheel with=Wheel", "doesn't turn itself"), ("object.thread with=Box", "isn't a bolt"), ("object.thread kind=Nut along=3", "say with="), ("object.thread wide=8 pitch=9", "pitch is too large")] {
+        let n = e.scene.objects.len()
+        let r = hears(mut e, w.0)
+        dbg("${w.0}: $r")
+        assert r.starts_with("no: ") && r.contains(w.1) && e.scene.objects.len() == n
+    }
+}
