@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.32.0] - 2027-01-01
+## [0.34.0] - 2027-01-01
 
 Sky and sun by the time of day: one value makes it morning, noon, evening, sunset or night. `./run.sh sky` shows a day in a street, and `./run.sh cartoonsky` the same as a cartoon.
 
