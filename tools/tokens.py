@@ -7,8 +7,9 @@ of a model can count them; a picture is its width times its height, divided by 7
 was when its number in MOST was written down: make it smaller again, or write down why it is worth that."""
 import base64, concurrent.futures, json, math, os, re, struct, subprocess, sys, tempfile, time
 
-# A little more than each takes now.
-MOST = {"table": 6950, "six chairs": 7950, "five mistakes": 7600, "lid": 6800, "crates": 7400, "colour": 6000, "tablecloth": 7800, "door": 5900, "film": 9850, "tree": 5950}
+# A little more than each takes now, without what is told first: that has a limit of its own, with room for some new commands.
+TOLD = 5600
+MOST = {"table": 2050, "six chairs": 3050, "five mistakes": 2700, "lid": 1850, "crates": 2500, "colour": 1000, "tablecloth": 2900, "door": 950, "film": 5000, "tree": 950}
 
 
 def tokens(text):
@@ -170,8 +171,10 @@ if __name__ == "__main__":
     for name, (start, calls, wrote, heard) in zip(names, done):
         whole = start + wrote + heard
         print(f"{name:15}{start:11}{calls:7}{wrote:9}{heard:7}{whole:8}")
-        if not before and whole > MOST.get(name, 10**9):
-            large.append(f"{name} has {whole} tokens, and had {MOST[name]} at most")
+        if not before and wrote + heard > MOST[name]:
+            large.append(f"{name} writes and reads {wrote + heard} tokens, and {MOST[name]} are the most")
     print(f"{'together':15}{sum(d[0] for d in done):11}{sum(d[1] for d in done):7}{sum(d[2] for d in done):9}{sum(d[3] for d in done):7}{sum(sum(d) - d[1] for d in done):8}")
+    if not before and done[0][0] > TOLD:
+        large.append(f"an AI is told {done[0][0]} tokens before it begins, and {TOLD} are the most")
     if large:
         raise SystemExit("FAIL: " + "; ".join(large))
