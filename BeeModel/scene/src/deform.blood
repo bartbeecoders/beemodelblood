@@ -1,0 +1,393 @@
+/// Deform: a shape as a whole is bent, twisted, made narrower to one end, leant over or crumpled, and stays what it was. Several objects can go along
+/// with one, as the windows and the door with a house: they are bent in its space, by its values.
+///
+/// Flat sides are first cut in slices across the axis, or they couldn't bend. What lies beyond where the bend ends goes straight on.
+namespace bee_scene
+
+/// The places of its values.
+pub const DEFORM_WAY: u64 = 0
+pub const DEFORM_AXIS: u64 = 1
+pub const DEFORM_ANGLE: u64 = 2
+pub const DEFORM_TOWARD: u64 = 3
+pub const DEFORM_FROM: u64 = 4
+pub const DEFORM_TO: u64 = 5
+pub const DEFORM_BUMPS: u64 = 6
+pub const DEFORM_SEED: u64 = 7
+pub const DEFORM_END: u64 = 8
+pub const DEFORM_ROUGH: u64 = 9
+pub const DEFORM_SLICES: u64 = 10
+pub const DEFORM_WAYS: [str; 5] = ["Bend", "Twist", "Taper", "Lean", "Noise"]
+const BEND: u64 = 0
+const TWIST: u64 = 1
+const TAPER: u64 = 2
+const LEAN: u64 = 3
+const NOISE: u64 = 4
+const AXIS_NAMES: [str; 3] = ["X", "Y", "Z"]
+/// Of a Lattice: how far it goes along with its cage, and the slices.
+pub const LATTICE_MUCH: u64 = 0
+const LATTICE_SLICES: u64 = 1
+/// An edge is cut if it is longer than this part of a slice. A little less than one: one of just that length is cut too, whatever its rounding.
+const SLICED_FROM: f32 = 0.98
+
+priv fn deform_params() -> Vec<Param> {
+    [
+        one_of("Way", DEFORM_WAY, [w.clone() for w in DEFORM_WAYS], 0.0, "bends it in an arc, twists it, makes one end larger or smaller, leans it over, or makes it uneven"),
+        one_of("Along", DEFORM_AXIS, [a.clone() for a in AXIS_NAMES], 2.0, "which of the object's own axes it goes along: Z for what stands upright"),
+        number("Angle", DEFORM_ANGLE, -3600.0, 3600.0, 45.0, 0.5, "how far the one end is turned from the other, in degrees. It can have keys: Bend in the Timeline"),
+        number("Toward", DEFORM_TOWARD, -360.0, 360.0, 0.0, 1.0, "which way it bends or leans, in degrees around the axis. Of what stands upright: 0 to X, 90 to Y, -90 to the front"),
+        number("Size at the end", DEFORM_END, 0.0, 100.0, 0.5, 0.005, "how large it is at To, beside From: 1 is the same, 0 a point"),
+        number("Uneven by", DEFORM_ROUGH, 0.0, 1000.0, 0.05, 0.002, "how far its surface goes in and out, in metres"),
+        number("Size of bumps", DEFORM_BUMPS, 0.001, 1000.0, 0.5, 0.005, "how far it is from one bump to the next, in metres"),
+        whole("Seed", DEFORM_SEED, 0.0, 1000000.0, 0.0, "another number: other bumps"),
+        number("From", DEFORM_FROM, -10000.0, 10000.0, -1.0, 0.01, "where on the axis it begins, in metres from the object's origin. That end stays where it is"),
+        number("To", DEFORM_TO, -10000.0, 10000.0, 1.0, 0.01, "where on the axis it ends. Beyond that it goes straight on"),
+        whole("Slices", DEFORM_SLICES, 0.0, 200.0, 16.0, "flat sides are cut in so many slices, so that they can bend; 0: in none"),
+    ]
+}
+priv fn lattice_params() -> Vec<Param> {
+    [
+        number("Strength", LATTICE_MUCH, -4.0, 4.0, 1.0, 0.005, "how far it goes along with the cage: 0 not at all. It can have keys: Bend in the Timeline"),
+        whole("Slices", LATTICE_SLICES, 0.0, 100.0, 12.0, "flat sides are cut in so many slices each way, so that they can bend; 0: in none"),
+    ]
+}
+priv fn deform_way(m: Modifier) -> u64 { std.num.min(m.values[DEFORM_WAY].max(0.0).round().to_u64(), DEFORM_WAYS.len() - 1) }
+/// A value does something, the way that the others are; what doesn't isn't shown.
+pub fn Modifier.minds(m: Modifier, at: u64) -> bool {
+    if m.kind != DEFORM { return true }
+    if m.object.is_some() { return false }
+    let way = deform_way(m)
+    match at {
+        DEFORM_ANGLE => way != TAPER && way != NOISE
+        DEFORM_TOWARD => way == BEND || way == LEAN
+        DEFORM_END => way == TAPER
+        DEFORM_ROUGH | DEFORM_BUMPS | DEFORM_SEED => way == NOISE
+        DEFORM_AXIS | DEFORM_FROM | DEFORM_TO | DEFORM_SLICES => way != NOISE
+        _ => true
+    }
+}
+/// Which of its values says how much it does.
+priv fn much_at(m: Modifier) -> u64 { if m.kind == LATTICE { LATTICE_MUCH } else { match deform_way(m) { TAPER => DEFORM_END, NOISE => DEFORM_ROUGH, _ => DEFORM_ANGLE } } }
+/// How many of its values are below that one in Properties.
+pub fn Modifier.below_strength(m: Modifier) -> u64 {
+    let n: u64 = 0
+    for p in params(m.kind) { if m.minds(p.at) && p.at > much_at(m) { n += 1 } }
+    n
+}
+/// The modifier whose strength the value "Bend" of an object is: the first that bends it, if it does so by itself.
+pub fn bend_place(o: Object) -> Option<u64> { o.modifiers.find_index({ m => (m.kind == DEFORM && m.object.is_none()) || m.kind == LATTICE }) }
+pub fn Object.bend(o: Object) -> Option<f32> { if bend_place(o) is .Some(k) { .Some(o.modifiers[k].values[much_at(o.modifiers[k])]) } else { .None } }
+priv fn set_bend(mut o: Object, v: f32) {
+    let .Some(k) = bend_place(o) else { return }
+    let m = o.modifiers[k]
+    m.values[much_at(m)] = v
+    m.bound()
+    o.modifiers[k] = m
+}
+/// The same cuts, and nothing moves: for what has to know which face is which.
+priv fn stilled(m: Modifier) -> Modifier {
+    let r = m
+    if r.kind == LATTICE || r.kind == DEFORM { r.values[much_at(r)] = if r.kind == DEFORM && deform_way(r) == TAPER { 1.0 } else { 0.0 } }
+    r
+}
+priv fn other_stilled(o: Option<Other>) -> Option<Other> {
+    let .Some(k) = o else { return .None }
+    let r = k.clone()
+    r.bends = [stilled(m) for m in k.bends]
+    .Some(r)
+}
+/// From one end of a shape to the other along an axis.
+priv fn ends_along(m: Mesh, to: Mat4, axis: u64) -> Option<(f32, f32)> {
+    if m.points.is_empty() { return .None }
+    let low = std.f32.INFINITY
+    let high = std.f32.NEG_INFINITY
+    for p in m.points {
+        let v = to.point(p).get(axis)
+        low = low.min(v)
+        high = high.max(v)
+    }
+    .Some((low, high))
+}
+/// One that goes from end to end of an object along its longest side.
+pub fn Scene.deform_like(s: Scene, i: u64, way: u64) -> Modifier {
+    let m = Modifier.new(DEFORM)
+    m.values[DEFORM_WAY] = way.to_f32()
+    let best: f32 = -1.0
+    for axis in [2u64, 0, 1] { if ends_along(s.meshes[s.objects[i].shown], Mat4.identity(), axis) is .Some(e) && (e.1 - e.0) * s.objects[i].place.lengths().get(axis) > best * 1.01 {
+        best = (e.1 - e.0) * s.objects[i].place.lengths().get(axis)
+        m.values[DEFORM_AXIS] = axis.to_f32()
+    } }
+    s.fit_deform([i], i, mut m)
+    m
+}
+/// It goes from end to end of all of these along its axis, as `lead` sees them.
+pub fn Scene.fit_deform(s: Scene, ids: [u64], lead: u64, mut m: Modifier) {
+    let low = std.f32.INFINITY
+    let high = std.f32.NEG_INFINITY
+    let wide: f32 = 0.0
+    for i in ids {
+        // As it is without what bends it already.
+        let .Some(to) = s.objects[lead].place.to_other(s.objects[i].place) else { continue }
+        let mesh: view Mesh = if s.objects[i].modifiers.any({ k => k.on && (k.kind == DEFORM || k.kind == LATTICE) }) { s.meshes[s.objects[i].mesh] } else { s.meshes[s.objects[i].shown] }
+        if ends_along(mesh, to, m.values[DEFORM_AXIS].round().to_u64()) is .Some(e) {
+            low = low.min(e.0)
+            high = high.max(e.1)
+        }
+        wide = wide.max(mesh.bounds().1 * longest(s.objects[i].place))
+    }
+    if !(low < high) { return }
+    m.values[DEFORM_FROM] = low
+    m.values[DEFORM_TO] = high
+    if wide > 0.0 {
+        m.values[DEFORM_BUMPS] = wide * 0.35
+        m.values[DEFORM_ROUGH] = wide * 0.05
+    }
+    m.bound()
+}
+
+/// Where a place goes, in the space of the one that is bent.
+priv fn deformed_place(m: Modifier, p: Vec3) -> Vec3 {
+    let v = m.values
+    let way = deform_way(m)
+    if way == NOISE {
+        let q = p.times(1.0 / v[DEFORM_BUMPS].max(1.0e-4))
+        // Each seed is another place in the same noise.
+        let s = v[DEFORM_SEED]
+        let o = Vec3.new(17.31 + s * 7.13, 5.77 + s * 3.37, 91.9 + s * 11.71)
+        let d = Vec3.new(noise(q.plus(o)), noise(q.plus(Vec3.new(o.y + 31.7, o.z, o.x))), noise(q.plus(Vec3.new(o.z, o.x + 57.1, o.y))))
+        return p.plus(d.times(v[DEFORM_ROUGH] * 1.6))
+    }
+    let a = std.num.min(v[DEFORM_AXIS].max(0.0).round().to_u64(), 2)
+    let b = (a + 1) % 3
+    let c = (a + 2) % 3
+    let from = v[DEFORM_FROM]
+    let wide = v[DEFORM_TO] - from
+    if wide.abs() < 1.0e-7 { return p }
+    let t = p.get(a)
+    let part = ((t - from) / wide).max(0.0).min(1.0)
+    let over = t - (from + wide * part)
+    let (x, y) = (p.get(b), p.get(c))
+    match way {
+        TWIST => {
+            let (s, k) = (v[DEFORM_ANGLE] * part * RAD).sin_cos()
+            p.with(b, x * k - y * s).with(c, x * s + y * k)
+        }
+        TAPER => {
+            let k = 1.0 + (v[DEFORM_END] - 1.0) * part
+            p.with(b, x * k).with(c, y * k)
+        }
+        _ => {
+            let (ds, dc) = (v[DEFORM_TOWARD] * RAD).sin_cos()
+            if way == LEAN {
+                let far = (v[DEFORM_ANGLE].max(-85.0).min(85.0) * RAD).tan() * (t - over - from) * (if wide < 0.0 { -1.0f32 } else { 1.0f32 })
+                return p.with(b, x + dc * far).with(c, y + ds * far)
+            }
+            let all = v[DEFORM_ANGLE] * RAD
+            if all.abs() < 1.0e-5 { return p }
+            let side: f32 = if wide < 0.0 { -1.0 } else { 1.0 }
+            let r = wide.abs() / all
+            let (s, k) = (all * part * side).sin_cos()
+            // Along where it bends to, and across that, which stays.
+            let u = x * dc + y * ds
+            let w = y * dc - x * ds
+            let u2 = r - (r - u) * k + over * s
+            p.with(a, from + (r - u) * s + over * k).with(b, u2 * dc - w * ds).with(c, u2 * ds + w * dc)
+        }
+    }
+}
+
+/// Whether it has one of its own, or flows together with others: then its size matters.
+priv fn deforms(o: Object) -> bool { o.modifiers.any({ m => m.on && ((m.kind == DEFORM && m.object.is_none()) || m.kind == FLOW) }) }
+/// Runs one. `other`: whose values it goes by, if those aren't its own.
+priv fn deform(on: Mesh, m: Modifier, other: Option<Other>) -> Result<Mesh, str> {
+    let list: Vec<Modifier> = [m]
+    let to = Mat4.identity()
+    if m.object.is_some() {
+        let .Some(o) = other else { return .Err("what it goes along with is gone, or one of the two is flat: a scale is 0") }
+        if o.bends.is_empty() { return .Err("what it goes along with has no Deform of its own") }
+        list = o.bends.clone()
+        let .Some(back) = o.to.inverse() else { return .Err("what it goes along with is flat: a scale is 0") }
+        to = back
+    }
+    // All of it in metres, or what was made long by its scale would be bent as if it were short, and then pulled.
+    let size = if other is .Some(o) { o.size } else { Vec3.new(1.0, 1.0, 1.0) }
+    let own = m.object.is_none() && is_as_large(size, Vec3.new(1.0, 1.0, 1.0))
+    if !own {
+        if !(size.x.min(size.y).min(size.z) > 1.0e-7) { return .Err("it is flat: a scale is 0") }
+        to = Mat4.placed(Vec3.zero(), Vec3.zero(), size).times(to)
+        for k in 0..list.len() {
+            let a = std.num.min(list[k].values[DEFORM_AXIS].max(0.0).round().to_u64(), 2)
+            for e in [DEFORM_FROM, DEFORM_TO] {
+                let w = list[k].clone()
+                w.values[e] = w.values[e] * size.get(a)
+                list[k] = w
+            }
+        }
+    }
+    let from = if own { to } else { to.inverse() ?? to }
+    let now = on.clone()
+    for k in list {
+        now = if deform_way(k) == NOISE {
+            let step = k.values[DEFORM_BUMPS].max(1.0e-4) / 3.0
+            in_all_slices(now, to, step, 64)
+        } else {
+            let a = k.values[DEFORM_AXIS].max(0.0).round().to_u64()
+            let (low, high) = (k.values[DEFORM_FROM].min(k.values[DEFORM_TO]), k.values[DEFORM_FROM].max(k.values[DEFORM_TO]))
+            in_slices(now, to, std.num.min(a, 2), low, high, k.values[DEFORM_SLICES].to_u64())
+        }
+        for i in 0..now.points.len() { now.points[i] = if own { deformed_place(k, now.points[i]) } else { from.point(deformed_place(k, to.point(now.points[i]))) } }
+    }
+    .Ok(now)
+}
+
+// ---- slices
+
+/// Cut in even steps along all three axes, but not in more than so many along one.
+priv fn in_all_slices(m: Mesh, to: Mat4, step: f32, most: u64) -> Mesh {
+    let out = m.clone()
+    for axis in 0..3u64 { if ends_along(m, to, axis) is .Some(e) {
+        let n = std.num.min(((e.1 - e.0) / step).ceil().max(0.0).min(1.0e6).to_u64(), most)
+        if n > 1 { out = in_slices(out, to, axis, e.0, e.1, n) }
+    } }
+    out
+}
+/// Goes once around without a dent. One with points in a line does.
+priv fn is_round_face(m: Mesh, f: u64) -> bool {
+    let c = face(m, f)
+    let n = c.len()
+    if n == 3 { return true }
+    let up = m.normal(f)
+    for i in 0..n {
+        let a = m.points[c[i].to_u64()]
+        let p = m.points[c[(i + 1) % n].to_u64()].minus(a)
+        let q = m.points[c[(i + 2) % n].to_u64()].minus(a)
+        if p.cross(q).dot(up) < -1.0e-5 * p.length() * q.length() { return false }
+        if i >= 2 {
+            let o = m.points[c[0].to_u64()]
+            let r = m.points[c[i - 1].to_u64()].minus(o)
+            let s = a.minus(o)
+            if r.cross(s).dot(up) < -1.0e-5 * r.length() * s.length() { return false }
+        }
+    }
+    true
+}
+/// The faces that are cut by planes across an axis, from `low` to `high` in `n` even steps, as seen by `to`. Each long edge gets a point where a plane
+/// goes through it, for both of its faces, so what is closed stays closed; short ones bend well enough without. All else stays.
+priv fn in_slices(m: Mesh, to: Mat4, axis: u64, low: f32, high: f32, n: u64) -> Mesh {
+    if n == 0 || !(high > low) || m.count() == 0 { return m.clone() }
+    let step = (high - low) / n.to_f32()
+    let t: Vec<f32> = [to.point(p).get(axis) for p in m.points]
+    let long = step * SLICED_FROM
+    // One with a dent is cut in triangles first, if anything of it has to be cut at all.
+    let base = m.clone()
+    let dents: Vec<bool> = Vec.filled(m.count(), false)
+    let any = false
+    let all = false
+    for f in 0..m.count() {
+        let c = face(m, f)
+        let cut = false
+        for i in 0..c.len() {
+            let (a, b) = (t[c[i].to_u64()], t[c[(i + 1) % c.len()].to_u64()])
+            if (a - b).abs() > long && a.max(b) > low && a.min(b) < high { cut = true }
+        }
+        if cut {
+            any = true
+            if !is_round_face(m, f) {
+                dents[f] = true
+                all = true
+            }
+        }
+    }
+    if !any { return base }
+    if all {
+        let w = made_of(m)
+        let parts: Vec<[u32; 3]> = []
+        for f in 0..m.count() {
+            like(mut w, m, f)
+            if dents[f] && m.cut(f, mut parts) { for p in parts { let _ = made_face(mut w, [m.corner(f, p[0]), m.corner(f, p[1]), m.corner(f, p[2])]) } } else { let _ = made_face(mut w, face(m, f)) }
+        }
+        base = made_whole(move w)
+        dress(mut base, m)
+    }
+    let topo = topo_of(base)
+    let w = made_of(base)
+    // Of each point on which plane it lies, from 0 at `low`, or none.
+    let on: Vec<u32> = Vec.with_capacity(t.len())
+    for v in t {
+        let k = ((v - low) / step).round()
+        on.push(if k >= 0.0 && k <= n.to_f32() && (v - low - k * step).abs() < step * 1.0e-3 { k.to_u32() } else { NIL })
+    }
+    // The points on each edge, from its lower number to its higher one.
+    let first: Vec<u32> = Vec.with_capacity(topo.edges.len() + 1)
+    let put: Vec<u32> = []
+    for e in topo.edges {
+        first.push(put.len().to_u32())
+        let (a, b) = (t[e[0].to_u64()], t[e[1].to_u64()])
+        if (a - b).abs() <= long { continue }
+        let (p, q) = (base.points[e[0].to_u64()], base.points[e[1].to_u64()])
+        let k0 = ((a.min(b) - low) / step - 1.0).floor().max(0.0).to_u64()
+        let k1 = std.num.min(((a.max(b) - low) / step + 1.0).ceil().max(0.0).to_u64(), n)
+        for i in k0..k1 + 1 {
+            let k = if a < b { i } else { k0 + k1 - i }
+            let v = low + step * k.to_f32()
+            if !(v > a.min(b) + step * 1.0e-3 && v < a.max(b) - step * 1.0e-3) { continue }
+            put.push(made_point(mut w, p.plus(q.minus(p).times((v - a) / (b - a)))))
+            on.push(k.to_u32())
+        }
+    }
+    first.push(put.len().to_u32())
+    if put.is_empty() { return base }
+    for f in 0..base.count() {
+        like(mut w, base, f)
+        let ring: Vec<u32> = []
+        for c in base.starts[f]..base.starts[f + 1] {
+            let p = base.corners[c.to_u64()]
+            ring.push(p)
+            let e = topo.of[c.to_u64()].to_u64()
+            let (i, j) = (first[e].to_u64(), first[e + 1].to_u64())
+            for k in i..j { ring.push(put[if topo.edges[e][0] == p { k } else { i + j - 1 - k }]) }
+        }
+        cut_ring(mut w, on, move ring)
+    }
+    let out = made_whole(move w)
+    dress(mut out, base)
+    out
+}
+/// A ring is cut wherever two of its points lie on one plane and aren't beside each other.
+priv fn cut_ring(mut w: Made, on: [u32], move ring: Vec<u32>) {
+    let rest: Vec<Vec<u32>> = [move ring]
+    while rest.try_pop() is .Some(r) {
+        let n = r.len()
+        let two: Option<(u64, u64)> = .None
+        if n > 3 { for i in 0..n {
+            let k = on[r[i].to_u64()]
+            if k == NIL { continue }
+            // Just two: with more of them one of its edges lies in the plane.
+            let other = n
+            let many = false
+            for j in 0..n { if j != i && on[r[j].to_u64()] == k {
+                if other != n { many = true }
+                other = j
+            } }
+            if other == n || many || other < i || other == i + 1 || (i == 0 && other == n - 1) { continue }
+            two = .Some((i, other))
+            break
+        } }
+        let .Some((i, j)) = two else {
+            let _ = made_face(mut w, r)
+            continue
+        }
+        let a: Vec<u32> = [r[k] for k in i..j + 1]
+        let b: Vec<u32> = [r[k] for k in j..n]
+        for k in 0..i + 1 { b.push(r[k]) }
+        rest.push(move a)
+        rest.push(move b)
+    }
+}
+/// What faces, edges and points had goes along to what was cut of them.
+priv fn dress(mut new: Mesh, old: Mesh) {
+    lay_as(mut new, old)
+    if !old.marks.is_empty() { set_marks(mut new, carried(old, new)) }
+    sew_as(mut new, old)
+    pull_as(mut new, old)
+    lean_as(mut new, old)
+}

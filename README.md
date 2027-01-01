@@ -194,6 +194,68 @@ it says why. Between flat sides, cylinders and the like that meet squarely they 
 `./run.sh modifiers` runs four thousand stacks of them here and in beemodelrt and compares what they make. It needs `rustc`
 and a checkout of beemodelrt beside this one.
 
+### Bending whole things
+
+`./run.sh bend` opens a house that dances while its door, windows and roof go along, a lamp that bows, posts that are twisted, made thin, leant and made uneven, and a car in a
+cage. Space plays it.
+
+Select an object, and Object, Bend all of it. What hangs on it, and whatever else is selected, goes along. Modifiers in Properties then has Deform, with its Way (Bend, Twist,
+Taper, Lean or Noise), along which of its own axes, the angle, and from where to where: beyond that it goes on straight. From end to end fits it to the shape. What has too few
+points to bend gets more, in even slices, and only as it is shown. The others have a Deform with "Along with" the first, so there is one place to change it. The dot
+behind the angle (of Taper behind the end, of Noise behind how uneven) makes keys, so a film can bend things.
+
+Put a cage around it, in the same menu, puts a net of points around one thing or several. Tab, and drag them: what is in it goes along, smoothly. Properties, Cage has how many
+there are along each side, and Straight again.
+
+### Shapes that flow into each other
+
+`./run.sh flow` opens somebody made of thirteen basic shapes, the same as one smooth skin, and a third one that walks.
+
+Select the parts and the body last, and Object, Flow together. Each part has to be closed and to reach into another one. The result is one closed skin of even squares, round
+where the parts meet, and each part keeps its colour. The parts are still there, in the Outliner: select one and move it, and the skin follows while you drag. Flow together in
+Properties, Modifiers has "Flows over", how round it is, and Size, that of the squares; the first one's counts for all. Smaller squares show more and take longer.
+
+To let it walk, apply the modifiers and use Put bones in, if it stands with its arms stretched out to the sides. An assistant does all that with `object.flow name=Bob
+round=0.06 done=true`, `character.bones name=Bob` and `action.add who=Bob act=Walk`. Not yet: colours that blend where parts meet.
+
+### Gears, bolts and nuts
+
+`./run.sh gears` opens a motor that turns four gears by physics alone, and a nut that goes down a bolt.
+
+Add, Machine part… has them, with sizes in millimetres, as they are sold: a first gear is 52 mm wide, and Num . shows it from near. Properties, Modifiers has its teeth, module
+(how large the teeth are), height, bore and play. All gears of one module fit each other, also those of 6 teeth, which are hollowed at the foot for it. "Gear that fits the
+selected one" puts another one beside it with its teeth in the gaps. When you change how many teeth it has, place it again: `object.gear name=Small teeth=18 with=Large side=90`.
+
+To let them turn: each gets physics, Active, and a hinge to the world along its axis, and one of the hinges a speed and a force. Each tooth is a solid of its own there.
+
+A bolt, a nut and a rod have a metric thread of the usual pitch: 8 wide is M8. Room is how far the faces of a nut are from those of its bolt: 0.2 mm suits most 3D printers. Export them
+as STL with × 1000. A tap is what a Boolean takes out of something for a bolt to go in. In STEP files the bore of a gear is a true cylinder; threads are made of flat faces there.
+In physics a bolt is a plain pin and a nut a ring: they don't screw. Not yet: helical and bevel gears, racks, and other threads than metric ones.
+
+In scripts: `run object.gear name=Large teeth=24 module=2 height=8 bore=5`, `run object.gear name=Small teeth=12 with=Large side=90`,
+`run object.thread kind=Bolt name=Bolt wide=8 long=25`, `run object.thread kind=Nut with=Bolt along=10 room=0.2`.
+
+### Grass, flowers and stones on a hill
+
+`./run.sh meadow` opens a hill with 10,000 tufts of grass, 900 flowers, rocks and birches, a bench, and Mika, for whom a way stays free.
+
+Select the ground, and Object, Scatter on it… has grass, flowers, mushrooms, rocks, bushes and trees from the library. To scatter something of your own, select it, then the ground with Shift,
+and choose "What else is selected"; what hangs on it goes along. Properties, Modifiers, Scatter has how many there are, how different in size and turn, how upright they are, where it
+is too steep for them, on which material of the ground, how far from each other, and the seed, which puts them elsewhere. Several things can share one ground.
+
+Nothing grows through a bench, a house or a path: a copy only stands where it has room. Nothing grows either where somebody walks by an action. What moves isn't in the way. Small flowers do
+grow under a bench that is high enough.
+
+All copies share one mesh, so 10,000 of them turn smoothly in the view, and a file keeps only the numbers. GLB and USDZ files have the mesh once too; OBJ, STL, STEP and 3MF files have each copy in full.
+Apply, in Modifiers, makes an object of each copy, to move it by itself. Not yet: painting where they grow, several things in one Scatter, and grass that bends in the wind by itself.
+
+In scripts: `run object.scatter on=Meadow like="Tall grass" count=10000`, `run object.scatter on=Meadow what=Stone count=50 upright=0 sizes=0.6`. `run object.scatter on=Meadow count=500` changes the last one.
+
+### Bending by commands
+
+In scripts: `run object.deform name=House way=Bend angle=40`, `run modifier.set name=House index=1 angle=-20`, `run key.insert what=Bend name=House frame=25 value=30`,
+`run object.cage name=Car points=4,2,3`, `run cage.move name="Car cage" at=4,0,3 by=0,0,0.3`. `./run.sh modelling` tests all this.
+
 ## Pictures
 
 F12 makes a picture of the scene, seen through its camera, or as the view shows it when there is none. It appears at once and gets finer while
@@ -824,6 +886,10 @@ command for Claude Code" gives the line that connects it. Any other program that
 
 What an AI makes itself it can change at once. What it would change or delete of anything else is a proposal: the views show it, and below them you accept or
 reject it. It asks each time before it has a film made. All that it does is one step to undo for each piece of work. It writes over no file that it didn't write itself, but for the one of the scene.
+
+To prove that something works an AI asks what happened, in place of looking at pictures: `look` with "happened" plays it all and tells what hit what first, how fast, and where it comes to rest; the angles that a joint goes through, and whether it reaches its end; how far cloth stretches; and how much of a liquid is in or on what. It warns of what falls out of the scene, what is inside something else at the start, and what never rests. The same scene always gives the same report. `joint.room of=Door at=0.5,0.5,1 axis=0,0,1 low=0 high=90` turns something without changing it, and tells the smallest gap to each thing that it comes near, and at which angle; `slide=true` has it slide. `./run.sh chest` is a scene to try this with.
+
+All mistakes of a call are told at once, each with what was probably meant, and then nothing is changed. The same commands can be done for a list of values ("each"), and a change can bring its picture along. `./run.sh tokens` counts what ten fixed jobs cost an AI, estimated by the letters and without one, and fails if a job has become larger.
 
 The packages are `BeeUi/mcp` (the protocol), `BeeUi/link` (the socket, and the program in the background), `BeeModel/ops` (`agent.blood`, `tools.blood`: what an AI may do) and
 `ai.blood` and `assistant.blood` in `BeeModel/app`. `./run.sh ai` tests them.

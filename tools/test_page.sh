@@ -27,6 +27,7 @@ echo "ok: from the window, and nothing is written over"
 
 do_it --do "run select.all; run object.delete; run character.add like=Mika; run file.export path=mika.html clips=all save=true" >/dev/null &
 do_it cartoon --do "run file.export path=cartoon.html" >/dev/null &
+do_it meadow --do "run file.export path=meadow.html" >/dev/null &
 do_it --size 640x400 --do "run file.export path=plain.glb" >/dev/null &
 wait
 python3 -I - "$HOME" "$root" <<'P' || fail "a page isn't as it should be"
@@ -47,6 +48,8 @@ stage, g = page("mika.html"); assert stage["save"] and len(g["animations"]) == 2
 stage, g = page("cartoon.html"); assert not stage["save"] and any("bee_toon" in m.get("extras", {}) for m in g["materials"])
 assert b"bee_toon" not in open("plain.glb", "rb").read()
 page("thing.html")
+# Ten thousand tufts of grass are places of a few meshes.
+stage, g = page("meadow.html"); assert len(g["nodes"]) > 10000 and len(g["meshes"]) < 200, (len(g["nodes"]), len(g["meshes"]))
 P
 echo "ok: a page has the model and the viewer, lets only those run, and knows nothing of this computer"
 
