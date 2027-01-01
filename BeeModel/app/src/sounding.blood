@@ -99,8 +99,15 @@ priv fn listen(mut m: Model, g: bee_commands.Given) -> Result<str, str> {
     let v = m.doc.ed.scene.voice_of(f)
     let words = g.text("words") ?? "Hello! My name is $who. This is how I speak."
     if f == 0 && g.text("words").is_none() { words = "Once upon a time there was a film, and somebody told it." }
-    m.sounds.asks = .Some(bee_ops.Saying { voice: v, words: words.clone(), key: bee_scene.voice_key(v, words) })
-    if !m.doc.ed.has_voices { .Err(bee_ops.NO_VOICES) } else { .Ok("") }
+    let code = m.doc.ed.scene.tongue()
+    // In another language with something that is said in it.
+    if code != bee_scene.ENGLISH && g.text("words").is_none() {
+        words = who.clone()
+        for k in m.doc.ed.scene.movie.shots { for l in k.lines { if l.who == f && words == who && !bee_scene.words_said(l.words).trim().is_empty() { words = bee_scene.words_said(l.words) } } }
+    }
+    m.sounds.asks = .Some(bee_ops.Saying { voice: v.clone(), words: words.clone(), key: bee_scene.voice_key(v, words, code), code })
+    let all = if bee_scene.speaker_named(v.name) is .Some(k) { bee_scene.SPEAKERS[k].is_of_all() } else { false }
+    if !(if all { m.doc.ed.has_tongues } else { m.doc.ed.has_voices }) { .Err(if all { bee_ops.NO_TONGUES } else { bee_ops.NO_VOICES }) } else { .Ok("") }
 }
 /// `file.sound` as a command. Without a path it asks for the file.
 fn order_sound(mut m: Model, mut u: bee_ui.Ui, rest: str) -> Result<str, str> {
@@ -166,9 +173,12 @@ fn told_by_file(path: str, programs: str) -> bee_files.Source needs { std.sys.Fs
 priv fn find_speaker(folder: str) -> str needs { std.sys.Fs } {
     if folder.is_empty() { return "" }
     let at = "$folder/engine/bin/sherpa-onnx-offline-tts"
-    if kind_of(at) != .Some(.File) || kind_of("$folder/kokoro/voices.bin") != .Some(.File) || model_in(folder).is_empty() { return "" }
+    if kind_of(at) != .Some(.File) || !(has_kokoro(folder) || has_supertonic(folder)) { return "" }
     at
 }
+priv fn has_kokoro(folder: str) -> bool needs { std.sys.Fs } { kind_of("$folder/kokoro/voices.bin") == .Some(.File) && !model_in(folder).is_empty() }
+/// The voices for other languages.
+priv fn has_supertonic(folder: str) -> bool needs { std.sys.Fs } { kind_of("$folder/supertonic/voice.bin") == .Some(.File) && kind_of("$folder/supertonic/vocoder.int8.onnx") == .Some(.File) }
 priv fn model_in(folder: str) -> str needs { std.sys.Fs } {
     for n in ["model.onnx", "model.int8.onnx"] { if kind_of("$folder/kokoro/$n") == .Some(.File) { return "$folder/kokoro/$n" } }
     ""
@@ -178,6 +188,13 @@ priv fn told_speaker(program: str, folder: str, t: bee_ops.Saying, file: str) ->
     let k = "$folder/kokoro"
     let v = bee_scene.SPEAKERS[bee_scene.speaker_named(t.voice.name) ?? 0].clone()
     let slow = higher(t.voice) / t.voice.pace
+    if v.is_of_all() {
+        let d = "$folder/supertonic"
+        let all: Vec<str> = [program.clone()]
+        for p in [("duration-predictor", "duration_predictor.int8.onnx"), ("text-encoder", "text_encoder.int8.onnx"), ("vector-estimator", "vector_estimator.int8.onnx"), ("vocoder", "vocoder.int8.onnx"), ("tts-json", "tts.json"), ("unicode-indexer", "unicode_indexer.bin"), ("voice-style", "voice.bin")] { all.push("--supertonic-${p.0}=$d/${p.1}") }
+        for a in ["--sid=${v.number - bee_scene.OF_ALL_TONGUES}", "--lang=${t.code}", "--num-steps=8", "--speed=${TONGUE_PACE / slow}", "--num-threads=4", "--output-filename=$file", " ${t.words}"] { all.push(a.clone()) }
+        return all
+    }
     let lexicon = if v.tongue == "en-gb" { "lexicon-gb-en.txt" } else { "lexicon-us-en.txt" }
     let out: Vec<str> = [program.clone(), "--kokoro-model=${model_in(folder)}", "--kokoro-voices=$k/voices.bin", "--kokoro-tokens=$k/tokens.txt", "--kokoro-data-dir=$k/espeak-ng-data", "--num-threads=4", "--sid=${v.number}", "--kokoro-length-scale=$slow", "--output-filename=$file"]
     if v.tongue.starts_with("en") { out.push("--kokoro-lexicon=$k/$lexicon,$k/lexicon-zh.txt") } else { out.push("--kokoro-lang=${v.tongue}") }
@@ -185,6 +202,8 @@ priv fn told_speaker(program: str, folder: str, t: bee_ops.Saying, file: str) ->
     out.push(" ${t.words}")
     out
 }
+/// Left to itself Supertonic speaks faster than somebody would in a film.
+const TONGUE_PACE: f32 = 0.85
 priv fn higher(v: bee_files.Voice) -> f32 { (2.0f32).pow(v.pitch / 12.0) }
 priv fn heard_so(t: bee_ops.Saying, data: [u8]) -> Result<bee_files.Sound, str> {
     let s = match move bee_scene.sound_from("", data) { .Ok(s) => s, .Err(why) => return .Err(why) }
@@ -197,7 +216,11 @@ fn carry_sound(mut m: Model, h: bee_link.Helper, g: Ground) needs { std.sys.Cloc
     if m.sounds.speaker.is_empty() && clock - m.sounds.looked > 2.0 {
         m.sounds.looked = clock
         m.sounds.speaker = find_speaker(m.sounds.folder)
-        m.doc.ed.has_voices = !m.sounds.speaker.is_empty()
+    }
+    if clock == m.sounds.looked || (!(m.doc.ed.has_voices && m.doc.ed.has_tongues) && clock - m.sounds.looked > 2.0) {
+        m.sounds.looked = clock
+        m.doc.ed.has_voices = !m.sounds.speaker.is_empty() && has_kokoro(m.sounds.folder)
+        m.doc.ed.has_tongues = !m.sounds.speaker.is_empty() && has_supertonic(m.sounds.folder)
     }
     if m.sounds.doing.is_some() {
         // What it has to tell of its work is of no use here.

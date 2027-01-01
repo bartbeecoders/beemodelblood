@@ -3,6 +3,8 @@
 # earn money, and work on this computer alone.
 #   ./run.sh get-voices          the full ones: 380 MB to fetch, 460 MB on the disk
 #   ./run.sh get-voices small    smaller ones, that sound almost the same: 160 MB to fetch
+#   ./run.sh get-voices languages    those for other languages, as Dutch, French and German: Supertonic 3, 130 MB to fetch
+# The last ones are free too, under the OpenRAIL-M licence: also for films that earn money, as long as one says that a computer speaks, which the film's credits do.
 # They go to ~/.local/share/beemodel-blood/voices, or where BEE_VOICES says. To get rid of them delete that folder.
 set -euo pipefail
 from=https://github.com/k2-fsa/sherpa-onnx/releases/download
@@ -10,7 +12,8 @@ to=${BEE_VOICES:-${XDG_DATA_HOME:-$HOME/.local/share}/beemodel-blood/voices}
 case ${1:-} in
 "") voices=kokoro-multi-lang-v1_0 voices_sum=554078e536e7f426be00f3bda601307dbc26b3baa3607af962abe61fe167c25c ;;
 small) voices=kokoro-int8-multi-lang-v1_0 voices_sum=986f8279096a8feeba7debbb229c9d878cb52caed46ad53279b2a0557bf121d7 ;;
-*) echo "either nothing or small" >&2; exit 2 ;;
+languages) voices=sherpa-onnx-supertonic-3-tts-int8-2026-05-11 voices_sum=82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427 ;;
+*) echo "either nothing, small or languages" >&2; exit 2 ;;
 esac
 case $(uname -m) in
 x86_64) engine=sherpa-onnx-v1.13.8-linux-x64-shared engine_sum=c0bdb7907d3a74bba1d55d22bf4d9fa75586cf1530614ebe88a27b9118e015c4 ;;
@@ -34,9 +37,22 @@ bring() { # name sum url into
     rm "$to/$1.part"
 }
 bring $engine $engine_sum $from/v1.13.8 engine
-bring $voices $voices_sum $from/tts-models kokoro
 one=$(mktemp --suffix=.wav)
 trap 'rm -f "$one"' EXIT
+if [ "${1:-}" = languages ]; then
+    bring $voices $voices_sum $from/tts-models supertonic
+    d=$to/supertonic
+    if ! said=$("$to/engine/bin/sherpa-onnx-offline-tts" --supertonic-duration-predictor="$d/duration_predictor.int8.onnx" --supertonic-text-encoder="$d/text_encoder.int8.onnx" \
+        --supertonic-vector-estimator="$d/vector_estimator.int8.onnx" --supertonic-vocoder="$d/vocoder.int8.onnx" --supertonic-tts-json="$d/tts.json" --supertonic-unicode-indexer="$d/unicode_indexer.bin" \
+        --supertonic-voice-style="$d/voice.bin" --sid=0 --lang=nl --num-steps=8 --num-threads=4 --output-filename="$one" "Hallo!" 2>&1) || [ ! -s "$one" ]; then
+        echo "$said" | tail -5 >&2
+        echo "The voices are there, but can't speak on this computer" >&2
+        exit 1
+    fi
+    echo "The voices for other languages are ready, in $to: ./run.sh languages opens a small film in four languages"
+    exit
+fi
+bring $voices $voices_sum $from/tts-models kokoro
 model=$to/kokoro/model.onnx
 [ -f "$model" ] || model=$to/kokoro/model.int8.onnx
 if ! said=$("$to/engine/bin/sherpa-onnx-offline-tts" --kokoro-model="$model" --kokoro-voices="$to/kokoro/voices.bin" --kokoro-tokens="$to/kokoro/tokens.txt" \
