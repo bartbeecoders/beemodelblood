@@ -85,7 +85,7 @@ build/pointer 1400 900  move 452 14 down up wait 300 move 520 131 down up wait 3
 printf 'change {"step":"Box","commands":[{"do":"object.add","kind":"Cube","name":"Box","at":[-2,3,1]}]}\npicture {"wide":320}\nchange {"step":"Less","commands":[{"do":"object.delete","on":["Torus"]}]}\nproposal\n' >"$run/asked"
 (cd "$run" && timeout 60 python3 -I "$OLDPWD/tools/ai_client.py" "$model" <asked >got) & ai_pid=$!
 sleep 4; grim build/ai_window.png
-build/pointer 1400 900  move 1149 784 down up wait 300
+build/pointer 1400 900  move 1149 760 down up wait 300
 wait $ai_pid || fail "the AI stopped"
 grep -q '"picture": \[320, 240\]' "$run/got" || fail "no picture: $(cat "$run/got")"; grep -q "accepted your proposal" "$run/got" || fail "Accept did nothing: $(cat "$run/got")"
 build/pointer 1400 900  move 452 14 down up wait 300 move 520 39 down up wait 3500 & pointer_pid=$!

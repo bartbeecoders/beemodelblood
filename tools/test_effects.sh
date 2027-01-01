@@ -9,7 +9,7 @@ trap 'rm -rf "$HOME"' EXIT
 export BEE_VOICES="$HOME/none"
 do_it() { timeout 150 "$model" "$@" 2>&1 || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
-size=(--size 1600x1000)
+size=(--size 1600x1024)
 
 # The panels and the blocks.
 said="$(do_it effects "${size[@]}" --do 'wait 1; run app.layout kind=Actions; wait 1; run app.tab name=Film; wait 1; dump; reveal Feet; click Feet; wait 1; click Boots; wait 1; run sound.list; key ctrl+z; wait 1; run sound.list; run select.object name=Lawn; run app.tab name=Object; wait 1; dump; reveal Sounds like; click Sounds like; wait 1; click Snow; wait 1; run sound.list')"

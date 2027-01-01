@@ -10,13 +10,14 @@ model="$PWD/build/beemodel"
 fail() { head -c 6000 <<<"FAIL: $*" >&2; exit 1; }
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp"; unset XDG_CONFIG_HOME
-do_it() { (cd "$tmp" && timeout 120 "$model" "$@" 2>&1) || true; }
+# As high as the places in the scripts below are for, with the line at the bottom of the window.
+do_it() { local s=(--size 1280x824); [[ " $* " != *" --size "* ]] || s=(); (cd "$tmp" && timeout 120 "$model" "$@" "${s[@]}" 2>&1) || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 # How many pixels of the view are another colour in two pictures of the window.
 differ() { python3 -I - "$tmp/$1.ppm" "$tmp/$2.ppm" <<'P'
 import sys
-a, b = (open(n, "rb").read()[-1280 * 800 * 3:] for n in sys.argv[1:3])
+a, b = (open(n, "rb").read()[-1280 * 824 * 3:-1280 * 24 * 3] for n in sys.argv[1:3])
 print(sum(a[(y * 1280 + x) * 3:(y * 1280 + x) * 3 + 3] != b[(y * 1280 + x) * 3:(y * 1280 + x) * 3 + 3] for y in range(100, 780) for x in range(100, 950)))
 P
 }

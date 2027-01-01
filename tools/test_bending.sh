@@ -10,14 +10,14 @@ cd "$HOME"
 do_it() { timeout 120 "$model" "$@" 2>&1 || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
-# How many of 255 two pictures differ on average in the view, below the top bar.
+# How many of 255 two pictures differ on average in the view, below the top bar and above the line at the bottom.
 apart() { python3 -I - "$1" "$2" <<'P'
 import sys
 def read(p):
     b = open(p, "rb").read(); h, s, m, d = b.split(b"\n", 3); return int(s.split()[0]), d
 w, a = read(sys.argv[1]); _, b = read(sys.argv[2])
 n = 0; k = 0
-for i in range(w * 3 * 60, len(a), 3):
+for i in range(w * 3 * 60, len(a) - w * 3 * 24, 3):
     if i // 3 % w < w * 0.6: n += abs(a[i] - b[i]) + abs(a[i + 1] - b[i + 1]) + abs(a[i + 2] - b[i + 2]); k += 3
 print(f"{n / k:.4f}")
 P

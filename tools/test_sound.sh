@@ -13,7 +13,7 @@ do_it() { timeout 120 "$model" "$@" 2>&1 || true; }
 has() { grep -qF -- "$1" <<<"$said" || fail "no '$1' in: $said"; }
 hasnt() { ! grep -qF -- "$1" <<<"$said" || fail "there is '$1' in: $said"; }
 probe() { ffprobe -v error -show_entries "$1" -of csv=p=0 "$2" | tr '\n' ' '; }
-size=(--size 1600x1000)
+size=(--size 1600x1024)
 
 mkdir -p "$HOME/voices/engine/bin" "$HOME/voices/kokoro"
 touch "$HOME/voices/kokoro/voices.bin" "$HOME/voices/kokoro/model.onnx"
