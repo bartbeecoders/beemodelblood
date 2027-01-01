@@ -441,6 +441,19 @@ the values of a light, says it otherwise. In the Film each shot can have an hour
 In a script that is `run render.sky time=18:30 haze=2 clouds=0.3`, `run render.sky time=Night`, `run render.sky off=true`, `run shot.set name=Home time=21:15`, `run light.set shines=At_night` and `run key.insert name=Sky what=Time value=20 frame=100`.
 `./run.sh skies` tests all this.
 
+### Fog and beams of light
+
+`./run.sh fog` opens three shots: mist that rises, a lamp at night, and an attic with the sun in beams. F12 makes a picture of them, which shows it best.
+
+Add, Fog lays fog over the scene, as does Fog over the scene in Properties, Render. How thick has a haze, a mist, a fog, a thick fog and smoke, and says how far one sees in each; Amount is how much of the light a metre of it takes.
+Height of the fog is where it is down to a third, and 0 has it as thick everywhere, also in front of the sky. Lies at is the height of its ground. Amount, Height and Beams can have keys. In the Film each shot can have a fog of its own, among its values in Properties.
+
+In a Final picture each ray asks at one place in the fog what comes from the sun and the sky, and at one near a lamp what comes from that. So a lamp has a halo, and things throw shadows through the fog. Light is scattered once, and fog is only seen by the camera,
+also in mirrors and through glass: it takes no light from a lamp on its way to a wall. Beams is how much lamps and the sun shine in it, 1 as in the world and up to 10 for the cinema. A Draft asks fewer places and gives lamps a halo without shadows; the 3D view shows
+only the haze.
+
+In a script that is `run render.fog amount=0.02 height=3 color=0.9,0.95,1 beams=2`, `run render.fog off=true`, `run shot.set name=Attic fog=0.07` and `run key.insert name=Fog what=Amount value=0.05 frame=90`. `./run.sh fogs` tests all this.
+
 ### Drafts
 
 `./run.sh draft` opens that drawn film with its pictures set to Draft: F12 makes one in about a second, and Render, Film… the whole film.

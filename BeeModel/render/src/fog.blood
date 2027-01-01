@@ -1,0 +1,159 @@
+/// Fog: what a ray that the camera sees loses in it, and the light that it gets there. Along each such ray one place is asked what comes from the sun and the sky, and
+/// one near a lamp what comes from that; the more likely a place is to shine, the more often it is taken, so that there is little grain. Light is scattered once:
+/// what is beyond that is as if nothing was lost on the way from the sky. `trace.comp` of the view does the same.
+namespace bee_render
+
+/// Beyond this much of it nothing is seen.
+const THICKEST: f32 = 40.0
+/// Fog sends more light on than back. This is how much, as Henyey and Greenstein have it.
+const ONWARD: f32 = 0.5
+/// How far it is looked into where it never ends.
+const HAZE_FAR: f32 = 1.0e5
+/// Suns that are asked.
+const SUNS: u64 = 4
+
+/// How thick it is at the start of a ray, and how fast it gets thinner along it.
+@derive(Copy)
+struct Layers { thick: f32, less: f32 }
+@inline priv fn layers(m: bee_scene.Mist, from: bee_scene.Vec3, dir: bee_scene.Vec3) -> Layers {
+    if !(m.height > 0.0) { return Layers { thick: m.amount, less: 0.0 } }
+    Layers { thick: m.amount * (-(from.z - m.ground) / m.height).max(-20.0).min(6.0).exp(), less: dir.z / m.height }
+}
+/// How much of it there is up to `far`.
+@inline fn Layers.up_to(l: Layers, far: f32) -> f32 {
+    let t = far.min(HAZE_FAR)
+    let k = l.less * t
+    (if k.abs() < 1.0e-4 { l.thick * t } else { l.thick * (1.0 - (-k).min(60.0).exp()) / l.less }).max(0.0).min(THICKEST)
+}
+/// And where there is so much of it.
+@inline fn Layers.place(l: Layers, much: f32) -> f32 {
+    let k = much * l.less / l.thick
+    if k.abs() < 1.0e-4 { much / l.thick } else { -(1.0 - k).max(1.0e-12).ln() / l.less }
+}
+@inline fn Layers.at(l: Layers, t: f32) -> f32 { l.thick * (-l.less * t).max(-60.0).min(60.0).exp() }
+/// How much of the light of one way goes on another, by the cosine between them.
+@inline priv fn onward(c: f32) -> f32 {
+    let k = (1.0 + ONWARD * ONWARD - 2.0 * ONWARD * c).max(1.0e-4)
+    (1.0 - ONWARD * ONWARD) / (4.0 * PI * k * k.sqrt())
+}
+/// What a light gives to a place a metre away, about: for all but the sun and the sky.
+priv fn Lit.strong(l: Lit) -> f32 {
+    let c = l.color.x.max(l.color.y).max(l.color.z)
+    if !l.sums.is_empty() { return c * l.whole() * 0.25 }
+    c * (match l.kind {
+        .Sun => 0.0,
+        .Area => l.glow * 2.0 * l.x.length() * l.y.length(),
+        _ => if l.size > 0.0 { l.glow * PI * l.size * l.size } else { l.glow },
+    })
+}
+/// A part of a ray, seen from a light: how far that is from it, where it is nearest, and the angles of its ends.
+@derive(Copy)
+struct Passing { near: f32, at: f32, from: f32, to: f32 }
+@inline priv fn Lit.passing(l: Lit, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32) -> Passing {
+    let d = l.at.minus(from)
+    let at = d.dot(dir)
+    let near = (d.dot(d) - at * at).max(0.0).sqrt().max(l.size * 0.5).max(1.0e-3)
+    Passing { near, at, from: (-at / near).atan(), to: ((far.min(HAZE_FAR) - at) / near).atan() }
+}
+@inline priv fn Passing.wide(p: Passing) -> f32 { (p.to - p.from).max(0.0) }
+
+/// What is left of what is behind the fog, and the light of the fog itself. `far`: where the ray ends.
+fn Stage.fogged(s: Stage, m: bee_scene.Mist, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32, mut dice: Dice, mut room: Room) -> (f32, bee_scene.Vec3) {
+    let l = layers(m, from, dir)
+    let all = l.up_to(far)
+    let left = (-all).exp()
+    let sum = grey(0.0)
+    if all < 1.0e-5 { return (1.0, sum) }
+    let (a, b) = dice.two()
+    let (c, d) = dice.two()
+    let (e, f) = dice.two()
+    let (g, h) = dice.two()
+    let gone = 1.0 - left
+    // The sky, and the sun or the moon.
+    let p = from.plus(dir.times(l.place(-(1.0 - a * gone).max(1.0e-30).ln())))
+    let sky = s.all_round()
+    if bright(sky) > 0.0 {
+        let r = (1.0 - c * c).max(0.0).sqrt()
+        let (y, x) = (d * 2.0 * PI).sin_cos()
+        add_light(mut sum, sky.times(gone * s.passes(p, vec(r * x, r * y, c), std.f32.INFINITY, mut room)), true)
+    }
+    let suns: u64 = 0
+    let lamps = std.num.min(s.lamps.len(), MANY)
+    let odds: [f32; 64] = [0.0; 64]
+    let whole: f32 = 0.0
+    for i in 0..lamps {
+        if s.lamps[i].around { continue }
+        if s.lamps[i].kind == .Sun {
+            if suns >= SUNS { continue }
+            suns += 1
+            let .Some(w) = s.sample_lamp(i, p, (e, f)) else { continue }
+            let k = m.beams * gone * onward(w.dir.dot(dir)) * (if w.often > 0.0 { 1.0 / w.often } else { 1.0 })
+            add_light(mut sum, w.light.times(k * s.passes(p, w.dir, std.f32.INFINITY, mut room)), true)
+        } else {
+            let q = s.lamps[i].passing(from, dir, far)
+            odds[i] = s.lamps[i].strong() * q.wide() / q.near
+            whole += odds[i]
+        }
+    }
+    if !(whole > 0.0) || !whole.is_finite() { return (left, mul(sum, m.color)) }
+    let i: u64 = 0
+    let u = b * whole
+    let last: u64 = 0
+    for n in 0..lamps { if odds[n] > 0.0 {
+        last = n
+        if u >= odds[n] { u -= odds[n] } else { break }
+    } }
+    i = last
+    let q = s.lamps[i].passing(from, dir, far)
+    let t = (q.at + q.near * (q.from + q.wide() * g).tan()).max(0.0)
+    let o = from.plus(dir.times(t))
+    let off = t - q.at
+    let often = q.near / (q.wide() * (q.near * q.near + off * off)) * odds[i] / whole
+    if s.sample_lamp(i, o, (h, e)) is .Some(w) && often > 0.0 {
+        let on = layers(m, o, w.dir).up_to(w.far)
+        let k = m.beams * l.at(t) * (-(l.up_to(t) + on)).exp() * onward(w.dir.dot(dir)) * (if w.often > 0.0 { 1.0 / w.often } else { 1.0 }) / often
+        let through = s.passes(o, w.dir, w.far * 0.9999, mut room)
+        if through > 0.0 && s.lamps[i].holes { through -= s.passes(o, w.dir, w.far * 1.0001, mut room) }
+        if through > 0.0 { add_light(mut sum, w.light.times(k * through), true) }
+    }
+    (left, mul(sum, m.color))
+}
+/// Places along a ray that a draft asks whether the sun gets there, and how much of the sky there is at least where it doesn't.
+const ASKED: u64 = 6
+const SHADED: f32 = 0.12
+/// The same for a draft. Where the sun doesn't get, as in a room, there is little of the sky as well; and lamps have a halo as if nothing stood in their way.
+/// `lit`: whether that light gets to a place so far along the ray. `turn`: how far between two places it begins, each pixel and time elsewhere.
+fn Stage.hazed(s: Stage, m: bee_scene.Mist, from: bee_scene.Vec3, dir: bee_scene.Vec3, far: f32, turn: f32, lit: (u64, bee_scene.Vec3, f32) -> bool) -> (f32, bee_scene.Vec3) {
+    let l = layers(m, from, dir)
+    let all = l.up_to(far)
+    if all < 1.0e-5 { return (1.0, grey(0.0)) }
+    let left = (-all).exp()
+    let gone = 1.0 - left
+    let sum = grey(0.0)
+    let open: f32 = 1.0
+    for i in 0..std.num.min(s.lamps.len(), DRAWN_BY) {
+        let a: view Lit = s.lamps[i]
+        if a.around { continue }
+        if a.kind == .Sun {
+            let k = if a.size > 0.0 { a.glow * PI * a.size * (2.0 - a.size) } else { a.glow }
+            let got: f32 = 0.0
+            for n in 0..ASKED {
+                let t = l.place(-(1.0 - (n.to_f32() + turn) / ASKED.to_f32() * gone).max(1.0e-30).ln())
+                if lit(i, from.plus(dir.times(t)), t) { got += 1.0 }
+            }
+            got /= ASKED.to_f32()
+            if open == 1.0 { open = SHADED + (1.0 - SHADED) * got }
+            sum = sum.plus(a.color.times(m.beams * gone * got * onward(-a.dir.dot(dir)) * k))
+            continue
+        }
+        let q = a.passing(from, dir, far)
+        let t = q.at.max(0.0).min(far.min(HAZE_FAR))
+        let some: f32 = if a.kind == .Spot { (1.0 - a.edge) * 0.5 } else { 1.0 }
+        let c = a.color.x.max(a.color.y).max(a.color.z)
+        sum = sum.plus(a.color.times(m.beams * l.at(t) * (-l.up_to(t)).exp() * some * a.strong() / c.max(1.0e-20) * q.wide() / (q.near * 4.0 * PI)))
+    }
+    sum = sum.plus(s.all_round().times(gone * open))
+    (left, mul(sum, m.color))
+}
+/// What comes from all around on the whole.
+@inline priv fn Stage.all_round(s: Stage) -> bee_scene.Vec3 { if s.around is .Some(a) { a.0.whole() } else { s.sky } }

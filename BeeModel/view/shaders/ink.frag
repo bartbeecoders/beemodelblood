@@ -5,6 +5,7 @@
 // else begins or where it bends.
 #include "common.glsl"
 #include "oct.glsl"
+#include "haze.glsl"
 layout(set=0, binding=10) uniform utexture2D there; layout(set=0, binding=3) uniform texture2D depth;
 layout(location=0) out vec4 o;
 struct Dot { uint id; vec3 at, looks, flat_; float ink; };
@@ -33,7 +34,7 @@ bool ends(Dot a, Dot b, float wide) {
 void main() {
     const ivec2 p = ivec2(gl_FragCoord.xy), low = ivec2(cam.rect.xy), high = low + ivec2(cam.rect.zw) - 1;
     const Dot here = dot_at(p);
-    float a = 0.0; uint whose = here.id;
+    float a = 0.0; uint whose = here.id; vec3 where = here.at;
     if (here.ink > 0.0) {
         // Of a line that is very broad not each pixel is looked at.
         const float wide = across(p, here); const int r = int(min(ceil(here.ink + 0.5), 8.0)); const float each = max(1.0, (here.ink + 0.5) / 8.0);
@@ -53,8 +54,9 @@ void main() {
         const ivec2 q = clamp(p + ivec2(x, y), low, high);
         const Dot b = dot_at(q);
         const float c = (1.5 - length(vec2(x, y))) * min(b.ink, 1.0);
-        if (c > a && b.id != here.id && ends(b, here, across(q, b))) { a = c; whose = b.id; }
+        if (c > a && b.id != here.id && ends(b, here, across(q, b))) { a = c; whose = b.id; where = b.at; }
     }
     if (a <= 0.0) discard;
-    o = vec4(ink_of(floatBitsToUint(objects[whose - 1u].wear.z)), a);
+    const vec3 off = where - cam.eye.xyz;
+    o = vec4(hazed(ink_of(floatBitsToUint(objects[whose - 1u].wear.z)), haze(cam.eye.xyz, normalize(off), length(off))), a);
 }
