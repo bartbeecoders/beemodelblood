@@ -2,6 +2,13 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.30.1] - 2027-01-01
+
+End puts what is selected on the ground.
+
+- Its lowest point goes straight up or down to a height of 0, also when it is turned. Several objects go each for itself, a group stays together, and what hangs on an object goes along.
+- It is in the menu Object as Put on the ground too, and `object.ground` for scripts and the assistant.
+
 ## [0.30.0] - 2027-01-01
 
 Other languages and shapes: the same film in Dutch, French, German or 28 more languages, and upright for a phone. `./run.sh languages` opens the film about the last cookie in four languages.
