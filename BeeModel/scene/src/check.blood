@@ -1,0 +1,317 @@
+/// Looks a shot through before it is made: feet in the floor or above it, faces that aren't seen though they should be, and pictures that cut
+/// heads off. What it finds is measured, so that somebody who sees no picture can put it right. `mend.blood` does that by itself.
+namespace bee_scene
+
+@derive(Copy, Eq, Show)
+pub enum Wrong { NoCamera, Sinks, Floats, Face(Sees), Blocked, Empty }
+/// `who`: the folder of who it is about, or 0. `side`: which foot, 0 left and 1 right, or 2 both. `by`: what is in the way or underfoot. `much`: metres, degrees, or
+/// parts of the face or the picture. `at`: the frame where it is worst, of those from `first` to `last` at which it was seen.
+@derive(Copy)
+pub struct Trouble { pub what: Wrong, pub who: u32 = 0, pub side: u32 = 2, pub by: Option<u64> = .None, pub much: f32 = 0.0, pub at: i32, pub first: i32, pub last: i32 }
+/// So many frames of a shot are looked at, but never more than every third.
+const LOOKS_MOST: u64 = 16
+
+/// Some of a shot's frames, evenly, with its first and its last.
+fn some_frames(k: bee_files.Shot, most: u64) -> Vec<i32> {
+    let n = std.num.clamp(((k.length + 2) / 3).to_u64(), 1, most)
+    if n == 1 { return if k.length > 1 { [k.start + k.length / 2] } else { [k.start] } }
+    [k.start + ((k.length - 1).to_i64() * i.to_i64() / (n - 1).to_i64()).to_i32() for i in 0..n]
+}
+
+// ---- who should be seen
+/// Somebody whose face belongs in a shot; `says`: from which frame to which they talk, if they do.
+struct Expected { who: u32, says: Vec<(i32, i32)>, talks: bool }
+fn Expected.counts(e: Expected, f: i32) -> bool { e.says.is_empty() || e.says.any({ x => f >= x.0 && f < x.1 }) }
+/// Those who say something in it, and those that are told of.
+fn Scene.expected_in(s: Scene, k: u64) -> Vec<Expected> {
+    let out: Vec<Expected> = []
+    let shot: view bee_files.Shot = s.movie.shots[k]
+    let about = shot.about.lower()
+    for who in s.roles(SOMEBODY) {
+        if is_off(s, shot, who) { continue }
+        let e = Expected { who, says: [], talks: shot.lines.any({ l => l.who == who && speaking(l.words) > 0.0 }) }
+        for a in s.acts_of(who) {
+            if a.kind != SAY || a.start >= shot_end(shot) || act_end(a) <= shot.start { continue }
+            e.says.push((a.start, act_end(a)))
+            e.talks = true
+        }
+        if e.talks || tells_of(about, s.name_of_folder(who).lower()) { out.push(move e) }
+    }
+    out
+}
+/// The shot is without them.
+fn is_off(s: Scene, shot: bee_files.Shot, who: u32) -> bool {
+    for a in shot.absent { if folder_within(s.folders, who, a) { return true } }
+    false
+}
+/// Not only as a part of a longer word.
+priv fn tells_of(text: str, word: str) -> bool {
+    if word.trim().is_empty() { return false }
+    let n = word.len()
+    let i: u64 = 0
+    while i + n <= text.len() {
+        let .Some(at) = (try text[i..].find(word)).ok() else { return false }
+        let a = i + at
+        let b = a + n
+        if (a == 0 || !in_word(text.byte(a - 1))) && (b == text.len() || !in_word(text.byte(b))) { return true }
+        i = b
+    }
+    false
+}
+priv fn in_word(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b >= 128 }
+
+// ---- looking through a shot
+/// One frame of a shot as far as faces matter: what is in the way, and where heads and the camera are.
+struct Glimpse { f: i32, woods: Thicket, heads: Vec<Head3>, eye: Eye }
+/// What there is to say about these frames, seen by their cameras or, with `eyes`, by others.
+fn faces_wrong(all: [Glimpse], eyes: Option<[Eye]>, folk: [Expected]) -> Vec<Trouble> {
+    let seen: Vec<Vec<Regard>> = []
+    for n in 0..all.len() {
+        let eye = if eyes is .Some(e) { e[n] } else { all[n].eye }
+        seen.push([eye.face(h, all[n].woods) for h in all[n].heads])
+    }
+    let out: Vec<Trouble> = []
+    for p in 0..folk.len() {
+        // While they talk, or all the time.
+        let when: Vec<u64> = [n for n in 0..all.len() if folk[p].counts(all[n].f)]
+        if when.is_empty() { when = [n for n in 0..all.len()] }
+        let bad: Vec<u64> = [n for n in when if seen[n][p].how != .Well]
+        let part = bad.len().to_f32() / std.num.max(when.len(), 1).to_f32()
+        if bad.is_empty() || part < (if folk[p].talks { 0.4 } else { 0.75 }) { continue }
+        let how = most_often([seen[n][p].how for n in bad])
+        if how == .Small && !folk[p].talks { continue }
+        // The camera may look at who listens.
+        if how == .Outside || how == .Away {
+            let other = false
+            for q in 0..folk.len() {
+                if q == p { continue }
+                let clear: u64 = 0
+                for n in when { if seen[n][q].how == .Well { clear += 1 } }
+                if clear * 5 >= when.len() * 3 { other = true }
+            }
+            if other { continue }
+        }
+        let these: Vec<u64> = [n for n in bad if seen[n][p].how == how]
+        let worst = these[0]
+        for n in these { if how != .Small && seen[n][p].much > seen[worst][p].much { worst = n } }
+        out.push(Trouble { what: .Face(how), who: folk[p].who, by: seen[worst][p].by, much: seen[worst][p].much, at: all[worst].f, first: all[these[0]].f, last: all[these[these.len() - 1]].f })
+    }
+    out
+}
+priv fn most_often(l: [Sees]) -> Sees {
+    let best = l[0]
+    let most: u64 = 0
+    for a in l {
+        let n: u64 = 0
+        for b in l { if a == b { n += 1 } }
+        if n > most {
+            most = n
+            best = a
+        }
+    }
+    best
+}
+/// A copy of the scene that looks at a shot, to go to its frames.
+fn Scene.for_shot(s: Scene, k: u64) -> Scene {
+    let c = s.clone()
+    c.plays = false
+    // What is being changed counts.
+    let _ = c.commit("")
+    c.shot = c.movie.shots[k].id
+    c
+}
+fn Scene.goes_to(mut s: Scene, f: i32) { let _ = s.show_frame(f, std.u64.MAX) }
+/// `s` is a copy from `for_shot`. `whole`: with all that there is, so that it can be seen from anywhere.
+fn Scene.glimpses(mut s: Scene, eye: u64, frames: [i32], folk: [Headed], whole: bool) -> Vec<Glimpse> {
+    let out: Vec<Glimpse> = []
+    let veil = s.veil()
+    for f in frames {
+        let .Some(e) = s.eye_at(eye, f) else { return out }
+        let heads = [s.head_at(h, f) for h in folk]
+        let g = Glimpse { f, woods: Thicket {}, heads, eye: e }
+        if !g.heads.is_empty() {
+            s.goes_to(f)
+            g.woods = s.thicket(veil, if whole || e.flat { .None } else { .Some(box_with(e.at, g.heads)) })
+        }
+        out.push(move g)
+    }
+    out
+}
+priv fn box_with(at: Vec3, heads: [Head3]) -> (Vec3, Vec3) {
+    let low = at
+    let high = at
+    for h in heads {
+        low = Vec3.new(low.x.min(h.mid.x - h.r), low.y.min(h.mid.y - h.r), low.z.min(h.mid.z - h.r))
+        high = Vec3.new(high.x.max(h.mid.x + h.r), high.y.max(h.mid.y + h.r), high.z.max(h.mid.z + h.r))
+    }
+    (low, high)
+}
+/// Those of the expected who have something to be seen, and how to find it.
+fn Scene.faces_expected(s: Scene, k: u64) -> (Vec<Expected>, Vec<Headed>) {
+    let folk: Vec<Expected> = []
+    let heads: Vec<Headed> = []
+    for e in s.expected_in(k) { if s.headed(e.who) is .Some(h) {
+        folk.push(Expected { who: e.who, says: e.says.clone(), talks: e.talks })
+        heads.push(h)
+    } }
+    (folk, heads)
+}
+
+/// All that is wrong in a shot, what is worst first.
+pub fn Scene.check_shot(s: Scene, k: u64) -> Vec<Trouble> {
+    let shot = s.movie.shots[k].clone()
+    let (first, last) = (shot.start, shot_end(shot) - 1)
+    let .Some(eye) = s.shot_eye(k) else { return [Trouble { what: .NoCamera, at: first, first, last }] }
+    let c = s.for_shot(k)
+    let (folk, heads) = c.faces_expected(k)
+    let out: Vec<Trouble> = []
+    let frames = some_frames(shot, LOOKS_MOST)
+    if heads.is_empty() { look_around(mut c, eye, shot, mut out) } else {
+        let all = c.glimpses(eye, frames, heads, false)
+        out = faces_wrong(all, .None, folk)
+    }
+    for who in s.roles(SOMEBODY) { if !is_off(s, shot, who) { c.check_feet(who, eye, shot, mut out) } }
+    out
+}
+/// Without anybody to look for: whether there is anything at all to be seen, and nothing right before the camera.
+priv fn look_around(mut s: Scene, eye: u64, shot: bee_files.Shot, mut out: Vec<Trouble>) {
+    let f = shot.start + shot.length / 2
+    let .Some(e) = s.eye_at(eye, f) else { return }
+    s.goes_to(f)
+    let veil = s.veil()
+    let t = s.thicket(veil, .None)
+    let near: Vec<(f32, u64)> = []
+    let any = false
+    for x in 0..5u64 { for y in 0..5u64 {
+        let (u, v) = (x.to_f32() * 0.2 + 0.1, y.to_f32() * 0.2 + 0.1)
+        let deep: f32 = 10.0
+        let k = if e.flat { 1.0 } else { deep }
+        let p = e.at.minus(e.axes.back.times(deep)).plus(e.axes.right.times((((u - 0.5) * 2.0 * e.half * e.aspect) + e.moved.0) * k)).plus(e.axes.up.times((((0.5 - v) * 2.0 * e.half) + e.moved.1) * k))
+        let (from, way, _) = e.ray_to(p)
+        if t.hit(from, way, 1.0e6, 0, 0.0) is .Some(h) {
+            any = true
+            if h.0 < 0.12 { near.push(h) }
+        }
+    } }
+    if near.len() > 12 {
+        out.push(Trouble { what: .Blocked, by: .Some(usual_one([h.1 for h in near])), much: near[0].0, at: f, first: shot.start, last: shot_end(shot) - 1 })
+    } else if !any && !s.has_mist() { out.push(Trouble { what: .Empty, at: f, first: shot.start, last: shot_end(shot) - 1 }) }
+}
+/// What is seen of it isn't made of triangles.
+fn Scene.has_mist(s: Scene) -> bool { s.has_falls() }
+
+/// Feet of somebody in a shot, as far as they are in the picture.
+priv fn Scene.check_feet(mut s: Scene, who: u32, eye: u64, shot: bee_files.Shot, mut out: Vec<Trouble>) {
+    let (first, last) = (shot.start, shot_end(shot) - 1)
+    let veil = s.veil()
+    let bones: Option<Build> = match move s.build_of(who) { .Ok(b) => .Some(move b), .Err(_) => .None }
+    if bones is .Some(b) {
+        let g = b.ground_near(s, first, last, veil)
+        let tall = b.tall * b.k
+        let slack = foot_slack(tall)
+        let worst: [Option<Trouble>; 2] = [.None, .None]
+        let least = 1.0e9f32
+        let stood: u64 = 0
+        let over = Trouble { what: .Floats, who, at: first, first, last }
+        let step = std.num.max((last - first) / 240, 1)
+        let hangs = s.base(b.limbs[0].i).is_some()
+        let f = first
+        while f <= last {
+            let e = s.eye_at(eye, f)
+            let x = b.treads(s, g, f)
+            let up: f32 = 1.0e9
+            let shown = false
+            for side in 0..2u64 {
+                let .Some(d) = x.deep[side] else { continue }
+                up = up.min(-d)
+                if !in_picture(e, b.soles(s, side, f)[1]) { continue }
+                shown = true
+                if d <= slack { continue }
+                let was = worst[side] ?? Trouble { what: .Sinks, who, side: side.to_u32(), by: .Some(x.on[side]), much: 0.0, at: f, first: f, last: f }
+                was.last = f
+                if d > was.much {
+                    was.much = d
+                    was.at = f
+                    was.by = .Some(x.on[side])
+                }
+                worst[side] = .Some(was)
+            }
+            if shown && up < 1.0e8 && !x.seated && !hangs && !s.leaps(who, f) {
+                stood += 1
+                if up < least {
+                    least = up
+                    over.at = f
+                    over.by = .Some(if x.deep[0] is .Some(d) && -d == up { x.on[0] } else { x.on[1] })
+                }
+            } else if shown { least = least.min(0.0) }
+            f += step
+        }
+        // Both feet in it, as deep as each other: that is one thing.
+        if worst[0] is .Some(p) && worst[1] is .Some(q) && (p.much - q.much).abs() < slack && p.by == q.by {
+            out.push(Trouble { side: 2, first: std.num.min(p.first, q.first), last: std.num.max(p.last, q.last), ..(if p.much >= q.much { p } else { q }) })
+        } else { for w in worst { if w is .Some(t) { out.push(t) } } }
+        if stood > 0 && least > slack * 2.0 {
+            over.much = least
+            out.push(over)
+        }
+        return
+    }
+    if s.missing_bones(who).is_empty() { return }
+    // The lowest place of the shape, at a few frames.
+    let worst: Option<Trouble> = .None
+    for f in some_frames(shot, 6) {
+        s.goes_to(f)
+        let .Some(x) = s.sunk(who, veil) else { continue }
+        if x.0 <= (x.2 * 0.03).max(0.01) || !in_picture(s.eye_at(eye, f), x.3) { continue }
+        let was = worst ?? Trouble { what: .Sinks, who, by: .Some(x.1), much: 0.0, at: f, first: f, last: f }
+        was.last = f
+        if x.0 > was.much {
+            was.much = x.0
+            was.at = f
+            was.by = .Some(x.1)
+        }
+        worst = .Some(was)
+    }
+    if worst is .Some(t) { out.push(t) }
+}
+priv fn in_picture(e: Option<Eye>, p: Vec3) -> bool {
+    let .Some(x) = e else { return false }
+    let .Some(v) = x.sees(p) else { return false }
+    v.0 > -0.03 && v.0 < 1.03 && v.1 > -0.03 && v.1 < 1.03
+}
+
+// ---- in words
+/// "4 cm", "2.3 m".
+pub fn long_told(m: f32) -> str {
+    if m >= 1.0 { return "${(m * 10.0).round() / 10.0} m" }
+    if m >= 0.0095 { return "${(m * 100.0).round().to_i32()} cm" }
+    "${(m * 1000.0).round().max(1.0).to_i32()} mm"
+}
+priv fn percent(v: f32) -> str { "${(v * 100.0).round().to_i32()}%" }
+/// What is wrong, in a sentence, with its numbers.
+pub fn Scene.told_wrong(s: Scene, t: Trouble) -> str {
+    let name = s.name_of_folder(t.who)
+    let thing = if t.by is .Some(i) && i < s.objects.len() { s.objects[i].name.clone() } else { "something" }
+    let foot = if t.side == 0 { "$name's left foot is" } else if t.side == 1 { "$name's right foot is" } else if s.missing_bones(t.who).is_empty() { "$name's feet are" } else { "The lowest of $name is" }
+    let when = if t.first == t.last { "at frame ${t.at}" } else { "from frame ${t.first} to ${t.last}${if t.at == t.first { "" } else { ", most at ${t.at}" }}" }
+    match t.what {
+        .NoCamera => "It has no camera"
+        .Sinks => "$foot ${long_told(t.much)} in $thing, $when"
+        .Floats => "$name's feet are ${long_told(t.much)} above $thing all the time"
+        .Blocked => "$thing is right before the camera, and fills the picture"
+        .Empty => "Nothing is in the picture"
+        .Face(how) => {
+            let span = if t.first == t.last { "at frame ${t.at}" } else { "from frame ${t.first} to ${t.last}" }
+            match how {
+                .Outside => "$name's face is outside the picture $span"
+                .Hidden => "$name's face is hidden behind $thing $span: ${percent(t.much)} of it"
+                .Away => "$name looks away from the camera $span, by ${t.much.round().to_i32()} degrees"
+                .Cut => "The edge of the picture cuts off ${percent(t.much)} of $name's head $span"
+                .Large => "$name's face is too near $span: larger than the picture is high"
+                .Small => "$name's face is too small to be seen $span: ${(t.much * 1000.0).round() / 10.0}% of the picture's height"
+                .Low => "$name's face is too low in the picture $span: ${percent(t.much)} of the way down"
+                .Well => ""
+            }
+        }
+    }
+}

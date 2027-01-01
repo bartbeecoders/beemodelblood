@@ -2,6 +2,37 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.21.0] - 2027-01-01
+
+The AI checks its shots. BeeModel looks every shot through before the film is made, says what is wrong in centimetres, and repairs it: feet in the floor, faces that nobody sees, and heads that the picture cuts off. `./run.sh mistakes` opens a little film with a mistake in each shot but the first.
+
+### The check
+
+- Check, in the head of the Film, looks at all shots, at about one a second. Each shot gets a mark, and Properties, Film, Shot says what is wrong, with a button to the frame where it is worst.
+- It finds feet in the floor or in a thing, feet above the floor, faces that are hidden, turned away, too small or outside the picture, heads that the edge cuts off, something right before the camera, and a camera that sees nothing.
+- Only those who belong in a shot have to be seen: who speaks in it, and whom its description names.
+- What you change takes the marks away, so an old one never stays.
+
+### The repair
+
+- Repair puts it right. Somebody who stands wrong is raised or lowered; a single foot comes up by bending the leg; and a camera goes as little as it can to where the face is seen. One undo takes all of it back.
+- A camera that other shots use stays as it is, and the shot gets one of its own. Cameras and characters that move by keys go on moving.
+
+### The AI
+
+- A new tool, `check`, gives an AI what was measured and one picture with a frame of each shot through its own camera. It is told to use it before it asks for the film.
+- Ask the assistant, in the Film, has it look, repair, and look again. It also sees what can't be measured, as a dull or empty picture.
+- When an AI asks to make the film and the last check found something wrong, the question says so.
+
+### By commands
+
+- `shot.check` and `shot.repair` take `name`, or `all=true`.
+
+### Good to know
+
+- Arms that go through a body, and two who stand in each other, aren't measured. The assistant may see them in the picture.
+- Whoever jumps, runs, dances or sits may be off the floor.
+
 ## [0.20.0] - 2026-12-31
 
 Squash, stretch and timing. Whoever jumps gets long in the air and flat where they land, balls bounce like rubber, and the film has a new drawing only at every second frame, as drawn cartoons do. `./run.sh squash` shows it beside the same without it.

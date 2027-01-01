@@ -29,7 +29,7 @@ r = ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "cli
 assert r["serverInfo"]["name"] == "beemodel-blood" and "tools" in r["capabilities"], r
 ask("notifications/initialized", answered=False)
 names = [t["name"] for t in ask("tools/list")["result"]["tools"]]
-assert names == ["look", "picture", "commands", "change", "proposal", "file", "film", "undo"], names
+assert names == ["look", "picture", "commands", "change", "proposal", "file", "film", "check", "undo"], names
 for l in sys.stdin:
     tool, _, given = l.strip().partition(" ")
     if not tool:

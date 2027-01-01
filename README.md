@@ -286,6 +286,14 @@ Feet need nothing: whoever walks or stands is on what is below, up to steps half
 
 In a script that is `run action.add who=Mika act=Hold to=Cup start=166 end=335 onto=Table`, `run action.add who=Mika act=Drink start=210`, or `run action.add who=Otto act=Glance to=Mika`. What is held gets ordinary keys while it is in a hand. `./run.sh reaching` tests all this.
 
+### Checking the shots
+
+`./run.sh mistakes` opens a little film with a mistake in each shot but the first. Check, in the head of the Film, looks all shots through and marks them: a foot in the floor or in a thing, somebody above the floor, a face that is hidden, turned away, too small or outside the picture, a head that the edge cuts off. Properties, Film, Shot says it in words, with measures, and goes to the frame where it is worst.
+
+Repair puts right what was found, as one step to undo: it raises or lowers somebody, bends a leg, or moves the camera as little as it can. Ask the assistant has the AI do it. It gets the same measures by its tool `check`, with a picture of each shot, and so also sees what can't be measured. Only who speaks in a shot, or is named in its description, has to be seen in it.
+
+In a script that is `run shot.check all=true` and `run shot.repair all=true`, or `name=One` for one shot. `./run.sh checking` tests all this.
+
 ### Squash, stretch and timing
 
 `./run.sh squash` shows two who jump, run and dance, and two balls: the blue ones move as usual, and the red ones as in a drawn cartoon. Space plays it, with a new drawing at every second frame.
