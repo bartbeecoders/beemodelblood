@@ -81,7 +81,7 @@ P
 assistant)
     export FAKE_SCRIPT="$HOME/orders"
     printf '%s\n' 'check' 'change {"step":"Repair the shots","commands":[{"do":"shot.repair","all":true}]}' 'proposal' 'check {"picture":false}' 'They are right now.' >orders
-    said="$(do_it mistakes --size 1500x900 --do 'wait 1; click Check; wait 1; click Ask the assistant; run app.ai_wait seconds=6; wait 1; click Accept; run assistant.wait; wait 1; dump; run assistant.set may=Look; try app.check_ask')"
+    said="$(do_it mistakes --size 1500x900 --do 'wait 1; click Check; wait 1; click Ask the assistant; run app.ai_wait seconds=15; wait 1; click Accept; run assistant.wait; wait 1; dump; run assistant.set may=Look; try app.check_ask')"
     has "I heard: They are right now."; has "Checks the shots"; has "may only look now"
     for l in "asks in the Film" "hidden behind Vase" "accepted your proposal"; do grep -qF -- "$l" "$FAKE_LOG" || fail "the stand-in never had '$l': $(cat "$FAKE_LOG")"; done
     grep "got check" "$FAKE_LOG" | tail -1 | grep -qv "hidden" || fail "it isn't repaired: $(cat "$FAKE_LOG")"

@@ -2,6 +2,19 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.51.0] - 2027-01-01
+
+The assistant knows what happens, and needs less to find out. `./run.sh chest` is a scene to ask it about: does the lid open all the way, and does the door go past the bookcase?
+
+- It can ask what happened when everything falls, turns and pours, and gets it in words: what hits what first and how fast, where it comes to rest, how far a hinge turns and whether it reaches its end, how far cloth stretches, and how much of a liquid is in or on what.
+- It is warned of what falls out of the scene, what is inside something else at the start, and what never comes to rest.
+- `joint.room of=Door at=0.5,0.5,1 axis=0,0,1 low=0 high=90` tells the smallest gap to everything near while something turns or slides, and changes nothing.
+- All mistakes of a call are told at once, with what was probably meant. Before, it heard only of the first, and had to try again for each.
+- The same commands can be done for a list of values, as chairs in six sizes, and a change brings its picture along if asked.
+- A ready set is told of as one, and no longer with everything about every cup in it.
+- For ten fixed jobs it reads and writes a quarter less, and calls less than half as often (estimated by the letters, without an AI): `./run.sh tokens` counts it, and fails if a job has become larger.
+- Mended: what had fallen was told of at the place where it began, when the assistant looked at a later frame.
+
 ## [0.50.0] - 2027-01-01
 
 More ways to model: bend whole things, let shapes flow into each other, make gears, bolts and nuts, and cover a hill with grass and flowers.
