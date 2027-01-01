@@ -264,7 +264,7 @@ bones or shows them. `./run.sh casting` tests all this.
 `./run.sh sets` opens a little film, "Where is Teddy?", through a kitchen, a street and a forest of the library, which is beside it: Shift+Space plays it. View, With the library and
 Add, Set… or Prop… show the library beside any scene. Click a set and Add to the film: it comes as a folder of the Outliner, beside the sets that are there, as each shot shows only its own.
 It is open along -Y, where the cameras stand, has its own lights, and three empties mark free places on its floor: `Kitchen Middle`, `Kitchen Left spot` and `Kitchen Right spot`. The first set
-of a film also gives it its light from all around, unless you changed that already. A set that is "still to be made" in a script is chosen with the button at its name.
+of a film also gives it its light from all around, unless you changed that already; the sky of a street or a forest goes before that of a room. A set that is "still to be made" in a script is chosen with the button at its name.
 
 A prop is a single object, or a group, with its foot at its place, looking along -Y. Give it a name, a height and a colour, and put it on or beside what is selected, or into the set that is
 looked at: a free place is found. Ask for something has the assistant do that, in your own words, and build what the library lacks.
