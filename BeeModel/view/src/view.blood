@@ -46,8 +46,9 @@ pub struct Shown { pub camera: bee_scene.Camera, pub x: f32, pub y: f32, pub w: 
 @derive(Copy)
 struct Loaded { mesh: u64, smooth: bool, part: u16, slot: u32, fits: bool }
 /// What is drawn: with which slot of the GPU, how (1: it is selected, 2: only its edges), which object and which of its looks.
+/// `tuft`: which part of the fur on it, if it is that.
 @derive(Copy)
-priv struct Drawn { slot: u32, how: u32, object: u64, look: u64 }
+priv struct Drawn { slot: u32, how: u32, object: u64, look: u64, tuft: Option<u64> = .None }
 
 /// A picture of the scene that the GPU has, or had no room for: its place in the list of those is its slot there.
 /// `strokes`: how much had been painted when it was sent.
@@ -509,6 +510,7 @@ priv fn ball_of(mut v: View, s: bee_scene.Scene, mesh: u64) -> (bee_scene.Vec3, 
 }
 priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     let list: Vec<Drawn> = []
+    let tufts: Vec<bee_scene.Tuft> = []
     let edges = s.cutters()
     let veil = s.veil()
     for i in 0..s.objects.len() {
@@ -522,6 +524,17 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         for l in v.loaded {
             if l.mesh != mesh || l.smooth != o.smooth || !l.fits { continue }
             list.push(Drawn { slot: l.slot, how, object: i, look: std.num.min(l.part.to_u64(), o.looks.len() - 1) })
+        }
+        // Fur would hide what is edited or measured.
+        let .Some(coat) = o.coat else { continue }
+        if edited || mesh == TINTED { continue }
+        load(mut v, s, coat, true)
+        let all = s.tufts(i)
+        for l in v.loaded {
+            if l.mesh != coat || !l.fits { continue }
+            let .Some(k) = all.find_index({ t => t.part == .Some(l.part) }) else { continue }
+            list.push(Drawn { slot: l.slot, how, object: i, look: all[k].look, tuft: .Some(tufts.len()) })
+            tufts.push(all[k].clone())
         }
     }
     let falls = s.shower()
@@ -552,13 +565,14 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         if tinted {
             let k = hues(mut v)
             if k > 0 { cover = [std.f32.from_bits(k | bee_scene.Wrap.number(.Map) << 16), 1.0, 1.0, 0.0] }
-        } else { cover = covered(mut v, s, s.objects[d.object], s.objects[d.object].looks[d.look]) }
+        } else { cover = covered(mut v, s, s.objects[d.object], if d.tuft is .Some(t) { tufts[t].dyed(s.objects[d.object].looks[d.look]) } else { s.objects[d.object].looks[d.look] }) }
         let o: view bee_scene.Object = s.objects[d.object]
-        let look = if tinted { bee_scene.Look { color: [1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.8 } } else { o.looks[d.look] }
-        if !on.is_empty() { look.strength *= on[d.object] ?? 1.0 }
-        let wear = if tinted { 0u32 } else { v.worn.wear(s, look, o.mesh, s.meshes[o.shown].is_mapped()) }
-        if look.glows_by_net(s.nets) { look.strength = 0.0 }
-        let fine: f32 = if look.toon.ink > 0.0 { s.broadest_line(d.object) } else { 0.0 }
+        let own = if d.tuft is .Some(t) { tufts[t].dyed(o.looks[d.look]) } else { o.looks[d.look] }
+        if !on.is_empty() { own.strength *= on[d.object] ?? 1.0 }
+        let wear = if tinted { 0u32 } else { v.worn.wear(s, own, o.mesh, s.meshes[o.shown].is_mapped()) }
+        if own.glows_by_net(s.nets) { own.strength = 0.0 }
+        let look = if tinted { bee_scene.Look { color: [1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.8 } } else { own }
+        let fine: f32 = if d.tuft.is_some() { std.f32.from_bits(skin_of(list, d, s.fur_reach(d.object))) } else if look.toon.ink > 0.0 { s.broadest_line(d.object) } else { 0.0 }
         push_object(o.place.m, if tinted { 2 } else { s.soaks(d.object) }, d, look, s.active == .Some(d.object), cover, wear, fine, mut objects)
         if i > 0 && list[i - 1].slot == d.slot && list[i - 1].how == d.how {
             let n = runs.len()
@@ -566,7 +580,7 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
             continue
         }
         for w in [d.slot, i.to_u32(), 1u32, d.how] { runs.push(w) }
-        let (c, r) = ball_of(mut v, s, s.objects[d.object].shown)
+        let (c, r) = ball_of(mut v, s, if d.tuft.is_some() { o.coat ?? o.shown } else { o.shown })
         for f in [c.x, c.y, c.z, r] { balls.push(f) }
     }
     look_up(mut v, s)
@@ -577,6 +591,11 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         v.pictures[i] = .None
     } }
     Shim.scene(objects, runs, balls, nets) != 0
+}
+/// For fur: which of all that is drawn is its skin, and how far it reaches, as `ink.frag` has it: a line goes around both as one.
+priv fn skin_of(list: [Drawn], d: Drawn, reach: f32) -> u32 {
+    let k = list.find_index({ l => l.object == d.object && l.look == d.look && l.tuft.is_none() }) ?? 0xffff
+    std.num.min(k, 0xffff).to_u32() | (reach.min(60.0) * 1000.0).round().to_u32() << 16
 }
 /// The fog among those numbers. Without a sky it is as light as the studio.
 priv fn with_fog(above: [f32; 20], fog: Option<bee_scene.Mist>, sky: bool) -> [f32; 20] {
@@ -633,10 +652,12 @@ priv fn push_object(m: [f32; 16], soaks: u32, d: Drawn, l: bee_scene.Look, activ
         m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14],
         l.color[0], l.color[1], l.color[2], state,
         l.metallic, l.roughness, std.f32.from_bits(glow(l)), l.glass + (1.0 - l.glass) * (1.0 - l.alpha),
-        cover[0], cover[1], cover[2], cover[3], std.f32.from_bits(wear), std.f32.from_bits(drawn_as(l.toon) | soaks << 13), std.f32.from_bits(ink_as(l.toon)), fine,
+        cover[0], cover[1], cover[2], cover[3], std.f32.from_bits(wear), std.f32.from_bits(drawn_as(l.toon) | soaks << 13 | (if d.tuft.is_some() { FUR_BIT } else { 0u32 })), std.f32.from_bits(ink_as(l.toon)), fine,
     ]
     for f in all { out.push(f) }
 }
+/// Beside how it is drawn: that it is fur.
+const FUR_BIT: u32 = 32768
 /// How something is drawn, as `toon_of` in `common.glsl` reads it: its steps, the darkest of them, and how broad its line is.
 fn drawn_as(t: bee_scene.Toon) -> u32 { t.steps | (t.dark * 1023.0).round().to_u32() << 3 | (t.ink * 1024.0).round().to_u32() << 16 }
 /// Ten bits for each colour of its ink, as the screen has them.
