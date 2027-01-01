@@ -15,6 +15,13 @@ Series: begin the next episode with the characters, sets, voices and look of thi
 - The folder for YouTube is no longer called after the film that was open before.
 - `film.next` for scripts, and `series=` and `episode=` for `film.set`.
 
+## [0.30.1] - 2027-01-01
+
+End puts what is selected on the ground.
+
+- Its lowest point goes straight up or down to a height of 0, also when it is turned. Several objects go each for itself, a group stays together, and what hangs on an object goes along.
+- It is in the menu Object as Put on the ground too, and `object.ground` for scripts and the assistant.
+
 ## [0.30.0] - 2027-01-01
 
 Other languages and shapes: the same film in Dutch, French, German or 28 more languages, and upright for a phone. `./run.sh languages` opens the film about the last cookie in four languages.

@@ -73,7 +73,7 @@ In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run app
 A click selects, a drag draws a box, and Shift adds to it. G moves what is selected, R turns it and S scales it: X, Y or Z then keeps to
 an axis (twice for its own one, with Shift for the other two), numbers are typed, Ctrl goes in steps and Shift slowly. A click or Enter
 keeps it; the right button or Escape cancels. The tools at the edge of the view do the same with a drag. The Object menu, which is under the right button too, has the rest,
-with its keys. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
+with its keys. End puts what is selected on the ground: its lowest point goes to a height of 0, and a group stays together. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
 
 `BeeModel/ops/src/table.blood` has every command and key once; menus and scripts use them from there: `run object.move by=1,0,0` in a
 `--do` script, and `run scene.list` prints the objects. `BeeUi/commands` reads them, for any app. `./run.sh editing` tests all this.

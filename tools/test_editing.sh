@@ -30,6 +30,11 @@ said="$(do_it --do "key G; move 700 300; press right; release right; run scene.l
 hasnt "* Untitled"
 echo "ok: keys move, undo takes it back, and Escape cancels"
 
+# The cube stands on the ground already; lifted it comes back to it, by the key and by the menu.
+said="$(do_it --do "run scene.list; run object.move by=0,0,3; key End; run scene.list; run object.move by=0,0,-7; click Object; click Put on the ground; run scene.list; key ctrl+z; run scene.list")"
+[[ "$(at Cube 1)" == 0.000,0.000,1.000 && "$(at Cube 2)" == 0.000,0.000,1.000 && "$(at Cube 3)" == "$(at Cube 2)" && "$(at Cube 4)" == 0.000,0.000,-6.000 ]] || fail "End: $said"
+echo "ok: End puts it on the ground"
+
 # With the tool, a drag from anywhere moves what is selected, until it is let go: over a panel too.
 said="$(do_it --do "$front; run scene.list; click Tool Move; move 300 600; press left; move 400 600; move 1100 500; release left; move 200 200; run scene.list; click Edit; dump; key Escape; key ctrl+z; run scene.list")"
 [[ "$(at Cube 1)" != "$(at Cube 2)" && "$(at Cube 3)" == "$(at Cube 1)" ]] || fail "the tool Move: $said"
