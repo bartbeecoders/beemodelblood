@@ -2,6 +2,19 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.33.0] - 2027-01-01
+
+Series: begin the next episode with the characters, sets, voices and look of this one. `./run.sh series` opens the film about the last cookie as the first episode.
+
+- File, Next episode… leads to a new part of Properties, Film: Series. It says which series the film belongs to, which episode it is, and what happened in the ones before it.
+- Begin episode 2 there opens a new film, with a file name of its own. Everybody stands where the first film began, and the sets, the light, the cartoon look, the cameras that you put there, the languages and the voices are the same. The shots, the actions and what was said begin anew.
+- Untick who or what doesn't come along: characters, sets, the title and the credits, or the music. The title card gets the new title, and "Episode 1" on it becomes "Episode 2".
+- The film before it stays as it is in its own file. If it has changes that aren't saved, BeeModel asks first.
+- The assistant writes the script of the next episode from your idea, and knows the stories of the ones before. With the permission for files it can begin an episode too.
+- For YouTube the title ends with the series and the number, as in "The red shoe | Kitchen mysteries 2", and the checklist names the playlist.
+- The folder for YouTube is no longer called after the film that was open before.
+- `film.next` for scripts, and `series=` and `episode=` for `film.set`.
+
 ## [0.32.0] - 2027-01-01
 
 Music and songs for a film, made of a few words.
