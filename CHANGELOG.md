@@ -2,6 +2,17 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.46.0] - 2027-01-01
+
+Fur, hair and grass: a furry cat, a plush bear, a carpet or a lawn by one setting on an object. `./run.sh fur` shows a dog, a cat and a girl with hair on a lawn, and a plush bear on a carpet.
+
+- Add modifier, Fur, in Properties, Modifiers. Ready look has Fur, Plush, Grass, Carpet and Hair, fitted to the object; length, density, stiffness, clumps, curl and the colour of the tips can be set.
+- Fur goes along when a character moves, and has the same strands in each frame, so nothing flickers. It is in the 3D view, in drafts, in final pictures by the processor and by the graphics card, and in cartoons, where the ink goes around the whole animal.
+- A file keeps only the values, not the strands.
+- A final picture with fur took about three times as long as the same one without, in two tries; the README has the times.
+- `fur.add who=Bruno look=Fur`, `fur.add name=Lawn look=Grass top=true`, `fur.set` and `fur.remove` for scripts and the assistant.
+- Not yet: wind that moves fur, strands in files for other programs, and painting where it grows.
+
 ## [0.45.0] - 2027-01-01
 
 Pages for each kind of work, as tabs at the top of the window, as in Blender and the earlier BeeModel.

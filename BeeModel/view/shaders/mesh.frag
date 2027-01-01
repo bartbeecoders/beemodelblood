@@ -110,14 +110,14 @@ uint leant(vec3 d) { return packSnorm4x8(vec4(oct(d), 0, 0)) & 0xffffu; }
 void main() {
     covered(vec3(1));
     vec3 m = normalize(n), f = cross(dFdx(at), dFdy(at));
-    if (gl_FrontFacing == (mirror == 1u)) m = -m;
+    if (gl_FrontFacing == (mirror == 1u) && !is_fur(objects[which])) m = -m;
     o = uvec2(which + 1u, leant(m) | leant(dot(f, f) > 0.0 ? normalize(f) : m) << 16);
 }
 #else
 void main() {
     if (only_holes) { covered(vec3(1)); o = vec4(0); return; }
     vec3 m = normalize(n);
-    const bool behind = gl_FrontFacing == (mirror == 1u);
+    const bool behind = gl_FrontFacing == (mirror == 1u) && !is_fur(objects[which]);
     if (behind) m = -m; // the inside of an open mesh
     if (cam.eye.w > 1.5) {
         vec3 view = cam.eye.xyz - at;
