@@ -222,6 +222,20 @@ view follows. What has keys pushes what falls. `./run.sh timeline` tests it.
 
 Render, Make a film… makes a film of it: see Pictures.
 
+### Along a path
+
+`./run.sh path` opens a square where a car winds around cones, a camera goes along on a path of its own and keeps its eye on the car, a paper plane leans into its bends, and somebody walks around a table. Space plays it. None of them has a key, but for the walker, whose action makes them.
+
+A path is a line through points. The menu Add has an open one and a round one, and shows their points right away; later Tab does. A point is dragged in the view, along the ground, and up or down after Z. E adds another one, Ctrl+R puts one between each two, X deletes, F closes the path or opens it, and Alt+N turns its way around. A path can hang on something else, and move.
+
+Select something and a path, and choose Go along a path in the menu Object. Where it is at each frame is worked out from the path, and no keys are made: what is moved of the path moves all at once, also while it plays. Properties, Object, Along a path has the frames, how long it speeds up and slows down, from which part of the path to which, where it faces, what it looks at, how much it leans into bends, and how far beside, above or behind it is. The front of a shape is its side -Y; Turn is for others. By script something can go along several paths one after another, with `more=true`.
+
+Characters walk there on their own feet: give Walk, Run or Sneak the path to go to, in the Actions. They go to where it begins first, or to the nearest point of a round one and once around.
+
+Turn its wheels, in the menu Object, makes the wheels of a car objects of their own, which turn by how far it goes, along a path or by keys. It finds what is round, upright and on the ground.
+
+In a script that is `run object.add kind=Path name=Road points="0,4,0 1,0,0 0,-4,0"`, `run object.follow name=Car path=Road ease=0.2 bank=0.5`, `run object.follow name=Camera path=Rail look=Car`, `run path.point name=Road index=2 at=2,0,0` or `run action.add who=Mika act=Walk to=Road`. `./run.sh driving` tests all this.
+
 ## Films of shots
 
 `./run.sh film` opens a small film to try it with: a bee, its friend, two sets and four shots. For any scene, View, With the Film shows the shots below the view.
@@ -301,6 +315,16 @@ Feet need nothing: whoever walks or stands is on what is below, up to steps half
 
 In a script that is `run action.add who=Mika act=Hold to=Cup start=166 end=335 onto=Table`, `run action.add who=Mika act=Drink start=210`, or `run action.add who=Otto act=Glance to=Mika`. What is held gets ordinary keys while it is in a hand. `./run.sh reaching` tests all this.
 
+### Movement from words
+
+Where no ready action fits, write what somebody does: in the Actions, above the blocks, type `sneaks in and trips` and press Enter. A movement is made of it, and whoever the head of the Actions names does it from the frame that is shown on. `./run.sh words` opens a sample with five such movements.
+
+The program for it has to be fetched once: `./run.sh get-motion`, 9.3 GB, or `./run.sh get-motion small`, 6.2 GB. It is NVIDIA's Kimodo, run by [kimodo.cpp](https://github.com/localai-org/kimodo.cpp), which is built on your computer, and wants git, CMake, Ninja, a C++ compiler and what Vulkan programs are built with; the script says what is missing. It works on the graphics card, or much slower on the processor, and nothing of what you write leaves your computer. It learned from English sentences, so write in English, and what one does rather than why: "limps forward, then sits down on the ground". What comes one after the other, with "then", is made as parts that go over into each other, of ten seconds at most each and thirty together.
+
+A movement is a block as any other: drag it, change how long it takes, and give it a place or somebody to go to. Arms and head can do something else meanwhile, a hand can hold something, and the face has its moods. Steps are as long as the legs, feet that stand stay where they are, and who falls stays down until the next action. Properties has the words, and Another way makes the same once more, otherwise. Each movement is kept in the .bee file, so the film plays on any computer, also without Kimodo.
+
+In a script it is `run action.add who=Mika act=Do words="sneaks in and trips"` and `run action.again who=Mika id=3`; the assistant has both. `./run.sh wording` tests all this with a stand-in for the program. Kimodo's model is under the NVIDIA Open Model License: films with it may earn money, and NVIDIA claims nothing of what it makes. What reads the words is Built with Meta Llama 3, under the Meta Llama 3 Community License.
+
 ### Cameras by name
 
 `./run.sh camera` opens a little film of eight shots, each with a camera that was asked for by its name. Look at a shot, and Camera, in the head of the Film, gives it another one: a wide, full or medium shot, a close-up or an extreme one, over the shoulder, all together, or through the eyes of somebody. The same menu says how it moves: it stands still, follows, pans, moves in or out, goes around, or goes up.
@@ -344,6 +368,16 @@ Properties, Film, Cartoon movement has both for all of the film. Drawing says fo
 thing has its own Squash besides: 0 is none, 1 usual, and 2 wild. Of characters it becomes ordinary keys of the size of their bone Root; things keep their size, and are only shown otherwise. When nothing plays, every frame is shown as it is, and not the drawing that would stay there.
 
 In a script that is `run film.motion squash=1 every=2`, `run action.set who=Mika id=2 squash=1.5`, `run object.set name=Ball squash=1`, or `run shot.set name=One every=1`. `./run.sh squashing` tests all this.
+
+### Tails, ears and scarves that swing along
+
+`./run.sh swing` shows a woman with long hair, a cat, a rabbit and a robot who walk, turn, run and jump, and then stand in a wind. Ears, tail, hair, scarf and the lamp on a spring follow by themselves, a little later. Space plays it.
+
+They have bones of their own beside the standard ones, so every action fits as before. How those swing isn't kept as keys: it follows from how the body moved in the five seconds before, so each frame is the same whether the film plays or that frame is rendered alone, on whatever computer.
+
+Properties, Film, Swinging along changes it for a part of who is selected, or of all. How much says how far it swings, Stiffness how fast it comes back, Damping how soon it rests, and Limp whether it keeps its shape as a tail does or hangs down as cloth. Bones that you made can swing too, and a shape that is fixed to a bone, as a braid, gets bones along it with one command.
+
+In a script that is `run bone.swing name="Miso Tail" stiff=2 much=1.5`, `run bone.swing name=Miso on=false`, `run bone.along name=Braid bones=4`, or `run bone.swings` for a list. `./run.sh swinging` tests all this.
 
 ### Motion blur
 
@@ -505,6 +539,17 @@ Other computers can help with a film of shots, on the page, in the background or
 
 It waits for films there, makes some of their pictures and goes on with the next film, until Ctrl+C. The first computer divides nothing and waits for nobody: each takes a picture that nobody has begun, and what a computer leaves when it is turned off, another one makes. The scene goes
 along with its pictures, so a helper needs no files of yours. The film is the same as made by one. `./run.sh leaving` tests all this.
+
+### A series
+
+`./run.sh series` opens the film about the last cookie as the first episode of a series, with Properties, Film at the part Series. Give the next one a title and an idea, and press Begin episode 2. For any film, File, Next episode… leads there.
+
+The new episode is a film of its own, in a file of its own: after `cookie 1.bee` the name `cookie 2.bee` is offered, and `s01e02.bee` after `s01e01.bee`. In it are the characters with their voices, the sets, the light, the look, the languages, the shape of the picture, the music, and the cards with the title and the
+credits. Everybody stands where the first film began. Shots, actions, what was said and what moved are gone; only what always goes on stays, as the wings of a bee. Cameras that were made for one shot go with it, and those that you put there yourself stay. What is unticked doesn't come along.
+
+The story of each episode is kept in short in the ones after it, so that the assistant knows what happened when it writes the next script. Write it under Story in the Script before you go on. For YouTube the name of the series and the number stand behind the title.
+
+In a script it is `run film.next title="The red shoe" idea=".." without="Miso" cards=false music=false`, and `run film.set series="Kitchen mysteries" episode=3` says what a film is. `./run.sh episodes` tests all this.
 
 ### Ready for YouTube
 

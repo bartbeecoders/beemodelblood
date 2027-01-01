@@ -46,6 +46,11 @@ struct Figure {
     feet: [Vec3; 2]
     toes: [f32; 2] = [0.0, 0.0]
     aims: [f32; 2]
+    /// How far the soles look aside, in degrees.
+    rolls: [f32; 2] = [0.0, 0.0]
+    /// Where the knees point to, seen from Root; and how much that counts beside where they go by themselves.
+    knees: [Vec3; 2] = [Vec3 { x: 0.0, y: -1.0, z: 0.0 }; 2]
+    free: f32 = 0.0
     /// How much of them is on a seat: then the hips stay there.
     seated: f32 = 0.0
     /// How many times as high as usual, and so much thinner: see `squash.blood`.
@@ -161,12 +166,55 @@ fn Build.tipped(b: Build, foot: Vec3, yaw: f32, toes: f32) -> Vec3 {
 /// The one becomes the other, but for where they are, and the feet.
 fn Figure.toward(mut f: Figure, g: Figure, w: f32) {
     f.lift = between_places(f.lift, g.lift, w)
-    f.hip = between_places(f.hip, g.hip, w)
-    f.chest = between_places(f.chest, g.chest, w)
-    f.head = between_places(f.head, g.head, w)
+    let free = f.free > 0.0 || g.free > 0.0
+    f.hip = f.hip.turned_to(g.hip, w, free)
+    f.chest = f.chest.turned_to(g.chest, w, free)
+    f.head = f.head.turned_to(g.head, w, free)
+    for i in 0..2 { f.knees[i] = if f.free <= 0.0 { g.knees[i] } else if g.free <= 0.0 { f.knees[i] } else { between_ways(f.knees[i], g.knees[i], w) } }
+    f.free = mix_of(f.free, g.free, w)
     f.seated = mix_of(f.seated, g.seated, w)
     f.stretch = mix_of(f.stretch, g.stretch, w)
     for i in 0..2 { f.arm_to(i, g.arms[i], w) }
+}
+/// From one turn to another: by each of its angles, or, if any of them can be anything, the short way round.
+priv fn Vec3.turned_to(a: Vec3, b: Vec3, w: f32, free: bool) -> Vec3 {
+    if !free { return between_places(a, b, w) }
+    let p = turned_by(a)
+    zxy_of(p.times(part_turn(mirrored(p).times(turned_by(b)), w)))
+}
+/// So much of a turn.
+fn part_turn(d: Mat4, w: f32) -> Mat4 {
+    let m = d.m
+    let v = at3(m[6] - m[9], m[8] - m[2], m[1] - m[4])
+    let angle = (v.length()).atan2(m[0] + m[5] + m[10] - 1.0) * DEG
+    if angle < 1.0e-4 { return Mat4.identity() }
+    let axis = v
+    if v.length() < 1.0e-4 {
+        // Half way round: the axis is what stays.
+        let k: u64 = if m[0] > m[5] && m[0] > m[10] { 0 } else if m[5] > m[10] { 1 } else { 2 }
+        axis = column(d, k).plus(Vec3.axis(k))
+    }
+    Mat4.turned(axis.unit(), angle * w)
+}
+/// The angles that `turned_by` makes a turn of.
+fn zxy_of(t: Mat4) -> Vec3 {
+    let m = t.m
+    let x = m[6].max(-1.0).min(1.0)
+    if x.abs() > 0.99999 { return at3((if x > 0.0 { 90.0 } else { -90.0 }), 0.0, m[1].atan2(m[0]) * DEG) }
+    at3(x.asin() * DEG, (-m[2]).atan2(m[10]) * DEG, (-m[4]).atan2(m[5]) * DEG)
+}
+/// The feet of one become those of the other, in all that isn't a place.
+fn Figure.sole_to(mut f: Figure, side: u64, toes: f32, roll: f32, aim: f32, w: f32, free: bool) {
+    if !free {
+        f.toes[side] = mix_of(f.toes[side], toes, w)
+        f.rolls[side] = mix_of(f.rolls[side], roll, w)
+        f.aims[side] = f.aims[side] + turn_between(f.aims[side], aim) * w
+        return
+    }
+    let t = at3(f.toes[side], f.rolls[side], f.aims[side]).turned_to(at3(toes, roll, aim), w, true)
+    f.toes[side] = t.x
+    f.rolls[side] = t.y
+    f.aims[side] += turn_between(f.aims[side], t.z)
 }
 fn Figure.arm_to(mut f: Figure, side: u64, a: [Vec3; 3], w: f32) { for k in 0..3 { f.arms[side][k] = between_ways(f.arms[side][k], a[k], w) } }
 
@@ -226,10 +274,11 @@ fn Build.lay(b: Build, f: Figure, last: [Stand]) -> Vec<Stand> {
         let from = b.hip_joint(f, hip, l)
         let aim = turn_between(f.yaw, f.aims[side])
         let out: f32 = if side == 0 { 0.12 } else { -0.12 }
-        let (p, q) = bend_to(from, b.seen(f, f.feet[side]), b.thigh, b.shin, way_ahead(aim * 0.5).plus(at3(out, 0.0, 0.0)))
+        let (p, q) = bend_to(from, b.seen(f, f.feet[side]), b.thigh, b.shin, way_ahead(aim * 0.5).plus(at3(out, 0.0, 0.0)).times(1.0 - f.free).plus(f.knees[side].times(f.free)))
         turns[l] = hip.times(arc_of(b.limbs[l].rest.direction(Vec3.axis(1)), unturn(hip, p)))
         turns[l + 1] = turns[l].times(arc_of(b.limbs[l + 1].rest.direction(Vec3.axis(1)), unturn(turns[l], q)))
         turns[l + 2] = Mat4.turned(Vec3.axis(2), aim).times(Mat4.turned(Vec3.axis(0), f.toes[side]))
+        if f.rolls[side] != 0.0 { turns[l + 2] = turns[l + 2].times(Mat4.turned(Vec3.axis(1), f.rolls[side])) }
     }
     let root = b.limbs[0].own
     let thin = 1.0 / f.stretch.sqrt()

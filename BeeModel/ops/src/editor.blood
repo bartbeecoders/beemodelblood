@@ -69,6 +69,10 @@ pub struct Editor {
     pub music_allowed: bool = false
     scores: Vec<Score> = []
     scored: u64 = 0
+    /// The program that makes movements from words is on this computer; which of them aren't to be made; and after which step the last one was asked for: see `feats.blood`.
+    pub has_feats: bool = false
+    idle: Vec<u32> = []
+    feat_step: u64 = 0
     /// What was found when shots were looked through: see `checks.blood`.
     checks: Checks = Checks {}
     /// In edit mode: what is behind other parts is shown and selected too.
@@ -136,6 +140,7 @@ pub fn Editor.take(mut e: Editor, move scene: bee_scene.Scene) {
     e.clip = .None
     e.speech = .None
     e.scores = []
+    rest_all(mut e)
     e.drafting = no_drafting()
     e.net_of = (0, 0)
     e.chart = .None
@@ -183,7 +188,7 @@ pub fn Editor.run(mut e: Editor, order: str) -> Result<str, str> {
     e.warns = .None
     e.follows = .Moving
     for p in MOVES { if order.starts_with(p) { e.follows = .All } }
-    for p in ["key.", "time.", "material.", "select.", "folder.", "edit.", "uv.", "node.", "paint.", "sculpt.", "weight.", "sketch.", "shot.", "film.", "character.", "set.", "prop.", "action.", "voice.", "sound.", "source.", "version.", "language."] { if order.starts_with(p) { e.follows = .Nothing } }
+    for p in ["path.", "object.follow", "object.unfollow", "object.wheels", "object.roll", "key.", "time.", "material.", "select.", "folder.", "edit.", "uv.", "node.", "paint.", "sculpt.", "weight.", "sketch.", "shot.", "film.", "character.", "set.", "prop.", "action.", "voice.", "sound.", "source.", "version.", "language."] { if order.starts_with(p) { e.follows = .Nothing } }
     let drawn: Vec<u64> = if ["sketch.", "edit.", "view.", "time.", "shot.", "film.", "version.", "language."].any({ p => order.starts_with(p) }) { [] } else { [i for i in 0..e.scene.objects.len() if e.scene.is_there(i) && e.scene.objects[i].sketch.is_some()] }
     let r = run_order(mut e, order)
     e.follows = .All
@@ -244,12 +249,14 @@ priv fn run_now(mut e: Editor, order: str) -> Result<str, str> {
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
         return r
     }
-    if e.is_editing() && (whole || id.starts_with("time.") || id.starts_with("key.")) { return .Err("that is for whole objects: Tab leaves edit mode") }
+    // A path is changed while what goes along it plays.
+    let plays = e.bends() && (id == "time.go" || id == "time.step" || id == "time.play" || id == "time.first" || id == "time.last")
+    if e.is_editing() && !plays && (whole || id.starts_with("time.") || id.starts_with("key.")) { return .Err("that is for whole objects: Tab leaves edit mode") }
     if whole {
         if id == "object.duplicate_move" || id == "object.duplicate_linked_move" { return copy_and_move(mut e, id == "object.duplicate_linked_move") }
         if id == "bone.grow_turn" { return grow_and_turn(mut e) }
         let to = e.camera.target
-        let r = if id.starts_with("modifier.") || id == "object.boolean" { stack_order(mut e.scene, id, g) } else if id.starts_with("bone.") { bone_order(mut e.scene, id, g, to) } else if id.starts_with("physics.") { physics(mut e.scene, id, g) } else if id.starts_with("field.") { field_order(mut e.scene, id, g, to) } else if id.starts_with("particles.") { grain_order(mut e.scene, id, g, to) } else if id.starts_with("liquid.") { liquid_order(mut e.scene, id, g, to) } else if id == "joint.add" { add_joints(mut e.scene, g) } else if id == "joint.set" { set_joints(mut e.scene, g) } else { if id == "object.add" { add_object(mut e.scene, e.camera, g) } else { change(mut e.scene, id, g) } }
+        let r = if id == "object.follow" { follow_order(mut e.scene, g) } else if id == "object.unfollow" { unfollow_order(mut e.scene, g) } else if id == "object.wheels" || id == "object.roll" { roll_order(mut e.scene, id, g) } else if id.starts_with("modifier.") || id == "object.boolean" { stack_order(mut e.scene, id, g) } else if id.starts_with("bone.") { bone_order(mut e.scene, id, g, to) } else if id.starts_with("physics.") { physics(mut e.scene, id, g) } else if id.starts_with("field.") { field_order(mut e.scene, id, g, to) } else if id.starts_with("particles.") { grain_order(mut e.scene, id, g, to) } else if id.starts_with("liquid.") { liquid_order(mut e.scene, id, g, to) } else if id == "joint.add" { add_joints(mut e.scene, g) } else if id == "joint.set" { set_joints(mut e.scene, g) } else { if id == "object.add" { add_object(mut e.scene, e.camera, g) } else { change(mut e.scene, id, g) } }
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
         return r
     }
@@ -267,6 +274,12 @@ priv fn run_now(mut e: Editor, order: str) -> Result<str, str> {
     }
     if id.starts_with("uv.") {
         let r = map_order(mut e, id, g)
+        if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        return r
+    }
+    if id.starts_with("path.") {
+        if e.is_editing() && id != "path.list" { return .Err("that is for whole objects: Tab leaves edit mode") }
+        let r = path_order(mut e, id, g)
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
         return r
     }
@@ -328,6 +341,7 @@ priv fn run_now(mut e: Editor, order: str) -> Result<str, str> {
         if e.is_editing() && id != "action.list" { return .Err("that is for whole objects: Tab leaves edit mode") }
         let r = action_order(mut e, id, g)
         if r.is_err() { e.scene.roll_back() } else if e.keep(COMMANDS[k].label) is .Err(why) { return .Err(why.clone()) }
+        if r.is_ok() && id != "action.list" { e.feat_step = e.history.state() }
         return r
     }
     if id.starts_with("music.") {

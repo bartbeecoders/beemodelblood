@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.35.0] - 2027-01-01
+## [0.39.0] - 2027-01-01
 
 Fog, halos and beams of light. `./run.sh fog` shows mist that rises in a street, a lamp at night, and an attic where the sun comes in through a window.
 
@@ -12,7 +12,7 @@ Fog, halos and beams of light. `./run.sh fog` shows mist that rises in a street,
 - A picture with fog took a quarter to two thirds longer in three tries, and had less grain than the same one without.
 - `render.fog amount=0.02 height=3`, `render.fog off=true`, `shot.set fog=0.05` and `key.insert what=Amount` for scripts and the assistant.
 
-## [0.34.0] - 2027-01-01
+## [0.37.0] - 2027-01-01
 
 Sky and sun by the time of day: one value makes it morning, noon, evening, sunset or night. `./run.sh sky` shows a day in a street, and `./run.sh cartoonsky` the same as a cartoon.
 
@@ -23,6 +23,55 @@ Sky and sun by the time of day: one value makes it morning, noon, evening, sunse
 - Time, Haze and Clouds can have keys, so a day can go by in a shot.
 - Hour, in Properties, Film, Shot, gives a shot a time of its own, so that a story goes from day to night with one set.
 - `render.sky time=18:30 haze=2 clouds=0.3` or `time=Night`, `shot.set time=Sunset` and `light.set shines=At_night` for scripts and the assistant. A story that says it is night gets a night.
+
+## [0.36.0] - 2027-01-01
+
+Tails, ears, hair and scarves swing along with what somebody does. `./run.sh swing` opens a scene with a cat, a rabbit, a robot and a woman with long hair.
+
+- Miso's tail, scarf and ears, Fern's long ears, Nora's hair, Pip's scarf and the lamp on Nib's head follow a little later when they walk, run, jump or turn, and come to rest after it. Nobody sets a key for it.
+- Wind moves them too: a scarf flies, a tail bends.
+- A frame always looks the same, whether the film plays or only that frame is rendered. So films that are made in parts, or by several computers, fit together.
+- Properties, Film, Swinging along has How much, Stiffness, Damping and Limp for each of them. They are beside the other values of its bones, too.
+- A tail or a braid of your own can do it as well: `bone.along` puts bones along a shape that is fixed to somebody.
+- `bone.swing`, `bone.along` and `bone.swings` for scripts and the assistant.
+- Who is in a saved film already stays as they were, until you add them again or give them bones with `bone.along`.
+
+## [0.35.0] - 2027-01-01
+
+Things move along a path: cars, birds, cameras and people. `./run.sh path` opens a car that winds around cones with turning wheels, a camera and a paper plane on paths of their own, and somebody who walks around a table.
+
+- The menu Add has Path and Round path. Tab shows the points of a path, and each can be dragged in the view. E adds one, Ctrl+R puts some between, X deletes, F closes the path and Alt+N turns its way around.
+- Select something and a path, then Go along a path in the menu Object. Nothing gets keys for that: when a point is moved, all of the movement changes at once, also while it plays.
+- Properties, Object, Along a path says from which frame to which it goes, how softly it starts and stops, which part of the path, where it faces or what it looks at, how much it leans into bends, and how far beside, above or behind the path it is.
+- Somebody walks, runs or sneaks along a path with the action Walk, to that path. Their feet stay where they are put.
+- Turn its wheels, in the menu Object, has the wheels of a car turn by how far it goes. They do so with keys as well. The car of the library has holes in its hubs now, so that it can be seen.
+- `object.add kind=Path`, `object.follow`, `object.unfollow`, `object.wheels`, `object.roll`, `path.set`, `path.point`, `path.remove` and `path.list` for scripts and the assistant.
+
+## [0.34.0] - 2027-01-01
+
+Movement from words: write what somebody does when no ready action fits, as "sneaks in and trips". `./run.sh words` opens a sample with five such movements.
+
+- In the Actions, above the blocks, is a field for it: type and press Enter, and the character does it from the frame that is shown on. The menu Add has Do what you write for it too.
+- The movements are made by Kimodo, NVIDIA's free model, on your own graphics card. `./run.sh get-motion` fetches it once, 9.3 GB, and builds the program for it. Nothing that you write leaves your computer, and films with it may earn money.
+- "Limps forward, then sits down on the ground" is made as two parts that go over into each other. Write in English, for thirty seconds at most.
+- It fits every character: steps are as long as the legs, feet that stand don't slide, and who falls lies on the ground and stays there until the next action. It can end at a place or at somebody.
+- It is a block as any other action. Hands can hold something meanwhile, and faces have their moods.
+- Another way, in Properties, makes the same words once more, otherwise. Undo brings the one before back.
+- The file keeps each movement, so a film plays on any computer, also without Kimodo.
+- `act=Do words=".."` for `action.add` and `action.set`, and `action.again`, for scripts and the assistant.
+
+## [0.33.0] - 2027-01-01
+
+Series: begin the next episode with the characters, sets, voices and look of this one. `./run.sh series` opens the film about the last cookie as the first episode.
+
+- File, Next episode… leads to a new part of Properties, Film: Series. It says which series the film belongs to, which episode it is, and what happened in the ones before it.
+- Begin episode 2 there opens a new film, with a file name of its own. Everybody stands where the first film began, and the sets, the light, the cartoon look, the cameras that you put there, the languages and the voices are the same. The shots, the actions and what was said begin anew.
+- Untick who or what doesn't come along: characters, sets, the title and the credits, or the music. The title card gets the new title, and "Episode 1" on it becomes "Episode 2".
+- The film before it stays as it is in its own file. If it has changes that aren't saved, BeeModel asks first.
+- The assistant writes the script of the next episode from your idea, and knows the stories of the ones before. With the permission for files it can begin an episode too.
+- For YouTube the title ends with the series and the number, as in "The red shoe | Kitchen mysteries 2", and the checklist names the playlist.
+- The folder for YouTube is no longer called after the film that was open before.
+- `film.next` for scripts, and `series=` and `episode=` for `film.set`.
 
 ## [0.32.0] - 2027-01-01
 
