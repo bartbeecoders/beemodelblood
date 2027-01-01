@@ -1,0 +1,108 @@
+/// Pictures of what moves: how wide it is smeared, and how bright it is there.
+namespace bee_render
+
+priv fn track(prop: u32, l: [(f32, f32)]) -> bee_scene.Track {
+    let t = bee_scene.Track { prop }
+    for k in l { t.keys.push(bee_scene.Key { at: k.0, value: k.1, between: .Linear }) }
+    t
+}
+/// A plate of 2 m that glows, 1 m farther at each frame, seen straight on. A pixel is 1/8 m.
+priv fn gliding(blur: f32, rays: u32, noise: f32) -> (bee_scene.Scene, bee_scene.Camera) {
+    let s = set(64, 48, rays)
+    let i = put(mut s, plane(2.0), [0.0, 0.0, 0.0], 0.0)
+    paint(mut s, i, 1.0, 0.0, 1.0)
+    s.setup.noise = noise
+    let scene = bee_scene.Scene.of(s.f)
+    scene.setup = s.setup.clone()
+    scene.film = bee_scene.Span { first: 1, last: 11, rate: 24.0, ..scene.film }
+    let m = bee_scene.Motion {}
+    m.tracks.push(track(0, [(1.0, -1.0), (11.0, 9.0)]))
+    let _ = scene.set_motion(i, move m)
+    let _ = scene.set_blur(blur)
+    let _ = scene.commit("Blur")
+    let _ = scene.show_frame(2, 0)
+    (move scene, bee_scene.Camera { flat: true, pitch: 90.0, yaw: -90.0, distance: 10.0, fov: 33.398488, ..bee_scene.Camera.new() })
+}
+priv fn smeared(s: bee_scene.Scene, v: bee_scene.Camera) -> Vec<bee_scene.Vec3> needs { std.sys.Clock, std.tasks.Tasks } {
+    let ended: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let t = s.clone()
+    if blurred_picture_of(mut t, v, Halt.of(ended, 1)) is .Some(e) { e.light() } else { [] }
+}
+
+test "moments are shared out among the rays" {
+    let o = bee_scene.Shutter { eye: (1.0, 1.5), drawn: (1.0, 1.5) }
+    assert Exposure.over(o, 0.1, 64, 0.0).is_none()
+    for far in [1.0f32, 9.0, 30.0, 500.0] { for rays in [1u32, 5, 12, 24, 100, 128, 1000] { for noise in [0.0f32, 0.01] {
+        let e = Exposure.over(o, far, rays, noise) ?? Exposure { shutter: o, moments: 0, rays: 0, twice: false, sweeps: 0 }
+        assert e.moments % 2 == 0 && e.moments >= 2 && e.samples() <= std.num.max(rays, FEWEST) + 1 && e.samples() * 3 >= rays * 2
+        let at: u32 = 0
+        let sum: f32 = 0.0
+        let first: u32 = 0
+        for i in 0..e.turns() {
+            let t = e.turn(i)
+            assert t.from == at && t.mid >= t.from && t.end >= t.mid && t.end > t.from && t.part > 0.0 && t.part < 1.0
+            at = t.end
+            sum += t.part
+            first += t.mid - t.from
+        }
+        assert at == e.samples() && first * 2 == at && (sum / e.turns().to_f32() - 0.5).abs() < 1.0e-3
+    } } }
+}
+test "what moves is smeared as far as it goes while the shutter is open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (blur, rays, noise) in [(1.0f32, 24u32, 0.0f32), (2.0, 64, 0.0), (2.0, 256, 0.02)] {
+            let (s, v) = gliding(blur, rays, noise)
+            let l = smeared(s, v)
+            assert l.len() == 64 * 48
+            let far = blur * 0.5
+            // It begins at x = 0, so its left edge goes from -1 to -1 + far, and its right one from 1 to 1 + far.
+            for c in 0..64u64 {
+                let x = (c.to_f32() + 0.5) / 8.0 - 4.0
+                let want = ((x + 1.0) / far).max(0.0).min(1.0) - ((x - 1.0) / far).max(0.0).min(1.0)
+                let got = l[24 * 64 + c].y
+                if (got - want).abs() > 0.14 { dbg("$blur $rays: at $x it is $got, not $want") }
+                assert (got - want).abs() <= 0.14
+            }
+        }
+    }
+}
+test "a frame where nothing moves is the same picture, and has the same mark" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, v) = gliding(1.0, 8, 0.0)
+        let (t, _) = gliding(0.0, 8, 0.0)
+        let k = Marker.new()
+        let plain = k.of(s, v)
+        assert plain == k.of(t, v)
+        // While it moves the mark is another one, which depends on how far.
+        let a = k.blurred(mut s, v, plain)
+        let _ = s.set_blur(2.0)
+        let _ = s.commit("More")
+        let b = k.blurred(mut s, v, plain)
+        assert a != plain && b != plain && a != b && k.of(s, v) == plain && k.blurred(mut t, v, plain) == plain
+        // After its last key it stays.
+        s.film.last = 30
+        t.film.last = 30
+        let _ = s.show_frame(20, 0)
+        let _ = t.show_frame(20, 0)
+        assert smeared(s, v) == smeared(t, v)
+        let still = k.of(s, v)
+        assert k.blurred(mut s, v, still) == still
+    }
+}
+test "a camera that turns smears all that there is" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, v) = gliding(1.0, 16, 0.0)
+        let i = s.add_camera("Eye", bee_scene.Optics { length: 50.0, focus: 5.0 }, bee_scene.Vec3.new(0.0, 0.0, 10.0), bee_scene.Vec3.zero())
+        s.objects[0].motion = bee_scene.Motion {}
+        let m = bee_scene.Motion {}
+        m.tracks.push(track(4, [(1.0, 0.0), (11.0, 20.0)]))
+        let _ = s.set_motion(i, move m)
+        s.setup.camera = .Some(i)
+        let _ = s.commit("Turn")
+        let _ = s.show_frame(3, 0)
+        let e = Exposure.of(mut s, v)
+        assert e.is_some()
+        // 1 degree of about 40, which are 64 pixels.
+        if e is .Some(x) { assert x.moments >= 2 && x.moments <= 4 }
+    }
+}

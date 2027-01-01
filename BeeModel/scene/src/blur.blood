@@ -1,0 +1,153 @@
+/// Motion blur: a film's picture is what a camera sees while its shutter is open, and what moves meanwhile is smeared. So a picture is made of
+/// several moments between this frame and the next one, and `expose_at` shows the scene as it is at one of those.
+///
+/// Between two frames keys say where things are; what falls, bends or sprays is somewhere between where it is at the one and at the other.
+namespace bee_scene
+
+/// 1 is usual: the shutter is open for half the time from a frame to the next, as that of a film camera. 2 is all of that time.
+pub const BLURS: f32 = 2.0
+
+/// From when to when it is open, in frames: for cameras, and for all else, which may be a drawing that stays for some frames.
+@derive(Copy, Eq)
+pub struct Shutter { pub eye: (f32, f32), pub drawn: (f32, f32) }
+/// What the scene is set to while that goes on: between which frame and the next one all but the cameras is, and how far from it. `own`: what each that
+/// has keys was like before, and by how much that was other than its keys say, as what was moved by hand. `fell`: how far things had fallen.
+struct Exposing { at: i32, part: f32, own: Vec<(u64, Vec<(f32, f32)>)>, fell: u64 }
+
+/// How much of it there is, in the shot that is looked at or in all.
+pub fn Scene.blur_now(s: Scene) -> f32 {
+    let b = s.movie.blur
+    if s.shot_now() is .Some(k) && s.movie.shots[k].blur != 0.0 { b = s.movie.shots[k].blur }
+    b.max(0.0).min(BLURS)
+}
+/// How much there is in all of the film. `false`: so much there can't be.
+pub fn Scene.set_blur(mut s: Scene, b: f32) -> bool {
+    if !(b >= 0.0 && b <= BLURS) { return false }
+    if s.movie.blur == b { return true }
+    s.touch_movie()
+    s.movie.blur = b
+    true
+}
+/// `None`: pictures of this frame have no blur. It opens at the frame, so that what jumps to another place at a later one is never seen at both. After the
+/// last frame of a shot something else may begin: there it closes at the frame.
+pub fn Scene.shutter(s: Scene) -> Option<Shutter> {
+    let much = s.blur_now() * 0.5
+    if !(much > 0.0) || s.is_open() || s.editing.is_some() { return .None }
+    let first = s.film.first
+    let last = s.film.last
+    if s.shot_now() is .Some(k) {
+        let o: view bee_files.Shot = s.movie.shots[k]
+        if o.card.is_some() { return .None }
+        if s.now >= o.start && s.now < shot_end(o) {
+            first = std.num.max(first, o.start)
+            last = std.num.min(last, shot_end(o) - 1)
+        }
+    }
+    if last <= first { return .None }
+    // One that stays for two frames has twice as far to the next.
+    .Some(Shutter { eye: open_from(s.now, much, first, last), drawn: open_from(s.held ?? s.now, much * s.hold_now().to_f32(), first, last) })
+}
+priv fn open_from(f: i32, long: f32, first: i32, last: i32) -> (f32, f32) {
+    let l = long.min((last - first).to_f32())
+    let from = f.to_f32().min(last.to_f32() - l).max(first.to_f32())
+    (from, from + l)
+}
+/// The last frame that what falls has to have come to for that.
+pub fn Shutter.reaches(o: Shutter) -> i32 { o.drawn.1.ceil().to_i32() + 1 }
+priv fn moment_in(t: (f32, f32), part: f32) -> f32 { t.0 + (t.1 - t.0) * part }
+
+/// Shows the scene as it is at that part of the time for which the shutter is open, from 0 to 1. What falls has to be known up to `reaches`. `unexpose` ends it, and
+/// nothing else may be done with the scene before that.
+pub fn Scene.expose_at(mut s: Scene, o: Shutter, part: f32) {
+    if s.exposing.is_none() {
+        let own: Vec<(u64, Vec<(f32, f32)>)> = []
+        for i in 0..s.objects.len() {
+            if s.objects[i].motion.is_empty() || !s.is_there(i) { continue }
+            let f = (if s.objects[i].lens().is_some() { s.now } else { s.held ?? s.now }).to_f32()
+            let l: Vec<(f32, f32)> = []
+            for t in s.objects[i].motion.tracks {
+                let v = s.objects[i].value(t.prop) ?? 0.0
+                let off = v - t.at(f)
+                l.push((v, if off.abs() > 1.0e-5 * v.abs().max(1.0) { off } else { 0.0 }))
+            }
+            own.push((i, l))
+        }
+        s.exposing = .Some(Exposing { at: 0, part: 0.0, own, fell: s.falls.now })
+    }
+    let .Some(x) = std.mem.take(mut s.exposing) else { return }
+    unspring(mut s)
+    let f = moment_in(o.drawn, part)
+    x.at = f.floor().to_i32()
+    x.part = f - x.at.to_f32()
+    if x.part < 1.0e-4 { x.part = 0.0 }
+    let moved: Vec<u64> = []
+    for w in x.own {
+        let t = if s.objects[w.0].lens().is_some() { moment_in(o.eye, part) } else { f }
+        for k in 0..w.1.len() {
+            let p = s.objects[w.0].motion.tracks[k].prop
+            let v = s.objects[w.0].motion.tracks[k].at(t) + w.1[k].1
+            s.objects[w.0].set_value(p, v)
+        }
+        moved.push(w.0)
+    }
+    wear(mut s)
+    bring_along(mut s, moved, [], true)
+    s.exposing = .Some(move x)
+    show_between(mut s)
+    spring(mut s)
+}
+/// As it was before.
+pub fn Scene.unexpose(mut s: Scene) {
+    let .Some(x) = std.mem.take(mut s.exposing) else { return }
+    unspring(mut s)
+    let moved: Vec<u64> = []
+    for w in x.own {
+        for k in 0..w.1.len() {
+            let p = s.objects[w.0].motion.tracks[k].prop
+            s.objects[w.0].set_value(p, w.1[k].0)
+        }
+        moved.push(w.0)
+    }
+    wear(mut s)
+    bring_along(mut s, moved, [], true)
+    s.falls.now = x.fell
+    if s.falls.run.is_some() {
+        s.falls.shaped = .None
+        show_fallen(mut s)
+    }
+    spring(mut s)
+}
+priv fn show_fallen(mut s: Scene) {
+    let .Some(run) = std.mem.take(mut s.falls.run) else { return }
+    show_run(mut s, run)
+    show_reel(mut s, run)
+    s.falls.run = .Some(run)
+}
+priv fn show_between(mut s: Scene) {
+    let .Some(x) = s.exposing else { return }
+    let n: u64 = 0
+    if s.falls.run is .Some(run) {
+        n = std.num.min((x.at - s.film.first).to_u64(), std.num.max(run.frames.len(), 1) - 1)
+        // Without a place for the first frame there is nothing between.
+        if run.frames.is_empty() { return }
+    } else { return }
+    s.falls.now = n
+    s.falls.shaped = .None
+    show_fallen(mut s)
+}
+/// How far what falls is from the frame `falls.now` to the next one, if that is known.
+priv fn part_fallen(s: Scene, run: Run) -> f32 { if s.exposing is .Some(x) && s.falls.now + 1 < run.frames.len() && x.at == s.fallen_to() { x.part } else { 0.0 } }
+/// The frame of the drawing that is shown, and how far it is from there to the next one.
+priv fn drawn_at(s: Scene) -> (i32, f32) { if s.exposing is .Some(x) { (x.at, x.part) } else { (s.held ?? s.now, 0.0) } }
+/// Between two places that something falls through.
+priv fn lying_between(a: Lying, b: Lying, t: f32) -> Lying {
+    if t <= 0.0 { return a }
+    // Of the two ways round, the short one.
+    let same = a.q.x * b.q.x + a.q.y * b.q.y + a.q.z * b.q.z + a.q.w * b.q.w
+    let k: f32 = if same < 0.0 { -t } else { t }
+    let u = 1.0 - t
+    let q = bee_physics.Quat { x: a.q.x * u + b.q.x * k, y: a.q.y * u + b.q.y * k, z: a.q.z * u + b.q.z * k, w: a.q.w * u + b.q.w * k }
+    Lying { at: a.at.plus(b.at.minus(a.at).times(t)), q: q.unit() }
+}
+/// Where an object is at a time, and what its keys say of the rest of it then: for a camera, whose picture is another one if that is.
+priv fn seen_then(s: Scene, i: u64, f: f32) -> (Mat4, Vec<f32>) { (place_then(s, i, f), [t.at(f) for t in s.objects[i].motion.tracks if t.prop >= 9]) }

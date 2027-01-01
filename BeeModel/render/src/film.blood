@@ -173,6 +173,8 @@ pub struct Making {
     first: u32 = 0
     many: u32 = 0
     odd: bool = true
+    /// Of a picture with motion blur: the rays that this stage is for. See `blur.blood`.
+    turn: Option<Turn> = .None
     /// The next tile of this round.
     next: u64
     /// So many at a time.
@@ -189,15 +191,28 @@ pub fn Making.new(s: bee_scene.Setup) -> Making {
 /// Rays that each pixel has had, more or less, and how many it is to get.
 pub fn Making.rays(m: Making) -> (u32, u32) { ((m.done / m.film.tiles.len()).to_u32(), m.of) }
 pub fn Making.is_done(m: Making) -> bool { m.done >= m.film.tiles.len() * m.of.to_u64() }
+/// The rays from now on, for a stage that shows the scene at that moment: `go_on` is `false` once those are in.
+pub fn Making.begin(mut m: Making, t: Turn) { m.turn = .Some(t) }
+/// No tile needs more rays, so no more moments have to be looked at either: then it counts as done.
+pub fn Making.is_calm(mut m: Making) -> bool {
+    if !m.film.tiles.all({ t => t.calm }) { return false }
+    m.done = std.num.max(m.done, m.film.tiles.len() * m.of.to_u64())
+    true
+}
 /// Goes on for about a quarter of a second. `false`: all rays are in, or it was stopped.
 pub fn Making.go_on(mut m: Making, s: Stage, stop: Halt) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
     let n = m.film.tiles.len()
     if m.next >= n {
         m.first += m.many
-        if m.first >= m.of { return false }
+        m.many = 0
+        let to = m.of
+        if m.turn is .Some(t) {
+            m.odd = m.first < t.mid
+            to = if m.odd { t.mid } else { t.end }
+        } else { m.odd = !m.odd }
+        if m.first >= to { return false }
         // Few at first, so that there is soon something to see.
-        m.many = std.num.min(std.num.min(std.num.max(m.first, 1), 16), m.of - m.first)
-        m.odd = !m.odd
+        m.many = std.num.min(std.num.min(std.num.max(m.first, 1), 16), to - m.first)
         m.next = 0
     }
     // One is left for the window.
@@ -264,7 +279,9 @@ priv fn more_rays(m: Making, s: Stage, which: u64, stop: Halt) -> Tile {
             t.half = added(had.half, sum)
             t.half_rays += m.many
         } else { t.half = had.half.clone() }
-        if m.noise > 0.0 && t.rays >= SURE && t.grain(f.w, f.h) < m.noise { t.calm = true }
+        // Each moment has to have had its rays before.
+        let asks = if m.turn is .Some(u) { u.asks && m.first + m.many == u.end } else { true }
+        if asks && m.noise > 0.0 && t.rays >= SURE && t.grain(f.w, f.h) < m.noise { t.calm = true }
     }
     t
 }
@@ -274,6 +291,26 @@ pub fn picture_of(s: bee_scene.Scene, view_: bee_scene.Camera, stop: Halt) -> Op
     let .Some(stage) = Stage.of(s, view_, stop) else { return .None }
     let m = Making.new(s.setup)
     while m.go_on(stage, stop) {}
+    finished(move m, stop)
+}
+/// The same with motion blur. What falls has to be known as `Exposure.of` needs it.
+pub fn blurred_picture_of(mut s: bee_scene.Scene, view_: bee_scene.Camera, stop: Halt) -> Option<Exposed> needs { std.sys.Clock, std.tasks.Tasks } {
+    let .Some(e) = Exposure.of(mut s, view_) else { return picture_of(s, view_, stop) }
+    let _ = s.take_stale()
+    let m = Making.new(bee_scene.Setup { samples: e.samples(), ..s.setup.clone() })
+    let stage: Option<Stage> = .None
+    for i in 0..e.turns() {
+        let t = e.turn(i)
+        s.expose_at(e.shutter, t.part)
+        stage = Stage.after(std.mem.take(mut stage), s, view_, s.take_stale(), stop)
+        m.begin(t)
+        if stage is .Some(now) { while m.go_on(now, stop) {} } else { break }
+        if m.is_calm() { break }
+    }
+    s.unexpose()
+    finished(move m, stop)
+}
+priv fn finished(move m: Making, stop: Halt) -> Option<Exposed> needs { std.tasks.Tasks } {
     if m.denoise { m.film.clean_up(stop) }
     if stop.is_over() { return .None }
     let Making { film, .. } = move m

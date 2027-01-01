@@ -19,7 +19,8 @@ enum Order {
     Refused { nth: u64, scene: bee_scene.Scene, eye: bee_scene.Camera, why: str },
 }
 /// A picture that the GPU is to make. Only the window has that at hand, so it is asked by the board.
-struct Sitting { nth: u64, id: u64, scene: bee_scene.Scene, eye: bee_scene.Camera, gpu: Option<bool>, keeps: bool }
+/// `blur`: of which moments.
+struct Sitting { nth: u64, id: u64, scene: bee_scene.Scene, eye: bee_scene.Camera, blur: Option<bee_render.Exposure>, gpu: Option<bool>, keeps: bool }
 /// `Begins`: the scene is made ready.
 @derive(Copy, Eq)
 enum Stage { None, Begins, Works, Cleans, Done, Stopped }
@@ -180,14 +181,20 @@ fn develop_pictures(t: Tray, fonts: [Vec<u8>; 3]) needs { bee_window.Waker, std.
 }
 /// Who makes it depends on what is wished, and on what the GPU can.
 fn expose(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, reel: Option<Reel>, gpu: Option<bool>, mut how: How, mut next: Option<Order>) -> Option<bee_render.Exposed> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    if gpu == .Some(false) { return make(t, id, move scene, eye, reel, mut how, mut next) }
-    match move sit(t, id, move scene, eye, reel, gpu, mut how, mut next) {
+    know_ahead(mut scene, bee_render.Halt.of(t.ended, id))
+    let blur = bee_render.Exposure.of(mut scene, eye)
+    // So many rays as all of its moments get.
+    if blur is .Some(e) { scene.setup.samples = e.samples() }
+    if gpu == .Some(false) { return make(t, id, move scene, eye, blur, reel, mut how, mut next) }
+    match move sit(t, id, move scene, eye, blur, reel, gpu, mut how, mut next) {
         .Ok(e) => e
-        .Err(back) => make(t, id, move back, eye, reel, mut how, mut next)
+        .Err(back) => make(t, id, move back, eye, blur, reel, mut how, mut next)
     }
 }
+/// With motion blur a picture shows what falls a little later than at its frame, too: that has to be known.
+fn know_ahead(mut scene: bee_scene.Scene, stop: bee_render.Halt) needs { std.tasks.Tasks } { if scene.shutter() is .Some(o) { while !stop.is_over() && !scene.fall_ahead_by(o.reaches(), 50_000_000, { mut w, seconds, led => bee_scene.step_together(mut w, seconds, led) }) {} } }
 /// The window has the GPU make it, and sends what there is of it now and then. The scene comes back if the GPU doesn't.
-priv fn sit(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, reel: Option<Reel>, gpu: Option<bool>, mut how: How, mut next: Option<Order>) -> Result<Option<bee_render.Exposed>, bee_scene.Scene> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+priv fn sit(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, blur: Option<bee_render.Exposure>, reel: Option<Reel>, gpu: Option<bool>, mut how: How, mut next: Option<Order>) -> Result<Option<bee_render.Exposed>, bee_scene.Scene> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let began = std.sys.Clock.now()
     let stop = bee_render.Halt.of(t.ended, id)
     let now = Progress { id, stage: .Begins, of: scene.setup.samples, reel }
@@ -196,7 +203,7 @@ priv fn sit(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera
     let asked: Option<bee_scene.Scene> = .Some(move scene)
     let nth = t.board.with { mut b =>
         b.sittings += 1
-        if std.mem.take(mut asked) is .Some(s) { b.sitting = .Some(Sitting { nth: b.sittings, id, scene: s, eye, gpu, keeps: reel.is_some() }) }
+        if std.mem.take(mut asked) is .Some(s) { b.sitting = .Some(Sitting { nth: b.sittings, id, scene: s, eye, blur, gpu, keeps: reel.is_some() }) }
         b.sittings
     }
     pin(t, now)
@@ -213,8 +220,8 @@ priv fn sit(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera
                 pin(t, now)
             }
             .Fed { nth: n, grains, rays, last } => if n == nth {
-                // Clear enough is good enough.
-                whole = film.take(grains, rays, setup.noise) || last
+                // Clear enough is good enough, but not before all moments had their rays.
+                whole = film.take(grains, rays, if blur.is_some() { 0.0 } else { setup.noise }) || last
                 now.rays = if last { film.most() } else { rays.0 + rays.1 }
                 t.board.with { mut b => b.taken += 1 }
                 if !whole { show(t, film, mut how) }
@@ -254,27 +261,42 @@ priv fn sit(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera
     .Ok(.Some(film))
 }
 /// The processor makes it. `next` gets an order that ends it. `reel`: how far the film is that it is for; then it is only over with that.
-priv fn make(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, reel: Option<Reel>, mut how: How, mut next: Option<Order>) -> Option<bee_render.Exposed> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+priv fn make(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, blur: Option<bee_render.Exposure>, reel: Option<Reel>, mut how: How, mut next: Option<Order>) -> Option<bee_render.Exposed> needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let began = std.sys.Clock.now()
     let stop = bee_render.Halt.of(t.ended, id)
     let now = Progress { id, stage: .Begins, of: scene.setup.samples, reel }
     pin(t, now)
     let setup = scene.setup.clone()
+    let m = bee_render.Making.new(setup)
+    let turn: u32 = 0
+    if blur is .Some(e) {
+        let _ = scene.take_stale()
+        m.begin(e.turn(0))
+        scene.expose_at(e.shutter, e.turn(0).part)
+    }
     let got = bee_render.Stage.of(scene, eye, stop)
-    let .Some(stage) = move got else {
+    let .Some(first) = move got else {
         now.stage = if reel.is_none() { .Stopped } else { .Begins }
         t.board.with { mut b => b.turn = how.turn }
         pin(t, now)
         return .None
     }
-    now.lit = stage.lit
+    now.lit = first.lit
     now.stage = .Works
-    let m = bee_render.Making.new(setup)
+    let stage: Option<bee_render.Stage> = .Some(move first)
     let seen = began
     // Seldom later on, when little changes.
     let wait: f64 = if reel.is_some() { 0.4 } else { 0.1 }
     loop {
-        let more = m.go_on(stage, stop)
+        let more = if stage is .Some(s) { m.go_on(s, stop) } else { false }
+        if !more && !stop.is_over() && blur is .Some(e) && turn + 1 < e.turns() && !m.is_calm() {
+            // The next moment.
+            turn += 1
+            m.begin(e.turn(turn))
+            scene.expose_at(e.shutter, e.turn(turn).part)
+            stage = bee_render.Stage.after(std.mem.take(mut stage), scene, eye, scene.take_stale(), stop)
+            more = stage.is_some()
+        }
         let at = std.sys.Clock.now()
         now.rays = m.rays().0
         now.seconds = ((at - began).to_f64() / 1.0e9).to_f32()

@@ -317,6 +317,14 @@ thing has its own Squash besides: 0 is none, 1 usual, and 2 wild. Of characters 
 
 In a script that is `run film.motion squash=1 every=2`, `run action.set who=Mika id=2 squash=1.5`, `run object.set name=Ball squash=1`, or `run shot.set name=One every=1`. `./run.sh squashing` tests all this.
 
+### Motion blur
+
+`./run.sh blur` opens a little film of fast things: the same moment sharp and with motion blur, a camera that runs along, drawings on every second frame, and a camera that swings round. Render, Make a film… makes it, and F12 a picture of the moment that is shown.
+
+Motion blur, in Properties, Film, Cartoon movement, smears what is fast, as a film camera does while its shutter is open: None, A little, Usual or Strong. Each shot has its own there too. It is in films and in pictures, but not in the view. Usual has the shutter open for half the time from one frame to the next, and Strong for all of it. Characters, things, what falls or flows, shadows, lines of ink and moving cameras are all smeared along the way that they go. A drawing that stays for two frames is smeared as far as it goes until the next one.
+
+In a script that is `run film.motion blur=1`, or `run shot.set name=One blur=0.5`, where 0 is none and -1 is as in all of the film. `./run.sh blurring` tests all this.
+
 ### Faces
 
 `./run.sh faces` opens a little film in which three characters talk. In the Actions each character has two more lines, for its face: moods, blinking and winking, and what it says. The + at a name adds them. Say has

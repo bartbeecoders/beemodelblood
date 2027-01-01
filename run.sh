@@ -6,6 +6,7 @@
 #   ./run.sh actions            three friends who walk, wave, sit, jump and dance, all by ready actions: Space plays it
 #   ./run.sh hands              up some steps to a cup, which goes from hand to hand, while somebody comes over a hill: Space plays it
 #   ./run.sh squash             two who jump and two balls, as usual and as in a drawn cartoon, on every second frame: Space plays it
+#   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
 #   ./run.sh mistakes           a little film with a mistake in each shot but the first: Check, in the Film, finds them, and Repair puts them right
 #   ./run.sh camera             the same film with a camera for each shot by its name: a close-up, over a shoulder, a pan, one that follows; the menu Camera, in the Film, changes it
 #   ./run.sh faces            a little film of three who talk, with moving mouths, moods and blinking: Shift+Space plays it
@@ -58,6 +59,7 @@
 #   ./run.sh acting             test ready actions and their blocks in time, without a window (tools/test_actions.sh)
 #   ./run.sh reaching           test hands that take, hold and reach, feet on steps and eyes that follow, without a window (tools/test_hands.sh)
 #   ./run.sh squashing          test squash and stretch, and drawings that stay for some frames, without a window (tools/test_squash.sh)
+#   ./run.sh blurring           test motion blur in pictures and films, without a window (tools/test_blur.sh)
 #   ./run.sh checking           test the check and the repair of shots, by hand and by an AI, without a window (tools/test_checks.sh)
 #   ./run.sh titling            test titles, balloons, subtitles and credits, without a window (tools/test_titles.sh)
 #   ./run.sh talking            test faces, spoken lines and voices, without a window (tools/test_faces.sh)
@@ -128,7 +130,7 @@ case "$what" in
     widgets) build; exe="$PWD/build/widgets"; cd "$from"; exec "$exe" "$@" ;;
     model) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    titles | falling | breaking | squash | mistakes | camera | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | effects | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    titles | falling | breaking | squash | blur | mistakes | camera | cloth | soft | wind | rain | water | float | characters | actions | hands | faces | voices | effects | cartoon | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -145,6 +147,7 @@ case "$what" in
     casting) build_model; tools/test_characters.sh ;;
     sounding) build_model; tools/test_sound.sh ;;
     stepping) build_model; tools/test_effects.sh ;;
+    blurring) build_model; tools/test_blur.sh ;;
     publishing) build_model; tools/test_youtube.sh ;;
     reaching) build_model; tools/test_hands.sh ;;
     squashing) build_model; tools/test_squash.sh ;;

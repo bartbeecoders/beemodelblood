@@ -2,6 +2,34 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.25.0] - 2027-01-01
+
+Motion blur. What is fast is smeared in the pictures of a film, as a film camera sees it, so it moves smoothly in place of jumping from picture to picture. `./run.sh blur` opens a little film of it: Mika runs by, sharp and with motion blur, and a camera swings round.
+
+### Motion blur
+
+- Properties, Film, Cartoon movement has Motion blur: None, A little, Usual or Strong. Usual is as film cameras have it. Each shot can have its own.
+- Everything that moves is blurred, along the way that it really goes: characters and their arms and legs, things with keys, what falls, cloth, water and sparks, and their shadows. When the camera moves, what stands still is smeared.
+- It works with the cartoon look: the lines of ink are smeared along with the colours.
+- It works with drawings that stay for two frames or more: each is smeared as far as it goes until the next one. Cameras stay smooth.
+- At the last picture of a shot it never looks into the next one, where somebody may stand elsewhere.
+
+### In the film
+
+- It is in films and in pictures by F12, made by the graphics card or by the processor: both give the same picture.
+- A picture takes about as long as without it, as its rays are only shared out over the time.
+- Where nothing moves the picture is exactly as sharp as before, and when you change the motion blur only the shots that look otherwise are made again.
+
+### By commands
+
+- `film.motion blur=1`, and `shot.add` and `shot.set` have `blur` for one shot. The assistant knows it too.
+
+### Good to know
+
+- Films that you made before stay sharp until you choose it.
+- The view doesn't show it, also not while the film plays: press F12 for a picture of the moment.
+- A picture with fewer than 16 samples gets up to 16 where something moves far, or you would see the single moments.
+
 ## [0.24.0] - 2027-01-01
 
 Music and effects. Footsteps and bumps are heard by themselves, from what happens in the scene, and music gets quieter while somebody speaks. `./run.sh effects` opens a little film of it: Mika walks over five floors, and then things fall.
