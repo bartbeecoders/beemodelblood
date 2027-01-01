@@ -1,0 +1,148 @@
+/// A cage: points in rows around something, which bend it when they are dragged, as clay in a net. Like a path it is an object without a surface, whose
+/// points are those of a mesh without faces; so edit mode chooses, moves and undoes them. A Lattice modifier lets a shape go along with it.
+///
+/// A point of the shape goes along with those of the cage around it, evenly, so that the surface goes through the points that were dragged.
+namespace bee_scene
+
+const CAGE: u32 = 25
+/// So many points in a row at most.
+pub const CAGE_MOST: u64 = 12
+
+pub fn Object.is_cage(o: Object) -> bool { if o.lamp is .Some(l) { l.kind == CAGE } else { false } }
+/// It has points to edit, and no faces.
+pub fn Object.is_dotted(o: Object) -> bool { o.is_path() || o.is_cage() }
+/// How many points it has along each of its axes.
+pub fn Object.rows(o: Object) -> [u64; 3] {
+    let out: [u64; 3] = [2; 3]
+    if o.lamp is .Some(l) { for k in 0..3u64 { out[k] = lamp_value(l, k, 2.0).max(2.0).min(CAGE_MOST.to_f32()).round().to_u64() } }
+    out
+}
+/// Where the points were before any was dragged: from -1 to 1 along each axis, X first.
+priv fn cage_points(n: [u64; 3]) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for z in 0..n[2] { for y in 0..n[1] { for x in 0..n[0] { out.push(Vec3.new(row_place(x, n[0]), row_place(y, n[1]), row_place(z, n[2]))) } } }
+    out
+}
+priv fn row_place(k: u64, n: u64) -> f32 { k.to_f32() / (n - 1).to_f32() * 2.0 - 1.0 }
+/// How far each was dragged.
+pub struct Cage { priv rows: [u64; 3], priv gone: Vec<Vec3> }
+priv fn cage_in(s: Scene, i: u64) -> Option<Cage> {
+    if !s.is_there(i) || !s.objects[i].is_cage() { return .None }
+    let rows = s.objects[i].rows()
+    let rest = cage_points(rows)
+    let now: view Vec<Vec3> = s.meshes[s.objects[i].mesh].points
+    if now.len() != rest.len() { return .None }
+    .Some(Cage { rows, gone: [now[k].minus(rest[k]) for k in 0..rest.len()] })
+}
+/// Which points of a row count at a place between -1 and 1, and how much: a smooth line goes through all of them. Outside it is as at the edge.
+priv fn row_parts(v: f32, n: u64) -> [(u64, f32); 4] {
+    let x = ((v.max(-1.0).min(1.0)) + 1.0) * 0.5 * (n - 1).to_f32()
+    let i = std.num.min(x.floor().to_u64(), n - 2)
+    let t = x - i.to_f32()
+    if n == 2 { return [(0, 1.0 - t), (1, t), (0, 0.0), (0, 0.0)] }
+    let (q, r) = (t * t, t * t * t)
+    let w: [f32; 4] = [(2.0 * q - t - r) * 0.5, (3.0 * r - 5.0 * q + 2.0) * 0.5, (4.0 * q - 3.0 * r + t) * 0.5, (r - q) * 0.5]
+    // Before the first and after the last it goes straight on.
+    if i == 0 {
+        w[1] += w[0] * 2.0
+        w[2] -= w[0]
+        w[0] = 0.0
+    }
+    if i + 2 == n {
+        w[2] += w[3] * 2.0
+        w[1] -= w[3]
+        w[3] = 0.0
+    }
+    [(i.saturating_sub(1), w[0]), (i, w[1]), (i + 1, w[2]), (std.num.min(i + 2, n - 1), w[3])]
+}
+priv fn Cage.at(c: Cage, p: Vec3) -> Vec3 {
+    let (a, b, d) = (row_parts(p.x, c.rows[0]), row_parts(p.y, c.rows[1]), row_parts(p.z, c.rows[2]))
+    let out = Vec3.zero()
+    for z in d { if z.1 != 0.0 { for y in b { if y.1 != 0.0 { for x in a { if x.1 != 0.0 {
+        out = out.plus(c.gone[(z.0 * c.rows[1] + y.0) * c.rows[0] + x.0].times(x.1 * y.1 * z.1))
+    } } } } } }
+    out
+}
+/// Runs a Lattice.
+priv fn caged(on: Mesh, m: Modifier, other: Option<Other>) -> Result<Mesh, str> {
+    let .Some(o) = other else { return .Err(if m.object.is_some() { "its cage is gone, or one of the two is flat: a scale is 0" } else { "choose its cage: Put a cage around it, in the menu Object, makes one" }) }
+    let .Some(c) = o.cage else { return .Err("its cage isn't whole") }
+    let .Some(to) = o.to.inverse() else { return .Err("its cage is flat: a scale is 0") }
+    let n = m.values[LATTICE_SLICES].to_u64()
+    let now = on.clone()
+    for axis in 0..3u64 { if n > 0 { now = in_slices(now, to, axis, -1.0, 1.0, n) } }
+    let much = m.values[LATTICE_MUCH]
+    for i in 0..now.points.len() { now.points[i] = now.points[i].plus(o.to.direction(c.at(to.point(now.points[i])).times(much))) }
+    .Ok(now)
+}
+
+/// Puts a cage with so many points around these objects, as large as they are together and turned as `lead` is, which it goes along with. Each gets a Lattice. `None`: they have no
+/// size, or too many modifiers.
+pub fn Scene.add_cage(mut s: Scene, ids: [u64], lead: u64, rows: [u64; 3]) -> Option<u64> {
+    for i in ids { if s.objects[i].modifiers.len() >= STACK { return .None } }
+    let low = Vec3.new(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let high = low.times(-1.0)
+    for i in ids {
+        let .Some(to) = s.objects[lead].place.to_other(s.objects[i].place) else { continue }
+        for p in s.meshes[s.objects[i].shown].points {
+            let q = to.point(p)
+            low = lowest_of(low, q)
+            high = highest_of(high, q)
+        }
+    }
+    if !low.is_finite() || !high.is_finite() { return .None }
+    let most = high.minus(low).length()
+    if !(most > 0.0) { return .None }
+    // Flat things get a cage with some height too.
+    let half = Vec3.new((high.x - low.x).max(most * 0.05) * 0.5, (high.y - low.y).max(most * 0.05) * 0.5, (high.z - low.z).max(most * 0.05) * 0.5)
+    let n: [u64; 3] = [std.num.clamp(rows[0], 2, CAGE_MOST), std.num.clamp(rows[1], 2, CAGE_MOST), std.num.clamp(rows[2], 2, CAGE_MOST)]
+    let i = add_lamp(mut s, "${s.objects[lead].name} cage", CAGE, [n[0].to_f32(), n[1].to_f32(), n[2].to_f32()], Vec3.zero(), Vec3.zero())
+    s.objects[i].mesh = new_place(mut s, line_mesh(cage_points(n)))
+    s.objects[i].shown = s.objects[i].mesh
+    s.objects[i].looks[0].color = [0.35, 0.8, 1.0]
+    s.objects[i].folder = s.objects[lead].folder
+    s.settle(true)
+    let _ = s.hang(i, lead)
+    // It hangs on that one, just around it.
+    s.touch_place(i)
+    s.objects[i].hung = .Some(Hung { to: lead, fix: Mat4.identity() })
+    s.objects[i].at = low.plus(high).times(0.5)
+    s.objects[i].turn = Vec3.zero()
+    s.objects[i].scale = half
+    let m = Modifier.new(LATTICE)
+    m.object = .Some(i)
+    for k in ids { let _ = s.modify(k, m) }
+    s.settle(true)
+    .Some(i)
+}
+/// Other rows of points, which bend what is in it as before, as well as they can.
+pub fn Scene.set_rows(mut s: Scene, i: u64, rows: [u64; 3]) {
+    let n: [u64; 3] = [std.num.clamp(rows[0], 2, CAGE_MOST), std.num.clamp(rows[1], 2, CAGE_MOST), std.num.clamp(rows[2], 2, CAGE_MOST)]
+    if n == s.objects[i].rows() { return }
+    let points = cage_points(n)
+    if cage_in(s, i) is .Some(c) { for k in 0..points.len() { points[k] = points[k].plus(c.at(points[k])) } }
+    put_lamp(mut s, i, CAGE, [n[0].to_f32(), n[1].to_f32(), n[2].to_f32()])
+    s.reshape(i, line_mesh(points), Chosen { level: .Vertex, on: [] })
+}
+/// All its points go back to where they were.
+pub fn Scene.straighten(mut s: Scene, i: u64) { s.reshape(i, line_mesh(cage_points(s.objects[i].rows())), Chosen { level: .Vertex, on: [] }) }
+/// How far its points were dragged, the farthest one.
+pub fn Scene.cage_gone(s: Scene, i: u64) -> f32 {
+    let far: f32 = 0.0
+    if cage_in(s, i) is .Some(c) { for v in c.gone { far = far.max(v.length()) } }
+    far
+}
+/// The lines from each point to the next ones.
+priv fn cage_lines(s: Scene, i: u64, mut out: Vec<(Vec3, Vec3)>) {
+    let n = s.objects[i].rows()
+    let p: Vec<Vec3> = [s.objects[i].place.point(q) for q in s.meshes[s.objects[i].mesh].points]
+    if p.len() != n[0] * n[1] * n[2] { return }
+    for z in 0..n[2] { for y in 0..n[1] { for x in 0..n[0] {
+        let k = (z * n[1] + y) * n[0] + x
+        // Those within would hide what it is around.
+        let (ex, ey, ez) = (x == 0 || x + 1 == n[0], y == 0 || y + 1 == n[1], z == 0 || z + 1 == n[2])
+        if x + 1 < n[0] && (ey || ez) { out.push((p[k], p[k + 1])) }
+        if y + 1 < n[1] && (ex || ez) { out.push((p[k], p[k + n[0]])) }
+        if z + 1 < n[2] && (ex || ey) { out.push((p[k], p[k + n[0] * n[1]])) }
+    } } }
+}

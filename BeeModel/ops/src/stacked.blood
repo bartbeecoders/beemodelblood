@@ -2,7 +2,8 @@
 namespace bee_ops
 
 /// What commands call the values of each kind, and where those are.
-const STACK_VALUES: [(str, u64, u64); 24] = [
+const STACK_VALUES: [(str, u64, u64); 37] = [
+    ("round", bee_scene.FLOW, bee_scene.FLOW_ROUND), ("size", bee_scene.FLOW, bee_scene.FLOW_SIZE),
     ("x", bee_scene.MIRROR, 0), ("y", bee_scene.MIRROR, 1), ("z", bee_scene.MIRROR, 2), ("merge", bee_scene.MIRROR, 3),
     ("count", bee_scene.ARRAY, 0), ("relative", bee_scene.ARRAY, 1), ("offset", bee_scene.ARRAY, 4), ("merge", bee_scene.ARRAY, 7),
     ("thickness", bee_scene.SOLIDIFY, 0), ("side", bee_scene.SOLIDIFY, 1), ("even", bee_scene.SOLIDIFY, 2),
@@ -10,6 +11,9 @@ const STACK_VALUES: [(str, u64, u64); 24] = [
     ("width", bee_scene.BEVEL, 0), ("segments", bee_scene.BEVEL, 1), ("angle", bee_scene.BEVEL, 2),
     ("round", bee_scene.BOOLEAN, 1), ("slant", bee_scene.BOOLEAN, 2), ("ratio", bee_scene.DECIMATE, 0),
     ("size", bee_scene.REMESH, 0), ("sharp", bee_scene.REMESH, 1), ("soft", bee_scene.SKELETON, 0), ("angle", bee_scene.BY_ANGLE, 0),
+    ("angle", bee_scene.DEFORM, bee_scene.DEFORM_ANGLE), ("toward", bee_scene.DEFORM, bee_scene.DEFORM_TOWARD), ("from", bee_scene.DEFORM, bee_scene.DEFORM_FROM), ("to", bee_scene.DEFORM, bee_scene.DEFORM_TO),
+    ("end", bee_scene.DEFORM, bee_scene.DEFORM_END), ("rough", bee_scene.DEFORM, bee_scene.DEFORM_ROUGH), ("bumps", bee_scene.DEFORM, bee_scene.DEFORM_BUMPS), ("seed", bee_scene.DEFORM, bee_scene.DEFORM_SEED),
+    ("slices", bee_scene.DEFORM, bee_scene.DEFORM_SLICES), ("strength", bee_scene.LATTICE, 0), ("slices", bee_scene.LATTICE, 1),
 ]
 const WAYS_TO_CUT: [str; 3] = ["Difference", "Union", "Intersect"]
 const TOO_MANY: str = "it has as many modifiers as there can be"
@@ -20,7 +24,7 @@ priv fn give_values(mut m: bee_scene.Modifier, g: bee_commands.Given) -> Result<
     let its: Vec<(str, u64)> = [(v.0.clone(), v.2) for v in STACK_VALUES if v.1 == m.kind]
     for v in STACK_VALUES {
         if (g.number(v.0).is_some() || g.flag(v.0).is_some() || g.vector(v.0).is_some()) && its.find_index({ n => n.0 == v.0 }).is_none() {
-            let has = if m.kind == bee_scene.BOOLEAN { "how, object, " } else { "" }
+            let has = if m.kind == bee_scene.BOOLEAN { "how, object, " } else if m.kind == bee_scene.DEFORM { "way, axis, object, " } else if m.kind == bee_scene.LATTICE || m.kind == bee_scene.FLOW { "object, " } else { "" }
             return .Err("a ${m.name()} modifier has no ${v.0}: it takes $has${std.text.join([n.0.clone() for n in its], ", ")}")
         }
     }
@@ -28,6 +32,10 @@ priv fn give_values(mut m: bee_scene.Modifier, g: bee_commands.Given) -> Result<
         if m.kind != bee_scene.BOOLEAN { return .Err("only a Boolean modifier takes how") }
         m.values[0] = (WAYS_TO_CUT.find_index({ n => n == h }) ?? 0).to_f32()
     }
+    for w in [("way", bee_scene.DEFORM_WAY, bee_scene.DEFORM_WAYS.find_index({ n => n == (g.text("way") ?? "") })), ("axis", bee_scene.DEFORM_AXIS, ["X", "Y", "Z"].find_index({ n => n == (g.text("axis") ?? "") }))] { if w.2 is .Some(k) {
+        if m.kind != bee_scene.DEFORM { return .Err("only a Deform modifier takes ${w.0}") }
+        m.values[w.1] = k.to_f32()
+    } }
     for n in its { if g.vector(n.0) is .Some(v) { for k in 0..3 { m.values[n.1 + k] = v[k] } } }
     if with_values(mut m, g, its) is .Err(why) { return .Err(why.clone()) }
     if g.flag("on") is .Some(v) { m.on = v }
@@ -37,7 +45,13 @@ priv fn give_values(mut m: bee_scene.Modifier, g: bee_commands.Given) -> Result<
 priv fn give_other(s: bee_scene.Scene, i: u64, mut m: bee_scene.Modifier, g: bee_commands.Given) -> Result<(), str> {
     let .Some(name) = g.text("object") else { return .Ok(()) }
     if m.kind == bee_scene.SKELETON { return .Err("bone.bind says which bones bend it") }
-    if m.kind != bee_scene.BOOLEAN { return .Err("a ${m.name()} modifier takes no other object here") }
+    if m.kind == bee_scene.LATTICE {
+        let .Some(c) = s.named(name) else { return .Err("no object \"$name\"") }
+        if !s.objects[c].is_cage() { return .Err("$name isn't a cage: object.cage makes one") }
+        m.object = .Some(c)
+        return .Ok(())
+    }
+    if m.kind != bee_scene.BOOLEAN && m.kind != bee_scene.DEFORM && m.kind != bee_scene.FLOW { return .Err("a ${m.name()} modifier takes no other object here") }
     let o = match shape_named(s, name) { .Ok(o) => o, .Err(why) => return .Err(why.clone()) }
     if s.needs(o, i) { return .Err("$name can't be it: it is the object itself, or needs it") }
     m.object = .Some(o)
@@ -64,7 +78,7 @@ priv fn stack_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> R
         if id == "modifier.add" {
             let kind = g.text("kind") ?? ""
             let .Some(k) = bee_scene.KINDS.find_index({ n => n == kind }) else { return .Err("there is no such modifier") }
-            let m = bee_scene.Modifier.new(k)
+            let m = if k == bee_scene.DEFORM { s.deform_like(i, bee_scene.DEFORM_WAYS.find_index({ w => w == (g.text("way") ?? "") }) ?? 0) } else { bee_scene.Modifier.new(k) }
             if give_values(mut m, g) is .Err(why) { return .Err(why.clone()) }
             if give_other(s, i, mut m, g) is .Err(why) { return .Err(why.clone()) }
             if !s.modify(i, m) { return .Err("$name: $TOO_MANY") }
@@ -98,7 +112,7 @@ priv fn stack_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> R
     // Why one did nothing is said at once.
     let out: Vec<str> = []
     if id != "modifier.remove" { for i in ids { for k in 0..s.objects[i].said.len() {
-        if out.len() < 5 && s.objects[i].said[k] is .Some(why) { out.push(if why.starts_with(bee_scene.SHARP) { "${s.objects[i].name}: $why" } else { "${s.objects[i].name}: its modifier ${k + 1} does nothing: $why" }) }
+        if out.len() < 5 && s.objects[i].said[k] is .Some(why) { out.push(if bee_scene.is_done(why) { "${s.objects[i].name}: $why" } else { "${s.objects[i].name}: its modifier ${k + 1} does nothing: $why" }) }
     } } }
     .Ok(std.text.join(out, ". "))
 }
@@ -117,7 +131,7 @@ priv fn cut_with_others(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result
         m.object = .Some(o)
         if !s.modify(a, m) { return .Err(TOO_MANY) }
     }
-    for w in s.objects[a].said { if w is .Some(why) { return .Ok(if why.starts_with(bee_scene.SHARP) { "Done, but $why" } else { "It does nothing: $why" }) } }
+    for w in s.objects[a].said { if w is .Some(why) { return .Ok(if bee_scene.is_done(why) { "Done, but $why" } else { "It does nothing: $why" }) } }
     .Ok("Hide the others to see it: ${if others.len() == 1 { "it still needs that one" } else { "it still needs them" }}")
 }
 /// From the active object to the others that are selected.
@@ -144,6 +158,16 @@ priv fn apply_stacks(mut s: bee_scene.Scene, all: [u64]) -> Result<str, str> {
     let ids = [i for i in all if !s.objects[i].modifiers.is_empty()]
     if ids.is_empty() { return .Err("it has no modifiers") }
     s.settle(true)
+    let copies: u64 = 0
+    for i in ids {
+        // Fewer than wanted are as good.
+        if !s.objects[i].scatters().is_empty() { match s.make_copies_real(i) { .Ok(l) => copies += l.len(), .Err(why) => return .Err("${s.objects[i].name}: $why") } }
+    }
+    if copies > 0 {
+        s.settle(true)
+        ids = [i for i in ids if !s.objects[i].modifiers.is_empty()]
+        if ids.is_empty() { return .Ok("${many(copies)} stand there now, each to move by itself") }
+    }
     for i in ids {
         let name = s.objects[i].name.clone()
         if s.objects[i].bender().is_some() || s.objects[i].sprayer().is_some() { return .Err("$name: what physics makes becomes a mesh with physics.keep, as it is at a frame") }
@@ -157,9 +181,10 @@ priv fn stack_told(s: bee_scene.Scene, m: bee_scene.Modifier) -> str {
     if m.is_fur() { return fur_told(m) }
     let out = m.name()
     if m.kind == bee_scene.BOOLEAN { out.push(" how=${WAYS_TO_CUT[std.num.min(m.values[0].to_u64(), 2)]}") }
+    if m.kind == bee_scene.DEFORM && m.object.is_none() { out.push(" way=${bee_scene.DEFORM_WAYS[std.num.min(m.values[bee_scene.DEFORM_WAY].to_u64(), 4)]}${if m.minds(bee_scene.DEFORM_AXIS) { " axis=${["X", "Y", "Z"][std.num.min(m.values[bee_scene.DEFORM_AXIS].to_u64(), 2)]}" } else { "" }}") }
     let l = bee_scene.params(m.kind)
     for v in STACK_VALUES {
-        if v.1 != m.kind { continue }
+        if v.1 != m.kind || !m.minds(v.2) { continue }
         let .Some(k) = l.find_index({ p => p.at == v.2 }) else { continue }
         out.push(" ${v.0}=${match l[k].sort { .Flag => if m.values[v.2] >= 0.5 { "true" } else { "false" }, .Vector | .Color => "${in_short(m.values[v.2])},${in_short(m.values[v.2 + 1])},${in_short(m.values[v.2 + 2])}", _ => in_short(m.values[v.2]) }}")
     }

@@ -1,0 +1,104 @@
+namespace bee_scene
+
+priv fn a_gear(teeth: f32, module: f32, bore: f32) -> Modifier {
+    let m = Modifier.new(GEAR)
+    m.values[GEAR_TEETH] = teeth
+    m.values[GEAR_MODULE] = module
+    m.values[GEAR_HEIGHT] = module * 4.0
+    m.values[GEAR_BORE] = bore
+    m.values[GEAR_PLAY] = module * 0.05
+    m
+}
+priv fn put_part_at(mut s: Scene, m: Modifier, name: str, at: Vec3, turn: f32) -> u64 {
+    let i = s.add("Cube", name, at)
+    s.objects[i].turn = Vec3.new(0.0, 0.0, turn)
+    s.touch_shape(i)
+    s.objects[i].modifiers = [m]
+    i
+}
+test "gears of any size are closed shapes" {
+    for w in [(6.0f32, 1.0f32, 0.0f32), (8.0, 2.0, 3.0), (17.0, 2.0, 5.0), (24.0, 2.0, 5.0), (120.0, 0.5, 20.0), (400.0, 1.0, 300.0)] {
+        let g = Gear.of(a_gear(w.0, w.1, w.2))
+        let .Ok(m) = g.mesh() else { assert false; continue }
+        let r = g.radius()
+        let ring = std.f64.PI * (r * r - g.bore * g.bore * 0.25) * g.height
+        dbg("${w.0}: ${m.count()} ${m.content()} $ring")
+        assert m.is_closed() && m.content() > ring * 0.85 && m.content() < ring * 1.02
+    }
+    assert Gear.of(a_gear(12.0, 2.0, 30.0)).mesh().is_err()
+}
+/// Whether a place is in a closed outline.
+priv fn is_inside_of(l: [[f64; 2]], p: [f64; 2]) -> bool {
+    let yes = false
+    for k in 0..l.len() {
+        let (a, b) = (l[k], l[(k + 1) % l.len()])
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] { yes = !yes }
+    }
+    yes
+}
+priv fn edge_of_gear(g: Gear, at: [f64; 2], turn: f64) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = []
+    for t in 0..g.teeth { for p in g.tooth_line() { let q = around_at(p.0, p.1 + t.to_f64() * std.f64.PI * 2.0 / g.teeth.to_f64() + turn); out.push([q[0] + at[0], q[1] + at[1]]) } }
+    out
+}
+priv fn they_meet(a: [[f64; 2]], b: [[f64; 2]]) -> bool { a.any({ p => is_inside_of(b, p) }) || b.any({ p => is_inside_of(a, p) }) }
+test "the teeth of two gears pass each other all the way, with the room that was asked for" {
+    for w in [(24.0f32, 24.0f32, 0.0f64), (24.0, 11.0, 70.0), (17.0, 36.0, 200.0), (8.0, 9.0, 33.0)] {
+        let (a, b) = (Gear.of(a_gear(w.0, 2.0, 5.0)), Gear.of(a_gear(w.1, 2.0, 5.0)))
+        let (at, turn) = gears_meet(a, b, w.2)
+        let start = turn * std.f64.PI / 180.0
+        let to: [f64; 2] = [at.x.to_f64(), at.y.to_f64()]
+        for k in 0..12u64 {
+            // By a part of a tooth each time.
+            let go = k.to_f64() / 12.0 * std.f64.PI * 2.0 / a.teeth.to_f64()
+            let back = go * a.teeth.to_f64() / b.teeth.to_f64()
+            let first = edge_of_gear(a, [0.0, 0.0], go)
+            assert !they_meet(first, edge_of_gear(b, to, start - back))
+            // Turned by little more than the room, they touch on either side.
+            for side in [-1.0f64, 1.0] { assert they_meet(first, edge_of_gear(b, to, start - back + side * a.play * 1.4 / b.radius())) }
+        }
+    }
+}
+priv fn train(module: f32) -> Scene {
+    let s = Scene.of(bee_files.File {})
+    let all: Vec<Modifier> = [a_gear(24.0, module, module * 2.5), a_gear(12.0, module, module * 2.5), a_gear(18.0, module, module * 2.5)]
+    let at = Vec3.new(0.0, 0.0, 1.0)
+    let turn: f64 = 0.0
+    for k in 0..3u64 {
+        if k > 0 {
+            let (p, t) = gears_meet(Gear.of(all[k - 1]), Gear.of(all[k]), if k == 1 { -turn } else { 50.0 - turn })
+            at = at.plus(Mat4.turned(Vec3.axis(2), turn.to_f32()).direction(p))
+            turn = turn + t
+        }
+        let _ = put_part_at(mut s, all[k], "Gear $k", at, turn.to_f32())
+    }
+    s.settle(true)
+    for k in 0..3u64 { s.set_rigid(k, .Some(Rigid {})) }
+    for k in 0..3u64 {
+        let j = Joint { speed: if k == 0 { 90.0 } else { 0.0 }, force: if k == 0 { 1000.0 } else { 0.0 }, ..Joint.new(HINGE) }
+        let _ = s.add_joint("Axle $k", j, k, .None, s.objects[k].at, upward(Vec3.axis(2)))
+    }
+    let _ = s.commit("Train")
+    s
+}
+test "a train of three gears turns without jamming" {
+    for module in [2.0f32, 50.0] {
+        let s = train(module)
+        let teeth = [24.0f32, 12.0, 18.0]
+        let was: Vec<Vec3> = [column(s.objects[k].place, 0).unit() for k in 0..3u64]
+        let gone: Vec<f32> = [0.0, 0.0, 0.0]
+        for f in 1..97i32 {
+            let _ = s.show_frame(f, ALWAYS)
+            for k in 0..3u64 {
+                let now = column(s.objects[k].place, 0).unit()
+                gone[k] += was[k].cross(now).z.atan2(was[k].dot(now)) * 57.29578
+                was[k] = now
+            }
+        }
+        dbg("$module: ${gone[0]} ${gone[1]} ${gone[2]}")
+        // A quarter of a turn in each second, for four of them.
+        assert (gone[0] - 356.0).abs() < 12.0
+        assert (gone[1] + gone[0] * teeth[0] / teeth[1]).abs() < 12.0
+        assert (gone[2] - gone[0] * teeth[0] / teeth[2]).abs() < 12.0
+    }
+}
