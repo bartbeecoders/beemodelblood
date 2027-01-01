@@ -71,10 +71,10 @@ pub struct Cover { pub solid: f32 = 0.0, pub shade: f32 = 0.0 }
 
 /// How far the smoothing looks each time, in pixels.
 const STEPS: [u64; 3] = [1, 2, 4]
-/// Takes the grain out of the shadow: what lies on nothing has no pattern, so it is smoothed as far as chance alone may have made it differ. `rays`: how many each pixel had.
+/// Takes the grain out of the shadow, and out of what is solid by chance: neither has a pattern, so it is smoothed as far as chance alone may have made it differ. `rays`: how many each pixel had.
 fn smoothed(move cover: Vec<Cover>, w: u64, h: u64, rays: [u32]) -> Vec<Cover> needs { std.tasks.Tasks } {
     let out = move cover
-    if !out.any({ c => c.shade > 0.0 }) { return out }
+    if !out.any({ c => c.shade > 0.0 || c.solid > 0.0 && c.solid < 1.0 }) { return out }
     for step in STEPS {
         let rows = std.tasks.par_map_dynamic(counted((h + TILE - 1) / TILE), 1, { j => smooth_rows(out, w, h, rays, step, j * TILE, std.num.min((j + 1) * TILE, h)) })
         let next: Vec<Cover> = Vec.with_capacity(w * h)
@@ -88,32 +88,49 @@ priv fn smooth_rows(a: [Cover], w: u64, h: u64, rays: [u32], step: u64, from: u6
     for y in from..to { for x in 0..w {
         let own = a[y * w + x]
         let free = 1.0 - own.solid
-        if !(free > 0.01) {
-            out.push(own)
-            continue
-        }
-        let here = own.shade / free
+        let many = rays[y * w + x].to_f32()
+        let here = if free > 0.01 { own.shade / free } else { 0.0 }
         // So much may be chance: twice what so many throws of a coin are off. At the ends, where it is 0 or 1 so far, a little is allowed for as well.
-        let n = rays[y * w + x].to_f32() * SHADES.to_f32() * free
-        let off = 2.0 * ((here * (1.0 - here)).max(0.0).sqrt() / n.max(1.0).sqrt() + 0.5 / n.max(1.0)) + 0.002
-        let sum: f32 = 0.0
-        let all: f32 = 0.0
+        let off = by_chance(here, many * SHADES.to_f32() * free)
+        // Glass, and what moves fast, is solid by chance, too. An edge is not: there nothing and all are side by side.
+        let some = own.solid > 0.0 && own.solid < 1.0 && !is_edge(a, w, h, x, y)
+        let solid_off = by_chance(own.solid, many)
+        let (sum, all): (f32, f32) = (0.0, 0.0)
+        let (solid, held): (f32, f32) = (0.0, 0.0)
         for j in 0..5u64 { for i in 0..5u64 {
             if y + j * step < 2 * step || x + i * step < 2 * step { continue }
             let r = y + j * step - 2 * step
             let c = x + i * step - 2 * step
             if r >= h || c >= w { continue }
             let q = a[r * w + c]
+            let far = BELL[i] * BELL[j]
+            if some {
+                let d = (q.solid - own.solid).abs() / solid_off
+                if d < 1.0 {
+                    solid += q.solid * far * (1.0 - d * d)
+                    held += far * (1.0 - d * d)
+                }
+            }
             let much = 1.0 - q.solid
-            if !(much > 0.01) { continue }
+            if !(much > 0.01) || !(free > 0.01) { continue }
             let d = (q.shade / much - here).abs() / off
             if d >= 1.0 { continue }
-            let k = BELL[i] * BELL[j] * much * (1.0 - d * d)
+            let k = far * much * (1.0 - d * d)
             sum += q.shade / much * k
             all += k
         } }
-        out.push(Cover { solid: own.solid, shade: if all > 0.0 { sum / all * free } else { own.shade } })
+        let now = if held > 0.0 { solid / held } else { own.solid }
+        out.push(Cover { solid: now, shade: if all > 0.0 { sum / all * (1.0 - now) } else { own.shade.min(1.0 - now) } })
     } }
     out
+}
+priv fn by_chance(v: f32, n: f32) -> f32 { 2.0 * ((v * (1.0 - v)).max(0.0).sqrt() / n.max(1.0).sqrt() + 0.5 / n.max(1.0)) + 0.002 }
+priv fn is_edge(a: [Cover], w: u64, h: u64, x: u64, y: u64) -> bool {
+    let (least, most): (f32, f32) = (1.0, 0.0)
+    for r in y - std.num.min(y, 1)..std.num.min(y + 2, h) { for c in x - std.num.min(x, 1)..std.num.min(x + 2, w) {
+        least = least.min(a[r * w + c].solid)
+        most = most.max(a[r * w + c].solid)
+    } }
+    least < 0.02 && most > 0.98
 }
 const BELL: [f32; 5] = [0.25, 0.75, 1.0, 0.75, 0.25]
