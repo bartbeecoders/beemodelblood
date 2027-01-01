@@ -26,6 +26,7 @@
 #   ./run.sh trees              every kind of tree, round and with single leaves, ivy on a wall, plants in pots, and a wood of a hundred trees in the wind: Space plays it
 #   ./run.sh game               Mika as a file for games, build/mika.glb, with bones, 26 movements and a face: it opens in Godot and in Blender, and here it plays them one after another
 #   ./run.sh print              a coaster with a bee for a 3D printer, in two colours: it is in build/coaster.3mf for your slicer, and File, Export… makes it again at another size
+#   ./run.sh page               web pages of three things, in build/pages, and opens one in your browser: turn it, play it, tap a part. They need no network, and can be sent to anybody
 #   ./run.sh fur                a dog and a cat with fur on a lawn, and a plush bear on a carpet: play it, and F12 makes a picture with all strands
 #   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
 #   ./run.sh mistakes           a little film with a mistake in each shot but the first: Check, in the Film, finds them, and Repair puts them right
@@ -125,6 +126,7 @@
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
 #   ./run.sh importing          test importing Blender, Rhino, OBJ, STL, STEP and 3MF files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh exporting          test exporting GLB, OBJ, STL, STEP, 3MF and USDZ files from BeeModel, without a window (tools/test_exporting.sh)
+#   ./run.sh paging             test the web pages that BeeModel exports, without a window, in a browser too if node and Playwright are there (tools/test_page.sh)
 #   ./run.sh ai [PART...]       test the assistant, and other AI programs at the controls, without a window (tools/test_ai.sh)
 #   ./run.sh tokens [JOB...]    how much an AI reads and writes for ten fixed jobs, without an AI (tools/tokens.py)
 #   ./run.sh together           test that all of it works together, without a window (tools/test_together.sh)
@@ -201,6 +203,14 @@ case "$what" in
         build/beemodel print --do "run file.export path=build/coaster.3mf replace=true" >/dev/null
         echo "run.sh: $PWD/build/coaster.3mf is for PrusaSlicer, OrcaSlicer or Bambu Studio."
         exec build/beemodel print "$@" ;;
+    page)
+        build_model; mkdir -p build/pages
+        build/beemodel --do "run select.all; run object.delete; run character.add like=Mika; run file.export path=build/pages/mika.html clips=all save=true replace=true" >/dev/null & jobs=($!)
+        build/beemodel cartoon --do "run file.export path=build/pages/cartoon.html replace=true" >/dev/null & jobs+=($!)
+        build/beemodel BeeModel/exchange/samples/crates.obj --do "run file.export path=build/pages/crates.html save=true replace=true" >/dev/null & jobs+=($!)
+        for j in "${jobs[@]}"; do wait "$j"; done
+        echo "run.sh: these open in any browser, without a network:"; printf '  %s\n' "$PWD"/build/pages/*.html
+        if command -v xdg-open >/dev/null; then xdg-open "$PWD/build/pages/mika.html" >/dev/null 2>&1 || true; fi ;;
     crates) build_model; exec build/beemodel BeeModel/exchange/samples/crates.obj "$@" ;;
     build) build; build_model ;;
     test) blood check; blood lint; blood test "$@" ;;
@@ -249,6 +259,7 @@ case "$what" in
     weaving) build_model; tools/test_nodes.sh "$@" ;;
     importing) build_model; tools/test_importing.sh ;;
     exporting) build_model; tools/test_exporting.sh ;;
+    paging) build_model; tools/test_page.sh ;;
     ai) build_model; tools/test_ai.sh "$@" ;;
     tokens) build_model; python3 -I tools/tokens.py build/beemodel "$@" ;;
     together) build_model; tools/test_together.sh ;;

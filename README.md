@@ -851,6 +851,7 @@ File, Export… writes all that is shown, or only what is selected, for other pr
 | STEP | CAD | Solids with flat faces, names and colours, in millimetres |
 | 3MF | 3D printing in colours | One thing of several parts, with their names and colours, in millimetres |
 | USDZ | iPhones, iPads and Macs, also in the room | Materials and pictures; nothing moves |
+| Web page | Anybody with a browser, on a computer or a phone | The model and a viewer in one file, with the cartoon look and what moves |
 
 For games, select a character and choose Each ready action for Movement. The GLB then has each action as an animation with its name, 26 for somebody on two legs. They go
 round where that makes sense and stay in one place, so the game moves the character. Each animation has in its `extras` how fast it walks, as `speed` in metres a second. Seventeen bones
@@ -862,7 +863,15 @@ For a printer, 3MF says what the size is and which part has which colour, so a s
 closed, and if not, where; whether a wall is thinner than 0.8 mm; and whether all of it fits the printer that you chose. As large as fits makes it so large.
 `./run.sh print` has a small example in two colours. In a script: `run file.export path=x.3mf bed=256,256,256 fit=true`.
 
-The page shows how large it is going to be. Afterwards BeeModel says what such a file couldn't hold, and what isn't closed or is inside out.
+A web page is one `.html` file, so you can mail it or put it on a website. Whoever opens it can turn the model, tap a part for its name and its size, and play what moves.
+It needs no network and no other program. A policy in the page lets only its own script run and keeps it from loading or sending anything, so nobody hears that it was opened.
+In a film the page has the shot that you look at, with what its pictures show and nothing of the other shots, and it opens as its camera sees it. Seen first puts the picture
+that F12 made before the model. May be saved adds a button that saves the model as a GLB. Without it there is no button, but the model is in the page all the same,
+and somebody who knows how can take it out. It needs a browser with WebGL 2. Rooms behind windows are plain glass there, and trees and streets make pages of 10 to 30 MB, which may be too large for mail.
+`./run.sh page` makes three. In a script: `run file.export path=mika.html clips=all picture=true save=true`. `./run.sh paging` tests it, and
+the viewer is in `BeeModel/ops/page`: run `tools/gen_page.py` after a change there. Not yet: other shots in one page, cameras that move with the film, and the live scene on a phone beside you.
+
+The page of File, Export… shows how large it is going to be. Afterwards BeeModel says what such a file couldn't hold, and what isn't closed or is inside out.
 A file is written as a whole or not at all, and those of other programs beside it stay as they are. In a script:
 `run file.export path=x.stl objects=Selected scale=1000 up=Y replace=true`. `./run.sh exporting` tests it.
 
