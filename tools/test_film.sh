@@ -97,7 +97,7 @@ if command -v ffmpeg >/dev/null; then
     is "one time after another" "$(ffprobe -v error -select_streams v -show_entries packet=pts -of csv=p=0 w.mp4 | tr -d , | sort -n | awk 'NR > 1 { print $1 - p } { p = $1 }' | sort -u | wc -l)" 1
     is "what is left there" "$(ls w.parts | sed 's/.*\.//' | sort | uniq -c | xargs)" "1 lock 4 mp4"
     printf mine >w.parts/notes.png
-    said="$(do_it whole.bee --do "$whole; run render.set samples=2; run render.film path=~/x.mkv device=CPU background=true; run render.stop; key Escape; key ctrl+z; run shot.go name=\"The flower\"; run shot.set who=Mo; $whole; dump; run render.film path=~/w.mp4 replace=true fresh=true device=CPU; run render.told")"
+    said="$(do_it whole.bee --do "$whole; run render.set samples=500; run render.film path=~/x.mkv device=CPU background=true; run render.stop; key Escape; key ctrl+z; run shot.go name=\"The flower\"; run shot.set who=Mo; $whole; dump; run render.film path=~/w.mp4 replace=true fresh=true device=CPU; run render.told")"
     has "no shot looks otherwise than before"; has "3 of 4 shots were there already"; has 'fact "The garden" as before'; has 'fact "The flower" done'
     [[ "$(tail -1 <<<"$said")" == *"w.mp4 with 31 frames" ]] || fail "fresh: $said"
     is "files that aren't ours" "$(cat w.parts/notes.png)" mine

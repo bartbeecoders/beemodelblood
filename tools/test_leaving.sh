@@ -32,7 +32,9 @@ some() { compgen -G "$1" >/dev/null; }
 tiny='wait 1; run render.set width=64 height=36 samples=1 bounces=1 noise=0; run shot.set name="The garden" end=10; run shot.set name="The flower" end=79; run shot.set name="Oh!" end=127; run shot.set name="In the hive" end=163'
 do_it film --do "$tiny; key ctrl+s; type ~/small; key Enter" >/dev/null
 do_it film --do "$tiny; run render.set samples=1500 width=128 height=72; key ctrl+s; type ~/slow; key Enter" >/dev/null
-[[ -s small.bee && -s slow.bee ]] || fail "no scenes"
+# Drafts have few samples, whatever is asked for, so for one that takes long the pictures are large.
+do_it film --do "$tiny; run render.set samples=16 width=640 height=360; key ctrl+s; type ~/large; key Enter" >/dev/null
+[[ -s small.bee && -s slow.bee && -s large.bee ]] || fail "no scenes"
 
 if [[ $1 == terminal ]]; then
 # In the terminal; also where no graphics card can be used.
@@ -93,7 +95,7 @@ fi
 
 if [[ $1 == helping ]]; then
 # Two helpers: one that waits in the folder for any film, and one that is told which; and one that was turned off in the middle of a picture.
-mkdir shared; cp slow.bee shared/h.bee
+mkdir shared; cp large.bee shared/h.bee
 "$model" --help-film shared device=CPU >h1.txt 2>&1 & w=$!
 timeout -k 5 110 "$model" --render shared/h.bee shared/h.mp4 quality=Draft device=CPU >h0.txt 2>&1 & p=$!
 until_ "the call" test -s shared/h.draft.parts/frames.txt
@@ -101,14 +103,14 @@ until_ "the call" test -s shared/h.draft.parts/frames.txt
 wait $p || fail "the film: $(cat h0.txt)"; wait $o || fail "a helper: $(cat h2.txt)"
 said="$(cat h0.txt h1.txt h2.txt)"; has "$(cat /proc/sys/kernel/hostname) helped"; has "The film is ready"
 made="$(grep -ho '^Made [0-9]*' h1.txt h2.txt | cut -d' ' -f2 | paste -sd+ | bc)"; ((made > 0)) || fail "they made nothing: $said"
-do_it --render slow.bee alone.mp4 quality=Draft device=CPU >/dev/null
+do_it --render large.bee alone.mp4 quality=Draft device=CPU >/dev/null
 is "the same film as of one" "$(frames shared/h.mp4)" "$(frames alone.mp4)"
 is "what is left there" "$(ls shared/h.draft.parts | sed 's/.*\.//' | sort | uniq -c | xargs)" "1 lock 4 mp4"
 # A note of one that was turned off, and another version.
 timeout -k 5 110 "$model" --render shared/h.bee shared/k.mp4 quality=Draft device=CPU >h0.txt 2>&1 & p=$!
 until_ "the call" test -s shared/k.draft.parts/frames.txt
 m="$(grep -E '^[0-9a-f]{32}$' shared/k.draft.parts/frames.txt | tail -1)"; printf attic >"shared/k.draft.parts/$m.taken"
-mkdir old.parts; sed 's/^BeeModel .*/BeeModel 0.0.1/' shared/k.draft.parts/frames.txt >old.parts/frames.txt; cp slow.bee old.parts/scene.bee
+mkdir old.parts; sed 's/^BeeModel .*/BeeModel 0.0.1/' shared/k.draft.parts/frames.txt >old.parts/frames.txt; cp large.bee old.parts/scene.bee
 code=0; said="$("$model" --help-film old.parts 2>&1)" || code=$?; is "another version" "$code" 1; has "made by BeeModel 0.0.1"
 wait $p || fail "it waits for one that is off: $(cat h0.txt)"; said="$(cat h0.txt)"; has "; attic"
 kill $w; wait $w || fail "the one that waits ends with $?"

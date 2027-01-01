@@ -23,7 +23,7 @@ priv fn lump_far(l: Blob, at: Vec3) -> f32 {
         .Limb => {
             let along = l.b.minus(l.a)
             let q = p.minus(l.a)
-            let t = (q.dot(along) / along.dot(along).max(1.0e-12)).max(0.0).min(1.0)
+            let t = lesser(1.0, greater(0.0, q.dot(along) / greater(1.0e-12, along.dot(along))))
             q.minus(along.times(t)).length() - (l.ra + (l.rb - l.ra) * t)
         }
         .Ball => {
@@ -34,16 +34,16 @@ priv fn lump_far(l: Blob, at: Vec3) -> f32 {
         }
         .Block => {
             let q = at3((p.x - l.a.x).abs() - l.b.x + l.ra, (p.y - l.a.y).abs() - l.b.y + l.ra, (p.z - l.a.z).abs() - l.b.z + l.ra)
-            at3(q.x.max(0.0), q.y.max(0.0), q.z.max(0.0)).length() + q.x.max(q.y).max(q.z).min(0.0) - l.ra
+            at3(greater(0.0, q.x), greater(0.0, q.y), greater(0.0, q.z)).length() + lesser(0.0, greater(greater(q.x, q.y), q.z)) - l.ra
         }
     }
-    d * l.flat.min(1.0)
+    d * lesser(1.0, l.flat)
 }
 /// The lesser of two, without a crease where they meet.
-priv fn melted(a: f32, b: f32, soft: f32) -> f32 {
-    if soft <= 0.0 { return a.min(b) }
-    let h = (soft - (a - b).abs()).max(0.0) / soft
-    a.min(b) - h * h * soft * 0.25
+@inline priv fn melted(a: f32, b: f32, soft: f32) -> f32 {
+    if soft <= 0.0 { return lesser(a, b) }
+    let h = greater(0.0, soft - (a - b).abs()) / soft
+    lesser(a, b) - h * h * soft * 0.25
 }
 priv fn lumps_far(all: [Blob], p: Vec3) -> f32 {
     let d: f32 = 1.0e9
@@ -89,13 +89,89 @@ priv fn lump_room(all: [Blob], cell: f32) -> Room {
     Room { n, low: first, cell }
 }
 priv fn blob_spot(r: Room, x: u64, y: u64, z: u64) -> Vec3 { r.low.plus(at3(x.to_f32(), y.to_f32(), z.to_f32()).times(r.cell)) }
-priv fn nth_in(r: Room, x: u64, y: u64, z: u64) -> u64 { (z * r.n[1] + y) * r.n[0] + x }
+@inline priv fn nth_in(r: Room, x: u64, y: u64, z: u64) -> u64 { (z * r.n[1] + y) * r.n[0] + x }
 
+/// At least so far is every place from the outside of a part that is no farther than `reach` from `at`.
+priv fn lump_least(l: Blob, at: Vec3, reach: f32) -> f32 {
+    match l.sort {
+        .Limb => {
+            // It gets thinner along its way: so much sooner than the way there it may come.
+            let more = (l.rb - l.ra).abs()
+            lump_far(l, at) - reach - (more * (reach / l.b.minus(l.a).length())).min(more)
+        }
+        .Ball => {
+            let u = at3((at.x - l.a.x) / l.b.x, (at.y - l.a.y) / l.flat / l.b.y, (at.z - l.a.z) / l.b.z).length()
+            l.b.x.min(l.b.y).min(l.b.z) * l.flat.min(1.0) * (u - 1.0) - reach
+        }
+        .Block => lump_far(l, at) - reach
+    }
+}
+/// Every place that is no farther than `reach` from `at` is inside of a part.
+priv fn is_lump_around(l: Blob, at: Vec3, reach: f32) -> bool {
+    if l.cuts { return false }
+    if l.sort == .Ball { return lump_least(l, at, reach) + reach * 2.0 < 0.0 }
+    lump_far(l, at) + reach + (if l.sort == .Limb { (l.rb - l.ra).abs() } else { 0.0 }) < 0.0
+}
+/// A room is divided in blocks of so many cells each way. In each of them only some parts matter: those that are near to it.
+const CELLS_TOGETHER: u64 = 5
+/// `within`: all of it, and a little around it, is inside.
+priv struct Blocks { n: [u64; 3], near: Vec<Vec<Blob>>, within: Vec<bool> }
+@inline priv fn Blocks.nth(b: Blocks, x: u64, y: u64, z: u64) -> u64 { (z / CELLS_TOGETHER * b.n[1] + y / CELLS_TOGETHER) * b.n[0] + x / CELLS_TOGETHER }
+/// Left out is what changes nothing at any place near the outside, to the last bit. Farther off the others say as well on which side it is.
+priv fn blocks_in(all: [Blob], r: Room) -> Blocks {
+    let n: [u64; 3] = [(r.n[0] + CELLS_TOGETHER - 1) / CELLS_TOGETHER, (r.n[1] + CELLS_TOGETHER - 1) / CELLS_TOGETHER, (r.n[2] + CELLS_TOGETHER - 1) / CELLS_TOGETHER]
+    let out = Blocks { n, near: Vec.with_capacity(n[0] * n[1] * n[2]), within: Vec.with_capacity(n[0] * n[1] * n[2]) }
+    let softest: f32 = 0.0
+    let cuts = false
+    for l in all {
+        softest = softest.max(l.soft)
+        cuts = cuts || l.cuts
+    }
+    let half = CELLS_TOGETHER.to_f32() * 0.5
+    // To its corners, and a cell more, as a point is moved a little.
+    let reach = (half + 1.0) * 1.7321 * r.cell
+    for z in 0..n[2] { for y in 0..n[1] { for x in 0..n[0] {
+        let mid = r.low.plus(at3((x * CELLS_TOGETHER).to_f32() + half, (y * CELLS_TOGETHER).to_f32() + half, (z * CELLS_TOGETHER).to_f32() + half).times(r.cell))
+        let near: Vec<Blob> = []
+        // What flows into it only makes it larger.
+        let within = !cuts && all.any({ l => is_lump_around(l, mid, reach) })
+        if !within { for l in all { if !(lump_least(l, mid, reach) > l.soft + softest + r.cell * 2.0) { near.push(l) } } }
+        out.near.push(move near)
+        out.within.push(within)
+    } } }
+    out
+}
+/// How far each place of the room is from the outside, if it is near to that, and else on which side.
+priv fn fars_in(r: Room, b: Blocks) -> Vec<f32> {
+    let far: Vec<f32> = Vec.with_capacity(r.n[0] * r.n[1] * r.n[2])
+    for z in 0..r.n[2] { for y in 0..r.n[1] {
+        let x: u64 = 0
+        while x < r.n[0] {
+            let k = b.nth(x, y, z)
+            let end = std.num.min(x + CELLS_TOGETHER, r.n[0])
+            while x < end {
+                far.push(if b.within[k] { -1.0 } else { lumps_far(b.near[k], blob_spot(r, x, y, z)) })
+                x += 1
+            }
+        }
+    } }
+    far
+}
+
+/// Its eight corners aren't all on one side.
+@inline priv fn is_cut_through(r: Room, far: [f32], i: u64) -> bool {
+    let up = r.n[0]
+    let on = r.n[0] * r.n[1]
+    let first = far[i] < 0.0
+    for k in [i + 1, i + up, i + up + 1, i + on, i + on + 1, i + on + up, i + on + up + 1] { if (far[k] < 0.0) != first { return true } }
+    false
+}
 /// One point for each cell that the outside goes through, or `NIL`; and those points.
-priv fn points_in(all: [Blob], r: Room, far: [f32]) -> (Vec<u32>, Vec<Vec3>) {
+priv fn points_in(blocks: Blocks, r: Room, far: [f32]) -> (Vec<u32>, Vec<Vec3>) {
     let has: Vec<u32> = Vec.filled(far.len(), NIL)
     let points: Vec<Vec3> = []
     for z in 0..r.n[2] - 1 { for y in 0..r.n[1] - 1 { for x in 0..r.n[0] - 1 {
+        if !is_cut_through(r, far, nth_in(r, x, y, z)) { continue }
         let sum = Vec3.zero()
         let many: f32 = 0.0
         for e in ENDS {
@@ -109,6 +185,7 @@ priv fn points_in(all: [Blob], r: Room, far: [f32]) -> (Vec<u32>, Vec<Vec3>) {
         }
         if many == 0.0 { continue }
         let p = sum.times(1.0 / many)
+        let all: [Blob] = blocks.near[blocks.nth(x, y, z)]
         // Right onto the outside, but not out of its cell.
         for _ in 0..2 {
             let g = lump_out(all, p, r.cell * 0.05)
@@ -125,9 +202,9 @@ priv fn points_in(all: [Blob], r: Room, far: [f32]) -> (Vec<u32>, Vec<Vec3>) {
 /// The skin around them all, of squares about as wide as `cell`.
 priv fn skin_around(all: [Blob], cell: f32) -> Mesh {
     let r = lump_room(all, cell)
-    let far: Vec<f32> = Vec.with_capacity(r.n[0] * r.n[1] * r.n[2])
-    for z in 0..r.n[2] { for y in 0..r.n[1] { for x in 0..r.n[0] { far.push(lumps_far(all, blob_spot(r, x, y, z))) } } }
-    let (has, points) = points_in(all, r, far)
+    let blocks = blocks_in(all, r)
+    let far = fars_in(r, blocks)
+    let (has, points) = points_in(blocks, r, far)
     let corners: Vec<u32> = []
     let step: [u64; 3] = [1, r.n[0], r.n[0] * r.n[1]]
     for z in 1..r.n[2] - 1 { for y in 1..r.n[1] - 1 { for x in 1..r.n[0] - 1 {

@@ -14,6 +14,8 @@ const DOWN: u64 = 16
 /// The places around it that each is compared with, 17 by 17.
 const ROUND: u64 = 17
 const PLACES: u64 = 289
+/// Numbers in a row of those for eight pixels.
+const REACH: u64 = 24
 /// Colour and direction of the surface; and one and those.
 const HINTS: u64 = 6
 const ONES: u64 = 7
@@ -25,7 +27,8 @@ const LOOSE: f32 = 0.5
 const ITSELF: f32 = 6.0
 /// Lanes in a row of a patch, and numbers in one with what is around it, and room to read past its end.
 const ACROSS: u64 = 5
-const WIDE: u64 = 64
+const LOOKED: u64 = 6
+const WIDE: u64 = 48
 
 /// Both halves are means; `rays` says how many each pixel had in them.
 pub struct Grainy { pub w: u64, pub h: u64, pub first: Vec<bee_scene.Vec3>, pub second: Vec<bee_scene.Vec3>, pub rays: Vec<(f32, f32)>, pub base: Vec<bee_scene.Vec3>, pub looks: Vec<bee_scene.Vec3> }
@@ -46,51 +49,84 @@ priv fn sheet_of(w: u64, h: u64, f: |u64| -> f32) -> Sheet {
         let r = folded_back(y, h) * w
         for x in xs { v.push(f(r + x)) }
     }
+    // What a patch at the end of the last rows reads too much.
+    for _ in 0..WIDE + 8 { v.push(0.0) }
     Sheet { wide, v }
 }
 @inline priv fn Sheet.eight(s: Sheet, x: u64, y: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(s.v, y * s.wide + x) }
 priv fn sum_of(c: bee_scene.Vec3) -> f32 { c.x + c.y + c.z }
 
 /// Single dots in one half, that neither the other half nor their neighbours know of, are made as bright as those. For
-/// these rows.
-priv fn without_dots(a: [bee_scene.Vec3], b: [bee_scene.Vec3], w: u64, h: u64, from: u64, to: u64) -> Vec<bee_scene.Vec3> {
+/// these rows. `most`: how bright each pixel is in the brighter of the halves.
+priv fn without_dots(a: [bee_scene.Vec3], b: [bee_scene.Vec3], most: [f32], w: u64, h: u64, from: u64, to: u64) -> Vec<bee_scene.Vec3> {
     let out: Vec<bee_scene.Vec3> = Vec.with_capacity((to - from) * w)
-    for y in from..to { for x in 0..w {
-        let i = y * w + x
-        let l = sum_of(a[i])
-        let one: f32 = 0.0
-        let two: f32 = 0.0
-        for r in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, h) { for c in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, w) {
-            let j = r * w + c
-            if j == i { continue }
-            let n = sum_of(a[j]).max(sum_of(b[j]))
-            if n > one {
-                two = one
-                one = n
-            } else if n > two { two = n }
-        } }
-        let most = two.max(sum_of(b[i])) * 1.5 + 0.01
-        out.push(if l > most { a[i].times(most / l) } else { a[i] })
-    } }
+    for y in from..to {
+        let x: u64 = 0
+        while x < w {
+            let i = y * w + x
+            // Away from the edges eight at a time.
+            if y > 0 && y + 1 < h && x > 0 && x + 8 < w {
+                let second = seconds_of(most[i - w - 1..i - w + 9], most[i - 1..i + 9], most[i + w - 1..i + w + 9])
+                for k in 0..8u64 { out.push(a_dot_less(a[i + k], b[i + k], second[k])) }
+                x += 8
+                continue
+            }
+            let one: f32 = 0.0
+            let two: f32 = 0.0
+            for r in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, h) { for c in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, w) {
+                let j = r * w + c
+                if j == i { continue }
+                let n = most[j]
+                if n > one {
+                    two = one
+                    one = n
+                } else if n > two { two = n }
+            } }
+            out.push(a_dot_less(a[i], b[i], two))
+            x += 1
+        }
+    }
     out
 }
-/// The mean of the 5 by 5 around each.
-priv fn spread(v: [f32], w: u64, h: u64) -> Vec<f32> {
-    let across: Vec<f32> = Vec.with_capacity(v.len())
-    for y in 0..h { for x in 0..w {
+@inline priv fn a_dot_less(a: bee_scene.Vec3, b: bee_scene.Vec3, two: f32) -> bee_scene.Vec3 {
+    let l = sum_of(a)
+    let most = two.max(sum_of(b)) * 1.5 + 0.01
+    if l > most { a.times(most / l) } else { a }
+}
+/// The second brightest of what is around each of eight, from the row above, its own, and the one below, each from one before the first.
+@inline priv fn seconds_of(above: [f32], own: [f32], below: [f32]) -> [f32; 8] {
+    let one = std.simd.f32x8.splat(0.0)
+    let two = one
+    for n in [
+        std.simd.f32x8.load_slice(above, 0), std.simd.f32x8.load_slice(above, 1), std.simd.f32x8.load_slice(above, 2), std.simd.f32x8.load_slice(own, 0),
+        std.simd.f32x8.load_slice(own, 2), std.simd.f32x8.load_slice(below, 0), std.simd.f32x8.load_slice(below, 1), std.simd.f32x8.load_slice(below, 2),
+    ] {
+        two = high8(two, low8(n, one))
+        one = high8(n, one)
+    }
+    two.to_array()
+}
+/// The mean of the 5 across around each, of whole rows.
+priv fn spread_across(v: [f32], w: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    for y in 0..v.len() / w { for x in 0..w {
         let a = if x > 2 { x - 2 } else { 0 }
         let b = std.num.min(x + 3, w)
         let s: f32 = 0.0
         for k in a..b { s += v[y * w + k] }
-        across.push(s / (b - a).to_f32())
+        out.push(s / (b - a).to_f32())
     } }
-    let out: Vec<f32> = Vec.with_capacity(v.len())
-    for y in 0..h {
+    out
+}
+/// The mean of the 5 down around each, for these rows.
+priv fn spread_down(v: [f32], w: u64, h: u64, from: u64, to: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity((to - from) * w)
+    for y in from..to {
         let a = if y > 2 { y - 2 } else { 0 }
         let b = std.num.min(y + 3, h)
         for x in 0..w {
             let s: f32 = 0.0
-            for k in a..b { s += across[k * w + x] }
+            for k in a..b { s += v[k * w + x] }
             out.push(s / (b - a).to_f32())
         }
     }
@@ -121,25 +157,38 @@ pub fn clean(g: Grainy, stop: Halt) -> Option<Vec<bee_scene.Vec3>> needs { std.t
     }
     .Some(out)
 }
-priv fn joined_dots(a: [bee_scene.Vec3], b: [bee_scene.Vec3], w: u64, h: u64) -> Vec<bee_scene.Vec3> needs { std.tasks.Tasks } {
+/// Some rows at a time: from which, and up to which.
+fn parts_of(h: u64) -> Vec<(u64, u64)> {
     let some = (h + 31) / 32
-    let out: Vec<bee_scene.Vec3> = Vec.with_capacity(w * h)
-    for r in std.tasks.par_map_dynamic(counted(32), 1, { k => without_dots(a, b, w, h, std.num.min(k * some, h), std.num.min((k + 1) * some, h)) }) { out.append_copy(r) }
+    [(std.num.min(k * some, h), std.num.min((k + 1) * some, h)) for k in 0..32u64]
+}
+fn all_in_a_row<T: std.Copy>(l: [Vec<T>]) -> Vec<T> {
+    let n: u64 = 0
+    for r in l { n += r.len() }
+    let out: Vec<T> = Vec.with_capacity(n)
+    for r in l { out.append_copy(r) }
     out
 }
 priv fn clean_part(g: Grainy, stop: Halt) -> Option<Vec<bee_scene.Vec3>> needs { std.tasks.Tasks } {
     let w = g.w
     let h = g.h
-    let first = joined_dots(g.first, g.second, w, h)
-    let second = joined_dots(g.second, g.first, w, h)
-    let grain = std.tasks.par_map_dynamic(counted(3), 1, { k =>
-        let v: Vec<f32> = Vec.with_capacity(w * h)
-        for i in 0..w * h {
-            let d = first[i].get(k) - second[i].get(k)
-            v.push(d * d / (1.0 / g.rays[i].0 + 1.0 / g.rays[i].1))
-        }
-        spread(v, w, h)
-    })
+    let parts = parts_of(h)
+    let most = all_in_a_row(std.tasks.par_map_dynamic(parts, 1, { p => [sum_of(g.first[i]).max(sum_of(g.second[i])) for i in p.0 * w..p.1 * w] }))
+    let first = all_in_a_row(std.tasks.par_map_dynamic(parts, 1, { p => without_dots(g.first, g.second, most, w, h, p.0, p.1) }))
+    let second = all_in_a_row(std.tasks.par_map_dynamic(parts, 1, { p => without_dots(g.second, g.first, most, w, h, p.0, p.1) }))
+    let grain: Vec<Vec<f32>> = []
+    for k in 0..3u64 {
+        let across = all_in_a_row(std.tasks.par_map_dynamic(parts, 1, { p =>
+            let (a, b) = p
+            let v: Vec<f32> = Vec.with_capacity((b - a) * w)
+            for i in a * w..b * w {
+                let d = first[i].get(k) - second[i].get(k)
+                v.push(d * d / (1.0 / g.rays[i].0 + 1.0 / g.rays[i].1))
+            }
+            spread_across(v, w)
+        }))
+        grain.push(all_in_a_row(std.tasks.par_map_dynamic(parts, 1, { p => spread_down(across, w, h, p.0, p.1) })))
+    }
     if stop.is_over() { return .None }
     // The light of each half (0 to 5), how far off that is, squared (6 to 11), and the hints (12 to 17).
     let sheets = std.tasks.par_map_dynamic(counted(18), 1, { i =>
@@ -162,7 +211,7 @@ priv fn clean_part(g: Grainy, stop: Halt) -> Option<Vec<bee_scene.Vec3>> needs {
 /// `m` rows from `y` on.
 priv fn clean_rows(g: Grainy, s: [Sheet], y: u64, m: u64) -> Vec<bee_scene.Vec3> {
     let out: Vec<bee_scene.Vec3> = Vec.filled(g.w * m, grey(0.0))
-    let d = Bench { unlike: Vec.filled(WIDE * (DOWN + 2 * NEAR), 0.0), sums: Vec.filled(WIDE, 0.0), weight: Vec.filled(PLACES * ACROSS * DOWN, std.simd.f32x8.splat(0.0)) }
+    let d = Bench { unlike: Vec.filled(WIDE * (DOWN + 2 * NEAR), 0.0), sums: Vec.filled(WIDE * DOWN + 8, 0.0), weight: Vec.filled(PLACES * ACROSS * DOWN, std.simd.f32x8.splat(0.0)) }
     let x: u64 = 0
     while x < g.w {
         let n = std.num.min(PATCH, g.w - x)
@@ -190,57 +239,63 @@ struct Bench {
 /// a sheet has more rows after these.
 priv fn Bench.patch(mut b: Bench, s: [Sheet], x: u64, y: u64, n: u64, m: u64, half: u64) -> Vec<bee_scene.Vec3> {
     let across = (n + 7) / 8
-    let wide = (n + 2 * NEAR + 7) / 8
     let light = (1 - half) * 3
     for dy in 0..ROUND { for dx in 0..ROUND {
-        for r in 0..m + 2 * NEAR { unlike_row(mut b.unlike, r * WIDE, wide, s, light, x + EDGE - NEAR, y + EDGE - NEAR + r, dx, dy) }
-        for r in 0..m { weigh_row(mut b, r, across, wide, dy * ROUND + dx) }
+        for r in 0..m + 2 * NEAR { unlike_row(mut b.unlike, r * WIDE, s, light, x + EDGE - NEAR, y + EDGE - NEAR + r, dx, dy) }
+        for r in 0..m { sum_down(mut b, r) }
+        for r in 0..m { weigh_row(mut b, r, dy * ROUND + dx) }
     } }
     let out: Vec<bee_scene.Vec3> = Vec.with_capacity(n * m)
     for r in 0..m { for c in 0..across {
         let fit = gather_fit(s, half * 3, x + EDGE + c * 8, y + EDGE + r, b.weight, (r * ACROSS + c) * PLACES)
-        for i in 0..std.num.min(n - c * 8, 8) { out.push(solved(fit, i)) }
+        let got = solved(fit)
+        for i in 0..std.num.min(n - c * 8, 8) { out.push(got[i]) }
     } }
     out
 }
+@inline(always) priv fn put_row(mut to: [f32], d: [simd<f32, 8>; 6]) { for c in 0..LOOKED { std.simd.f32x8.store_slice(d[c], mut to, c * 8) } }
 /// How unlike each place of a row is to the one so far from it.
-priv fn unlike_row(mut out: [f32], at: u64, wide: u64, s: [Sheet], light: u64, x: u64, y: u64, dx: u64, dy: u64) {
-    let s0: view Sheet = s[light]
-    let s1: view Sheet = s[light + 1]
-    let s2: view Sheet = s[light + 2]
-    let o0: view Sheet = s[light + 6]
-    let o1: view Sheet = s[light + 7]
-    let o2: view Sheet = s[light + 8]
-    let here = y * s0.wide + x
-    let there = (y + dy - FAR) * s0.wide + x + dx - FAR
-    for c in 0..wide {
-        let i = here + c * 8
-        let j = there + c * 8
-        let d = unlike_one(s0.v, o0.v, i, j) + unlike_one(s1.v, o1.v, i, j) + unlike_one(s2.v, o2.v, i, j)
-        std.simd.f32x8.store_slice(d, mut out, at + c * 8)
+@inline priv fn unlike_row(mut out: [f32], at: u64, s: [Sheet], light: u64, x: u64, y: u64, dx: u64, dy: u64) {
+    let here = y * s[light].wide + x
+    let there = (y + dy - FAR) * s[light].wide + x + dx - FAR
+    let d = [std.simd.f32x8.splat(0.0); 6]
+    for k in 0..3u64 {
+        let l: [f32] = s[light + k].v
+        let o: [f32] = s[light + 6 + k].v
+        let a = l[here..here + WIDE]
+        let b = l[there..there + WIDE]
+        let p = o[here..here + WIDE]
+        let q = o[there..there + WIDE]
+        for c in 0..LOOKED {
+            let e = std.simd.f32x8.load_slice(a, c * 8) - std.simd.f32x8.load_slice(b, c * 8)
+            let i = std.simd.f32x8.load_slice(p, c * 8)
+            let both = i + low8(i, std.simd.f32x8.load_slice(q, c * 8))
+            d[c] = d[c] + (e * e - both) / std.simd.f32x8.fma(std.simd.f32x8.splat(LOOSE * LOOSE), both, std.simd.f32x8.splat(1.0e-8))
+        }
     }
+    put_row(mut out[at..at + WIDE], d)
 }
-@inline(always) priv fn unlike_one(light: [f32], off: [f32], i: u64, j: u64) -> simd<f32, 8> {
-    let d = std.simd.f32x8.load_slice(light, i) - std.simd.f32x8.load_slice(light, j)
-    let a = std.simd.f32x8.load_slice(off, i)
-    let both = a + low8(a, std.simd.f32x8.load_slice(off, j))
-    (d * d - both) / std.simd.f32x8.fma(std.simd.f32x8.splat(LOOSE * LOOSE), both, std.simd.f32x8.splat(1.0e-8))
+/// Of each place with the three above it and the three below.
+@inline priv fn sum_down(mut b: Bench, r: u64) {
+    let d = [std.simd.f32x8.splat(0.0); 6]
+    // Each time anew: what is taken off a sum again leaves an error, and some are huge.
+    for q in r..r + 2 * NEAR + 1 {
+        let row = b.unlike[q * WIDE..q * WIDE + WIDE]
+        for c in 0..LOOKED { d[c] = d[c] + std.simd.f32x8.load_slice(row, c * 8) }
+    }
+    put_row(mut b.sums[r * WIDE..r * WIDE + WIDE], d)
 }
 /// How much a place counts for each pixel of a row.
-priv fn weigh_row(mut b: Bench, r: u64, across: u64, wide: u64, place: u64) {
+@inline priv fn weigh_row(mut b: Bench, r: u64, place: u64) {
     let no = std.simd.f32x8.splat(0.0)
     let one = std.simd.f32x8.splat(1.0)
-    // Each time anew: what is taken off a sum again leaves an error, and some are huge.
-    for c in 0..wide {
+    let row = b.sums[r * WIDE..r * WIDE + WIDE]
+    let own = b.unlike[(r + NEAR) * WIDE..(r + NEAR) * WIDE + WIDE]
+    for c in 0..ACROSS {
         let d = no
-        for q in r..r + 2 * NEAR + 1 { d = d + std.simd.f32x8.load_slice(b.unlike, q * WIDE + c * 8) }
-        std.simd.f32x8.store_slice(d, mut b.sums, c * 8)
-    }
-    for c in 0..across {
-        let d = no
-        for j in 0..2 * NEAR + 1 { d = d + std.simd.f32x8.load_slice(b.sums, c * 8 + j) }
+        for j in 0..2 * NEAR + 1 { d = d + std.simd.f32x8.load_slice(row, c * 8 + j) }
         // The place itself counts more: something small and bright isn't like what is around it, only because that is.
-        d = high8(std.simd.f32x8.load_slice(b.unlike, (r + NEAR) * WIDE + c * 8 + NEAR) * std.simd.f32x8.splat(ITSELF), d)
+        d = high8(std.simd.f32x8.load_slice(own, c * 8 + NEAR) * std.simd.f32x8.splat(ITSELF), d)
         // About e to the power of -d, and nothing from 8 on.
         let t = low8(high8(std.simd.f32x8.fma(d, std.simd.f32x8.splat(-0.125 / 147.0), one), no), one)
         t = t * t
@@ -258,22 +313,34 @@ priv fn gather_fit(s: [Sheet], light: u64, x: u64, y: u64, weight: [simd<f32, 8>
     // So many places at a time: what is known of them stays where the processor has it at hand.
     let some: [[simd<f32, 8>; 10]; 48] = [[no; 10]; 48]
     let n: u64 = 0
-    for dy in 0..ROUND { for dx in 0..ROUND {
-        let w = weight[from + dy * ROUND + dx]
-        if (no < w).bitmask() == 0 { continue }
-        let i = (y + dy - FAR) * wide + x + dx - FAR
-        some[n] = [
-            w,
-            std.simd.f32x8.load_slice(s[12].v, i) - own[0], std.simd.f32x8.load_slice(s[13].v, i) - own[1], std.simd.f32x8.load_slice(s[14].v, i) - own[2],
-            std.simd.f32x8.load_slice(s[15].v, i) - own[3], std.simd.f32x8.load_slice(s[16].v, i) - own[4], std.simd.f32x8.load_slice(s[17].v, i) - own[5],
-            std.simd.f32x8.load_slice(s[light].v, i), std.simd.f32x8.load_slice(s[light + 1].v, i), std.simd.f32x8.load_slice(s[light + 2].v, i),
-        ]
-        n += 1
-        if n == 48 {
-            add_products(some, n, mut fit)
-            n = 0
+    for dy in 0..ROUND {
+        let i = (y + dy - FAR) * wide + x - FAR
+        let count = weight[from + dy * ROUND..from + dy * ROUND + ROUND]
+        let h0 = s[12].v[i..i + REACH]
+        let h1 = s[13].v[i..i + REACH]
+        let h2 = s[14].v[i..i + REACH]
+        let h3 = s[15].v[i..i + REACH]
+        let h4 = s[16].v[i..i + REACH]
+        let h5 = s[17].v[i..i + REACH]
+        let l0 = s[light].v[i..i + REACH]
+        let l1 = s[light + 1].v[i..i + REACH]
+        let l2 = s[light + 2].v[i..i + REACH]
+        for dx in 0..ROUND {
+            let w = count[dx]
+            if (no < w).bitmask() == 0 { continue }
+            some[n] = [
+                w,
+                std.simd.f32x8.load_slice(h0, dx) - own[0], std.simd.f32x8.load_slice(h1, dx) - own[1], std.simd.f32x8.load_slice(h2, dx) - own[2],
+                std.simd.f32x8.load_slice(h3, dx) - own[3], std.simd.f32x8.load_slice(h4, dx) - own[4], std.simd.f32x8.load_slice(h5, dx) - own[5],
+                std.simd.f32x8.load_slice(l0, dx), std.simd.f32x8.load_slice(l1, dx), std.simd.f32x8.load_slice(l2, dx),
+            ]
+            n += 1
+            if n == 48 {
+                add_products(some, n, mut fit)
+                n = 0
+            }
         }
-    } }
+    }
     add_products(some, n, mut fit)
     fit
 }
@@ -300,33 +367,44 @@ priv fn add_products(some: [[simd<f32, 8>; 10]; 48], n: u64, mut fit: [simd<f32,
         first += a + 1
     }
 }
-/// The light where all differences are nothing: by Cholesky. Hints that say little are held down. For one of the eight.
-priv fn solved(fit: [simd<f32, 8>; 49], lane: u64) -> bee_scene.Vec3 {
-    let l: [[f64; 7]; 7] = [[0.0; 7]; 7]
-    let hold = fit[0].lane(lane).to_f64() * 1.0e-2 + 1.0e-9
+@inline(always) priv fn four_of(v: simd<f32, 8>, from: u64) -> simd<f64, 4> { let a = v.to_array()
+    std.simd.f64x4.from_array([a[from].to_f64(), a[from + 1].to_f64(), a[from + 2].to_f64(), a[from + 3].to_f64()]) }
+/// The light where all differences are nothing: by Cholesky. Hints that say little are held down. For each of the eight.
+priv fn solved(fit: [simd<f32, 8>; 49]) -> [bee_scene.Vec3; 8] {
+    let out: [bee_scene.Vec3; 8] = [grey(0.0); 8]
+    for part in 0..2u64 {
+        let c = solved_four(fit, part * 4)
+        for i in 0..4u64 { out[part * 4 + i] = vec(c[0][i].to_f32().max(0.0), c[1][i].to_f32().max(0.0), c[2][i].to_f32().max(0.0)) }
+    }
+    out
+}
+priv fn solved_four(fit: [simd<f32, 8>; 49], from: u64) -> [[f64; 4]; 3] {
+    let no = std.simd.f64x4.splat(0.0)
+    let l: [[simd<f64, 4>; 7]; 7] = [[no; 7]; 7]
+    let hold = four_of(fit[0], from) * std.simd.f64x4.splat(1.0e-2) + std.simd.f64x4.splat(1.0e-9)
     let e: u64 = 0
     for a in 0..ONES { for b in 0..a + 1 {
-        let s = fit[e].lane(lane).to_f64()
-        if a == b && a > 0 { s += hold }
-        for k in 0..b { s -= l[a][k] * l[b][k] }
-        l[a][b] = if a == b { s.max(1.0e-12).sqrt() } else { s / l[b][b] }
+        let s = four_of(fit[e], from)
+        if a == b && a > 0 { s = s + hold }
+        for k in 0..b { s = s - l[a][k] * l[b][k] }
+        l[a][b] = if a == b { std.simd.f64x4.sqrt(std.simd.f64x4.max(s, std.simd.f64x4.splat(1.0e-12))) } else { s / l[b][b] }
         e += 1
     } }
-    let out: [f32; 3] = [0.0; 3]
+    let out: [[f64; 4]; 3] = [[0.0; 4]; 3]
     for k in 0..3u64 {
-        let z: [f64; 7] = [0.0; 7]
+        let z: [simd<f64, 4>; 7] = [no; 7]
         for a in 0..ONES {
-            let s = fit[PAIRS + k * ONES + a].lane(lane).to_f64()
-            for b in 0..a { s -= l[a][b] * z[b] }
+            let s = four_of(fit[PAIRS + k * ONES + a], from)
+            for b in 0..a { s = s - l[a][b] * z[b] }
             z[a] = s / l[a][a]
         }
         for i in 0..ONES {
             let a = ONES - 1 - i
             let s = z[a]
-            for b in a + 1..ONES { s -= l[b][a] * z[b] }
+            for b in a + 1..ONES { s = s - l[b][a] * z[b] }
             z[a] = s / l[a][a]
         }
-        out[k] = z[0].to_f32().max(0.0)
+        out[k] = z[0].to_array()
     }
-    vec(out[0], out[1], out[2])
+    out
 }
