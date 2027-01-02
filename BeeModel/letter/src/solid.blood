@@ -1,0 +1,219 @@
+/// Letters as solid shapes: as thick as one likes, with round edges, upright and to be read from the front, which is -Y.
+namespace bee_letter
+
+/// How words are set. Lengths are in metres; `size` is the height of a capital letter.
+@derive(Eq)
+pub struct Setting {
+    pub words: str
+    pub size: f32 = 1.0
+    pub thick: f32 = 0.2
+    /// How far its edges are rounded.
+    pub round: f32 = 0.0
+    /// Between letters and between lines, times what the font says.
+    pub space: f32 = 1.0
+    pub lines: f32 = 1.0
+    /// 0 the left end of its lines is at the origin, 1 their middle, 2 their right end.
+    pub align: u32 = 1
+}
+/// Places, and faces as runs of them: face `f` has the corners from `starts[f]` to `starts[f + 1]`.
+pub struct Solid { pub points: Vec<[f32; 3]> = [], pub starts: Vec<u32> = [0], pub corners: Vec<u32> = [], pub flat: Vec<bool> = [] }
+/// A letter that can be seen, and where the middle of its width is, on the line that it stands on.
+pub struct Single { pub letter: str, pub x: f32, pub z: f32 }
+
+/// In so many steps an edge is rounded.
+priv const STEPS: u64 = 3
+/// Rings that enclose less than that, doubled, are dust: 1/2000 em each way.
+priv const DUST: i64 = 2000
+/// How far rings are drawn apart that touch.
+priv const HAIR: f64 = 8.0
+
+/// Where a letter stands: in which font, which glyph, and how far to the right and up, in parts of an em.
+priv struct Set2 { font: u64, glyph: u32, letter: u32, x: i64, y: i64, wide: f32 }
+/// The first of the fonts that has a letter, and its glyph there.
+priv fn glyph_in(fonts: [bee_text.Font], ch: u32) -> Option<(u64, u32)> {
+    for k in 0..fonts.len() {
+        let g = fonts[k].glyph(ch)
+        if g != 0 { return .Some((k, g)) }
+    }
+    .None
+}
+/// The letters of some words that none of these fonts has.
+pub fn lacking(fonts: [bee_text.Font], words: str) -> str {
+    let out = ""
+    for ch in words.chars() { if ch > 32 && glyph_in(fonts, ch).is_none() {
+        let one = ""
+        one.push_char(ch)
+        if !out.contains(one) { out.push(one) }
+    } }
+    out
+}
+/// Each line on its own; and how many metres a part of an em is.
+priv fn set_out(fonts: [bee_text.Font], s: Setting) -> (Vec<Vec<Set2>>, f32) {
+    if fonts.is_empty() { return ([], 1.0) }
+    let high = (fonts[0].ascent_at(1.0) - fonts[0].descent_at(1.0)).max(0.1).min(10.0) * s.lines * bee_text.EM
+    let rows: Vec<str> = [r.clone() for r in s.words.replace("\r", "").split("\n")]
+    while rows.len() > 1 && rows[rows.len() - 1].trim().is_empty() { rows.truncate(rows.len() - 1) }
+    let out: Vec<Vec<Set2>> = []
+    for n in 0..rows.len() {
+        let line: Vec<Set2> = []
+        let pen: f32 = 0.0
+        let end: f32 = 0.0
+        let last: Option<(u64, u32)> = .None
+        for ch in rows[n].trim_end().chars() {
+            if ch < 32 && ch != 9 { continue }
+            let .Some(g) = glyph_in(fonts, if ch == 9 { 32 } else { ch }) else { continue }
+            if last is .Some(l) && l.0 == g.0 { pen += fonts[g.0].between(l.1, g.1, bee_text.EM) }
+            let wide = fonts[g.0].advance(g.1, bee_text.EM)
+            line.push(Set2 { font: g.0, glyph: g.1, letter: ch, x: pen.round().to_i64(), y: -(high * (n.to_f32() - rows.len().to_f32() + 1.0)).round().to_i64(), wide })
+            end = pen + wide
+            pen += wide * s.space * (if ch == 9 { 4.0 } else { 1.0 })
+            last = .Some(g)
+        }
+        let left = (match s.align { 1 => end * -0.5, 2 => -end, _ => 0.0 }).round().to_i64()
+        for k in 0..line.len() { line[k].x += left }
+        out.push(move line)
+    }
+    (out, s.size / (fonts[0].capital() * bee_text.EM))
+}
+/// Each letter that can be seen, for letters that go their own ways.
+pub fn singles(fonts: [bee_text.Font], s: Setting) -> Vec<Single> {
+    let (rows, k) = set_out(fonts, s)
+    let out: Vec<Single> = []
+    for row in rows { for l in row {
+        if fonts[l.font].rings(l.glyph).is_empty() { continue }
+        let letter = ""
+        letter.push_char(std.text.Char(l.letter))
+        out.push(Single { letter, x: (l.x.to_f32() + l.wide * 0.5) * k, z: l.y.to_f32() * k })
+    } }
+    out
+}
+
+/// A letter cut out flat: its places, which step of its edge each is on, its triangles with the step that they begin at, and its outline.
+priv struct Die { at: Vec<[i64; 2]> = [], step: Vec<u64> = [], triangles: Vec<([u32; 3], bool)> = [], outline: Vec<Vec<u32>> = [], steps: u64 = 0 }
+/// `round`: how far the edge is rounded, in parts of an em. `None`: its outline can't be untangled.
+priv fn die_of(r: Region, round: f64) -> Option<Die> {
+    let steps: Vec<Region> = [Region { rings: r.rings.clone() }]
+    if round >= 64.0 { for k in 1..STEPS + 1 {
+        let by = round * (1.0 - (std.f64.PI * 0.5 * k.to_f64() / STEPS.to_f64()).cos())
+        let .Some(next) = r.shrunk(by, DUST) else { break }
+        let next = next.parted(HAIR)
+        // All that stays has to lie within the step before, and apart from it.
+        if next.rings.is_empty() || !lies_apart(steps[steps.len() - 1], next) { break }
+        steps.push(next)
+    } }
+    let out = Die { steps: steps.len() - 1 }
+    let named: Vec<Vec<Vec<Place2>>> = []
+    for k in 0..steps.len() {
+        let rings: Vec<Vec<Place2>> = []
+        for g in steps[k].rings {
+            let ring: Vec<Place2> = []
+            for p in g {
+                ring.push(Place2 { at: p, id: out.at.len().to_u32() })
+                out.at.push(p)
+                out.step.push(k)
+            }
+            rings.push(move ring)
+        }
+        named.push(move rings)
+    }
+    for k in 0..named.len() {
+        let rings = named[k].clone()
+        if k == 0 { for g in rings { out.outline.push([p.id for p in g]) } }
+        if k + 1 < named.len() { for g in named[k + 1] { rings.push([g[g.len() - 1 - i] for i in 0..g.len()]) } }
+        for t in filled_up(rings)? { out.triangles.push((t, k + 1 == named.len())) }
+    }
+    .Some(move out)
+}
+priv fn lies_apart(a: Region, b: Region) -> bool {
+    let all: Set<(i64, i64)> = Set.new()
+    for g in a.rings { for p in g { let _ = all.insert((p[0], p[1])) } }
+    for g in b.rings { for p in g { if all.contains((p[0], p[1])) { return false } } }
+    let both = Region { rings: a.rings.clone() }
+    for g in b.rings { both.rings.push(g.clone()) }
+    both.is_sound()
+}
+/// What a glyph encloses, without rings that cross or touch.
+priv fn whole_glyph(f: bee_text.Font, glyph: u32) -> Option<Region> { .Some(enclosed(f.rings(glyph), true)?.tidied(DUST).parted(HAIR)) }
+fn Region.moved(r: Region, x: i64, y: i64) -> Region { Region { rings: [[[p[0] + x, p[1] + y] for p in g] for g in r.rings] } }
+/// Left, right, below, above.
+fn Region.reach(r: Region) -> [i64; 4] {
+    let out = [std.i64.MAX, std.i64.MIN, std.i64.MAX, std.i64.MIN]
+    for g in r.rings { for p in g { out = [std.num.min(out[0], p[0]), std.num.max(out[1], p[0]), std.num.min(out[2], p[1]), std.num.max(out[3], p[1])] } }
+    out
+}
+
+/// The words as one shape, whose letters are each closed. Letters that run into each other are one, as in handwriting. The second is how many could not be made.
+pub fn solid(fonts: [bee_text.Font], s: Setting) -> (Solid, u64) {
+    let (rows, k) = set_out(fonts, s)
+    let out = Solid {}
+    let lost: u64 = 0
+    let half = s.thick * 0.5
+    let round = s.round.max(0.0).min(half * 0.98)
+    let soft = (round / k).to_f64().min(bee_text.EM.to_f64() * 4.0)
+    let plain: Map<(u64, u32), Region> = Map.new()
+    let dies: Map<(u64, u32), Die> = Map.new()
+    for row in rows {
+        // Which letters stand alone, by their numbers, and which are one with those before them.
+        let bunches: Vec<Vec<u64>> = []
+        let before: Option<Region> = .None
+        for i in 0..row.len() {
+            let key = (row[i].font, row[i].glyph)
+            if !plain.contains(key) {
+                let r = whole_glyph(fonts[key.0], key.1)
+                if r.is_none() { lost += 1 }
+                plain.insert(key, r ?? Region {})
+            }
+            let .Some(g) = plain.get_view(key) else { continue }
+            if g.rings.is_empty() { continue }
+            let here = g.moved(row[i].x, row[i].y)
+            if before is .Some(b) {
+                let (p, q) = (b.reach(), here.reach())
+                if p[1] >= q[0] && q[1] >= p[0] && p[3] >= q[2] && q[3] >= p[2] && !lies_apart(b, here) {
+                    bunches[bunches.len() - 1].push(i)
+                    let all = b.rings.clone()
+                    for r in here.rings { all.push(r.clone()) }
+                    before = .Some(Region { rings: all })
+                    continue
+                }
+            }
+            bunches.push([i])
+            before = .Some(here)
+        }
+        for b in bunches {
+            let l = row[b[0]].clone()
+            let key = (l.font, l.glyph)
+            if b.len() == 1 {
+                if !dies.contains(key) { if plain.get_view(key) is .Some(g) { if die_of(g, soft) is .Some(d) { dies.insert(key, d) } else if die_of(g, 0.0) is .Some(d) { dies.insert(key, d) } } }
+                if dies.get_view(key) is .Some(d) { out.raise(d, l.x, l.y, k, half, round) } else { lost += 1 }
+                continue
+            }
+            let all: Vec<Vec<[i64; 2]>> = []
+            for i in b { if plain.get_view((row[i].font, row[i].glyph)) is .Some(g) { for r in g.moved(row[i].x, row[i].y).rings { all.push(r.clone()) } } }
+            if enclosed(all, true) is .Some(e) {
+                let e = e.tidied(DUST).parted(HAIR)
+                if die_of(e, soft) is .Some(d) { out.raise(d, 0, 0, k, half, round) } else if die_of(e, 0.0) is .Some(d) { out.raise(d, 0, 0, k, half, round) } else { lost += b.len() }
+            } else { lost += b.len() }
+        }
+    }
+    (out, lost)
+}
+/// Adds a letter: its front, its back, and its side around.
+priv fn Solid.raise(mut s: Solid, d: Die, x: i64, y: i64, k: f32, half: f32, round: f32) {
+    let first = s.points.len().to_u32()
+    let n = d.at.len().to_u32()
+    for back in [false, true] { for i in 0..d.at.len() {
+        let deep = if d.steps == 0 { half } else { half - round + round * (std.f32.PI * 0.5 * d.step[i].to_f32() / STEPS.to_f32()).sin() }
+        s.points.push([(d.at[i][0] + x).to_f32() * k, if back { deep } else { -deep }, (d.at[i][1] + y).to_f32() * k])
+    } }
+    for t in d.triangles { s.face([first + t.0[0], first + t.0[1], first + t.0[2]], t.1) }
+    for t in d.triangles { s.face([first + n + t.0[2], first + n + t.0[1], first + n + t.0[0]], t.1) }
+    for g in d.outline { for i in 0..g.len() {
+        let (a, b) = (first + g[i], first + g[(i + 1) % g.len()])
+        s.face([a, a + n, b + n, b], false)
+    } }
+}
+priv fn Solid.face(mut s: Solid, c: [u32], flat: bool) {
+    for v in c { s.corners.push(v) }
+    s.starts.push(s.corners.len().to_u32())
+    s.flat.push(flat)
+}
