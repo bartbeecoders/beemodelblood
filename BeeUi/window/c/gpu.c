@@ -36,6 +36,12 @@ static BeeGpu gpu;
 const BeeGpu *bee_gpu(void) { gpu.dev = dev; gpu.phys = phys; return dev && !lost ? &gpu : 0; }
 void bee_set_content(const BeeContent *c) { content = c; }
 uint32_t bee_frames(void) { return frame_no; }
+static uint32_t number_of[FRAMES]; // which frame each fence was last for
+bool bee_frame_done(uint32_t no) {
+    if (no >= frame_no) return false;
+    for (unsigned f = 0; f < FRAMES; f++) if (number_of[f] == no) return vkGetFenceStatus(dev, fence[f]) == VK_SUCCESS;
+    return true;
+}
 
 bool bee_ok(VkResult r, const char *what) {
     if (r >= 0) return true;
@@ -449,7 +455,7 @@ int32_t bee_draw(const float *clear, size_t clear_n, const float *ui, size_t ui_
     if (!OK(vkEndCommandBuffer(c))) return -1;
     VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = got_sem[f], .stageMask = VK_PIPELINE_STAGE_2_BLIT_BIT}, sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = done_sem[img], .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     if (!OK(vkQueueSubmit2(queue, 1, &(VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = !bee_headless, .pWaitSemaphoreInfos = &wait, .commandBufferInfoCount = 1, .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = c}, .signalSemaphoreInfoCount = !bee_headless, .pSignalSemaphoreInfos = &sig}, fence[f]))) return -1;
-    timed[f] = true; frame_no++; turn = (turn + 1) % FRAMES;
+    number_of[f] = frame_no; timed[f] = true; frame_no++; turn = (turn + 1) % FRAMES;
     if (!bee_headless) {
         bee_frame_requested();
         VkResult r = vkQueuePresentKHR(queue, &(VkPresentInfoKHR){.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img], .swapchainCount = 1, .pSwapchains = &chain, .pImageIndices = &img});
@@ -473,7 +479,7 @@ int32_t bee_work(void) {
     if (!OK(vkEndCommandBuffer(cmd[f]))) return -1;
     vkResetFences(dev, 1, &fence[f]);
     if (!OK(vkQueueSubmit2(queue, 1, &(VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd[f]}}, fence[f]))) return -1;
-    timed[f] = false; frame_no++; turn = (turn + 1) % FRAMES;
+    number_of[f] = frame_no; timed[f] = false; frame_no++; turn = (turn + 1) % FRAMES;
     return 1;
 }
 // The last frame as RGB bytes, row by row from the top. Its size in bytes; filled only if it fits.
