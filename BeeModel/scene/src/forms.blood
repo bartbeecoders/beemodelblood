@@ -1,0 +1,358 @@
+/// What else a mesh can be: shapes that came with a character from another program, as a mouth that is open or an eye that is shut (glTF calls
+/// them morph targets, Blender shape keys). Each says how far some of the points go; a slider of the object says how much of it there is, and
+/// has keys as anything else. What a shape means for a face is told beside its slider, so that an Expression moves it: see `face.blood`.
+namespace bee_scene
+
+/// `at`: the points that it moves, in their order; `by`: how far each goes.
+@derive(Eq)
+pub struct Morph { pub name: str, pub at: Vec<u32>, pub by: Vec<Vec3> }
+/// How much there is of a shape by itself, and `strength`: how much more at most by what it means: one or two of `MEANS`, which count times each
+/// other, or 0 and 0 for nothing.
+@derive(Copy, Eq)
+pub struct Slider { pub much: f32 = 0.0, pub strength: f32 = 1.0, pub means: [u32; 2] = [0, 0] }
+/// So many of them can have a slider with keys.
+pub const FORMS: u64 = 200
+/// The number of the first slider among `VALUES`, and after the last. In files, so it stays.
+pub const SLIDERS_FROM: u32 = 100
+pub const SLIDERS_END: u32 = 300
+priv fn is_slider(prop: u32) -> bool { prop >= SLIDERS_FROM && prop < SLIDERS_END }
+
+// ---- of a mesh
+priv fn has_forms(m: Mesh) -> bool { !m.forms.is_empty() && m.formed == m.points.len() }
+priv fn set_forms(mut m: Mesh, move l: Vec<Morph>) {
+    let n = m.points.len()
+    for f in l { if f.at.len() != f.by.len() || f.at.any({ i => i.to_u64() >= n }) || !f.by.all({ v => v.x.abs() <= LIMIT && v.y.abs() <= LIMIT && v.z.abs() <= LIMIT }) { return } }
+    m.forms = l
+    m.formed = n
+}
+pub fn Mesh.with_forms(m: Mesh, l: Vec<Morph>) -> Mesh {
+    let out = m.clone()
+    set_forms(mut out, l.clone())
+    out
+}
+pub fn Mesh.form_names(m: Mesh) -> Vec<str> { if has_forms(m) { [f.name.clone() for f in m.forms] } else { [] } }
+pub fn Mesh.form_count(m: Mesh) -> u64 { if has_forms(m) { m.forms.len() } else { 0 } }
+/// The same without them, for what modifiers make of it.
+priv fn formless(m: Mesh) -> Mesh {
+    Mesh { points: m.points.clone(), starts: m.starts.clone(), corners: m.corners.clone(), slots: m.slots.clone(), flat: m.flat.clone(), marks: m.marks.clone(), seams: m.seams.clone(), map: m.map.clone(), leans: m.leans.clone(), pulls: m.pulls.clone(), grown: m.grown.clone() }
+}
+/// As it is with so much of each.
+priv fn formed_by(m: Mesh, much: [f32]) -> Vec<Vec3> {
+    let out = m.points.clone()
+    if !has_forms(m) { return out }
+    for k in 0..std.num.min(much.len(), m.forms.len()) {
+        let w = much[k]
+        if w == 0.0 { continue }
+        let f: view Morph = m.forms[k]
+        for i in 0..f.at.len() {
+            let p = f.at[i].to_u64()
+            out[p] = out[p].plus(f.by[i].times(w))
+        }
+    }
+    out
+}
+/// How each of them goes on in a mesh that was made of this one. `from`: of each new point, the old ones that it comes from and how much of each;
+/// `over`: across which axes it was mirrored, by bits.
+priv fn form_on(mut m: Mesh, old: Mesh, from: [([u32; 3], [f32; 3])], over: [u32]) {
+    let out: Vec<Morph> = []
+    for f in old.forms {
+        let all: Vec<Vec3> = Vec.filled(old.points.len(), Vec3.zero())
+        for i in 0..f.at.len() { all[f.at[i].to_u64()] = f.by[i] }
+        let new = Morph { name: f.name.clone(), at: [], by: [] }
+        for i in 0..from.len() {
+            let v = Vec3.zero()
+            for k in 0..3 { if from[i].1[k] != 0.0 { v = v.plus(all[from[i].0[k].to_u64()].times(from[i].1[k])) } }
+            if v == Vec3.zero() { continue }
+            if i < over.len() { for a in 0..3u64 { if over[i] >> a.to_u32() & 1 == 1 { v = v.with(a, -v.get(a)) } } }
+            new.at.push(i.to_u32())
+            new.by.push(v)
+        }
+        out.push(move new)
+    }
+    set_forms(mut m, move out)
+}
+/// As `pull_from`; `over` is told there by the bones on the other side, so a mirrored half doesn't get them turned round here but by where it is.
+priv fn form_from(mut m: Mesh, old: Mesh, from: [(u32, u32)], to: [u32]) {
+    if !has_forms(old) { return }
+    let of: Vec<([u32; 3], [f32; 3])> = Vec.filled(m.points.len(), ([0; 3], [0.0; 3]))
+    let over: Vec<u32> = Vec.filled(m.points.len(), 0)
+    for i in 0..from.len() {
+        let k = if to.is_empty() { i.to_u32() } else { to[i] }
+        if k == NIL || k.to_u64() >= of.len() { continue }
+        let p = from[i].0
+        of[k.to_u64()] = ([p, 0, 0], [1.0, 0.0, 0.0])
+        if from[i].1 != 0 { over[k.to_u64()] = sides_between(old.points[p.to_u64()], m.points[k.to_u64()]) }
+    }
+    form_on(mut m, old, of, over)
+}
+/// Across which axes a place was mirrored to become this one.
+priv fn sides_between(a: Vec3, b: Vec3) -> u32 {
+    let out: u32 = 0
+    for k in 0..3u64 { if a.get(k) != b.get(k) && (a.get(k) + b.get(k)).abs() <= 1.0e-4 * a.get(k).abs() { out |= 1u32 << k.to_u32() } }
+    out
+}
+/// As `pull_between`.
+priv fn form_between(mut m: Mesh, old: Mesh, edges: [[u32; 2]]) {
+    if !has_forms(old) { return }
+    let out: Vec<Morph> = []
+    for f in old.forms {
+        let all: Vec<Vec3> = Vec.filled(old.points.len(), Vec3.zero())
+        for i in 0..f.at.len() { all[f.at[i].to_u64()] = f.by[i] }
+        for e in edges { all.push(all[e[0].to_u64()].plus(all[e[1].to_u64()]).times(0.5)) }
+        for k in 0..old.count() {
+            let c = face(old, k)
+            let v = Vec3.zero()
+            for p in c { v = v.plus(all[p.to_u64()]) }
+            all.push(v.times(1.0 / c.len().to_f32()))
+        }
+        let new = Morph { name: f.name.clone(), at: [], by: [] }
+        for i in 0..all.len() { if all[i] != Vec3.zero() {
+            new.at.push(i.to_u32())
+            new.by.push(all[i])
+        } }
+        out.push(move new)
+    }
+    set_forms(mut m, move out)
+}
+
+// ---- what they mean
+/// What a shape can mean for a face. The numbers of these are in files, so new ones come at the end.
+pub const MEANS: [str; 39] = [
+    "Nothing", "Open", "Wide", "Round", "Smile", "Sad", "Teeth", "Tongue", "Blink left", "Blink right", "Wide eye left", "Wide eye right", "Brow up left",
+    "Brow down left", "Brow up right", "Brow down right", "Worried", "Angry", "Look left", "Look right", "Look up", "Look down", "Blink", "Wide eyes", "Brows up",
+    "Brows down", "Inner brows up", "Frown left", "Frown right", "Frown", "Says A", "Says E", "Says I", "Says O", "Says U", "Says F", "Says L", "Surprised", "Laugh",
+]
+pub fn means_named(name: str) -> Option<u32> {
+    let want = std.text.lower(name.trim())
+    if MEANS.find_index({ n => std.text.lower(n) == want }) is .Some(k) { .Some(k.to_u32()) } else { .None }
+}
+/// How much of it there is in a face with these numbers, from 0 to 1.
+pub fn means_much(k: u32, d: [f32; 12]) -> f32 {
+    let (o, w, s) = (d[OPEN], d[WIDE], d[SMILE])
+    let round = (-w).max(0.0)
+    let lids = d[LID_L].min(d[LID_R])
+    let wide = (-d[LID_L]).min(-d[LID_R])
+    let brows = d[BROW_L].min(d[BROW_R])
+    let v: f32 = match k {
+        1 => o
+        2 => w
+        3 => round
+        4 => s
+        5 => -s
+        6 => d[TEETH]
+        7 => d[TONGUE]
+        8 => d[LID_L]
+        9 => d[LID_R]
+        // Those are wide open at a half.
+        10 => -d[LID_L] * 2.0
+        11 => -d[LID_R] * 2.0
+        12 => d[BROW_L]
+        13 => -d[BROW_L]
+        14 => d[BROW_R]
+        15 => -d[BROW_R]
+        16 => d[TILT]
+        17 => -d[TILT]
+        18 => d[ASIDE]
+        19 => -d[ASIDE]
+        20 => d[UP]
+        21 => -d[UP]
+        22 => lids
+        23 => wide * 2.0
+        24 => brows
+        25 => (-d[BROW_L]).min(-d[BROW_R])
+        26 => brows.max(0.0) * 0.6 + d[TILT].max(0.0)
+        27 => (-d[BROW_L]).max(-d[TILT])
+        28 => (-d[BROW_R]).max(-d[TILT])
+        29 => ((-d[BROW_L]).min(-d[BROW_R])).max(-d[TILT])
+        // What is said: an open mouth is an A, unless it is broad or round.
+        30 => o * 1.25 * (1.0 - w.abs().min(1.0))
+        31 => if w > 0.0 { w * o * 2.0 } else { 0.0 }
+        32 => if w > 0.0 { w * (1.0 - o * 2.0).max(0.0) } else { 0.0 }
+        33 => round * (o * 2.5).min(1.0)
+        34 => round * (1.0 - o * 2.5).max(0.0)
+        35 => d[TEETH] * (1.0 - o * 3.0).max(0.0)
+        36 => d[TONGUE] * (o * 4.0).min(1.0)
+        37 => brows.max(0.0).min((wide * 2.0).max(0.0))
+        38 => s * (o * 2.0).min(1.0)
+        _ => 0.0
+    }
+    v.max(0.0).min(1.0)
+}
+/// How much there is of it in all.
+priv fn Slider.now(l: Slider, dials: Option<[f32; 12]>, times: f32) -> f32 {
+    let .Some(d) = dials else { return l.much }
+    if l.means[0] == 0 { return l.much }
+    let more = means_much(l.means[0], d) * l.strength * times
+    if l.means[1] != 0 { more *= means_much(l.means[1], d) }
+    (l.much + more).min(l.much.max(l.strength.max(1.0)))
+}
+
+/// Names that say by themselves what is meant, in small letters and without what is between the words: what both sides are, the left one and the
+/// right one. Those of BeeModel itself, of ARKit, of VRM and VRoid, of MMD, and what people call them in Blender.
+priv const KNOWN_FORMS: [(str, u32, u32, u32, f32); 84] = [
+    ("open", 1, 1, 1, 1.0), ("jawopen", 1, 1, 1, 0.8), ("mouthopen", 1, 1, 1, 1.0), ("openmouth", 1, 1, 1, 1.0), ("wide", 2, 10, 11, 1.0), ("round", 3, 3, 3, 1.0), ("smile", 4, 4, 4, 1.0), ("sad", 5, 5, 5, 1.0),
+    ("teeth", 6, 6, 6, 1.0), ("tongue", 7, 7, 7, 1.0), ("blink", 22, 8, 9, 1.0), ("browup", 24, 12, 14, 1.0), ("browdown", 25, 13, 15, 1.0), ("worried", 16, 16, 16, 1.0), ("angry", 17, 17, 17, 1.0),
+    ("look", 0, 18, 19, 1.0), ("lookup", 20, 20, 20, 1.0), ("lookdown", 21, 21, 21, 1.0),
+    // ARKit.
+    ("eyeblink", 22, 8, 9, 1.0), ("eyewide", 23, 10, 11, 1.0), ("eyelookup", 20, 20, 20, 1.0), ("eyelookdown", 21, 21, 21, 1.0), ("eyelookin", 0, 19, 18, 1.0), ("eyelookout", 0, 18, 19, 1.0),
+    ("mouthsmile", 4, 4, 4, 1.0), ("mouthfrown", 5, 5, 5, 1.0), ("mouthpucker", 34, 34, 34, 0.8), ("mouthfunnel", 33, 33, 33, 0.8), ("mouthstretch", 2, 2, 2, 0.6), ("mouthupperup", 6, 6, 6, 0.5),
+    ("browinnerup", 26, 26, 26, 1.0), ("browouterup", 24, 12, 14, 1.0), ("cheeksquint", 4, 4, 4, 0.5), ("nosesneer", 17, 17, 17, 0.5),
+    // VRM, VRoid and the sounds of other programs.
+    ("aa", 30, 30, 30, 1.0), ("ih", 32, 32, 32, 1.0), ("ou", 34, 34, 34, 1.0), ("ee", 31, 31, 31, 1.0), ("oh", 33, 33, 33, 1.0), ("a", 30, 30, 30, 1.0), ("i", 32, 32, 32, 1.0), ("u", 34, 34, 34, 1.0),
+    ("e", 31, 31, 31, 1.0), ("o", 33, 33, 33, 1.0), ("ff", 35, 35, 35, 1.0), ("nn", 36, 36, 36, 1.0), ("happy", 4, 4, 4, 1.0), ("joy", 4, 4, 4, 1.0), ("fun", 0, 0, 0, 1.0), ("sorrow", 5, 5, 5, 1.0), ("surprised", 37, 37, 37, 1.0),
+    ("eyeclose", 22, 8, 9, 1.0), ("eyesurprised", 23, 23, 23, 1.0), ("browsurprised", 24, 24, 24, 1.0), ("browangry", 17, 17, 17, 1.0), ("browsorrow", 16, 16, 16, 1.0), ("moutha", 30, 30, 30, 1.0), ("mouthi", 32, 32, 32, 1.0),
+    ("mouthu", 34, 34, 34, 1.0), ("mouthe", 31, 31, 31, 1.0), ("moutho", 33, 33, 33, 1.0),
+    // By hand.
+    ("eyesclosed", 22, 8, 9, 1.0), ("eyeclosed", 22, 8, 9, 1.0), ("eyesclose", 22, 8, 9, 1.0), ("closeeyes", 22, 22, 22, 1.0), ("eyeswide", 23, 23, 23, 1.0), ("browsup", 24, 24, 24, 1.0), ("browsdown", 25, 25, 25, 1.0),
+    ("browraise", 24, 12, 14, 1.0), ("frown", 5, 5, 5, 1.0), ("mouthsad", 5, 5, 5, 1.0), ("mouthwide", 2, 2, 2, 1.0), ("mouthround", 3, 3, 3, 1.0), ("surprise", 37, 37, 37, 1.0), ("laugh", 38, 38, 38, 1.0), ("wink", 0, 8, 9, 1.0),
+    ("mouthnarrow", 3, 3, 3, 1.0), ("kiss", 34, 34, 34, 1.0),
+    ("まばたき", 22, 22, 22, 1.0), ("あ", 30, 30, 30, 1.0), ("い", 32, 32, 32, 1.0), ("う", 34, 34, 34, 1.0), ("え", 31, 31, 31, 1.0), ("お", 33, 33, 33, 1.0),
+]
+/// Without what is between the words, and in small letters; and the side that it says: 0 none, 1 left, 2 right.
+priv fn stem_of(name: str) -> (str, u32) {
+    let n = name.trim().clone()
+    // "Face.M_F00_000_00_Fcl_EYE_Close_L" and "blendShape1.jawOpen".
+    if (try n.find("Fcl_")).ok() is .Some(i) {
+        n = n[i + 4..].clone()
+        for part in ["ALL_", "EYE_", "BRW_", "MTH_"] { if n.starts_with(part) { n = "${match part { "EYE_" => "eye", "BRW_" => "brow", "MTH_" => "mouth", _ => "" }}${n[4..]}" } }
+    } else if (try n.rfind(".")).ok() is .Some(i) && i + 2 < n.len() { n = n[i + 1..].clone() }
+    for front in ["viseme_", "vrc.v_", "v_", "Viseme_"] { if n.starts_with(front) { n = n[front.len()..].clone() } }
+    let side: u32 = 0
+    for t in [("_L", 1u32), ("_R", 2), (".L", 1), (".R", 2), ("-L", 1), ("-R", 2), (" L", 1), (" R", 2), ("_l", 1), ("_r", 2), (".l", 1), (".r", 2)] { if side == 0 && n.len() > 2 && n.ends_with(t.0) {
+        side = t.1
+        n = n[..n.len() - 2].clone()
+    } }
+    let out = ""
+    for c in std.text.lower(n).chars() { if !(c == 32 || c == 95 || c == 45 || c == 46 || c == 58) { out.push_char(c) } }
+    if side == 0 { for t in [("left", 1u32), ("right", 2)] { if out.len() > t.0.len() && out.ends_with(t.0) {
+        side = t.1
+        out = out[..out.len() - t.0.len()].clone()
+    } } }
+    (out, side)
+}
+priv fn known_form(name: str) -> Option<(u32, f32)> {
+    let (stem, side) = stem_of(name)
+    let .Some(k) = KNOWN_FORMS.find_index({ f => f.0 == stem }) else { return .None }
+    let f = KNOWN_FORMS[k]
+    let means = match side { 1 => f.2, 2 => f.3, _ => f.1 }
+    if means == 0 { .None } else { .Some((means, f.4)) }
+}
+/// What a shape is called, and what its file says that it is for, if it does, and how much of it that takes.
+pub struct Hint { pub name: str, pub meant: str = "", pub share: f32 = 1.0 }
+/// Sliders for these shapes, each meaning what its file or its name says, if that is known.
+pub fn sliders_for(all: [Hint]) -> Vec<Slider> {
+    let out: Vec<Slider> = []
+    // A file that says something says all.
+    let told = all.any({ h => !h.meant.is_empty() })
+    let had: Vec<(str, u32, f32)> = []
+    for h in all {
+        let l = Slider {}
+        let n = if told { h.meant } else { h.name }
+        if known_form(n) is .Some(f) {
+            l.means[0] = f.0
+            l.strength = f.1 * h.share
+            // Of a mouth that is shut nothing is seen: see `figure_of` of bee_ops.
+            if n == "Teeth" || n == "Tongue" { l.means[1] = 1 }
+            // The same once more, by another name, would do all twice.
+            let (stem, side) = stem_of(n)
+            if !told && had.any({ o => o.1 == side * 100 + f.0 && o.2 == f.1 && o.0 != stem }) { l.means = [0, 0] }
+            had.push((stem, side * 100 + f.0, f.1))
+        } else if (try n.find("And")).ok() is .Some(i) && known_form(n[..i]) is .Some(a) && known_form(n[i + 3..]) is .Some(b) { l.means = [a.0, b.0] }
+        out.push(l)
+    }
+    one_way(mut out)
+    out
+}
+priv fn drop_meanings(mut l: Vec<Slider>, these: [u32]) { for i in 0..l.len() { if l[i].means[1] == 0 && these.any({ k => k == l[i].means[0] }) { l[i].means = [0, 0] } } }
+/// What is there in parts, as one for each eye, isn't done by the whole as well.
+priv fn one_way(mut l: Vec<Slider>) {
+    let single: Set<u32> = Set.new()
+    for s in l { if s.means[1] == 0 { let _ = single.insert(s.means[0]) } }
+    for t in [(22u32, 8u32, 9u32), (23, 10, 11), (24, 12, 14), (25, 13, 15)] { if single.contains(t.1) && single.contains(t.2) { drop_meanings(mut l, [t.0]) } }
+    // A mouth that has a jaw speaks with that, and with what makes it broad and round; the sounds are for who moves them by hand.
+    if single.contains(1) {
+        drop_meanings(mut l, [30, 31, 32, 35, 36])
+        if single.contains(2) || single.contains(3) { for i in 0..l.len() { if (l[i].means[0] == 33 || l[i].means[0] == 34) && l[i].strength >= 1.0 { l[i].means = [0, 0] } } }
+    }
+}
+
+// ---- of an object
+/// What its sliders are called.
+pub fn Scene.forms_of(s: Scene, i: u64) -> Vec<str> { if s.objects[i].what == .Mesh { s.meshes[s.objects[i].mesh].form_names() } else { [] } }
+pub fn Scene.form_named(s: Scene, i: u64, name: str) -> Option<u64> {
+    let all = s.forms_of(i)
+    let want = std.text.lower(name.trim())
+    if all.find_index({ n => n == name }) is .Some(k) { return .Some(k) }
+    all.find_index({ n => std.text.lower(n) == want })
+}
+/// As in "jawOpen" for a slider, and as `prop_name` for all else.
+pub fn Scene.value_name(s: Scene, i: u64, prop: u32) -> str {
+    if is_slider(prop) {
+        let m: view Mesh = s.meshes[s.objects[i].mesh]
+        let k = (prop - SLIDERS_FROM).to_u64()
+        if k < m.forms.len() { return m.forms[k].name.clone() }
+    }
+    prop_name(prop)
+}
+pub fn Scene.set_slider(mut s: Scene, i: u64, k: u64, to: Slider) {
+    if k >= FORMS { return }
+    let l = to
+    l.much = if l.much.is_finite() { l.much.max(-2.0).min(2.0) } else { 0.0 }
+    l.strength = if l.strength.is_finite() { l.strength.max(0.0).min(2.0) } else { 1.0 }
+    for j in 0..2 { if l.means[j].to_u64() >= MEANS.len() { l.means[j] = 0 } }
+    s.touch_shape(i)
+    while s.objects[i].sliders.len() <= k { s.objects[i].sliders.push(Slider {}) }
+    s.objects[i].sliders[k] = l
+}
+/// Gives one sliders and the modifier that they work by, first of all, with this Expression or none.
+pub fn Scene.give_sliders(mut s: Scene, i: u64, l: Vec<Slider>, face: Option<u64>) {
+    s.touch_shape(i)
+    s.objects[i].sliders = l.clone()
+    if s.objects[i].modifiers.find_index({ m => m.kind == MORPHS }) is .Some(k) {
+        if face.is_some() { s.objects[i].modifiers[k].object = face }
+        return
+    }
+    let m = Modifier.new(MORPHS)
+    m.object = face
+    let all: Vec<Modifier> = [m]
+    for o in s.objects[i].modifiers { if all.len() < STACK { all.push(o) } }
+    s.objects[i].modifiers = all
+}
+/// How much there is of each now.
+pub fn Scene.forms_now(s: Scene, i: u64) -> Vec<f32> {
+    let o: view Object = s.objects[i]
+    for m in o.modifiers { if m.on && m.kind == MORPHS { return so_much(o.sliders, dials_of(s, m), m.values[0]) } }
+    [l.much for l in o.sliders]
+}
+priv fn so_much(l: [Slider], dials: Option<[f32; 12]>, times: f32) -> Vec<f32> { [s.now(dials, times) for s in l] }
+/// Which bones move what its shapes move, and how much of that each.
+pub fn Scene.carriers_of_forms(s: Scene, i: u64) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let m: view Mesh = s.meshes[s.objects[i].mesh]
+    if !has_forms(m) || !has_pulls(m) { return out }
+    for f in m.forms { for p in f.at { for l in m.pulls[p.to_u64()] {
+        if l.share <= 0.0 || l.bone.to_u64() >= s.objects[i].pullers.len() { continue }
+        let .Some(b) = s.objects[i].pullers[l.bone.to_u64()] else { continue }
+        if out.find_index({ o => o.0 == b }) is .Some(k) { out[k] = (b, out[k].1 + l.share) } else { out.push((b, l.share)) }
+    } } }
+    out
+}
+/// An Expression for what has shapes that a face has, and hangs on nothing that is known: `on` is what it goes along with. Gives it.
+pub fn Scene.face_for_forms(mut s: Scene, who: str, ids: [u64], on: Option<u64>) -> u64 {
+    let at = Vec3.zero()
+    let n: f32 = 0.0
+    for i in ids {
+        let to = place_now(s, i)
+        for p in s.meshes[s.objects[i].mesh].points {
+            at = at.plus(to.point(p))
+            n += 1.0
+        }
+    }
+    let i = add_lamp(mut s, "$who Expression", EXPRESSION, Vec.filled(DIALS, 0.0), at.times(1.0 / n.max(1.0)), Vec3.zero())
+    if on is .Some(b) { let _ = s.hang(i, b) }
+    for k in ids {
+        s.touch_shape(k)
+        for m in 0..s.objects[k].modifiers.len() { if s.objects[k].modifiers[m].kind == MORPHS { s.objects[k].modifiers[m].object = .Some(i) } }
+    }
+    i
+}
