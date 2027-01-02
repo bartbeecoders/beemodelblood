@@ -23,12 +23,15 @@ pub struct Weather {
     pub clouds: f32 = 1.0
     /// How loud it is.
     pub sound: f32 = 1.0
+    /// How much lightning there is: 0 none, 1 about one every eight seconds, 2 twice as many. And by which seed: `lightning.blood`.
+    pub bolts: f32 = 0.0
+    pub seed: f32 = 0.0
 }
 /// As one of that kind usually is.
 pub fn Weather.new(kind: u32) -> Weather {
     match kind {
         SNOWS => Weather { kind, lies: 0.75, haze: 0.01 }
-        STORMS => Weather { kind, amount: 1.6, lies: 1.0, haze: 0.014 }
+        STORMS => Weather { kind, amount: 1.6, lies: 1.0, haze: 0.014, bolts: 1.0 }
         _ => Weather { kind: RAINS }
     }
 }
@@ -38,13 +41,18 @@ pub fn weather_named(name: str) -> Option<u32> {
     .None
 }
 pub fn Weather.name(w: Weather) -> str { WEATHERS[(w.kind - 1).to_u64()].clone() }
-pub fn Weather.is_sound(w: Weather) -> bool { w.kind >= 1 && w.kind <= 3 && within(w.amount, 0.0, WEATHER_MOST) && within(w.lies, 0.0, 1.0) && within(w.haze, 0.0, FOG_MOST) && within(w.clouds, 0.0, 1.0) && within(w.sound, 0.0, 2.0) }
-priv fn Weather.values(w: Weather) -> Vec<f32> { [w.kind.to_f32(), w.amount, w.lies, w.haze, w.clouds, w.sound] }
+pub fn Weather.is_sound(w: Weather) -> bool { w.kind >= 1 && w.kind <= 3 && within(w.amount, 0.0, WEATHER_MOST) && within(w.lies, 0.0, 1.0) && within(w.haze, 0.0, FOG_MOST) && within(w.clouds, 0.0, 1.0) && within(w.sound, 0.0, 2.0) && within(w.bolts, 0.0, BOLTS_MOST) && within(w.seed, 0.0, 1.0e6) }
+fn Weather.values(w: Weather) -> Vec<f32> { [w.kind.to_f32(), w.amount, w.lies, w.haze, w.clouds, w.sound, w.bolts, w.seed] }
 /// `None` if it is none.
 pub fn Object.weather(o: Object) -> Option<Weather> {
     let .Some(l) = o.lamp else { return .None }
     if l.kind != WEATHER || l.values.len() < 6 || !(l.values[0] >= 1.0 && l.values[0] < 4.0) { return .None }
     let w = Weather { kind: l.values[0].to_u32(), amount: l.values[1], lies: l.values[2], haze: l.values[3], clouds: l.values[4], sound: l.values[5] }
+    // Files from before there was lightning have none.
+    if l.values.len() >= CHOSEN {
+        w.bolts = l.values[BOLTS]
+        w.seed = l.values[BOLTS + 1]
+    }
     if w.is_sound() { .Some(w) } else { .None }
 }
 pub fn Scene.set_weather(mut s: Scene, i: u64, to: Weather) { put_lamp(mut s, i, WEATHER, to.values()) }
@@ -152,8 +160,8 @@ priv const WEATHER_LOOP: u64 = 8 * 48_000
 priv const WEATHER_TURNS: f64 = 0.25
 /// A part of a second of it: how loud rain and wind are, and whether from a room.
 @derive(Copy, Eq) priv struct Blown { rain: f32, wind: f32, inside: bool }
-/// What is heard of it at a frame of the scene, in a shot or without.
-priv fn blown_at(s: Scene, shot: Option<u64>, veil: Set<u32>, inside: bool, f: f32) -> Blown {
+/// The weather at a frame of the scene, in a shot or without, and which object that is.
+priv fn weather_in(s: Scene, shot: Option<u64>, veil: Set<u32>, f: f32) -> (Option<u64>, Option<Weather>) {
     let best: Option<u64> = .None
     for i in 0..s.objects.len() {
         if !s.objects[i].shows(veil) || s.objects[i].absent || s.objects[i].weather().is_none() { continue }
@@ -166,8 +174,12 @@ priv fn blown_at(s: Scene, shot: Option<u64>, veil: Set<u32>, inside: bool, f: f
         if s.objects[i].motion.of(38) is .Some(k) && !s.objects[i].motion.tracks[k].keys.is_empty() { w.amount = s.objects[i].motion.tracks[k].at(f).max(0.0).min(WEATHER_MOST) }
         had = .Some(w)
     }
+    (best, asked_weather(s, shot, had) ?? had)
+}
+/// What is heard of it then.
+priv fn blown_at(s: Scene, shot: Option<u64>, veil: Set<u32>, inside: bool, f: f32) -> Blown {
     let none = Blown { rain: 0.0, wind: 0.0, inside }
-    let .Some(w) = asked_weather(s, shot, had) ?? had else { return none }
+    let .Some(w) = weather_in(s, shot, veil, f).1 else { return none }
     let much = w.amount.min(WEATHER_MOST).sqrt() * w.sound
     match w.kind {
         SNOWS => Blown { wind: 0.12 * much, ..none }
@@ -199,6 +211,7 @@ fn Scene.weather_heard(s: Scene, mut out: Vec<Heard>) {
     let all: Vec<(f64, f64, Blown)> = []
     blow_on(s, s.shot_now(), s.veil(), s.film.first, s.film.last + 1, s.film.first.to_f64() / s.film.rate.to_f64(), mut all)
     blown_out(all, mut out)
+    s.thunder_heard(mut out)
 }
 /// And while the shots are shown one after the other.
 fn Scene.weather_in_film(s: Scene, mut out: Vec<Heard>) {
@@ -212,10 +225,11 @@ fn Scene.weather_in_film(s: Scene, mut out: Vec<Heard>) {
         first += o.length.to_i64()
     }
     blown_out(all, mut out)
+    s.thunder_in_film(mut out)
 }
-priv struct Hiss { at: u32 }
+struct Hiss { at: u32 }
 /// From 0 to 1, always the same one after the other.
-priv fn Hiss.toss(mut d: Hiss) -> f32 {
+fn Hiss.toss(mut d: Hiss) -> f32 {
     d.at ^= d.at << 13
     d.at ^= d.at >> 17
     d.at ^= d.at << 5
@@ -234,6 +248,7 @@ priv fn sieved(mut v: Vec<f32>, low: f32, high: f32) {
 }
 /// One of them, for one ear. What comes after its end is its beginning.
 fn weather_sound(number: u64) -> Vec<f32> {
+    if number >= THUNDERS { return thunder_sound(number) }
     let what = (number - WEATHERED) / 2
     let inside = (number - WEATHERED) % 2 == 1
     let over: u64 = 24_000
