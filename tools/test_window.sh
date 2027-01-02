@@ -24,6 +24,14 @@ model="$PWD/build/beemodel"
 differs() { [[ "$(compare -metric AE "$1" "$2" null: 2>&1 || true)" -gt 10000 ]]; }
 differs build/model.ppm build/turned.ppm || fail "a drag did not turn the model"
 echo "ok: a model without a window"
+# The dialog with the settings, by its tabs; the preferences tell what was chosen.
+rm -f build/settings_kept
+said="$("$model" --preferences build/settings_kept --do "click Edit; click Settings…; wait 1; click Light; click Sound; wait 1; click Atlas TTS; click Mute; run app.settings page=Pictures; wait 1; click Processor; run app.settings page=Assistant; wait 1; click Haiku; wait 1; dump; click Close; wait 1; dump")"
+[[ "$(grep -c '^tab "Look" ' <<<"$said")" == 2 && "$(grep -c '^button "Close" ' <<<"$said")" == 1 ]] || fail "the settings don't open, or don't close"
+for l in "theme Light" "speech Atlas" "render CPU" "assistant 1 3 true"; do grep -qx "$l" build/settings_kept || fail "a setting isn't kept: $l"; done
+grep -q '^volume .* off$' build/settings_kept || fail "Mute isn't kept"
+grep -q '^spot "Version" ' <<<"$said" || fail "the version isn't shown"
+echo "ok: the settings in their dialog are kept"
 
 p=wlr-virtual-pointer-unstable-v1
 wayland-scanner client-header tools/pointer/$p.xml build/$p.h; wayland-scanner private-code tools/pointer/$p.xml build/$p.c
@@ -66,6 +74,16 @@ sleep 1; grim build/model_turned.png
 [[ "$(colours build/model_window.png 1000x700+10+80)" -gt 500 ]] || fail "there is no model in the window"
 differs build/model_window.png build/model_turned.png || fail "a drag in the window did not turn the model"
 echo "ok: a model in a window, and a drag turns it"
+# The frame rate is there while it moves, and a dash again once it stands still.
+rate() { convert "$1" -crop 56x24+1090+776 +repage "$2"; }
+sleep 2; grim build/still.png
+build/pointer 1400 900  $(for k in $(seq 60); do echo "move $((300 + k * 4)) 300 wait 20"; done) & pointer_pid=$!
+sleep 1; grim build/moving.png; wait $pointer_pid
+sleep 3; grim build/still_again.png
+for n in still moving still_again; do rate build/$n.png build/rate_$n.png; done
+[[ "$(compare -metric AE build/rate_still.png build/rate_moving.png null: 2>&1 || true)" -gt 20 ]] || fail "no frame rate while it moves"
+[[ "$(compare -metric AE build/rate_still.png build/rate_still_again.png null: 2>&1 || true)" == 0 ]] || fail "the frame rate stays when nothing moves"
+echo "ok: the frame rate, while something moves"
 # The active one, moved with G and the pointer, until a click; then undone, so that nothing has to be saved.
 build/pointer 1400 900  move 400 700  wait 1500 & pointer_pid=$!
 sleep 1; wtype -s 100 -k g -s 100; wait $pointer_pid

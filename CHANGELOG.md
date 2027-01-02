@@ -2,6 +2,11 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.55.0] - 2027-01-02
+
+- The settings are in a dialog of their own, with tabs: Edit, Settings. Look has the theme, the accent and the size; Sound the volume, the program that speaks and the permission for music; Pictures who makes them; Assistant what it may do, its model and what it hears. They were in Properties, View before, or spread over the window. `run app.settings page=Sound` opens a page.
+- At the bottom of the window, on the right, are the frame rate and the version. The window only draws while something moves or changes, so the frame rate is a dash while all stands still.
+
 ## [0.54.0] - 2027-01-01
 
 Faster, with the same pictures to the last dot. `./run.sh speed` measures it on your own computer.
