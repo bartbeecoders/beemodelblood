@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What the build needs on Ubuntu 24.04, and with "test" also what tools/test_window.sh needs. Run it as root.
+# What the build needs on Ubuntu 24.04, and with "test" also what tools/test_window.sh and test_screens.sh need. Run it as root.
 set -euo pipefail
 apt-get update -qq
 apt-get install -y clang-19 lld-19 glslc libwayland-dev libxkbcommon-dev libfontconfig-dev libvulkan-dev

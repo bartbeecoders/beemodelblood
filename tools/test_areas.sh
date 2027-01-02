@@ -37,6 +37,34 @@ said="$(do_it --layout "$tmp/desk" --do "run app.areas")"
 [[ "$(areas 1)" == *"area 2 Properties area 3 Properties" ]] || fail "it isn't kept: $(cat desk) --- $said"
 echo "ok: an area shows another editor, and that is kept"
 
+# ---- windows of their own: another window's places begin at 20000 for the first, 40000 for the second, and so on
+apart() { grep -E '^window ' <<<"$said" | sed -n "${1}p"; }
+sum() { md5sum <"$1" | cut -d' ' -f1; }
+said="$(do_it --do "move 1100 100; click Own window; run app.areas; shot main.ppm; shot_room 1 one.ppm; dump; close_room 1; run app.areas; try shot_room 1 gone.ppm")"
+[[ "$(areas 1)" == "$usual" && "$(apart 1)" == "window 1 959 748 area 100001 3D_View | 1 beside 0.75 first 2 3 | Modeling" ]] || fail "the view in a window of its own: $said"
+[[ "$(areas 2)" == "beside 0.75 area 1 3D_View $usual" && -z "$(apart 2)" && "$(head -c 15 one.ppm | tr '\n' ' ')" == "P6 959 748 255 " && ! -e gone.ppm ]] || fail "closing its window puts it back: $said"
+grep -qE '^menu "Editor 100001" 3D View \[200[0-9]+ ' <<<"$said" || fail "its places: $said"
+# By its menu, by dragging its head out of the window, by the menu View and by commands; and back by the button, all, and one by one.
+said="$(do_it --do "click Editor 2; click Own window; wait 1; run app.areas; click Back to the main window; wait 1; run app.areas; move 1100 42; press left; move 1120 80; move 1400 200; release left; wait 1; run app.areas; click View; click In its own window; click Assistant; wait 1; run app.areas; run app.untear all=true; run app.areas; move 1100 42; press left; move 1120 80; move 600 300; release left; run app.areas; try app.untear")"
+[[ "$(apart 1)" == "window 1 319 268 area 100001 Outliner | 2 below 0.36 first 3 | Modeling" && "$(areas 2)" == "beside 0.75 area 1 3D_View $usual" && "$(apart 2)" == "$(apart 1)" && "$(apart 4)" == "window 2 800 600 area 200001 Assistant | - | -" && "$(areas 5)" == "$(areas 2)" && "$(areas 6)" == "$(areas 2)" && -z "$(apart 5)" ]] || fail "torn off and put back: $said"
+has "there is no other window"
+# What is done in one shows in the others: a click in the view, G there, and a number in Properties.
+said="$(do_it --do "run app.tear editor=\"3D View\"; run app.tear editor=Properties; wait 1; shot_room 1 b0.ppm; dump; move 20638 393; press left; release left; wait 1; dump; click Location X; key ctrl+a; type 3; key Enter; wait 1; shot_room 1 b1.ppm; run scene.list; size_room 1 500x400 2; wait 1; shot_room 1 b2.ppm; dump")"
+[[ "$(sum b0.ppm)" != "$(sum b1.ppm)" && "$(head -c 15 b2.ppm | tr '\n' ' ')" == "P6 1000 800 255" ]] || fail "one window has what another does: $said"
+grep -qE '^field "Name" Sphere \[400' <<<"$said" || fail "a click in the view of another window: $said"
+[[ "$(line Sphere 1)" == *"at=3.000,"* ]] || fail "a number in another window: $said"
+# They are split, stay with another page, come back to their own, and are there the next time; what is damaged is left out.
+said="$(do_it --layout "$tmp/apart" --do "run app.tear editor=Outliner; wait 1; move 20100 150; run app.split below=true; click Page Film; run app.areas; close")"
+[[ "$(areas 1)" == *"10 Film $usual" && "$(apart 1)" == "window 1 319 268 below 0.5 area 100001 Outliner area 100002 Outliner | 2 below 0.36 first 3 | Modeling" ]] || fail "split, and another page: $said"
+said="$(do_it --layout "$tmp/apart" --do "wait 1; run app.areas; dump; close_room 1; run app.areas; click Page Modeling; run app.areas")"
+grep -qE '^field "Find" +\[200' <<<"$said" && [[ -n "$(apart 1)" && "$(areas 3)" == "beside 0.75 area 1 3D_View $usual" ]] || fail "the windows aren't kept: $(cat apart) --- $said"
+sed -i 's/^window .*/window 1 319 268 area 7 Outliner | - | -\nwindow 99 1 1 area 9900001 Outliner | - | -\nwindow 2 NaN 5 area 200001 Outliner | - | -\nwindow/' apart
+said="$(do_it --layout "$tmp/apart" --do "run app.areas")"; [[ -n "$(areas 1)" && -z "$(apart 1)" ]] || fail "damaged windows: $said"
+# Not more than eight; the last area of the main window stays there.
+said="$(do_it --do "$(for _ in 1 2 3 4 5 6 7 8; do printf 'run app.tear editor=Script; '; done) try app.tear editor=Script; wait 1; shot_room 8 eight.ppm; run app.areas; run app.untear all=true; move 300 300; key ctrl+Space; run app.tear; run app.tear; run app.tear; run app.tear; run app.areas")"
+has "there are too many windows"; [[ -s eight.ppm && "$(areas 2)" == "area "* && -n "$(apart 12)" ]] || fail "many windows: $said"
+echo "ok: areas go into windows of their own and come back"
+
 # ---- pages: each has its areas, its tab in Properties, its shading and its tool
 chosen() { grep -E '^tab "Page [^"]*" true' <<<"$said" | sed -n "${1}p" | sed 's/^tab "Page \([^"]*\)".*/\1/'; }
 tab_of() { grep -E "^tab \"$1\" true" <<<"$said" | wc -l; }

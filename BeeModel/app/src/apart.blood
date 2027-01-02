@@ -1,0 +1,252 @@
+/// Areas in windows of their own, as for a second screen: torn off from the main window, and put back into it. Each of these windows has
+/// areas as the main one has, that can be split too, and stays when another page is shown.
+namespace beemodel
+
+/// The areas of window 2 have numbers from 2 * `APART` on, so that none is there twice.
+priv const APART: u32 = 100_000
+priv const OWN_LEAST: (f32, f32) = (240.0, 160.0)
+const NO_MORE: str = "there are too many windows"
+
+/// A window besides the main one. `id` is its number for the shell.
+struct Apart {
+    id: u32
+    areas: bee_ui.Areas
+    /// How large it is, in points.
+    w: f32
+    h: f32
+    /// Where its first area was, unless that came from nowhere.
+    home: Option<Home> = .None
+}
+/// The name of the page, the number that the area had there, and what was around it.
+struct Home { page: str, area: u32, hole: bee_ui.Hole }
+
+fn is_apart(a: bee_ui.Area) -> bool { bee_ui.room_of(a.rect.x) > 0 }
+/// Which of `apart` an area is in; `None`: the main window has it, or nobody.
+fn Desk.apart_of(d: Desk, area: u32) -> Option<u64> { d.apart.find_index({ o => o.areas.has(area) }) }
+fn Desk.set_kind(mut d: Desk, area: u32, kind: u32) { if d.apart_of(area) is .Some(k) { d.apart[k].areas.set_kind(area, kind) } else { d.areas.set_kind(area, kind) } }
+fn Desk.split(mut d: Desk, area: u32, down: bool, at: f32) -> Option<u32> { if d.apart_of(area) is .Some(k) { d.apart[k].areas.split(area, down, at) } else { d.areas.split(area, down, at) } }
+fn Desk.toggle_full(mut d: Desk, area: u32) { if d.apart_of(area) is .Some(k) { d.apart[k].areas.toggle_full(area) } else { d.areas.toggle_full(area) } }
+/// Ends what is dragged at their edges and corners.
+fn Desk.cancel(mut d: Desk) {
+    d.areas.cancel()
+    for k in 0..d.apart.len() { d.apart[k].areas.cancel() }
+}
+/// The areas with this editor that can be seen: those of the page that is shown, and in the windows.
+fn Desk.in_sight(d: Desk, kind: u32) -> Vec<u32> {
+    let out = d.areas.with_kind(kind)
+    for o in d.apart { for id in o.areas.with_kind(kind) { out.push(id) } }
+    out
+}
+/// The largest view of the main window, or else whatever is there: to put something beside it.
+fn Desk.roomiest(d: Desk) -> Option<bee_ui.Area> {
+    let best: Option<bee_ui.Area> = .None
+    for a in d.shown {
+        if is_apart(a) { continue }
+        let better = if best is .Some(b) { a.kind == VIEW && (b.kind != VIEW || a.rect.w * a.rect.h > b.rect.w * b.rect.h) } else { true }
+        if better { best = .Some(a) }
+    }
+    best
+}
+
+/// What they show, and how large they are, for the shell.
+fn Desk.rooms(d: Desk) -> Vec<bee_shell.Room> {
+    let out: Vec<bee_shell.Room> = []
+    for o in d.apart {
+        let names = ""
+        for k in 0..EDITORS.len() { if !o.areas.with_kind(k.to_u32()).is_empty() {
+            if !names.is_empty() { names.push(", ") }
+            names.push(EDITORS[k])
+        } }
+        out.push(bee_shell.Room { id: o.id, title: "$names - BeeModel", w: o.w, h: o.h, deep: !o.areas.with_kind(VIEW).is_empty() })
+    }
+    out
+}
+fn Desk.sized(mut d: Desk, id: u32, w: f32, h: f32) { if d.apart.find_index({ o => o.id == id }) is .Some(k) { d.apart[k].w = w; d.apart[k].h = h } }
+/// After those of the main window: where the areas in the others are.
+fn place_apart(mut m: Model, mut u: bee_ui.Ui) {
+    m.desk.rooms = u.draw.rooms.clone()
+    for k in 0..m.desk.apart.len() {
+        let id = m.desk.apart[k].id.to_u64()
+        // One that was wanted just now has no place before the next pass.
+        if id >= m.desk.rooms.len() || m.desk.rooms[id].rect.w <= 0.0 { continue }
+        let r = m.desk.rooms[id].rect
+        u.in_room(r.x)
+        for a in m.desk.apart[k].areas.show(mut u, r) { m.desk.shown.push(a) }
+    }
+    u.in_room(0.0)
+}
+/// While a page covers the main window the others wait.
+fn rest_apart(mut m: Model, mut u: bee_ui.Ui, why: str) {
+    for k in 1..u.draw.rooms.len() {
+        let r = u.draw.rooms[k].rect
+        if r.w <= 0.0 { continue }
+        u.in_room(r.x)
+        u.draw.rect(r, 0.0, u.theme.panel)
+        u.cover(r)
+        u.text_fit(bee_ui.Rect.new(r.x + 12.0, r.y + 10.0, (r.w - 24.0).max(0.0), 20.0), why, u.theme.dim)
+    }
+    u.in_room(0.0)
+}
+
+priv fn free_id(d: Desk) -> Option<u32> {
+    for id in 1..bee_window.ROOMS + 1 { if d.apart.find_index({ o => o.id == id }).is_none() { return .Some(id) } }
+    .None
+}
+/// An area of the main window goes into a window of its own. The last one stays, and another of its kind opens.
+fn tear_off(mut m: Model, area: u32) -> Result<str, str> {
+    let .Some(id) = free_id(m.desk) else { return .Err(NO_MORE) }
+    let .Some(a) = m.desk.shown.find({ o => o.id == area }) else { return .Err("there is no such area") }
+    if is_apart(a) { return .Err("it is in a window of its own already") }
+    let new = id * APART + 1
+    let size = (a.rect.w.max(OWN_LEAST.0), a.rect.h.max(OWN_LEAST.1))
+    take_along(mut m, area, new)
+    let page = m.desk.pages[m.desk.page].name.clone()
+    let home: Option<Home> = if m.desk.areas.take(area) is .Some(hole) { .Some(Home { page, area, hole }) } else { .None }
+    m.desk.apart.push(Apart { id, areas: bee_ui.Areas.one(new, a.kind), w: size.0, h: size.1, home })
+    if m.desk.main == area { m.desk.main = new }
+    .Ok("")
+}
+/// How a view sees the scene, and which tab Properties shows, for another area.
+priv fn take_along(mut m: Model, from: u32, to: u32) {
+    if m.desk.tabs.lookup(from) is .Some(t) { m.desk.tabs.insert(to, t) }
+    if m.doc.ed.eye_of(from) is .Some(e) {
+        let w = m.doc.ed.w
+        let h = m.doc.ed.h
+        m.doc.ed.look_by(to, w, h)
+        m.doc.ed.see_as(e)
+        m.doc.ed.look_by(m.desk.main, w, h)
+        m.view.changed()
+    }
+}
+/// A window with an editor that the main one needn't show.
+priv fn open_apart(mut m: Model, kind: u32) -> Result<str, str> {
+    for a in m.desk.shown { if a.kind == kind && !is_apart(a) { return tear_off(mut m, a.id) } }
+    let .Some(id) = free_id(m.desk) else { return .Err(NO_MORE) }
+    let size = if kind == OUTLINER || kind == PROPERTIES || kind == STEPS { (360.0f32, 640.0f32) } else if has_keys(kind) || kind == FILM || kind == DEEDS { (1000.0f32, 360.0f32) } else { (800.0f32, 600.0f32) }
+    m.desk.apart.push(Apart { id, areas: bee_ui.Areas.one(id * APART + 1, kind), w: size.0, h: size.1 })
+    .Ok("")
+}
+/// A window goes, and what was torn off comes back to where it was, if that is free; or else beside the largest view, if the page that is
+/// shown has none of its kind. One that was opened as a window just closes.
+fn put_back(mut m: Model, id: u32) {
+    let .Some(k) = m.desk.apart.find_index({ o => o.id == id }) else { return }
+    let .Some(o) = (try m.desk.apart.remove(k)).ok() else { return }
+    let all = o.areas.layout(bee_ui.Rect.new(0.0, 0.0, 1000.0, 1000.0))
+    let first = all[0]
+    // Another one fills it, or the first was closed: what is there now is what comes back.
+    let back = first.id
+    if o.home is .Some(h) && m.desk.pages.find_index({ p => p.name == h.page }) is .Some(i) {
+        let here = i == m.desk.page
+        let there = if here { m.desk.areas.has(h.area) } else { m.desk.pages[i].areas.has(h.area) }
+        // The page was laid out anew since, and has it.
+        if there { return }
+        let done = if here { m.desk.areas.put_back(h.hole, h.area, first.kind) } else { m.desk.pages[i].areas.put_back(h.hole, h.area, first.kind) }
+        if done {
+            if here {
+                take_along(mut m, back, h.area)
+                if m.desk.main == back { m.desk.main = h.area }
+                m.desk.refit()
+            } else {
+                if m.desk.tabs.lookup(back) is .Some(t) { m.desk.pages[i].tabs.insert(h.area, t) }
+                m.doc.ed.say("${EDITORS[first.kind.to_u64()]} is back on the page ${h.page}", false)
+            }
+            return
+        }
+    }
+    if o.home.is_none() || !m.desk.areas.with_kind(first.kind).is_empty() { return }
+    let .Some(best) = m.desk.roomiest() else { return }
+    if m.desk.areas.split(best.id, false, 0.7) is .Some(new) {
+        m.desk.areas.set_kind(new, first.kind)
+        take_along(mut m, back, new)
+    }
+}
+/// If all is as the page comes, it follows the width of the window again.
+priv fn Desk.refit(mut d: Desk) {
+    let wide = d.all.w
+    if bee_ui.Areas.read(standard(d.plan(), wide), EDITORS) is .Some(a) {
+        let text = a.write(EDITORS)
+        if d.areas.write(EDITORS) == text { d.fitted = .Some((wide, text)) }
+    }
+}
+/// What was chosen in the heads and menus of areas, once all are shown.
+fn tear_and_mend(mut m: Model, mut u: bee_ui.Ui) {
+    if std.mem.take(mut m.desk.areas.torn) is .Some(id) {
+        if tear_off(mut m, id) is .Err(why) { m.doc.ed.say(why, true) }
+        u.again = true
+    }
+    let gone: Option<u32> = .None
+    for k in 0..m.desk.apart.len() { if std.mem.take(mut m.desk.apart[k].areas.torn).is_some() { gone = .Some(m.desk.apart[k].id) } }
+    if gone is .Some(id) {
+        put_back(mut m, id)
+        u.again = true
+    }
+}
+/// `app.tear` and `app.untear`.
+fn apart_order(mut m: Model, id: str, editor: str, every: bool) -> Result<str, str> {
+    if id == "app.tear" {
+        if EDITORS.find_index({ n => n == editor }) is .Some(k) { return open_apart(mut m, k.to_u32()) }
+        return tear_off(mut m, m.desk.here)
+    }
+    if m.desk.apart.is_empty() { return .Err("there is no other window") }
+    if every { while !m.desk.apart.is_empty() { put_back(mut m, m.desk.apart[0].id) } } else {
+        // The one under the pointer, or the only one.
+        let k = m.desk.apart_of(m.desk.here)
+        if k.is_none() && m.desk.apart.len() > 1 { return .Err("point at one of the windows, or say all=true") }
+        put_back(mut m, m.desk.apart[k ?? 0].id)
+    }
+    .Ok("")
+}
+/// In the menu View.
+fn apart_items(mut m: Model, mut u: bee_ui.Ui) {
+    for k in 0..EDITORS.len() {
+        u.picture(PICTURES[k])
+        if u.item("${EDITORS[k]}##apart", "") { let _ = m.run(u, "app.tear editor=\"${EDITORS[k]}\"") }
+    }
+    u.group("")
+    if u.item_if("All back to the main window", "", !m.desk.apart.is_empty(), false) { let _ = m.run(u, "app.untear all=true") }
+}
+
+// ---- as text
+/// A line for each window: its number, its size, its areas, where the first was, and on which page.
+fn Desk.kept_apart(d: Desk) -> str {
+    let out = ""
+    for o in d.apart {
+        let hole = "-"
+        let page = "-"
+        if o.home is .Some(h) {
+            hole = "${h.area} ${if h.hole.down { "below" } else { "beside" }} ${h.hole.at} ${if h.hole.first { "first" } else { "second" }}"
+            for b in h.hole.beside { hole.push(" $b") }
+            page = h.page.clone()
+        }
+        out.push("window ${o.id} ${o.w.round().to_i32()} ${o.h.round().to_i32()} ${o.areas.write(EDITORS).trim()} | $hole | $page\n")
+    }
+    out
+}
+/// One of those lines. What is damaged is left out.
+fn Desk.read_apart(mut d: Desk, line: str) {
+    let parts = line.split(" | ")
+    if parts.len() < 3 { return }
+    let words = std.text.split_whitespace(parts[0])
+    if words.len() < 5 { return }
+    let id = std.num.parse_u32(words[1]) ?? 0
+    let w = std.num.parse_f32(words[2]) ?? 0.0
+    let h = std.num.parse_f32(words[3]) ?? 0.0
+    if id == 0 || id > bee_window.ROOMS || d.apart.find_index({ o => o.id == id }).is_some() || !(w >= 1.0 && w <= 8192.0 && h >= 1.0 && h <= 8192.0) { return }
+    let text = ""
+    for k in 4..words.len() { text.push("${words[k]} ") }
+    let .Some(areas) = bee_ui.Areas.read(text, EDITORS) else { return }
+    for a in areas.layout(bee_ui.Rect.new(0.0, 0.0, 1000.0, 1000.0)) { if a.id / APART != id { return } }
+    // The name of a page can have anything in it.
+    let from = parts[0].len() + parts[1].len() + 6
+    let home = home_of(parts[1], line[from..])
+    d.apart.push(Apart { id, areas, w, h, home })
+}
+priv fn home_of(hole: str, page: str) -> Option<Home> {
+    let t = std.text.split_whitespace(hole)
+    if t.len() < 5 { return .None }
+    let .Some(area) = (try std.num.parse_u32(t[0])).ok() else { return .None }
+    let .Some(at) = (try std.num.parse_f32(t[2])).ok() else { return .None }
+    let beside: Vec<u32> = []
+    for k in 4..t.len() { if (try std.num.parse_u32(t[k])).ok() is .Some(b) { beside.push(b) } }
+    .Some(Home { page: page.trim().clone(), area, hole: bee_ui.Hole { down: t[1] == "below", at, first: t[3] == "first", beside } })
+}
