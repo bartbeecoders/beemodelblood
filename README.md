@@ -936,7 +936,7 @@ Snap and Steam put it; otherwise start BeeModel with `BEE_BLENDER=/path/to/blend
 The shots of a film are markers on the timeline, each with its camera, so Space plays the film in Blender as here. Keys stay keys, and modifiers that Blender has too can still be changed there. What bones, actions,
 physics and paths do is there frame by frame. Faces and shapes of a mesh are shape keys. The cartoon look is a group of nodes, for EEVEE, and ink is drawn by Freestyle, in pictures only.
 Afterwards BeeModel lists what Blender hasn't the same, such as fur, fog, rain and cards with text. A file that comes back into BeeModel has the same things, places and materials; people are bones and meshes
-then, and can't be given actions any more. `./run.sh toblender` hands the cartoon to Blender and opens it there. In a script: `run file.export path=film.blend`. `./run.sh blendout` tests it, and
+then, until `film.cast name=Mika` makes a character of them again. `./run.sh toblender` hands the cartoon to Blender and opens it there. In a script: `run file.export path=film.blend`. `./run.sh blendout` tests it, and
 what runs in Blender is `BeeModel/ops/blender/make.py`: run `tools/gen_make.py` after a change there.
 
 The page of File, Export… shows how large it is going to be. Afterwards BeeModel says what such a file couldn't hold, and what isn't closed or is inside out.

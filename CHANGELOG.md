@@ -2,6 +2,19 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.62.0] - 2027-01-02
+
+A scene or a whole film as a Blender file. `./run.sh toblender` hands the cartoon to your Blender and opens it there; Space plays it.
+
+- File, Export… has the kind Blender. The Blender that is on your computer, 4.2 or newer, writes the file, so it fits that version. Without one BeeModel says what to do; `BEE_BLENDER=/path/to/blender` names one that it doesn't find by itself.
+- Meshes, materials with their nodes and pictures, lights, cameras, the sky with its times of day, folders, bones and keys go along, and so do the modifiers that Blender has too, which can still be changed there. What bones, actions, physics and paths do is there frame by frame, and faces are shape keys.
+- The shots of a film are markers on the timeline, each with its camera, and the sound of the film is in it.
+- The cartoon look is a group of nodes for EEVEE, and ink is drawn by Freestyle, in pictures only.
+- What Blender hasn't the same is listed afterwards: fur, fog, rain, liquids that move, the rooms behind windows, cards with text and a few more.
+- Such a file comes back into BeeModel with the same things, places and materials. Somebody in it is bones and meshes then, until `film.cast name=Mika` makes a character of them again.
+- Scripts have `file.export path=film.blend`, and an AI that may use files can write one too.
+- Not yet: face shapes that come back in from Blender files, and strands of hair and fur.
+
 ## [0.60.0] - 2027-01-02
 
 Doors that open, and rooms that light the street. `./run.sh door` shows both: Mika leaves a house at night, by ready actions alone. Space plays it.
