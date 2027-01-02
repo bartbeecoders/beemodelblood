@@ -46,6 +46,9 @@ find)
     run_it --do "run app.find_test; run select.none; run app.find_test; run select.all; run app.find_test; run select.none; run object.add kind=Cube; run mesh.edit; run app.find_test; run mesh.level kind=Edges; run app.find_test; run mesh.level kind=Faces; run app.find_test"
     [[ "$(grep -c 'lines of the menus are found' <<<"$said")" == 6 ]] || fail "$said"
     run_it --do "run select.none; run object.add kind=Path; run mesh.edit; run app.find_test"; has "lines of the menus are found"
+    # What would follow the pointer is done at once, by a tenth of how large it is.
+    run_it --do "run select.none; run object.add kind=Cube; run mesh.edit; run mesh.level kind=Faces; run mesh.select_none; run mesh.select_facing way=0,0,1; key F3; type inset; key Enter; key F3; type extrude; key Enter; run edit.history"
+    has "Inset: Cube"; has "Extrude: Cube"
     # Another word for it; something in no menu; what is asked for; and what can't be done now.
     run_it --do "key F3; type copy; dump; key Escape; key F3; type modif bev; key Enter; run edit.history"
     [[ "$(grep -A1 '^field "Find" copy' <<<"$said" | tail -1)" == 'item "Duplicate" Object'* ]] || fail "copy isn't Duplicate: $said"
