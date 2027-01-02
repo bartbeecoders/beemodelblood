@@ -1,0 +1,138 @@
+/// Doors that somebody opens and shuts: the door gets keys for that, by `swing_doors`, and the hand goes along with its handle as far as it can, by `turns_door`.
+namespace bee_scene
+
+/// A hand on the handle of a door. `inside`: on that to the hall. `far`: how much is missing to reach it.
+@derive(Copy)
+struct Opens { act: u32, side: u64, inside: bool, turns: f32, far: f32 }
+/// More than this nobody bends for a handle.
+priv const BENDS: f32 = 0.55
+
+pub fn works_door(kind: u32) -> bool { kind == OPENS || kind == SHUTS }
+/// The frame at which the door begins to turn: until then the hand goes to the handle. It is open, or shut, when the action ends.
+priv fn turns_at(a: bee_files.Act, rate: f32) -> i32 { a.start + (rate * 0.6).min(a.length.to_f32() * 0.35).round().max(1.0).to_i32() }
+/// The building whose door an action is about.
+fn door_aim(s: Scene, a: bee_files.Act) -> Option<u64> { if works_door(a.kind) && aim_of(s, a) is .Some(i) && s.objects[i].building().is_some() { .Some(i) } else { .None } }
+/// The door of a building as it is at a frame, and where that building is then.
+priv fn door_then(s: Scene, i: u64, t: f32) -> Option<(Doorway, House, Mat4)> {
+    let .Some(k) = s.objects[i].building() else { return .None }
+    let p = house_of(s.objects[i].modifiers[k])
+    if s.objects[i].motion.of(DOOR) is .Some(n) { p.door = s.objects[i].motion.tracks[n].at(t).max(0.0).min(1.0) }
+    .Some((p.doorway(), p, place_then(s, i, t)))
+}
+priv fn Doorway.is_inside(d: Doorway, p: Vec3) -> bool { p.minus(d.wall.from).dot(d.wall.out) < -d.hole.deep }
+/// Where its handle is, as good as from both sides.
+fn knob_seen(s: Scene, i: u64, t: f32) -> Option<Vec3> { if door_then(s, i, t) is .Some(d) { .Some(d.2.point(d.0.knob(false))) } else { .None } }
+/// Where somebody stops who goes to a building: before its door, on the side on which they are. And how they are turned then.
+fn stop_at_door(s: Scene, b: Build, i: u64, from: Vec3, f: i32) -> Option<(Vec3, f32)> {
+    let .Some((d, p, to)) = door_then(s, i, f.to_f32()) else { return .None }
+    let .Some(back) = to.inverse() else { return .None }
+    let size = to.direction(Vec3.axis(2)).length().max(1.0e-6)
+    let shut = Doorway { open: 0.0, ..d }
+    let inside = d.is_inside(back.point(from))
+    let at = to.point(d.stand(p, inside, b.tall * b.k / size))
+    .Some((at, heading_of(to.point(shut.knob(inside)).minus(at))))
+}
+priv fn knob_wrist(b: Build, f: Figure, side: u64, knob: Vec3) -> (Vec3, Vec3) {
+    let dir = b.points_to(f, side, knob)
+    (knob.minus(dir.times(b.palm() * 1.1)), dir)
+}
+/// Which hand, and whether it gets there: to open a door that is at its beginning, and to shut one it takes the handle where that comes by.
+fn find_door(s: Scene, p: Part, a: bee_files.Act, home: Stance) -> Option<Opens> {
+    let .Some(i) = door_aim(s, a) else { return .None }
+    let t = turns_at(a, p.rate).to_f32()
+    let n = p.moves.len()
+    let fig = p.body(n, home, t)
+    let .Some((d, _, to)) = door_then(s, i, t) else { return .None }
+    let .Some(back) = to.inverse() else { return .None }
+    let inside = d.is_inside(back.point(fig.at))
+    let side = arm_for(a, if p.b.seen(fig, to.point(d.knob(inside))).x > 0.0 { 0 } else { 1 })
+    let far: f32 = 1.0e9
+    for k in 0..if a.kind == OPENS { 1u32 } else { 9u32 } {
+        let at = t + (act_end(a).to_f32() - t) * k.to_f32() / 8.0
+        let g = p.body(n, home, at)
+        if door_then(s, i, at) is .Some(o) { far = far.min(p.b.bend_for(g, [(side, knob_wrist(p.b, g, side, o.2.point(o.0.knob(inside))).0)]).1) }
+    }
+    .Some(Opens { act: a.id, side, inside, turns: t, far })
+}
+/// The hand goes to the handle, and along with it until that is too far away.
+fn turns_door(s: Scene, p: Part, a: bee_files.Act, f: Figure, at: i32, mut out: Vec<Goal>) {
+    let b: view Build = p.b
+    let t = at.to_f32()
+    let .Some(k) = p.opens.find_index({ o => o.act == a.id }) else { return }
+    let g = p.opens[k]
+    let .Some(i) = door_aim(s, a) else { return }
+    let .Some((d, _, to)) = door_then(s, i, t) else { return }
+    let knob = to.point(d.knob(g.inside))
+    let (wrist, dir) = knob_wrist(b, f, g.side, knob)
+    let by = b.bend_for(f, [(g.side, wrist)]).0.min(BENDS)
+    let less = b.lacks(if by > 0.0 { b.bent(f, b.seen(f, wrist), by) } else { f }, [(g.side, wrist)]) / (b.long_arm() * 0.9)
+    let w = smooth((t - a.start.to_f32()) / (g.turns - a.start.to_f32()).max(1.0)) * remains(a, t) * (1.0 - smooth(less))
+    if w > 0.0 { out.push(Goal { act: a.id, side: g.side, wrist, dir, w, leans: true, look: .Some(knob), most: BENDS }) }
+}
+
+// ---- what the door does
+/// The frames at which a door has keys because of these.
+fn door_spans(s: Scene, all: [bee_files.Player], i: u64) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for p in all { for a in p.acts { if door_aim(s, a) == .Some(i) { out.push((turns_at(a, s.film.rate), act_end(a))) } } }
+    out.sort_by({ (a: (i32, i32), b: (i32, i32)) -> Ordering => a.0.cmp(b.0) })
+    out
+}
+fn Scene.worked_doors(s: Scene, all: [bee_files.Player]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in all { for a in p.acts { if door_aim(s, a) is .Some(i) && !out.contains(i) { out.push(i) } } }
+    out
+}
+/// Gives doors their keys, in place of those that they had for what was done with them before. These go otherwise now.
+fn swing_doors(mut s: Scene, old: [bee_files.Player]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let doors = s.worked_doors(s.movie.players)
+    for i in s.worked_doors(old) { if !doors.contains(i) { doors.push(i) } }
+    let rate = s.film.rate
+    for i in doors {
+        let was = s.objects[i].motion.clone()
+        let t = Track { prop: DOOR }
+        if was.of(DOOR) is .Some(k) { t = was.tracks[k].clone() }
+        let spans = door_spans(s, old, i)
+        let acts: Vec<bee_files.Act> = []
+        for p in s.movie.players { for a in p.acts { if door_aim(s, a) == .Some(i) { acts.push(a) } } }
+        acts.sort_by({ (a: bee_files.Act, b: bee_files.Act) -> Ordering => if a.start != b.start { a.start.cmp(b.start) } else { a.id.cmp(b.id) } })
+        // How it was before anybody came.
+        let rest = s.objects[i].door() ?? 0.0
+        if !t.keys.is_empty() { rest = t.at(if !spans.is_empty() { spans[0].0 } else if !acts.is_empty() { turns_at(acts[0], rate) } else { 0 }.to_f32()) }
+        t.keys.retain({ q => !in_spans(spans, q.at) })
+        for a in acts {
+            let (from, to) = (turns_at(a, rate).to_f32(), act_end(a).to_f32())
+            let goal: f32 = if a.kind == OPENS { a.much.min(1.0) } else { 0.0 }
+            let before: Option<f32> = .None
+            for q in t.keys { if q.at <= from { before = .Some(q.value) } }
+            let v = before ?? rest
+            // One that is open already can only have been shut, if nothing else is known of it.
+            if before.is_none() && (v - goal).abs() < 0.02 { v = if a.kind == OPENS { 0.0 } else { 1.0 } }
+            t.keys.retain({ q => !(q.at >= from && q.at <= to) })
+            let third = (to - from) / 3.0
+            t.keys.push(Key { at: from, value: v, between: .Bezier, hand: .Free, left: [-third, 0.0], right: [third, 0.0] })
+            t.keys.push(Key { at: to, value: goal, between: .Linear, hand: .Free, left: [-third, 0.0], right: [third, 0.0] })
+            put_in_order(mut t)
+        }
+        let m = was.clone()
+        m.tracks.retain({ o => o.prop != DOOR })
+        let none = t.keys.is_empty()
+        if !none { m.tracks.push(move t) }
+        m.tracks.sort_by({ (a: Track, b: Track) -> Ordering => a.prop.cmp(b.prop) })
+        if m == was { continue }
+        let _ = s.set_motion(i, move m)
+        // Nobody works it any more.
+        if none && s.objects[i].door() != .Some(rest) {
+            s.touch_shape(i)
+            set_door(mut s.objects[i], rest)
+        }
+        out.push(i)
+    }
+    out
+}
+/// Somebody does something with one of these doors.
+fn works_any(s: Scene, p: bee_files.Player, doors: [u64]) -> bool {
+    for a in p.acts { if door_aim(s, a) is .Some(i) { for d in doors { if d == i { return true } } } }
+    false
+}

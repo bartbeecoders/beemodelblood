@@ -2,6 +2,16 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.58.0] - 2027-01-02
+
+Doors that open, and rooms that light the street. `./run.sh door` shows both: Mika leaves a house at night, by ready actions alone. Space plays it.
+
+- The door of every building turns on its hinge: Door, in Properties, Modifiers, from 0 to 1, with keys if you like. Wide doors of glass have two leaves. Behind it is a hall with a lamp, whose light falls on the steps when the door is open.
+- Two new actions, Open and Close: the hand goes to the handle and along with it as far as the arm reaches, and the door gets its keys by itself. Walk to a building now ends at its door, outside or in the hall, where the handle is in reach.
+- Rooms with the light on light what is before their windows, in Final pictures, in drafts and with the cartoon look. Those walls count that matter most in the picture, 24 at most. The night street of `./run.sh buildings` takes about 15% longer for it in a final picture and 10% in a draft, on the processor.
+- The steps before a door are three, so that small characters get up. Buildings in older files get a hall too.
+- `building.set name=House door=1`, `key.insert name=House what=Door value=1`, `action.add who=Mika act=Open to=House`; `building.list` tells where somebody stands to open each door.
+
 ## [0.57.0] - 2027-01-02
 
 Drafts by the graphics card.
