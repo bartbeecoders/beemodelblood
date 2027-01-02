@@ -23,6 +23,7 @@
 #   ./run.sh flow               somebody of thirteen basic shapes, the same as one smooth skin that follows when you move a shape, and a third one that walks: Space plays it
 #   ./run.sh gears              a motor that turns four gears by physics, and a nut that goes down a bolt: Space plays it, and Properties, Modifiers changes their teeth and sizes
 #   ./run.sh meadow             a hill with 10,000 tufts of grass, flowers, rocks and birches, a bench, and Mika for whom a way stays free: Space plays it, and Properties, Modifiers changes how many there are
+#   ./run.sh magnet             a cup for a table, a lantern for a roof and a wall for another wall, with the magnet on: click one, press G and point at where it goes
 #   ./run.sh weather            a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry: Shift+Space plays it, F12 makes a picture
 #   ./run.sh letters            words as solid letters: a title that falls letter by letter and bounces, and a shop with its name, a number on its door and a window that says it in Dutch too: Space plays it
 #   ./run.sh buildings          a street of ten buildings with lit rooms behind their windows, by day, at night, past the windows and as a cartoon: Space plays it
@@ -113,6 +114,7 @@
 #   ./run.sh lands              test landscapes, without a window (tools/test_land.sh)
 #   ./run.sh growing            test trees, bushes and ivy, without a window (tools/test_trees.sh)
 #   ./run.sh modelling          test bending, cages and other ways to model, without a window (tools/test_models.sh)
+#   ./run.sh snapping           test the magnet, and putting one thing on another, without a window (tools/test_magnet.sh)
 #   ./run.sh furs               test fur, hair and grass, without a window (tools/test_fur.sh)
 #   ./run.sh blurring           test motion blur in pictures and films, without a window (tools/test_blur.sh)
 #   ./run.sh checking           test the check and the repair of shots, by hand and by an AI, without a window (tools/test_checks.sh)
@@ -198,7 +200,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    bend | flow | gears | meadow | versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | photo | fog | weather | trees | fur | land | buildings | door | letters | mistakes | camera | cloth | soft | wind | rain | water | float | chest | characters | sets | actions | hands | words | robin | poses | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    bend | flow | gears | meadow | magnet | versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | photo | fog | weather | trees | fur | land | buildings | door | letters | mistakes | camera | cloth | soft | wind | rain | water | float | chest | characters | sets | actions | hands | words | robin | poses | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;
@@ -245,6 +247,7 @@ case "$what" in
     building) build_model; tools/test_buildings.sh ;;
     furs) build_model; tools/test_fur.sh ;;
     modelling) build_model; tools/test_models.sh ;;
+    snapping) build_model; tools/test_magnet.sh ;;
     driving) build_model; tools/test_paths.sh ;;
     blurring) build_model; tools/test_blur.sh ;;
     skies) build_model; tools/test_sky.sh ;;

@@ -1,0 +1,282 @@
+/// What a move can hold on to: the points, edges and faces that are seen near the pointer. All of the view is sorted into squares
+/// once, so that a pointer that moves only looks at what is near it.
+namespace bee_scene
+
+/// `Middle`: of an edge. `Any`: a point if one is near, else the middle of an edge, an edge, or the face under the pointer.
+@derive(Copy, Eq, Show)
+pub enum Hold { Any, Point, Edge, Middle, Face }
+/// A place to hold on to, and of which object it is. `out`: away from the face that it is on.
+@derive(Copy)
+pub struct Caught { pub at: Vec3, pub out: Option<Vec3> = .None, pub what: Hold, pub of: u64 }
+
+/// How wide a square is, in points of the view.
+const MAGNET_SQUARE: f32 = 16.0
+/// One object, as it was when the move began. `moves`: points that go along; or empty. `solid`: it hides what is behind it.
+priv struct Still { of: u64, mesh: Mesh, at: Vec<Vec3>, seen: Vec<Option<(f32, f32)>>, moves: Vec<bool>, solid: bool }
+priv struct LoneDot { dot: (f32, f32), at: Vec3, of: u64 }
+pub struct Magnet {
+    eye: Sight
+    across: u64
+    down: u64
+    priv there: Vec<Still>
+    /// The faces that may be in each square, as the number of the object and that of the face; and those that pass the eye, which may be anywhere.
+    priv squares: Vec<Vec<u64>>
+    priv wide: Vec<u64>
+    /// Lights and the like, and points without a face.
+    priv spots: Vec<LoneDot>
+}
+@derive(Copy)
+priv struct Place { off: f32, dot: (f32, f32), at: Vec3, deep: f32, of: u64 }
+
+priv fn squares_in(v: f32) -> u64 { (v / MAGNET_SQUARE).ceil().max(1.0).min(1000.0).to_u64() }
+/// The first square, and the one after the last.
+priv fn square_range(low: f32, high: f32, most: u64) -> (u64, u64) {
+    let last = most.to_f32() - 1.0
+    ((low / MAGNET_SQUARE).floor().max(0.0).min(last).to_u64(), (high / MAGNET_SQUARE).floor().max(0.0).min(last).to_u64() + 1)
+}
+priv fn dots_apart(a: (f32, f32), b: (f32, f32)) -> f32 { ((a.0 - b.0) * (a.0 - b.0) + (a.1 - b.1) * (a.1 - b.1)).sqrt() }
+priv fn same_eye(a: Sight, b: Sight) -> bool { a.w == b.w && a.h == b.h && a.eye == b.eye && a.target == b.target && a.distance == b.distance && a.unit == b.unit && a.flat == b.flat && a.near == b.near && a.axes.right == b.axes.right && a.axes.up == b.axes.up }
+
+/// `moving`: these objects aren't there. `part`: of this object only these points move, and its mesh counts as it is without its modifiers.
+pub fn Magnet.of(s: Scene, eye: Sight, moving: [u64], part: Option<(u64, Vec<u32>)>) -> Magnet {
+    let across = squares_in(eye.w)
+    let down = squares_in(eye.h)
+    let n = Magnet { eye, across, down, there: [], squares: Vec.filled(across * down, []), wide: [], spots: [] }
+    let goes: Vec<bool> = Vec.filled(s.objects.len(), false)
+    for i in moving { if i < goes.len() { goes[i] = true } }
+    let edges = s.cutters()
+    let within = s.in_skins()
+    for i in s.visible() {
+        if goes[i] || within[i] || s.is_unseen(i) { continue }
+        if s.objects[i].what != .Mesh {
+            add_spots(mut n, s, i, part)
+            continue
+        }
+        // A wall with a window in it that moves is whole; what else hangs on what moves goes along.
+        let k = s.objects[i].shown
+        let along = false
+        for m in s.objects[i].modifiers { if m.on && m.object is .Some(o) && o < goes.len() && goes[o] { if m.kind == BOOLEAN { k = s.objects[i].mesh } else { along = true } } }
+        if along { continue }
+        let moves: Vec<bool> = []
+        if part is .Some(p) && s.objects[p.0].mesh == s.objects[i].mesh {
+            k = s.objects[i].mesh
+            moves = Vec.filled(s.meshes[k].points.len(), false)
+            for q in p.1 { if q.to_u64() < moves.len() { moves[q.to_u64()] = true } }
+        }
+        add_still(mut n, s, i, k, move moves, !edges[i])
+    }
+    n
+}
+/// Whether it is still right for this view.
+pub fn Magnet.fits(n: Magnet, eye: Sight) -> bool { same_eye(n.eye, eye) }
+
+priv fn add_spots(mut n: Magnet, s: Scene, i: u64, part: Option<(u64, Vec<u32>)>) {
+    let o = s.objects[i]
+    if o.is_bone() || o.is_expression() { return }
+    if !o.is_dotted() {
+        add_spot(mut n, o.place.point(Vec3.zero()), i)
+        return
+    }
+    let m: view Mesh = s.meshes[o.mesh]
+    for k in 0..m.points.len() {
+        if part is .Some(p) && s.objects[p.0].mesh == o.mesh && p.1.contains(k.to_u32()) { continue }
+        add_spot(mut n, o.place.point(m.points[k]), i)
+    }
+}
+priv fn add_spot(mut n: Magnet, at: Vec3, of: u64) { if n.eye.pixel(at) is .Some(dot) { n.spots.push(LoneDot { dot, at, of }) } }
+priv fn add_still(mut n: Magnet, s: Scene, i: u64, k: u64, move moves: Vec<bool>, solid: bool) {
+    let m: view Mesh = s.meshes[k]
+    let at = [s.objects[i].place.point(p) for p in m.points]
+    let seen = [n.eye.pixel(p) for p in at]
+    let used: Vec<bool> = Vec.filled(at.len(), false)
+    let me = n.there.len() << 32
+    for f in 0..m.count() {
+        let low: (f32, f32) = (std.f32.INFINITY, std.f32.INFINITY)
+        let high: (f32, f32) = (-std.f32.INFINITY, -std.f32.INFINITY)
+        let whole = true
+        for c in face(m, f) {
+            used[c.to_u64()] = true
+            if seen[c.to_u64()] is .Some(d) {
+                low = (low.0.min(d.0), low.1.min(d.1))
+                high = (high.0.max(d.0), high.1.max(d.1))
+            } else { whole = false }
+        }
+        if !whole {
+            if low.0 < std.f32.INFINITY { n.wide.push(me | f) }
+            continue
+        }
+        if !(high.0 >= 0.0 && high.1 >= 0.0 && low.0 <= n.eye.w && low.1 <= n.eye.h) { continue }
+        let x = square_range(low.0, high.0, n.across)
+        let y = square_range(low.1, high.1, n.down)
+        for j in y.0..y.1 { for l in x.0..x.1 { n.squares[j * n.across + l].push(me | f) } }
+    }
+    for p in 0..at.len() { if !used[p] && (moves.is_empty() || !moves[p]) { add_spot(mut n, at[p], i) } }
+    n.there.push(Still { of: i, mesh: s.meshes[k].clone(), at, seen, moves, solid })
+}
+
+/// Where a move can hold on to, not farther than `far` points of the view from the pointer: only what is seen there, unless one looks `through`.
+pub fn Magnet.seek(n: Magnet, x: f32, y: f32, far: f32, what: Hold, through: bool) -> Option<Caught> {
+    if !(x.is_finite() && y.is_finite()) { return .None }
+    if what == .Any {
+        for w in [Hold.Point, Hold.Middle, Hold.Edge] { if n.seek(x, y, if w == .Edge { far * 0.6 } else { far }, w, through) is .Some(h) { return .Some(h) } }
+        return n.seek(x, y, far, .Face, through)
+    }
+    let faces = faces_near(n, x, y, if what == .Face { 0.5 } else { far + 2.0 })
+    let ray = n.eye.ray(x, y)
+    if what == .Face {
+        let .Some(h) = solid_at(n, faces, ray, (x, y), std.f32.INFINITY) else { return .None }
+        // On the plane of the face to the last digit, and not only as near as the ray gets.
+        let p = ray.at(h.0)
+        let out = if h.1.dot(ray.dir) > 0.0 { h.1.times(-1.0) } else { h.1 }
+        return .Some(Caught { at: p.minus(out.times(p.minus(h.2).dot(out))), out: .Some(out), what, of: h.3 })
+    }
+    // Of those at one place of the view only the one nearest to the eye counts: it hides the others.
+    let g = Sieve { x, y, far, wide: (far * 2.0).to_u64() + 3, through, best: [] }
+    g.best = Vec.filled(if through { 1 } else { g.wide * g.wide }, .None)
+    if what == .Point { for p in n.spots { g.add(p.dot, p.at, n.eye, p.of) } }
+    for id in faces {
+        let t: view Still = n.there[id >> 32]
+        let c = face(t.mesh, id & 0xffff_ffff)
+        for i in 0..c.len() {
+            let a = c[i].to_u64()
+            let b = c[(i + 1) % c.len()].to_u64()
+            if what == .Point {
+                if t.seen[a] is .Some(d) && !moves_too(t, a) { g.add(d, t.at[a], n.eye, t.of) }
+                continue
+            }
+            if moves_too(t, a) || moves_too(t, b) { continue }
+            // Both of its ends far off on one side: so is all of it.
+            if t.seen[a] is .Some(p) && t.seen[b] is .Some(q) && (p.0.max(q.0) < x - far || p.0.min(q.0) > x + far || p.1.max(q.1) < y - far || p.1.min(q.1) > y + far) { continue }
+            let at = if what == .Middle { t.at[a].plus(t.at[b]).times(0.5) } else { nearest_to(t.at[a], t.at[b], ray) }
+            if n.eye.pixel(at) is .Some(d) { g.add(d, at, n.eye, t.of) }
+        }
+    }
+    let found = [p ?? NOWHERE for p in g.best if p.is_some()]
+    found.sort_by({ a, b => if a.off < b.off { .Less } else if a.off > b.off { .Greater } else { .Equal } })
+    let best: Option<Place> = .None
+    for f in found {
+        if best is .Some(b) {
+            // Right beside it there can be one before it.
+            if f.off > b.off + 1.5 { break }
+            if f.deep >= b.deep || dots_apart(f.dot, b.dot) > 1.5 { continue }
+        }
+        if !through {
+            let to = n.eye.ray(f.dot.0, f.dot.1)
+            if solid_at(n, faces, to, f.dot, f.at.minus(to.from).dot(to.dir) * 0.999 - 1.0e-4).is_some() { continue }
+        }
+        best = .Some(f)
+    }
+    if best is .Some(b) { .Some(Caught { at: b.at, what, of: b.of }) } else { .None }
+}
+const NOWHERE: Place = Place { off: 0.0, dot: (0.0, 0.0), at: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, deep: 0.0, of: 0 }
+priv fn moves_too(t: Still, p: u64) -> bool { !t.moves.is_empty() && t.moves[p] }
+/// Each once.
+priv fn faces_near(n: Magnet, x: f32, y: f32, around: f32) -> Vec<u64> {
+    let all = n.wide.clone()
+    let i = square_range(x - around, x + around, n.across)
+    let j = square_range(y - around, y + around, n.down)
+    for b in j.0..j.1 { for a in i.0..i.1 { for f in n.squares[b * n.across + a] { all.push(f) } } }
+    all.sort_by({ (p: u64, q: u64) -> Ordering => if p < q { .Less } else if p > q { .Greater } else { .Equal } })
+    let out: Vec<u64> = []
+    for f in all { if out.is_empty() || out[out.len() - 1] != f { out.push(f) } }
+    out
+}
+/// The nearest at each dot of the view around the pointer; or, for one who looks through, the nearest to the pointer.
+priv struct Sieve { x: f32, y: f32, far: f32, wide: u64, through: bool, best: Vec<Option<Place>> }
+priv fn Sieve.add(mut g: Sieve, dot: (f32, f32), at: Vec3, eye: Sight, of: u64) {
+    let off = dots_apart(dot, (g.x, g.y))
+    if !(off <= g.far) { return }
+    let k: u64 = if g.through { 0 } else { (dot.1 - (g.y - g.far).floor()).to_u64() * g.wide + (dot.0 - (g.x - g.far).floor()).to_u64() }
+    if k >= g.best.len() { return }
+    let deep = -at.minus(eye.eye).dot(eye.axes.back)
+    if g.best[k] is .Some(b) && (if g.through { off >= b.off } else { deep >= b.deep }) { return }
+    g.best[k] = .Some(Place { off, dot, at, deep, of })
+}
+/// Where a piece of a line is nearest to a ray.
+priv fn nearest_to(a: Vec3, b: Vec3, ray: Ray) -> Vec3 {
+    let u = b.minus(a)
+    let w = a.minus(ray.from)
+    let uu = u.dot(u)
+    let ud = u.dot(ray.dir)
+    let k = uu - ud * ud
+    a.plus(u.times(if k > uu * 1.0e-9 { ((ud * w.dot(ray.dir) - u.dot(w)) / k).max(0.0).min(1.0) } else { 0.0 }))
+}
+/// The nearest of these faces on a ray that is less than `most` away: how far, its direction, a point of it, and whose it is. With a limit, any.
+priv fn solid_at(n: Magnet, faces: [u64], ray: Ray, dot: (f32, f32), most: f32) -> Option<(f32, Vec3, Vec3, u64)> {
+    let best: Option<(f32, Vec3, Vec3, u64)> = .None
+    let least = most
+    let cut: Vec<[u32; 3]> = []
+    for id in faces {
+        let t: view Still = n.there[id >> 32]
+        if !t.solid { continue }
+        let c = face(t.mesh, id & 0xffff_ffff)
+        // On which sides of the pointer its points are: all on one, and it isn't there.
+        let out: u8 = 15
+        let along = false
+        for p in c {
+            if moves_too(t, p.to_u64()) { along = true }
+            out = out & (if t.seen[p.to_u64()] is .Some(d) { (if d.0 > dot.0 + 0.01 { 1u8 } else if d.0 < dot.0 - 0.01 { 2u8 } else { 0u8 }) | (if d.1 > dot.1 + 0.01 { 4u8 } else if d.1 < dot.1 - 0.01 { 8u8 } else { 0u8 }) } else { 0u8 })
+        }
+        if along || out != 0 || c.len() < 3 { continue }
+        cut.clear()
+        let _ = t.mesh.cut(id & 0xffff_ffff, mut cut)
+        for k in cut {
+            let a = t.at[c[k[0].to_u64()].to_u64()]
+            let b = t.at[c[k[1].to_u64()].to_u64()]
+            let d = t.at[c[k[2].to_u64()].to_u64()]
+            let .Some(far) = crossed_at(a, b, d, ray) else { continue }
+            if far >= least { continue }
+            least = far
+            best = .Some((far, b.minus(a).cross(d.minus(a)).unit(), a, t.of))
+            if most < std.f32.INFINITY { return best }
+        }
+    }
+    best
+}
+/// How far along a ray a triangle is.
+priv fn crossed_at(a: Vec3, b: Vec3, c: Vec3, ray: Ray) -> Option<f32> {
+    let e = b.minus(a)
+    let g = c.minus(a)
+    let p = ray.dir.cross(g)
+    let det = e.dot(p)
+    if det == 0.0 { return .None }
+    let s = ray.from.minus(a)
+    let u = s.dot(p) / det
+    let q = s.cross(e)
+    let v = ray.dir.dot(q) / det
+    let t = g.dot(q) / det
+    if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0 { .Some(t) } else { .None }
+}
+
+/// All points of these objects in the scene; where there are no shapes, where each of them is.
+pub fn Scene.body(s: Scene, ids: [u64]) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for i in ids { if s.is_there(i) && s.objects[i].visible && s.objects[i].what == .Mesh && !s.is_unseen(i) { for p in s.meshes[s.objects[i].shown].points { out.push(s.objects[i].place.point(p)) } } }
+    if out.is_empty() { for i in ids { if s.is_there(i) {
+        if s.objects[i].is_dotted() { for p in s.meshes[s.objects[i].mesh].points { out.push(s.objects[i].place.point(p)) } } else { out.push(s.objects[i].place.point(Vec3.zero())) }
+    } } }
+    out
+}
+/// The turn that lays a thing flat on a face that looks along `out`, if its own axes look along `axes`: the side that is down lies on all
+/// that isn't steeper than 60 degrees, and on a wall or a ceiling the side that is nearest to it. `None` if it lies so already.
+pub fn lying(axes: [Vec3; 3], out: Vec3) -> Option<(Vec3, f32)> {
+    let to = out.times(-1.0)
+    let best = Vec3.zero()
+    let most: f32 = -2.0
+    let down = Vec3.zero()
+    let low: f32 = 2.0
+    for a in axes { for v in [a, a.times(-1.0)] {
+        if v.dot(to) > most {
+            most = v.dot(to)
+            best = v
+        }
+        if v.z < low {
+            low = v.z
+            down = v
+        }
+    } }
+    if out.z > 0.4999 && down.dot(to) > 0.0 { best = down }
+    let over = best.cross(to)
+    let angle = over.length().atan2(best.dot(to)) / RAD
+    if angle < 1.0e-3 { .None } else { .Some((over.unit(), angle)) }
+}

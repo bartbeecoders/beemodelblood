@@ -84,6 +84,19 @@ an axis (twice for its own one, with Shift for the other two), numbers are typed
 keeps it; the right button or Escape cancels. The tools at the edge of the view do the same with a drag. The Object menu has the rest,
 with its keys. End puts what is selected on the ground: its lowest point goes to a height of 0, and a group stays together. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
 
+The magnet in the head of the 3D view has what you move snap to other things, and Ctrl leaves it free for a moment. Without the magnet it is the other way round: Ctrl snaps. Shift+Tab turns it
+on and off, also while you move something. Beside it you choose to what: whole steps, points, edges, middles of edges, faces, or anything that is near. A mark shows where it holds on, and the line
+below says to what.
+
+- On a face a thing stands or leans without a gap: the side of it that is nearest touches the face. With X, Y or Z only that way counts: a wall that is moved along X ends where the other one begins, and stays as high as it was.
+- "Lie flat on faces", in the same list, turns it too: a lamp lies on a sloping roof, and a picture comes with its nearest side against the wall.
+- On points and edges the point goes there that you took it by, or else the one that is nearest.
+- It works the same for the points of a mesh in edit mode, also onto the rest of that mesh, and for those of a path, which keep their height. What is hidden behind something isn't held on to, unless only edges are shown or you look through.
+
+Object, Put on the active one, does it without the mouse: what is selected goes on top of the one that you clicked last, or under it or against a side, until they touch. `./run.sh magnet` opens a cup, a lantern and a wall to try it with.
+In a script that is `run transform.magnet to=Faces flat=true`, `run object.put name=Cup on=Table`, `run object.put name="Wall 2" on="Wall 1" side=Right`. `./run.sh snapping` tests all this.
+Not yet: turning something so that it snaps, and snapping to the middle of a face.
+
 The right button opens a round menu with eight things around the pointer: for objects, for the mesh in edit mode, or for an empty place. Click one, or hold the button and pull towards it,
 which soon goes without looking. More… has all the others, as a list. Whoever wants that list at once chooses it in Edit, Settings, Look.
 
