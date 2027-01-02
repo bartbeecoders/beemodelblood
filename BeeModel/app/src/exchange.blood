@@ -10,8 +10,8 @@ enum Wanted { Model(bee_ops.Form, bee_ops.How), Picture, Glance, Voice(str), Sou
 struct Done { id: u64, path: str, got: Result<Got, str> }
 enum Got { Model(bee_ops.Incoming), Picture(bee_scene.Picture), Glance(Glimpse), Voice(str, Vec<u8>), Sound(str, bee_files.Sound, bee_files.Source), Exported(str, Vec<str>), Drawing(Vec<u8>) }
 /// The scene as it was when that was asked for, and the pictures of its file. `replace`: a file that is there may go.
-/// `first`: a picture that is seen first on a web page.
-struct Parcel { first: Option<bee_render.Picture>, scene: bee_scene.Scene, had: Vec<bee_files.Picture>, form: bee_ops.Form, how: bee_ops.How, selected: bool, replace: bool }
+/// `first`: a picture that is seen first on a web page. `blenders`: where Blender may be, for a file of it, and `work`: where there is room for that.
+struct Parcel { first: Option<bee_render.Picture>, scene: bee_scene.Scene, had: Vec<bee_files.Picture>, form: bee_ops.Form, how: bee_ops.How, selected: bool, replace: bool, blenders: Vec<str> = [], work: str = "" }
 /// One that waits for a disk that never answers must not hold up the next import.
 const READERS: u64 = 3
 
@@ -62,10 +62,16 @@ priv fn read_one(id: u64, path: str, form: bee_ops.Form, how: bee_ops.How, d: be
     }, { () -> bool => d.is_dropped(id) })
     match move r { .Ok(w) => .Ok(.Model(w)), .Err(why) => .Err(why) }
 }
-priv fn write_one(id: u64, path: str, move l: Parcel, d: bee_shell.Desk) -> Result<(str, Vec<str>), str> needs { std.sys.Clock, std.sys.Fs } {
+priv fn write_one(id: u64, path: str, move l: Parcel, d: bee_shell.Desk) -> Result<(str, Vec<str>), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let when = std.time.format_datetime_utc(std.time.utc(std.sys.Clock.wall()))[..19].clone()
-    let Parcel { first, scene, had, form, how, selected, replace } = move l
+    let Parcel { first, scene, had, form, how, selected, replace, blenders, work } = move l
     if !replace && is_there(path) { return .Err("it is there already, and replace=true writes over it") }
+    if form == .Blend {
+        return match move write_blend(path, mut scene, had, selected, blenders, work, { () -> bool => d.is_dropped(id) }) {
+            .Ok(w) => match place_all([(path.clone(), w.0.clone())], { () -> bool => d.is_dropped(id) }) { .Ok(_) => .Ok((w.1.clone(), w.2.clone())), .Err(why) => .Err(why.clone()) }
+            .Err(why) => .Err(why)
+        }
+    }
     let e = match move bee_ops.export(mut scene, had, form, how, selected, stem_of(path), when, { () -> bool => d.is_dropped(id) }) { .Ok(e) => e, .Err(why) => return .Err(why) }
     if first is .Some(p) { e.begin_with(p) }
     let said = (e.says(form, name_of(path)), e.notes(form))
@@ -164,7 +170,7 @@ const ROUNDS: [f32; 3] = [16.0, 32.0, 64.0]
 const ROUNDS_SHOWN: [str; 3] = ["Coarse", "Normal", "Fine"]
 /// For scripts and agents; without a path the person chooses.
 const IMPORT: bee_commands.Command = bee_commands.Command { id: "file.import", label: "Import…", args: "path:text up:Usual|Y|Z scale:number round:number", about: "adds the objects of a Blender, Rhino, GLB, glTF, OBJ, STL, STEP or 3MF file" }
-const EXPORT: bee_commands.Command = bee_commands.Command { id: "file.export", label: "Export…", args: "path:text objects:All|Selected up:Usual|Y|Z scale:number clips:text bones:BeeModel|Humanoid|Mixamo bed:vector fit:flag picture:flag save:flag replace:flag", about: "writes what is shown to a GLB, OBJ, STL, STEP, 3MF or USDZ file, or a web page (.html) that anybody can open, by how its name ends. For a page, picture: the last one of F12 is seen first; save: the model can be saved from it" }
+const EXPORT: bee_commands.Command = bee_commands.Command { id: "file.export", label: "Export…", args: "path:text objects:All|Selected up:Usual|Y|Z scale:number clips:text bones:BeeModel|Humanoid|Mixamo bed:vector fit:flag picture:flag save:flag replace:flag", about: "writes what is shown to a GLB, OBJ, STL, STEP, 3MF, USDZ or Blender file, or a web page (.html) that anybody can open, by how its name ends. For a page, picture: the last one of F12 is seen first; save: the model can be saved from it" }
 
 /// What of a character moves in a GLB, and what bones are called there, as `bee_ops.BONE_NAMES`.
 const MOVES_SHOWN: [str; 2] = ["As in the film", "Each ready action"]
@@ -204,6 +210,8 @@ struct Trade {
     voice: str = ""
     /// The picture that is read is for the assistant.
     glances: bool = false
+    /// Where Blender may be.
+    blenders: Vec<str> = []
     /// A file that the program was started with.
     first: Option<str> = .None
 }
@@ -307,7 +315,7 @@ fn tell_size(mut m: Model) {
     let at = m.files.browser.chosen()
     let form = m.files.browser.form()
     if at.len() != 9 { return }
-    let k = if form == 3 || form == 4 { 1000.0f32 } else if form == 0 || form == 5 || form == 6 { 1.0 } else { SCALES[at[2]] }
+    let k = if form == 3 || form == 4 { 1000.0f32 } else if form == 0 || form >= 5 { 1.0 } else { SCALES[at[2]] }
     if form == 4 && at[6] == 1 && m.trade.reach[at[0]] is .Some(v) { k *= bee_ops.fitting(v, BEDS[at[5]]) }
     // A printer's program takes the numbers in an STL for millimetres.
     let unit = if form == 2 { "mm in a slicer" } else if k == 1000.0 { "mm" } else { "m" }
@@ -329,7 +337,7 @@ fn begin_export(mut m: Model, mut u: bee_ui.Ui, path: str, selected: bool, up: s
 /// `these`: only those of what is shown. `picture`: a web page begins with the last one.
 fn begin_export_of(mut m: Model, mut u: bee_ui.Ui, path: str, these: Option<Vec<u64>>, up: str, scale: f32, replace: bool, more: bee_ops.More, picture: bool) -> Result<str, str> {
     let form = bee_ops.Form.of(path) ?? .Gltf
-    if bee_ops.EXPORTS.find_index({ e => std.text.lower(path).ends_with(e.1) }).is_none() { return .Err("its name has to end with .glb, .obj, .stl, .step, .3mf, .usdz or .html") }
+    if bee_ops.EXPORTS.find_index({ e => std.text.lower(path).ends_with(e.1) }).is_none() { return .Err("its name has to end with .glb, .obj, .stl, .step, .3mf, .usdz, .html or .blend") }
     let how = match bee_ops.How.of(form, up, scale, 32.0) { .Ok(h) => h, .Err(why) => return .Err(why.clone()) }
     let first: Option<bee_render.Picture> = .None
     how.more = more
@@ -351,7 +359,7 @@ fn begin_export_of(mut m: Model, mut u: bee_ui.Ui, path: str, these: Option<Vec<
         // Or else it would stand still, as what is changed does.
         let _ = scene.commit("Selected")
     }
-    m.trade.jobs.push(Job { id, path: path.clone(), what: .Export(Parcel { first, scene, had: m.doc.file.pictures.clone(), form, how, selected: these.is_some(), replace }) })
+    m.trade.jobs.push(Job { id, path: path.clone(), what: .Export(Parcel { first, scene, had: m.doc.file.pictures.clone(), form, how, selected: these.is_some(), replace, blenders: m.trade.blenders.clone(), work: "${m.home}/.cache" }) })
     .Ok("")
 }
 /// What was said about clips, bones and a printer. `clips`: names of ready actions, or "all".
