@@ -10,8 +10,8 @@ def mix(a, b, k): return a + (b - a) * k
 def soft(x): x = max(0.0, min(1.0, x)); return x * x * (3 - 2 * x)
 def bump(p, q, r): return soft(1 - math.dist(p, q) / r)
 MOUTH = (0.0, -0.035, 0.086)   # Y is up and the face looks along +Z, as glTF has it. In metres.
-EYES = [("Left", 0.032), ("Right", -0.032)]
-EYE_Y, EYE_Z, EYE_R = 0.018, 0.071, 0.0165
+EYES = [("Left", 0.030), ("Right", -0.030)]
+EYE_Y, EYE_Z, EYE_R = 0.018, 0.0735, 0.0165
 
 def head():
     """Rings around the mouth, from its slit to the back of the head; and a bag inward."""
@@ -36,7 +36,6 @@ def head():
             points.append(tuple(p)); tags.append((a, k))
     faces = [(k * n + i, k * n + (i + 1) % n, (k + 1) * n + (i + 1) % n, (k + 1) * n + i) for k in range(rings) for i in range(n)]
     last = rings * n
-    faces += [(last + i, last + (i + 1) % n, last + (i + 2) % n, last + (i + 2) % n) for i in range(0, n - 2)][:0]
     points.append((0.0, 0.039, -0.0875)); tags.append((0.0, rings))
     skin = [(f[0], f[1], f[2]) for f in faces] + [(f[0], f[2], f[3]) for f in faces] + [(last + i, last + (i + 1) % n, len(points) - 1) for i in range(n)]
     first = len(points)
@@ -48,6 +47,7 @@ def head():
     bag = []
     for d in range(4):
         for i in range(n): bag += [(row(d, i), row(d + 1, i), row(d + 1, i + 1)), (row(d, i), row(d + 1, i + 1), row(d, i + 1))]
+    bag += [(row(4, 0), row(4, i + 1), row(4, i)) for i in range(1, n - 1)]
     return points, tags, skin, bag
 
 def lower(p, tag):
@@ -120,7 +120,7 @@ def main():
     shapes = head_shapes(points, tags)
     put("Skin", [(points, skin, 0), (points, bag, 1)], {n: [s, s] for n, s in shapes.items()})
     # Eyes that look, by shapes too.
-    whites, dark = joined([ball((x, EYE_Y, EYE_Z), EYE_R) for _, x in EYES]), lambda ax, up: joined([ball((x + ax.get(s, 0.0), EYE_Y + up.get(s, 0.0), EYE_Z + EYE_R * 0.80 - 16 * (ax.get(s, 0.0) ** 2 + up.get(s, 0.0) ** 2)), EYE_R * 0.46, 14, 8) for s, x in EYES])
+    whites, dark = joined([ball((x, EYE_Y, EYE_Z), EYE_R) for _, x in EYES]), lambda ax, up: joined([ball((x + ax.get(s, 0.0), EYE_Y + up.get(s, 0.0), EYE_Z + EYE_R * 0.60 - 16 * (ax.get(s, 0.0) ** 2 + up.get(s, 0.0) ** 2)), EYE_R * 0.46, 14, 8) for s, x in EYES])
     still = dark({}, {})
     looks = {}
     for s, x in EYES:

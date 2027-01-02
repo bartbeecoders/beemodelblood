@@ -2,6 +2,17 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.58.0] - 2027-01-02
+
+Poses that go from one character to another, and the faces of characters from GLB files. `./run.sh poses` opens both.
+
+- Copy pose takes how a character stands, and Paste pose puts it on another one, large or small, with the feet on the ground and keys at the frame that is shown. Paste mirrored exchanges left and right. Select some bones for those alone.
+- The library has a shelf of poses with pictures: 14 ready ones, as Hero, Thinking or Kneeling, and room for your own. Stride and Passing with their mirror images are a walk.
+- A pose can be held as an action, Pose, and blends with the actions beside it.
+- GLB and VRM files bring the face shapes of their characters along, with what moves them. Each has a slider with keys in Properties, Object, Shapes. Names of ARKit, VRM, VRoid, MMD and BeeModel itself are known, so moods, blinking and Say work at once; for other names you choose what each shape means.
+- A character that goes out as GLB and comes back makes the same faces. Most moods are within a few millimetres of before; the eyelids of a laugh are about a centimetre off on Mika, as such a file can only add shapes up.
+- Commands: `pose.copy`, `pose.paste`, `pose.save`, `pose.forget`, `pose.list`, `shape.set`, `shape.list`, and `action.add act=Pose pose=Hero`.
+
 ## [0.57.0] - 2027-01-02
 
 Drafts by the graphics card.
