@@ -82,8 +82,8 @@ sys.stdout.buffer.write(bytes(4))
 P
 chmod +x "$HOME/small/atlas/atlas"
 export BEE_VOICES="$HOME/small"
-said="$(do_it faces "${size[@]}" --preferences "$HOME/prefs" --do "wait 1; bench 2; click Edit; click Settings…; wait 1; reveal Voices; click Voices; click Atlas TTS; wait 1; dump; run voice.list; run voice.speak all=true; run render.film path=$HOME/small.wav; run film.credits; run voice.all with=Kokoro; run voice.list; run voice.speak all=true")"
-has 'menu "Voices" Atlas TTS'; has 'who="Otto" name=Atlas'; has "5 lines are being spoken"; has "Atlas TTS by devpatel19"; has 'who="Otto" name=George'; has "./run.sh get-voices brings them"
+said="$(do_it faces "${size[@]}" --preferences "$HOME/prefs" --do "wait 1; bench 2; run app.settings page=Sound; wait 1; click Atlas TTS; wait 1; dump; click Close; wait 1; run voice.list; run voice.speak all=true; run render.film path=$HOME/small.wav; run film.credits; run voice.all with=Kokoro; run voice.list; run voice.speak all=true")"
+has 'pick "Voices" Atlas TTS'; has 'who="Otto" name=Atlas'; has "5 lines are being spoken"; has "Atlas TTS by devpatel19"; has 'who="Otto" name=George'; has "./run.sh get-voices brings them"
 [[ "$(wc -l <"$HOME/small/atlas/asked")" == 5 ]] || fail "not all is spoken: $(cat "$HOME/small/atlas/asked")"
 grep -qx "speech Atlas" "$HOME/prefs" || fail "the choice isn't kept"
 [[ "$(ls -A "$HOME/small")" == atlas ]] || fail "something was left behind: $(ls -A "$HOME/small")"

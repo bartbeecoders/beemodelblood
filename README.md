@@ -73,6 +73,8 @@ that can be undone and is in the file, as beemodelrt has it.
 
 Properties has a tab each for the object, its modifiers, physics and materials, and for pictures, the film and the view.
 
+Edit, Settings… is a dialog with what holds for the whole program and is kept: Look (theme, accent, size), Sound (volume, which program speaks, the permission for music), Pictures (the graphics card or the processor) and Assistant. `run app.settings page=Sound` opens it at a page. At the bottom right of the window are the version and the frame rate: how many frames a second the window drew just now. It only draws while something moves or changes, so a dash stands there while all is still.
+
 In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run app.page name=Film`, `run app.layout kind=Four`, `run app.tab name=Physics`. A tab is `click Page Film` there. `./run.sh areas` tests all this.
 
 ## Selecting, moving and undo
@@ -535,7 +537,7 @@ with `small`) into `~/.local/share/beemodel-blood/voices`. They work on the proc
 Say all the lines on the script page then speaks them, or `run voice.speak all=true`: with the voice of whom says it, and with a longer shot where there isn't enough time. In Properties, Film, are the voices of the characters and the
 narrator, with their pitch, pace and loudness: `run voice.set who=Otto name=George pitch=-2`, and `voice.list` tells all voices. Speak anew is for lines that were spoken before that.
 
-Which program speaks is chosen in Edit, Settings, Text to speech, or with `run app.speech with=Atlas`, and is kept for all films. It holds for everybody whose voice nobody chose yet, and was heard yet; Use it for everybody in this film changes the others too (`run voice.all with=Atlas`).
+Which program speaks is chosen in Edit, Settings, Sound, or with `run app.speech with=Atlas`, and is kept for all films. It holds for everybody whose voice nobody chose yet, and was heard yet; Use it for everybody in this film changes the others too (`run voice.all with=Atlas`).
 
 - **Kokoro 1.0**, the usual one: forty voices, which sound the most natural.
 - **Supertonic 3**: ten voices, and each speaks all 31 languages. `./run.sh get-voices languages`
