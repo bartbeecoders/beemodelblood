@@ -18,6 +18,7 @@ const FUR_COLOR: u64 = 9
 const FUR_SLOT: u64 = 12
 const FUR_ON_TOP: u64 = 13
 const FUR_SEED: u64 = 14
+const FUR_SWAY: u64 = 15
 pub const FUR_WAYS: [str; 5] = ["Back and down", "Down", "Back", "Up", "Every way"]
 /// So many strands an object has at most, in a picture and in the view: more than that become as many thicker ones. Those on something that bends are made
 /// again for each frame that plays.
@@ -57,6 +58,8 @@ pub fn Modifier.fur_like(look: u64, size: f32) -> Modifier {
     for i in 0..v.len() { m.values[i] = v[i] }
     // Blades of grass and the loops of a carpet are as long as they are, however large the lawn is; but nothing is larger than what it grows on.
     m.values[FUR_LONG] = match look { 2 => (0.12f32).min(size * 0.3), 3 => (0.02f32).min(size * 0.1), _ => v[0] * size }
+    // Nobody has a carpet or a plush bear that waves.
+    if look == 1 || look == 3 { m.values[FUR_SWAY] = 0.0 }
     m
 }
 priv fn fur_params() -> Vec<Param> {
@@ -74,6 +77,7 @@ priv fn fur_params() -> Vec<Param> {
         whole("Material slot", FUR_SLOT, 0.0, 64.0, 0.0, "only on faces with this material, from 1; 0: on all"),
         flag("Only on top", FUR_ON_TOP, false, "only on faces that look up, as grass on the ground"),
         whole("Seed", FUR_SEED, 0.0, 1000000.0, 0.0, "another number: the same, but other strands"),
+        number("Sway", FUR_SWAY, 0.0, 4.0, 1.0, 0.005, "how far the strands bend in the wind of the scene; 0: they keep still. Short ones are stiff"),
     ]
 }
 pub fn Modifier.is_fur(m: Modifier) -> bool { m.kind == FUR }
@@ -115,7 +119,7 @@ priv fn turned_of(a: Vec3, b: Vec3, c: Vec3) -> Turned {
 
 /// Of one Fur, what its strands have in common.
 @derive(Copy)
-priv struct Coat { nth: u64, long: f32, wide: f32, stands: f32, clumps: f32, curl: f32, uneven: f32, way: u64, seed: u64, cell: f32, parts: u64 }
+priv struct Coat { gives: f32, nth: u64, long: f32, wide: f32, stands: f32, clumps: f32, curl: f32, uneven: f32, way: u64, seed: u64, cell: f32, parts: u64 }
 
 /// Where the middle of the lock is that a place belongs to, and a number of its own.
 priv fn lock_of(p: Vec3, cell: f32, seed: u64) -> (Vec3, u64) {
@@ -161,14 +165,27 @@ struct Wool {
     /// Of each point how far it is from there, and where it looks, along the sides of that triangle.
     offs: Vec<Vec3>
     looks: Vec<Vec3>
+    /// How far each strand gives way in the wind, which is a part of its length.
+    gives: Vec<f32>
 }
 fn Wool.is_for(w: Wool, rest: Mesh, furs: [Modifier], fine: bool, bends: bool) -> bool { w.fine == fine && w.bends == bends && w.furs == furs && w.rest == rest }
 /// Where its strands are on the same shape, as that is now.
-fn Wool.on(w: Wool, now: Mesh) -> Mesh {
-    let out = w.strips.clone()
+fn Wool.on(w: Wool, now: Mesh) -> Mesh { w.blown(now, .None, Mat4.identity(), false) }
+/// The same in a wind. `to`: from the space of that shape to the scene.
+fn Wool.blown(w: Wool, now: Mesh, b: Option<Breeze>, to_scene: Mat4, inside: bool) -> Mesh {
     if now.corners.len() != w.rest.corners.len() { return Mesh.empty() }
-    out.points = Vec.with_capacity(w.offs.len())
-    out.grown = Vec.with_capacity(w.offs.len())
+    let out = w.strips.clone()
+    w.stand(now, b, to_scene, inside, mut out)
+    out
+}
+/// Puts the points of these strips, which are its own, where they are then.
+fn Wool.stand(w: Wool, now: Mesh, b: Option<Breeze>, to_scene: Mat4, inside: bool, mut out: Mesh) {
+    let back: Option<Mat4> = if b.is_some() { to_scene.inverse() } else { .None }
+    let nth: u64 = 0
+    out.points.clear()
+    out.grown.clear()
+    out.points.reserve(w.offs.len())
+    out.grown.reserve(w.offs.len())
     let last = (std.u32.MAX, std.u32.MAX)
     let (p, q, r) = (Vec3.zero(), Vec3.zero(), Vec3.zero())
     let to = Turned { x: p, y: p, z: p }
@@ -182,20 +199,45 @@ fn Wool.on(w: Wool, now: Mesh) -> Mesh {
             last = (k.0, k.1)
         }
         let place = p.plus(q.minus(p).times(k.3)).plus(r.minus(p).times(k.4))
-        for i in n..n + k.5.to_u64() {
+        let m = k.5.to_u64()
+        let by = Vec3.zero()
+        if b is .Some(air) && back is .Some(home) && w.gives[nth] > 0.0 { by = pushed(air, to_scene.point(place), home, inside, w.gives[nth], nth) }
+        nth += 1
+        let tip = if m > 0 { w.offs[n + m - 1].length() } else { 0.0 }
+        if by.dot(by) > 1.0e-8 && tip > 0.0 {
+            for i in n..n + m {
+                // Farther up it goes farther, and no part of it gets longer by that.
+                let off = to.out(w.offs[i])
+                let long = off.length()
+                let went = off.plus(by.times(long * long / tip))
+                let new = went.length()
+                out.points.push(place.plus(if new > 1.0e-9 { went.times(long / new) } else { went }))
+                // So light and shade go over it in waves.
+                out.grown.push(way(to.out(w.looks[i]).plus(by.times(0.55))))
+            }
+        } else { for i in n..n + m {
             out.points.push(place.plus(to.out(w.offs[i])))
             out.grown.push(to.out(w.looks[i]))
-        }
-        n += k.5.to_u64()
+        } }
+        n += m
     }
-    out
+}
+/// Where the wind has one strand go, in its own space: as a part of its length.
+priv fn pushed(b: Breeze, at: Vec3, home: Mat4, inside: bool, gives: f32, nth: u64) -> Vec3 {
+    let air = b.at(at, inside)
+    let fast = air.length()
+    if !(fast > 1.0e-3) || !fast.is_finite() { return Vec3.zero() }
+    let own = hash_of(nth.to_u32(), 17, 92, 3)
+    let t = b.time * (7.0 + 5.0 * (own & 0xffff).to_f32() / 65536.0) + (own >> 16).to_f32() / 65536.0 * std.f32.TAU
+    let much = gives * leans_by(fast) * (0.9 + 0.1 * t.sin())
+    way(home.direction(air)).times(much)
 }
 /// The strands of an object. `rest`: its shape before anything bends it, and `now`: what it shows, with the same faces. `fine`: for a picture, and not for
 /// the view. `bends`: bones or cloth do it.
 fn coat_of(rest: Mesh, now: Mesh, furs: [Modifier], fine: bool, bends: bool) -> Mesh { if like_faces(rest, now) { Wool.of(rest, furs, fine, bends).on(now) } else { Wool.of(now, furs, fine, bends).on(now) } }
 priv fn like_faces(a: Mesh, b: Mesh) -> bool { a.count() == b.count() && a.corners.len() == b.corners.len() }
 fn Wool.of(base: Mesh, furs: [Modifier], fine: bool, bends: bool) -> Wool {
-    let out = Wool { rest: base.clone(), furs: furs.to_vec(), fine, bends, strips: Mesh.empty(), roots: [], offs: [], looks: [] }
+    let out = Wool { rest: base.clone(), furs: furs.to_vec(), fine, bends, strips: Mesh.empty(), roots: [], offs: [], looks: [], gives: [] }
     if furs.is_empty() || base.count() == 0 { return out }
     let (looks, by_corner) = base.smooth_looks()
     let cut: Vec<[u32; 3]> = []
@@ -213,7 +255,7 @@ fn Wool.of(base: Mesh, furs: [Modifier], fine: bool, bends: bool) -> Wool {
         let more = (each * area.to_f32() / most).max(1.0)
         each /= more
         let c = Coat {
-            nth: k, long, wide: (usual * more).min(long * 0.4).max(usual), stands: v[FUR_STANDS], clumps: v[FUR_CLUMPS], curl: v[FUR_CURL], uneven: v[FUR_UNEVEN], way: v[FUR_WAY].to_u64(),
+            gives: v[FUR_SWAY] * 1.7 * long / (long + 0.1), nth: k, long, wide: (usual * more).min(long * 0.4).max(usual), stands: v[FUR_STANDS], clumps: v[FUR_CLUMPS], curl: v[FUR_CURL], uneven: v[FUR_UNEVEN], way: v[FUR_WAY].to_u64(),
             seed: v[FUR_SEED].to_u64().wrapping_mul(0x1_0001).wrapping_add(k), cell: long * 0.45, parts: if v[FUR_CURL] > 0.02 { if fine && v[FUR_CURL] > 0.35 { 8 } else { 5 } } else { 3 },
         }
         for f in 0..base.count() {
@@ -254,6 +296,7 @@ priv fn grow_on(mut out: Wool, base: Mesh, looks: [Vec3], by_corner: bool, c: Co
         }
         let root = a.plus(b.minus(a).times(u)).plus(d.minus(a).times(w))
         let up = n[0].times(1.0 - u - w).plus(n[1].times(u)).plus(n[2].times(w)).unit()
+        out.gives.push(c.gives)
         out.roots.push((at[0].to_u32(), at[1].to_u32(), at[2].to_u32(), u, w, c.parts.to_u32() * 2 + 1))
         let uv: [f32; 2] = [0.0; 2]
         if !base.map.is_empty() {
@@ -417,7 +460,12 @@ priv fn grow_coat(mut s: Scene, i: u64, others: [Option<Other>]) {
     let size = s.objects[i].place.lengths()
     let now = larger_by(s.meshes[shown], size)
     let coat = Mesh.empty()
-    if !bends { coat = coat_of(now, now, furs, s.combed, false) } else {
+    if !bends {
+        // Kept, so that the wind only has to put the strands elsewhere.
+        let w = if s.wools.remove(i) is .Some(had) && had.is_for(now, furs, s.combed, false) { had } else { Wool.of(now, furs, s.combed, false) }
+        coat = w.on(now)
+        s.wools.insert(i, move w)
+    } else {
         let rest = if changes {
             let some: Vec<Modifier> = []
             let with: Vec<Option<Other>> = []
@@ -436,14 +484,7 @@ priv fn grow_coat(mut s: Scene, i: u64, others: [Option<Other>]) {
     }
     s.objects[i].coat_size = size
     if coat.count() == 0 { return }
-    // Back into the object's own space, where its place makes it that large again. Where a strand looks goes the other way.
-    if !is_as_large(size, Vec3.new(1.0, 1.0, 1.0)) {
-        let less = Vec3.new(1.0 / size.x.max(1.0e-9), 1.0 / size.y.max(1.0e-9), 1.0 / size.z.max(1.0e-9))
-        for p in 0..coat.points.len() {
-            coat.points[p] = times_each(coat.points[p], less)
-            coat.grown[p] = times_each(coat.grown[p], size).unit()
-        }
-    }
+    fit_coat(mut coat, size)
     s.objects[i].coat = .Some(if s.free.try_pop() is .Some(k) {
         s.meshes[k] = move coat
         k
@@ -451,6 +492,15 @@ priv fn grow_coat(mut s: Scene, i: u64, others: [Option<Other>]) {
         s.meshes.push(move coat)
         s.meshes.len() - 1
     })
+}
+/// Back into the object's own space, where its place makes it that large again. Where a strand looks goes the other way.
+priv fn fit_coat(mut coat: Mesh, size: Vec3) {
+    if is_as_large(size, Vec3.new(1.0, 1.0, 1.0)) { return }
+    let less = Vec3.new(1.0 / size.x.max(1.0e-9), 1.0 / size.y.max(1.0e-9), 1.0 / size.z.max(1.0e-9))
+    for p in 0..coat.points.len() {
+        coat.points[p] = times_each(coat.points[p], less)
+        coat.grown[p] = times_each(coat.grown[p], size).unit()
+    }
 }
 priv fn times_each(a: Vec3, b: Vec3) -> Vec3 { Vec3.new(a.x * b.x, a.y * b.y, a.z * b.z) }
 /// As it is in the scene, so that strands are as long and as thick on what is squashed flat.

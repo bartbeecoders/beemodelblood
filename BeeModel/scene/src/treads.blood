@@ -1,0 +1,172 @@
+/// Prints of feet in lying snow: one where each foot came down, worked out of what somebody does, so that any frame has its own by itself. Fresh snow fills them
+/// again. And how long it has rained or snowed already, by which clothes and hair get wet or white.
+namespace bee_scene
+
+/// So many are shown, the latest.
+priv const PRINTS: u64 = 1500
+/// So many seconds of snow as it usually falls fill one.
+priv const FILLED_IN: f32 = 90.0
+/// With less snow than that there is too little to step into.
+priv const DEEP_ENOUGH: f32 = 0.3
+
+/// Where a foot was put: from which frame on, its middle on the ground, where its toes are, and which way the ground looks. `long`: half of its length.
+@derive(Copy) struct Print { at: i32, mid: Vec3, toes: Vec3, up: Vec3, long: f32 }
+/// Those of everybody in one shot, from one frame on, for as long as nothing changes.
+struct Trodden { shot: Option<u64>, from: i32, prints: Vec<Print> }
+
+priv fn Build.prints(b: Build, s: Scene, veil: Set<u32>, from: i32, mut out: Vec<Print>) {
+    if !(b.ankle > 0.0) { return }
+    let leg = b.leg() * b.k
+    let g = b.ground_near(s, s.film.first, s.film.last, veil)
+    // Where they stand at first, where they come down, and where they are all at once.
+    let when: Vec<i32> = [from]
+    when.append_copy([f.at for f in b.footfalls(s, veil) if f.at > from])
+    let led = b.limbs.any({ l => s.is_led(l.i) })
+    let was = place_at(s, b.limbs[0].i, from).point(Vec3.zero())
+    if led { for f in from + 1..s.film.last + 1 {
+        let now = place_at(s, b.limbs[0].i, f).point(Vec3.zero())
+        if now.minus(was).length() > 1.5 * leg { when.push(f) }
+        was = now
+    } }
+    when.sort()
+    let last: [Option<Vec3>; 2] = [.None, .None]
+    for f in when { for side in 0..2u64 {
+        let soles = b.soles(s, side, f)
+        // The heel is there first, and a little later all of the foot.
+        let later = b.soles(s, side, std.num.min(f + std.num.max((0.08 * s.film.rate).round().to_i32(), 1), s.film.last))
+        if led && later[0].minus(soles[0]).length() < 0.25 * leg && (later[0].z - later[1].z).abs() < (soles[0].z - soles[1].z).abs() { soles = later }
+        let mid = soles[0].plus(soles[1]).times(0.5)
+        let .Some(h) = g.part_under(mid.x, mid.y, mid.z + 0.25 * leg, leg) else { continue }
+        if soles[0].z.min(soles[1].z) - h.0 > 0.07 * leg { continue }
+        let toes = Vec3.new(soles[1].x - soles[0].x, soles[1].y - soles[0].y, 0.0)
+        if !(toes.length() > 1.0e-5) { continue }
+        let long = toes.length() * 0.84
+        if last[side] is .Some(p) && p.minus(mid).length() < 0.35 * long { continue }
+        last[side] = .Some(mid)
+        out.push(Print { at: f, mid: Vec3.new(mid.x, mid.y, h.0), toes: toes.unit(), up: h.1, long })
+    } }
+}
+/// From which frame on such weather has been there without a break, up to the shot that is looked at.
+priv fn weather_since(s: Scene, kind: u32) -> i32 {
+    let .Some(k) = s.shot_now() else { return s.film.first }
+    let from = s.movie.shots[k].start
+    let more = true
+    while more {
+        more = false
+        for i in 0..s.movie.shots.len() {
+            if shot_end(s.movie.shots[i]) != from || s.movie.shots[i].start >= from { continue }
+            let veil: Set<u32> = Set.new()
+            s.leaves_out(i, mut veil)
+            if weather_in(s, .Some(i), veil, s.movie.shots[i].start.to_f32()).1 is .Some(w) && (w.kind == SNOWS) == (kind == SNOWS) {
+                from = s.movie.shots[i].start
+                more = true
+            }
+        }
+    }
+    std.num.max(from, s.film.first)
+}
+/// What has come down since then, in seconds of rain or snow as it usually falls.
+priv fn come_down(s: Scene, w: Weather, now: f32) -> f32 {
+    let from = weather_since(s, w.kind).to_f32()
+    let sum: f32 = 0.0
+    let at = s.weather_at()
+    if at is .Some(i) && s.objects[i].motion.of(38) is .Some(k) && !s.objects[i].motion.tracks[k].keys.is_empty() {
+        let f = from
+        while f < now {
+            sum += s.objects[i].motion.tracks[k].at(f).max(0.0).min(WEATHER_MOST) * 4.0f32.min(now - f)
+            f += 4.0
+        }
+    } else { sum = w.amount * (now - from).max(0.0) }
+    sum / s.film.rate
+}
+
+/// Which of them are there now, in the snow, and how much each is filled: 1 is a fresh one.
+priv fn prints_now(mut s: Scene, w: Weather, now: f32) -> Vec<(Print, f32)> {
+    if w.kind != SNOWS || w.lies < DEEP_ENOUGH { return [] }
+    let shot = s.shot_now()
+    let from = weather_since(s, SNOWS)
+    let known = if s.rain.trodden is .Some(t) { t.shot == shot && t.from == from } else { false }
+    if !known {
+        let veil = s.veil()
+        let all: Vec<Print> = []
+        for who in s.roles(SOMEBODY) { if !veil.contains(who) { if s.build_of(who) is .Ok(b) { b.prints(s, veil, from, mut all) } } }
+        all.sort_by({ (a: Print, b: Print) -> Ordering => a.at.cmp(b.at) })
+        s.rain.trodden = .Some(Trodden { shot, from, prints: move all })
+    }
+    let out: Vec<(Print, f32)> = []
+    let .Some(t) = s.rain.trodden else { return out }
+    let whole = come_down(s, w, now)
+    for p in t.prints {
+        if p.at.to_f32() > now { break }
+        // Under a roof there is no snow, and where the ground shows through the snow is thin.
+        if s.rain.height(p.mid.x, p.mid.y) > p.mid.z + 0.25 || p.up.z < 0.6 || lying_snow(p.mid, p.up.z, w.lies) < 0.5 { continue }
+        let left = 1.0 - (whole - come_down(s, w, p.at.to_f32())) / FILLED_IN
+        if left > 0.05 { out.push((p, left)) }
+    }
+    if out.len() > PRINTS { out = out[out.len() - PRINTS..].to_vec() }
+    out
+}
+/// The edge of a print: one of `n` places around it, so much further out and so high.
+priv fn Print.edge(p: Print, k: u64, n: u64, more: f32, high: f32) -> Vec3 {
+    let up = p.up.unit()
+    let way = p.toes.minus(up.times(p.toes.dot(up))).unit()
+    let broad = p.long * 0.43
+    let (s, c) = (k.to_f32() / n.to_f32() * 6.2831853).sin_cos()
+    // A sole is narrower at its heel, and longer than round.
+    let along = c.abs().pow(0.8) * (if c < 0.0 { -1.0 } else { 1.0 })
+    let wide = broad * (1.0 + 0.2 * c) * (if s < 0.0 { -1.0 } else { 1.0 }) * s.abs().pow(0.75) * (1.0 - 0.14 * (1.0 - (c + 0.25).abs()).max(0.0))
+    p.mid.plus(way.times(along * (p.long + more))).plus(way.cross(up).times(wide * (broad + more) / broad)).plus(up.times(high))
+}
+/// The rims of them, and what is trodden down: each a mesh of its own. Drawn ones have no rim.
+priv fn prints_meshes(all: [(Print, f32)], drawn: bool) -> (Mesh, Mesh) {
+    let rims = Fallen { points: [], starts: [0], corners: [] }
+    let floors = Fallen { points: [], starts: [0], corners: [] }
+    let n: u64 = if drawn { 18 } else { 24 }
+    for a in all {
+        let (p, left) = a
+        let broad = p.long * 0.43
+        let thin = p.long * 0.018
+        // What fills it makes it smaller and its rim lower.
+        let less = (left - 1.0) * broad * 0.35
+        let floor: Vec<Vec3> = [p.edge(k, n, less, thin) for k in 0..n]
+        add_fallen(mut floors, floor)
+        if drawn { continue }
+        let crest = p.long * 0.15 * (0.25 + 0.75 * left)
+        for k in 0..n {
+            let j = (k + 1) % n
+            // It is a little uneven.
+            let (a, b) = (tossed(p.mid.x.to_bits().to_u64(), k.to_i64())[0], tossed(p.mid.x.to_bits().to_u64(), j.to_i64())[0])
+            let (ha, hb) = (crest * (0.7 + 0.5 * a), crest * (0.7 + 0.5 * b))
+            let out = broad * 0.2
+            add_fallen(mut rims, [p.edge(k, n, less - out * 0.1, 0.0), p.edge(j, n, less - out * 0.1, 0.0), p.edge(j, n, less + out, hb), p.edge(k, n, less + out, ha)])
+            add_fallen(mut rims, [p.edge(k, n, less + out, ha), p.edge(j, n, less + out, hb), p.edge(j, n, less + out * (2.6 + b), 0.0), p.edge(k, n, less + out * (2.6 + a), 0.0)])
+        }
+    }
+    let Fallen { points, starts, corners } = move rims
+    let Fallen { points: p2, starts: s2, corners: c2 } = move floors
+    (Mesh { points, starts, corners }, Mesh { points: p2, starts: s2, corners: c2 })
+}
+
+// ---- how much snow a place has, as the renderers show it
+@inline(always) pub fn tangled(x: i32, y: i32) -> f32 {
+    let h = (x + 1_000_000).to_u32().wrapping_mul(0x8da6_b343) ^ (y + 1_000_000).to_u32().wrapping_mul(0xd816_3841)
+    h = (h ^ h >> 13).wrapping_mul(0x9e37_79b1)
+    ((h ^ h >> 16) & 0xff_ffff).to_f32() / 16777216.0
+}
+/// Soft spots, about one for each step: from 0 to 1.
+@inline(always) pub fn spotted(x: f32, y: f32) -> f32 {
+    let (i, j) = (x.floor(), y.floor())
+    let (u, v) = (x - i, y - j)
+    u = u * u * (3.0 - 2.0 * u)
+    v = v * v * (3.0 - 2.0 * v)
+    let (a, b) = (i.max(-9.0e5).min(9.0e5).to_i32(), j.max(-9.0e5).min(9.0e5).to_i32())
+    let low = tangled(a, b) * (1.0 - u) + tangled(a + 1, b) * u
+    let high = tangled(a, b + 1) * (1.0 - u) + tangled(a + 1, b + 1) * u
+    low * (1.0 - v) + high * v
+}
+/// Where snow lies in spots, and water in puddles.
+@inline(always) pub fn spots(at: Vec3) -> f32 { spotted(at.x * 0.7, at.y * 0.7) * 0.65 + spotted(at.x * 2.6 + 17.0, at.y * 2.6 + 5.0) * 0.35 }
+priv fn lying_snow(at: Vec3, up: f32, lies: f32) -> f32 {
+    let t = ((up * 0.62 + (spots(at) - 0.5) * 0.55 + (lies - 0.5) * 0.75 - 0.28) / 0.22).max(0.0).min(1.0)
+    t * t * (3.0 - 2.0 * t)
+}

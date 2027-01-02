@@ -32,6 +32,21 @@ assert a != b and a != d, 'nothing changed'
 P
 echo "ok: the 3D view shows it, and a frame that comes again is the same to the dot"
 
+# The wind: a lawn goes with it, and keeps still at Sway 0.
+wind='run object.add kind=Cube name=Lawn at=0,0,2.6; run fur.add name=Lawn look=Grass; run field.add kind=Wind name=Wind at=-4,0,3 direction=1,0,0 strength=7 gusts=0.5; run select.none'
+said="$(do_it --size 900x700 --do "$wind; run time.go to=30; bench 2; shot w1.ppm; run time.go to=44; bench 2; shot w2.ppm; run time.go to=30; bench 2; shot w3.ppm; run fur.set name=Lawn sway=0; run select.none; run time.go to=30; bench 2; shot w4.ppm; run time.go to=44; bench 2; shot w5.ppm")"
+python3 -I - <<'P' || fail "the wind isn't as it should be: $said"
+def part(n):
+    a = open(n, 'rb').read().split(b'\n', 3); w, h = map(int, a[1].split())
+    # Without the line that says which frame it is.
+    return b''.join(a[3][(y * w) * 3:(y * w + w // 2) * 3] for y in range(90, h - 40))
+a, b, c, d, e = (part(f'w{k}.ppm') for k in range(1, 6))
+assert a != b, 'nothing waves'
+assert a == c, 'a frame that comes again waves otherwise'
+assert d == e, 'it waves at Sway 0'
+P
+echo "ok: a lawn waves in the wind, a frame that comes again is the same, and Sway 0 keeps it still"
+
 if command -v ffmpeg >/dev/null; then
     small='run render.set width=320 height=180 samples=16 noise=0; run shot.go name="On the carpet"; run time.go to=190'
     do_it fur --do "$small; run render.start device=CPU; run render.save path=~/cpu.png; run material.cartoon all=true ink=2; run render.start device=CPU; run render.save path=~/drawn.png" >cpu.txt &

@@ -28,8 +28,8 @@ typedef struct { BeeBuf b, map; Range *free; uint32_t n, room; } Page; // `map`:
 typedef struct { bool used, mapped; uint32_t page, at, size, vertices, indices, lines; } Mesh; // in this order: vertices, triangles, and pairs of vertices for wireframe
 typedef struct { uint32_t page, at, size, frame; } Old;
 typedef struct { uint32_t page, first, count; } Patch; // copies from `first` on, none over another
-typedef struct { uint32_t mesh, first, count, selected; } Run; // selected: 1, drawn as edges: 2
-typedef struct { float ball[4]; uint32_t first, count, indices, first_index; int32_t vertex_offset; uint32_t place, spare[2]; } Chunk; // as in cull.comp
+typedef struct { uint32_t mesh, first, count, selected; } Run; // selected: 1, drawn as edges: 2; and only those at least so many metres away, from bit 8 on, and nearer than that, from bit 20 on, or 0: all
+typedef struct { float ball[4]; uint32_t first, count, indices, first_index; int32_t vertex_offset; uint32_t place, spare[2]; } Chunk; // spare: from and up to how far away they show; as in cull.comp
 enum { SOLID, OUTLINED, WIRE, EDGED, KINDS }; // the last: what is drawn as edges in every view
 static float line_width = 1;
 
@@ -255,7 +255,7 @@ static bool room(BeeBuf *b, size_t size, VkBufferUsageFlags use) {
     return bee_buf_new(b, size + size / 2 + 256, use, false);
 }
 static VkDescriptorType kind_of(uint32_t binding) { return binding == 0 || (binding >= 5 && binding < 10) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : binding == 1 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; }
-static bool drawn(int k, const Run *r, bool wired, bool filled) { return mesh[r->mesh].used && (k == WIRE ? wired && mesh[r->mesh].lines : k == EDGED ? filled && (r->selected & 2) && mesh[r->mesh].lines : filled && !(r->selected & 2) && (k == SOLID || r->selected)); }
+static bool drawn(int k, const Run *r, bool wired, bool filled) { return mesh[r->mesh].used && (k == WIRE ? wired && mesh[r->mesh].lines : k == EDGED ? filled && (r->selected & 2) && mesh[r->mesh].lines : filled && !(r->selected & 2) && (k == SOLID || (r->selected & 1))); }
 static bool prepare(int w, int h, unsigned f) {
     for (uint32_t i = 0; i < old_n;) if (bee_frames() - old[i].frame >= FRAMES) { range_free(old[i].page, old[i].at, old[i].size); old[i] = old[--old_n]; } else i++;
     if (iw != w || ih != h) { // the device is idle when the window's size changes
@@ -314,7 +314,7 @@ static bool prepare(int w, int h, unsigned f) {
                 const uint32_t start = m->at / 4 + m->vertices * 4;
                 for (uint32_t at = 0; at < run[i].count; at += CHUNK) {
                     const uint32_t n = run[i].count - at < CHUNK ? run[i].count - at : CHUNK;
-                    Chunk c = {.first = run[i].first + at, .count = n, .indices = k >= WIRE ? m->lines : m->indices, .first_index = k >= WIRE ? start + m->indices : start, .vertex_offset = (int32_t)(m->at / VERTEX), .place = place};
+                    Chunk c = {.first = run[i].first + at, .count = n, .indices = k >= WIRE ? m->lines : m->indices, .first_index = k >= WIRE ? start + m->indices : start, .vertex_offset = (int32_t)(m->at / VERTEX), .place = place, .spare = {run[i].selected >> 8 & 0xfffu, run[i].selected >> 20}};
                     memcpy(c.ball, ball + i * 4, sizeof c.ball);
                     out[next[m->page]++] = c;
                     place += n;

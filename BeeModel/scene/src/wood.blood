@@ -1,0 +1,127 @@
+/// A wood on a landscape: trees of several kinds, each as copies of a few that are hidden, which keep apart as those of one wood do. More stand in valleys,
+/// none on roads, in water or on steep rock. In the view those far away have a simpler shape.
+namespace bee_scene
+
+/// The kinds of a wood if nobody says which: by the colours of the landscape.
+pub fn usual_wood(look: u32) -> Vec<str> { match look { 2 => ["Spruce"], 3 => ["Palm"], _ => ["Spruce", "Birch", "Oak"] } }
+/// More trees a wood hasn't, and so many different ones there are of each kind.
+pub const WOOD_MOST: f32 = 6000.0
+const WOOD_EACH: u64 = 2
+/// How far apart trees are at least, beside their height, and how much ground each has where the wood is thickest.
+const WOOD_APART: f32 = 0.3
+const WOOD_GROUND: f32 = 24.0
+
+/// The modifiers of an object that are its wood.
+pub fn Object.wood(o: Object) -> Vec<u64> { [k for k in 0..o.modifiers.len() if o.modifiers[k].kind == SCATTER && o.modifiers[k].values[SCATTER_WOOD] >= 0.5] }
+/// Takes the wood off, with the trees that it has copies of, if nothing else needs those.
+pub fn Scene.fell(mut s: Scene, i: u64) {
+    let of: Vec<u64> = []
+    for k in s.objects[i].wood() { if s.objects[i].modifiers[k].object is .Some(t) { of.push(t) } }
+    if s.objects[i].wood().is_empty() { return }
+    s.touch_shape(i)
+    s.objects[i].modifiers.retain({ m => m.kind != SCATTER || m.values[SCATTER_WOOD] < 0.5 })
+    let gone: Vec<u64> = []
+    for t in of {
+        if !s.is_there(t) || s.objects[t].visible || gone.contains(t) { continue }
+        let used = false
+        for o in s.objects { if o.is_there() { for m in o.modifiers { if m.object == .Some(t) { used = true } } } }
+        if !used { gone.push(t) }
+    }
+    if !gone.is_empty() { s.remove(gone) }
+}
+/// `kinds`: numbers of trees. `amount`: how much of the ground it covers, from 0 to 1. A part of the open transaction; what it says is about its trees.
+pub fn Scene.forest(mut s: Scene, i: u64, kinds: [u64], amount: f32, leafy: bool, seed: u32) -> Result<(), str> {
+    s.fell(i)
+    if s.objects[i].modifiers.len() + kinds.len() * WOOD_EACH > STACK { return .Err("${s.objects[i].name} has too many modifiers for that") }
+    let m: view Mesh = s.meshes[s.objects[i].mesh]
+    if m.points.is_empty() { return .Err("${s.objects[i].name} has no ground") }
+    let (a, b) = box_of_points([s.objects[i].place.point(p) for p in m.points])
+    let all = ((b.x - a.x) * (b.y - a.y) * amount / WOOD_GROUND).max(1.0).min(WOOD_MOST)
+    // A few kinds rule, as in a real wood: each has less than the one before it.
+    let parts: Vec<f32> = [1.0 / (1.0 + k.to_f32() * 0.6) for k in 0..kinds.len()]
+    let sum: f32 = 0.0
+    for p in parts { sum += p }
+    let under = s.objects[i].folder
+    let folder = s.folder_named("Trees to copy") ?? s.add_folder("Trees to copy", 0, 0) ?? under
+    let low = at3((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, 0.0)
+    let n: u64 = 0
+    for k in 0..kinds.len() { for j in 0..WOOD_EACH {
+        let (_, title, _, _) = TREE_NAMES[kinds[k]]
+        let t = s.plant(tree_modifier(kinds[k], leafy, tree_high(kinds[k]), (seed.wrapping_mul(7).wrapping_add((n + 1).to_u32())) % 1_000_000), "$title to copy", title, low, .None)
+        s.objects[t].visible = false
+        s.objects[t].folder = folder
+        s.objects[t].selected = false
+        let w = Modifier.new(SCATTER)
+        w.object = .Some(t)
+        w.values[SCATTER_MANY] = (all * parts[k] / sum / WOOD_EACH.to_f32()).round().max(1.0)
+        w.values[SCATTER_SEED] = (seed.wrapping_mul(100).wrapping_add((n + 1).to_u32()) % 1_000_000).to_f32()
+        w.values[SCATTER_SIZES] = 0.28
+        w.values[SCATTER_STEEP] = 30.0
+        w.values[SCATTER_APART] = (tree_high(kinds[0]) * WOOD_APART).max(0.5)
+        w.values[SCATTER_ROOM] = 0.3
+        w.values[SCATTER_WAYS] = 1.0
+        w.values[SCATTER_SINK] = 0.02
+        w.values[SCATTER_VALLEY] = 0.6
+        w.values[SCATTER_PATCHES] = (1.0 - amount) * 0.75
+        w.values[SCATTER_WOOD] = 1.0
+        s.touch_shape(i)
+        s.objects[i].modifiers.push(w)
+        n += 1
+    } }
+    .Ok(())
+}
+/// A tree with single leaves, and not one of round shapes.
+pub fn Scene.is_leafy(s: Scene, i: u64) -> bool { if s.is_there(i) && s.objects[i].tree() is .Some(k) { seedling_of(s.objects[i].modifiers[k]).leafy } else { false } }
+
+/// Fewer copies of a tree than this all look as they are; and of more, those look simpler that are so many times as far away as the tree is high.
+const PLAIN_FROM: u64 = 60
+const PLAIN_AWAY: f32 = 13.0
+const PLAIN_FACES: f32 = 420.0
+/// What trees look like that stand on something in many copies, and far from who looks.
+priv fn plain_trees(mut s: Scene) {
+    for w in s.spreads() {
+        if s.strewn(w.0, w.1).len() < PLAIN_FROM { continue }
+        for p in s.copied(w.0, w.1) {
+            let .Some(m) = tree_in(s.objects[p.0]) else { continue }
+            if is_ivy(m) { continue }
+            let had = s.plains.lookup(p.0)
+            if had is .Some(h) && h.1 == m.values { continue }
+            let .Ok(tree) = grown_tree(Seedling { leafy: false, ..seedling_of(m) }, .None) else { continue }
+            let few = if tree.count().to_f32() > PLAIN_FACES * 1.5 { decimate(tree, PLAIN_FACES / tree.count().to_f32()) } else { tree }
+            let k = if had is .Some(h) { h.0 } else {
+                s.meshes.push(Mesh.empty())
+                s.meshes.len() - 1
+            }
+            s.meshes[k] = few
+            go_stale(mut s, k)
+            s.plains.insert(p.0, (k, m.values))
+        }
+    }
+}
+/// The simpler shape of a tree, and from how far away on it is enough, in metres.
+pub fn Scene.plain(s: Scene, i: u64) -> Option<(u64, f32)> {
+    let .Some(m) = tree_in(s.objects[i]) else { return .None }
+    let .Some(h) = s.plains.lookup(i) else { return .None }
+    if h.1 != m.values { return .None }
+    .Some((h.0, m.values[TREE_HIGH] * longest(s.objects[i].place) * PLAIN_AWAY))
+}
+/// What its wood is: how many trees, of which kinds, and how much of the ground it covers.
+pub fn Scene.wood_count(s: Scene, i: u64) -> u64 {
+    let n: u64 = 0
+    for k in s.objects[i].wood() { n += s.strewn(i, k).len() }
+    n
+}
+pub fn Scene.wood_kinds(s: Scene, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.objects[i].wood() { if s.objects[i].modifiers[k].object is .Some(t) && t < s.objects.len() && tree_in(s.objects[t]) is .Some(m) {
+        let n = TREE_NAMES[seedling_of(m).kind].0
+        if !out.contains(n) { out.push(n.clone()) }
+    } }
+    out
+}
+pub fn Scene.wood_amount(s: Scene, i: u64) -> f32 {
+    for k in s.objects[i].wood() { return (1.0 - s.objects[i].modifiers[k].values[SCATTER_PATCHES] / 0.75).max(0.01).min(1.0) }
+    0.0
+}
+/// Where a ray of the view meets an object.
+pub fn Scene.land_under(s: Scene, i: u64, ray: Ray) -> Option<Vec3> { if meets(s.objects[i].place, s.meshes[s.objects[i].shown], ray) is .Some(t) { .Some(ray.at(t)) } else { .None } }

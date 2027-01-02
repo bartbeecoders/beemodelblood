@@ -1,0 +1,328 @@
+/// Roads and rivers on a landscape. Each is a path that lies on it, and a modifier of the landscape that makes the ground even below a road, or digs the bed of
+/// a river, and puts the road or the water there. The landscape itself stays as it was made or shaped by hand: without them it is that again.
+namespace bee_scene
+
+pub const ROAD_WIDE: u64 = 0
+pub const ROAD_SIDE: u64 = 1
+pub const ROAD_SLOT: u64 = 2
+pub const ROAD_LINES: u64 = 3
+pub const RIVER_WIDE: u64 = 0
+pub const RIVER_DEEP: u64 = 1
+pub const RIVER_BANK: u64 = 2
+pub const RIVER_SLOT: u64 = 3
+pub const RIVER_SEED: u64 = 4
+/// How steep the ground is made beside a road at most, and how far from it the ground is touched.
+const ROAD_SLOPE: f32 = 0.62
+const ROAD_REACH: f32 = 16.0
+/// How high a bridge is over its river at least, and how thick.
+pub const BRIDGE_OVER: f32 = 1.5
+const BRIDGE_THICK: f32 = 0.45
+/// How narrow a river begins, and after which part of its length it is as wide as it gets.
+const SPRING_WIDE: f32 = 0.35
+const SPRING_LONG: f32 = 0.4
+/// More pieces a road or a river doesn't have.
+const COURSE_MOST: f32 = 4000.0
+
+priv fn road_params() -> Vec<Param> {
+    [
+        number("Width", ROAD_WIDE, 0.3, 100.0, 5.0, 0.05, "how wide the road is, in metres")
+        number("Level beside it", ROAD_SIDE, 0.0, 50.0, 0.8, 0.05, "how far the ground is level on each side of it, in metres")
+        whole("Material", ROAD_SLOT, 1.0, 64.0, 2.0, "which material of the landscape it has, counted from 1; the next one is that of its lines, and the one after that of bridges")
+        flag("Lines", ROAD_LINES, true, "white dashes along its middle")
+    ]
+}
+priv fn river_params() -> Vec<Param> {
+    [
+        number("Width", RIVER_WIDE, 0.3, 500.0, 6.0, 0.05, "how wide the water gets, in metres; where it begins it is narrower")
+        number("Depth", RIVER_DEEP, 0.05, 100.0, 1.0, 0.02, "how deep its bed is in the middle, in metres")
+        number("Banks", RIVER_BANK, 0.0, 200.0, 6.0, 0.05, "how far from the water the ground comes down to it, in metres")
+        whole("Material", RIVER_SLOT, 1.0, 64.0, 2.0, "which material of the landscape its water has, counted from 1")
+        whole("Seed", RIVER_SEED, 0.0, 999999.0, 1.0, "another one finds another way down, when it is laid anew")
+    ]
+}
+pub fn Modifier.is_road(m: Modifier) -> bool { m.kind == ROAD }
+pub fn Modifier.is_river(m: Modifier) -> bool { m.kind == RIVER }
+pub fn Modifier.is_course(m: Modifier) -> bool { m.kind == ROAD || m.kind == RIVER }
+
+// ---- where one goes
+/// The line of a road or a river from above, in the space of the landscape, and for each place on that the parts of it that are near.
+pub struct Course {
+    river: bool
+    /// How wide it is from its middle to its side, and how much more of the ground belongs to it.
+    half: f32
+    side: f32
+    /// How deep the bed of a river is in its middle.
+    deep_in: f32
+    line: Vec<Vec3>
+    far: Vec<f32>
+    /// A net of cells, and which pieces come near each.
+    reach: f32
+    west: f32
+    south: f32
+    cell: f32
+    wide: u64
+    deep: u64
+    cells: Vec<Vec<u32>>
+}
+/// Where the nearest place of one is: how far that is from here, how high, and how far along.
+@derive(Copy) pub struct Beside { pub away: f32, pub high: f32, pub along: f32 }
+fn Course.along(c: Curve, m: Modifier, scale: f32) -> Option<Course> {
+    let river = m.kind == RIVER
+    let half = m.values[0] * 0.5
+    let long = c.long()
+    if !(long > 0.01) || !long.is_finite() { return .None }
+    let n = (long / (half * 0.5).max(0.4).min(1.5)).ceil().max(2.0).min(COURSE_MOST).to_u64()
+    let line = [c.spot(long * k.to_f32() / n.to_f32()).0 for k in 0..n + 1]
+    // Water doesn't go up.
+    if river { for k in 1..line.len() { line[k].z = line[k].z.min(line[k - 1].z) } }
+    let far: Vec<f32> = [0.0]
+    for k in 1..line.len() { far.push(far[k - 1] + line[k].minus(line[k - 1]).length()) }
+    let side = if river { m.values[RIVER_BANK] } else { m.values[ROAD_SIDE] }
+    let reach = half + side + (if river { 2.0 } else { ROAD_REACH }) + scale
+    let (low, high) = box_of_points(line)
+    let cell = reach.max((high.x - low.x).max(high.y - low.y) / 200.0)
+    let out = Course { river, half, side, deep_in: if river { m.values[RIVER_DEEP] } else { 0.0 }, line, far, reach, west: low.x - reach, south: low.y - reach, cell, wide: ((high.x - low.x + 2.0 * reach) / cell).to_u64() + 1, deep: ((high.y - low.y + 2.0 * reach) / cell).to_u64() + 1, cells: [] }
+    out.cells = Vec.filled(out.wide * out.deep, [])
+    for k in 0..out.line.len() - 1 {
+        let (a, b) = (out.line[k], out.line[k + 1])
+        let (x0, x1) = (((a.x.min(b.x) - reach - out.west) / cell).max(0.0).to_u64(), ((a.x.max(b.x) + reach - out.west) / cell).max(0.0).to_u64())
+        let (y0, y1) = (((a.y.min(b.y) - reach - out.south) / cell).max(0.0).to_u64(), ((a.y.max(b.y) + reach - out.south) / cell).max(0.0).to_u64())
+        for y in y0..std.num.min(y1 + 1, out.deep) { for x in x0..std.num.min(x1 + 1, out.wide) { out.cells[y * out.wide + x].push(k.to_u32()) } }
+    }
+    .Some(out)
+}
+/// `None`: it is too far away to matter.
+pub fn Course.beside(c: Course, x: f32, y: f32) -> Option<Beside> {
+    let (u, v) = ((x - c.west) / c.cell, (y - c.south) / c.cell)
+    if !(u >= 0.0 && v >= 0.0 && u < c.wide.to_f32() && v < c.deep.to_f32()) { return .None }
+    let least = c.reach * c.reach
+    let best: Option<Beside> = .None
+    for k in c.cells[v.to_u64() * c.wide + u.to_u64()] {
+        let (a, b) = (c.line[k.to_u64()], c.line[k.to_u64() + 1])
+        let (ex, ey, dx, dy) = (b.x - a.x, b.y - a.y, x - a.x, y - a.y)
+        let t = ((dx * ex + dy * ey) / (ex * ex + ey * ey).max(1.0e-12)).max(0.0).min(1.0)
+        let (p, q) = (dx - ex * t, dy - ey * t)
+        let d = p * p + q * q
+        if d < least {
+            least = d
+            best = .Some(Beside { away: d, high: a.z + (b.z - a.z) * t, along: c.far[k.to_u64()] + (c.far[k.to_u64() + 1] - c.far[k.to_u64()]) * t })
+        }
+    }
+    if best is .Some(b) { .Some(Beside { away: b.away.sqrt(), ..b }) } else { .None }
+}
+/// Something stands on it there, or too near to its side.
+fn Course.is_on(c: Course, p: Vec3, more: f32) -> bool { if c.beside(p.x, p.y) is .Some(b) { b.away < c.half_at(b.along) + (if c.river { 0.5 } else { 0.3 }) + more } else { false } }
+pub fn Course.long(c: Course) -> f32 { c.far[c.far.len() - 1] }
+/// From its middle to its side, so far along: a river begins narrow.
+pub fn Course.half_at(c: Course, along: f32) -> f32 {
+    if !c.river { return c.half }
+    c.half * (SPRING_WIDE + (1.0 - SPRING_WIDE) * ease_of(held_in(along / (c.long() * SPRING_LONG).max(0.01))))
+}
+fn Course.deep_at(c: Course, along: f32) -> f32 { c.deep_in * (c.half_at(along) / c.half) }
+/// Which way it goes at one of its places, seen from above, and what is to the right of that.
+priv fn Course.goes(c: Course, k: u64) -> (Vec3, Vec3) {
+    let (a, b) = (c.line[if k == 0 { 0 } else { k - 1 }], c.line[std.num.min(k + 1, c.line.len() - 1)])
+    let d = Vec3.new(b.x - a.x, b.y - a.y, 0.0)
+    let w = if d.length() > 1.0e-9 { d.unit() } else { Vec3.axis(1) }
+    (w, Vec3.new(w.y, -w.x, 0.0))
+}
+/// All that lie on an object, in its own space. `rivers`: only those.
+fn courses_in(s: Scene, i: u64, rivers: bool) -> Vec<Course> {
+    let out: Vec<Course> = []
+    for m in s.objects[i].modifiers { if m.on && m.is_course() && (m.is_river() || !rivers) { if course_of(s, i, m) is .Some(c) { out.push(move c) } } }
+    out
+}
+priv fn course_of(s: Scene, i: u64, m: Modifier) -> Option<Course> {
+    let .Some(k) = m.object else { return .None }
+    if k >= s.objects.len() || !s.is_there(k) || !s.objects[k].is_path() { return .None }
+    let .Some(to) = s.objects[i].place.to_other(s.objects[k].place) else { return .None }
+    let .Some(c) = curve_in(s, k, to) else { return .None }
+    Course.along(c, m, square_of(s.meshes[s.objects[i].mesh]))
+}
+/// About how large the squares of a landscape are.
+fn square_of(m: Mesh) -> f32 {
+    if m.points.is_empty() || m.count() == 0 { return 0.0 }
+    let (a, b) = box_of_points(m.points)
+    ((b.x - a.x) * (b.y - a.y) / m.count().to_f32()).max(0.0).sqrt()
+}
+
+// ---- the ground
+/// The ground of a road: as high as that below it, and as steep as it may be beside it.
+priv fn even_out(mut m: Mesh, road: Course, rivers: [Course], square: f32) {
+    // Its squares reach across the side of it.
+    let level = road.half + road.side.max(square * 0.8)
+    for p in mut m.points {
+        let .Some(b) = road.beside(p.x, p.y) else { continue }
+        let e = (b.away - level).max(0.0)
+        // Nothing of it comes through the road.
+        let (most, least) = (b.high - 0.07 + e * ROAD_SLOPE, b.high - 0.07 - e * ROAD_SLOPE)
+        let to = p.z.min(most).max(least)
+        // Farther away than that it has to be as it was.
+        let part = 1.0 - ease_of(held_in((b.away - road.reach * 0.75) / (road.reach * 0.25)))
+        // A river isn't filled up for it: that is where it has a bridge.
+        if to > p.z { part *= dry_at(rivers, p.x, p.y) }
+        p.z += (to - p.z) * part
+    }
+}
+/// 0 in a river and at its banks, and 1 where that is far enough away.
+priv fn dry_at(rivers: [Course], x: f32, y: f32) -> f32 {
+    let out: f32 = 1.0
+    for r in rivers { if r.beside(x, y) is .Some(b) { out = out.min(ease_of(held_in((b.away - r.half_at(b.along) - 1.0) / 2.5))) } }
+    out
+}
+/// The bed of a river, and its banks.
+priv fn dig(mut m: Mesh, river: Course) {
+    let long = river.long()
+    for p in mut m.points {
+        let .Some(b) = river.beside(p.x, p.y) else { continue }
+        let half = river.half_at(b.along)
+        if b.away < half {
+            let q = b.away / half
+            p.z = p.z.min(b.high - river.deep_at(b.along) * (1.0 - q * q) - 0.02)
+            continue
+        }
+        let e = b.away - half
+        let part = if river.side > 0.0 { 1.0 - ease_of(held_in((e / river.side - 0.5) * 2.0)) } else { 0.0 }
+        // No steeper than that down to the water, and where the land lies lower it is held back by a low bank. In the lake there is none.
+        let most = b.high + 0.12 + e * (0.25 + 0.12 * e)
+        let least = b.high + (e * 0.5).min(0.3)
+        let to = p.z.min(most)
+        if to < least && b.along < long - river.half * 5.0 { to = least }
+        p.z += (to - p.z) * part.max(held_in(1.0 - e / 0.8))
+    }
+}
+
+// ---- what lies there
+/// Faces that are put on a landscape, with points of their own. `slot`: which material they have.
+priv fn put_faces(mut m: Mesh, all: [[u64; 4]], slot: u16) {
+    if m.slots.is_empty() { m.slots = Vec.filled(m.count(), 0) }
+    for f in all {
+        add_face(mut m, f)
+        m.slots.push(slot)
+        if !m.flat.is_empty() { m.flat.push(false) }
+        if !m.map.is_empty() { for _ in 0..4 { m.map.push([0.0, 0.0]) } }
+        if !m.leans.is_empty() { for _ in 0..4 { m.leans.push(Vec3.zero()) } }
+    }
+}
+/// A band along it, between two places beside its middle and above it: how far to the right, and how high.
+priv fn band(mut m: Mesh, c: Course, from: u64, to: u64, a: (f32, f32), b: (f32, f32), slot: u16) {
+    let first = m.points.len()
+    for k in from..to + 1 {
+        let (_, right) = c.goes(k)
+        for q in [a, b] { m.points.push(c.line[k].plus(right.times(q.0)).plus(Vec3.new(0.0, 0.0, q.1))) }
+    }
+    let all: Vec<[u64; 4]> = []
+    for k in 0..to - from { let o = first + k * 2; all.push([o, o + 1, o + 3, o + 2]) }
+    put_faces(mut m, all, slot)
+}
+priv fn lid(mut m: Mesh, c: Course, k: u64, wide: f32, low: f32, high: f32, back: bool, slot: u16) {
+    let (_, right) = c.goes(k)
+    let o = m.points.len()
+    for q in [(-wide, high), (wide, high), (wide, low), (-wide, low)] { m.points.push(c.line[k].plus(right.times(q.0)).plus(Vec3.new(0.0, 0.0, q.1))) }
+    put_faces(mut m, [if back { [o + 3, o + 2, o + 1, o] } else { [o, o + 1, o + 2, o + 3] }], slot)
+}
+/// The stretches of a road that are over a river, as the first and the last of its places.
+fn bridges_of(road: Course, rivers: [Course]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let open: Option<u64> = .None
+    for k in 0..road.line.len() {
+        let p = road.line[k]
+        let over = rivers.any({ r => r.beside(p.x, p.y) is .Some(b) && b.away < r.half_at(b.along) + 2.2 && b.high < p.z - 0.3 })
+        if over && open.is_none() { open = .Some(k) }
+        if !over { if open is .Some(f) {
+            if k - f > 1 { out.push((f, k - 1)) }
+            open = .None
+        } }
+    }
+    if open is .Some(f) { if road.line.len() - f > 1 { out.push((f, road.line.len() - 1)) } }
+    out
+}
+priv fn pave(mut m: Mesh, c: Course, rivers: [Course], slot: u16, lines: bool) {
+    let (w, n) = (c.half, c.line.len() - 1)
+    // Its sides go down into the ground.
+    let low: f32 = -0.3
+    band(mut m, c, 0, n, (-w, 0.0), (w, 0.0), slot)
+    band(mut m, c, 0, n, (w, 0.0), (w + 0.12, low), slot)
+    band(mut m, c, 0, n, (-w - 0.12, low), (-w, 0.0), slot)
+    lid(mut m, c, 0, w, low, 0.0, false, slot)
+    lid(mut m, c, n, w, low, 0.0, true, slot)
+    if lines {
+        // Dashes of three metres with as much between them.
+        let (from, on) = (0u64, true)
+        for k in 1..n + 1 { if c.far[k] - c.far[from] >= 3.0 || k == n {
+            if on { band(mut m, c, from, k, (-0.07, 0.018), (0.07, 0.018), slot + 1) }
+            from = k
+            on = !on
+        } }
+    }
+    let stone = slot + 2
+    for b in bridges_of(c, rivers) {
+        let (f, t) = b
+        // Below it, and a wall on each side.
+        band(mut m, c, f, t, (w + 0.25, -BRIDGE_THICK), (-w - 0.25, -BRIDGE_THICK), stone)
+        for s in [-1.0f32, 1.0] {
+            let (i, o) = (s * w, s * (w + 0.25))
+            let (l, r) = (i.min(o), i.max(o))
+            band(mut m, c, f, t, (l, 0.75), (r, 0.75), stone)
+            band(mut m, c, f, t, (r, 0.75), (r, -BRIDGE_THICK), stone)
+            band(mut m, c, f, t, (l, -BRIDGE_THICK), (l, 0.75), stone)
+            for e in [(f, false), (t, true)] {
+                let (_, right) = c.goes(e.0)
+                let q = m.points.len()
+                for v in [(l, 0.75f32), (r, 0.75), (r, -BRIDGE_THICK), (l, -BRIDGE_THICK)] { m.points.push(c.line[e.0].plus(right.times(v.0)).plus(Vec3.new(0.0, 0.0, v.1))) }
+                put_faces(mut m, [if e.1 { [q + 3, q + 2, q + 1, q] } else { [q, q + 1, q + 2, q + 3] }], stone)
+            }
+        }
+        // A long one stands on piers.
+        let long = c.far[t] - c.far[f]
+        let piers = (long / 9.0).floor().to_u64()
+        for k in 1..piers + 1 {
+            let at = c.far[f] + long * k.to_f32() / (piers + 1).to_f32()
+            let (e, much) = (f, 1.0e9f32)
+            for j in f..t + 1 { if (c.far[j] - at).abs() < much { much = (c.far[j] - at).abs(); e = j } }
+            pier(mut m, c, e, w * 0.75, stone)
+        }
+    }
+}
+priv fn pier(mut m: Mesh, c: Course, k: u64, wide: f32, slot: u16) {
+    let (go, right) = c.goes(k)
+    let o = m.points.len()
+    for z in [-BRIDGE_THICK, -BRIDGE_THICK - 9.0] { for q in [(-wide, -0.35f32), (wide, -0.35), (wide, 0.35), (-wide, 0.35)] { m.points.push(c.line[k].plus(right.times(q.0)).plus(go.times(q.1)).plus(Vec3.new(0.0, 0.0, z))) } }
+    put_faces(mut m, [[o + j, o + 4 + j, o + 4 + (j + 1) % 4, o + (j + 1) % 4] for j in 0..4u64], slot)
+}
+/// The water of a river: a little wider than that is, as its banks come up out of it.
+priv fn fill_bed(mut m: Mesh, c: Course, square: f32, slot: u16) {
+    let first = m.points.len()
+    let more = (square * 0.9).max(0.25).min(c.side.max(0.3))
+    for k in 0..c.line.len() {
+        let (_, right) = c.goes(k)
+        let w = c.half_at(c.far[k]) + more
+        for q in [-w, 0.0, w] { m.points.push(c.line[k].plus(right.times(q))) }
+    }
+    let all: Vec<[u64; 4]> = []
+    for k in 0..c.line.len() - 1 { for j in 0..2u64 { let o = first + k * 3 + j; all.push([o, o + 1, o + 4, o + 3]) } }
+    put_faces(mut m, all, slot)
+}
+/// What one of these modifiers makes of a landscape. `all`: its own course first, and then the rivers there are.
+priv fn with_course(on: Mesh, m: Modifier, all: [Course]) -> Result<Mesh, str> {
+    if all.is_empty() { return .Err("choose the path that it goes along") }
+    let out = on.clone()
+    let square = square_of(on)
+    let marked = out.marks.clone()
+    if m.kind == RIVER {
+        dig(mut out, all[0])
+        fill_bed(mut out, all[0], square, (m.values[RIVER_SLOT].max(1.0) - 1.0).to_u16())
+    } else {
+        even_out(mut out, all[0], all[1..], square)
+        pave(mut out, all[0], all[1..], (m.values[ROAD_SLOT].max(1.0) - 1.0).to_u16(), holds_at(m, ROAD_LINES))
+    }
+    out.marks = marked
+    out.pulls = []
+    .Ok(out)
+}
+/// How many bridges one of its roads has.
+pub fn Scene.bridges(s: Scene, i: u64, path: u64) -> u64 {
+    for m in s.objects[i].modifiers { if m.is_road() && m.object == .Some(path) { if course_of(s, i, m) is .Some(c) { return bridges_of(c, courses_in(s, i, true)).len() } } }
+    0
+}
+pub fn Scene.squares_of(s: Scene, i: u64) -> f32 { square_of(s.meshes[s.objects[i].mesh]) }

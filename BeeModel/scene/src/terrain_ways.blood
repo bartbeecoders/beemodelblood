@@ -1,0 +1,380 @@
+/// Where roads and rivers go on a landscape: a road lies as the land does, but never steep, and a river finds its way down to the lake or the edge. The same
+/// numbers find the same way on every computer.
+namespace bee_scene
+
+/// How high a landscape is at the knots of a net, in its own space.
+pub struct Relief { west: f32, south: f32, step: f32, nx: u64, ny: u64, z: Vec<f32> }
+/// As many of them along its longer side at most.
+const RELIEF_MOST: f32 = 300.0
+/// A river looks for its way on this many.
+const RIVER_NET: f32 = 180.0
+/// How steep a road goes up at most.
+pub const ROAD_STEEP: f32 = 0.1
+
+fn Relief.of(m: Mesh, most: f32) -> Option<Relief> {
+    if m.points.is_empty() || m.count() == 0 { return .None }
+    let (a, b) = box_of_points(m.points)
+    let long = (b.x - a.x).max(b.y - a.y)
+    if !(b.x - a.x > 1.0e-4 && b.y - a.y > 1.0e-4) || !long.is_finite() { return .None }
+    let step = (long / most).max(square_of(m) * 0.5)
+    let (nx, ny) = (((b.x - a.x) / step + 1.0e-3).floor().to_u64() + 1, ((b.y - a.y) / step + 1.0e-3).floor().to_u64() + 1)
+    let none = std.f32.NEG_INFINITY
+    let out = Relief { west: a.x, south: a.y, step, nx, ny, z: Vec.filled(nx * ny, none) }
+    for t in m.triangles(.None) {
+        let (p, q, r) = (m.points[t.0[0].to_u64()], m.points[t.0[1].to_u64()], m.points[t.0[2].to_u64()])
+        let all = (q.x - p.x) * (r.y - p.y) - (r.x - p.x) * (q.y - p.y)
+        // Seen from below it isn't ground.
+        if !(all > 1.0e-12) { continue }
+        let (x0, x1) = (((p.x.min(q.x).min(r.x) - a.x) / step - 1.0e-3).ceil().max(0.0), ((p.x.max(q.x).max(r.x) - a.x) / step + 1.0e-3).floor())
+        let (y0, y1) = (((p.y.min(q.y).min(r.y) - a.y) / step - 1.0e-3).ceil().max(0.0), ((p.y.max(q.y).max(r.y) - a.y) / step + 1.0e-3).floor())
+        if x1 < x0 || y1 < y0 { continue }
+        for y in y0.to_u64()..std.num.min(y1.to_u64() + 1, ny) { for x in x0.to_u64()..std.num.min(x1.to_u64() + 1, nx) {
+            let (u, v) = (a.x + x.to_f32() * step, a.y + y.to_f32() * step)
+            let i = ((u - p.x) * (r.y - p.y) - (r.x - p.x) * (v - p.y)) / all
+            let j = ((q.x - p.x) * (v - p.y) - (u - p.x) * (q.y - p.y)) / all
+            if i < -1.0e-3 || j < -1.0e-3 || i + j > 1.002 { continue }
+            let z = p.z + (q.z - p.z) * i + (r.z - p.z) * j
+            if z > out.z[y * nx + x] { out.z[y * nx + x] = z }
+        } }
+    }
+    .Some(out)
+}
+/// `None` beside it, and where it has a hole.
+pub fn Relief.at(r: Relief, x: f32, y: f32) -> Option<f32> {
+    let (u, v) = ((x - r.west) / r.step, (y - r.south) / r.step)
+    if !(u >= -1.0e-3 && v >= -1.0e-3 && u <= (r.nx - 1).to_f32() + 1.0e-3 && v <= (r.ny - 1).to_f32() + 1.0e-3) || r.nx < 2 || r.ny < 2 { return .None }
+    let (i, j) = (std.num.min(u.max(0.0).to_u64(), r.nx - 2), std.num.min(v.max(0.0).to_u64(), r.ny - 2))
+    let (s, t) = (held_in(u - i.to_f32()), held_in(v - j.to_f32()))
+    let o = j * r.nx + i
+    let z = (r.z[o] * (1.0 - s) + r.z[o + 1] * s) * (1.0 - t) + (r.z[o + r.nx] * (1.0 - s) + r.z[o + r.nx + 1] * s) * t
+    if z.is_finite() { .Some(z) } else { .None }
+}
+/// How much lower each knot lies than what is around it, from -1 on a ridge to 1 in a valley. `around`: how far that reaches.
+fn Relief.valleys(r: Relief, around: f32) -> Vec<f32> {
+    let n = std.num.max((around / r.step).to_u64(), 1)
+    let flat = [if z.is_finite() { z } else { 0.0 } for z in r.z]
+    let mean = flat.clone()
+    // Along each row, and then along each column.
+    for round in 0..2u32 {
+        let (rows, each) = if round == 0 { (r.ny, r.nx) } else { (r.nx, r.ny) }
+        for a in 0..rows {
+            let line = [if round == 0 { mean[a * r.nx + k] } else { mean[k * r.nx + a] } for k in 0..each]
+            let sums: Vec<f64> = [0.0f64]
+            for k in 0..each { sums.push(sums[k] + line[k].to_f64()) }
+            for k in 0..each {
+                let (f, t) = (k.saturating_sub(n), std.num.min(k + n + 1, each))
+                mean[if round == 0 { a * r.nx + k } else { k * r.nx + a }] = ((sums[t] - sums[f]) / (t - f).to_f64()).to_f32()
+            }
+        }
+    }
+    let sum: f64 = 0.0
+    for k in 0..flat.len() { let d = (mean[k] - flat[k]).to_f64(); sum += d * d }
+    let usual = (sum / flat.len().to_f64()).sqrt().to_f32().max(1.0e-4)
+    [((mean[k] - flat[k]) / (usual * 1.5)).max(-1.0).min(1.0) for k in 0..flat.len()]
+}
+fn Relief.nearest(r: Relief, x: f32, y: f32) -> u64 {
+    let i = ((x - r.west) / r.step).round().max(0.0).min((r.nx - 1).to_f32()).to_u64()
+    let j = ((y - r.south) / r.step).round().max(0.0).min((r.ny - 1).to_f32()).to_u64()
+    j * r.nx + i
+}
+
+// ---- a road
+/// The ground without roads, but with the beds of its rivers, in the space of the landscape.
+priv fn ground_of(s: Scene, i: u64, rivers: [Course], most: f32) -> Option<Relief> {
+    let m = s.meshes[s.objects[i].mesh].clone()
+    for r in rivers { dig(mut m, r) }
+    Relief.of(m, most)
+}
+/// Lays a path on a landscape as a road goes: its places stay as seen from above, and it gets as many as it needs. A part of the open transaction.
+pub fn Scene.lay_road(mut s: Scene, i: u64, path: u64, half: f32) -> Result<(), str> {
+    let rivers = courses_in(s, i, true)
+    let .Some(land) = ground_of(s, i, rivers, RELIEF_MOST) else { return .Err("${s.objects[i].name} has no ground") }
+    let (there, here) = (s.objects[i].place.to_other(s.objects[path].place), s.objects[path].place.to_other(s.objects[i].place))
+    let .Some(to) = there else { return .Err("${s.objects[i].name} is flat: a scale is 0") }
+    let .Some(back) = here else { return .Err("${s.objects[path].name} is flat: a scale is 0") }
+    let .Some(c) = curve_in(s, path, to) else { return .Err("${s.objects[path].name} goes nowhere yet") }
+    let round = s.objects[path].is_round()
+    let long = c.long()
+    let n = (long / 2.0).ceil().max(2.0).min(3000.0).to_u64()
+    let ds = long / n.to_f32()
+    let water: Option<f32> = if s.land(i) is .Some(l) && l.has_water() { .Some(l.water_at()) } else { .None }
+    let (at, high, least): (Vec<Vec3>, Vec<f32>, Vec<f32>) = ([], [], [])
+    for k in 0..n + 1 {
+        let p = c.spot(long * k.to_f32() / n.to_f32()).0
+        let .Some(z) = land.at(p.x, p.y) else { return .Err("${s.objects[path].name} goes beyond the edge of ${s.objects[i].name}") }
+        let low = std.f32.NEG_INFINITY
+        // Over a river it is a bridge, and over a lake a dam.
+        for r in rivers { if r.beside(p.x, p.y) is .Some(b) && b.away < r.half_at(b.along) + 2.5 { low = low.max(b.high + BRIDGE_OVER) } }
+        if water is .Some(w) && z < w + 0.5 { low = low.max(w + 0.6) }
+        at.push(p)
+        high.push(z.max(low))
+        least.push(low)
+    }
+    high = gentle(high, least, ds, std.num.max((half * 2.5 / ds).round().to_u64(), 3), round)
+    // As few places as it takes for a smooth way.
+    let each = std.num.max(((half * 2.4).max(6.0) / ds).round().to_u64(), 1)
+    let points: Vec<Vec3> = []
+    let k: u64 = 0
+    while k < n {
+        points.push(back.point(Vec3.new(at[k].x, at[k].y, high[k])))
+        k += each
+        if k < n && n - k < each / 2 + 1 { k = n }
+    }
+    if !round { points.push(back.point(Vec3.new(at[n].x, at[n].y, high[n]))) }
+    if points.len() > PATH_MOST { return .Err("${s.objects[path].name} is too long") }
+    s.set_points(path, points, [])
+    .Ok(())
+}
+/// Heights along a road without its bumps, and no steeper than it may be. `least`: how high it has to be at least.
+priv fn gentle(high: [f32], least: [f32], ds: f32, wide: u64, round: bool) -> Vec<f32> {
+    let n = high.len()
+    let rise = ROAD_STEEP * ds
+    let z = high.to_vec()
+    for _ in 0..3 { z = mean_heights(z, wide, round) }
+    // Half of what is too steep is dug off above, and half is filled up below.
+    for _ in 0..2 {
+        let (a, b) = (z.clone(), z.clone())
+        for k in 1..n { a[k] = a[k].min(a[k - 1] + rise); b[k] = b[k].max(b[k - 1] - rise) }
+        for k in 1..n { let j = n - 1 - k; a[j] = a[j].min(a[j + 1] + rise); b[j] = b[j].max(b[j + 1] - rise) }
+        z = [(a[k] + b[k]) * 0.5 for k in 0..n]
+    }
+    // It comes up to a bridge as gently.
+    let up = least.to_vec()
+    for k in 1..n { up[k] = up[k].max(up[k - 1] - rise) }
+    for k in 1..n { let j = n - 1 - k; up[j] = up[j].max(up[j + 1] - rise) }
+    for k in 0..n { z[k] = z[k].max(up[k]) }
+    z = mean_heights(z, std.num.max(wide / 2, 1), round)
+    [z[k].max(least[k]) for k in 0..n]
+}
+/// Each the mean of those around it. The ends of one that isn't round stay near where they are.
+priv fn mean_heights(z: [f32], wide: u64, round: bool) -> Vec<f32> {
+    let n = z.len()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for k in 0..n {
+        let (sum, many) = (0.0f32, 0.0f32)
+        let w = if round { wide } else { std.num.min(wide, std.num.min(k, n - 1 - k)) }
+        for j in 0..2 * w + 1 {
+            // The last one is the first one again.
+            let q = if round { (k + j + (n - 1) * 2 - w) % (n - 1) } else { k + j - w }
+            sum += z[q]
+            many += 1.0
+        }
+        out.push(sum / many)
+    }
+    out
+}
+
+// ---- a river
+/// The places of a river that begins here, in the space of the landscape: as high as its water is. `half`: how far it gets from its middle to its side.
+pub fn Scene.river_from(s: Scene, i: u64, from: Vec3, half: f32, deep: f32, seed: u32) -> Result<Vec<Vec3>, str> {
+    let .Some(land) = ground_of(s, i, [], RIVER_NET) else { return .Err("${s.objects[i].name} has no ground") }
+    let water: Option<f32> = if s.land(i) is .Some(l) && l.has_water() { .Some(l.water_at()) } else { .None }
+    let flat: f32 = if s.land(i) is .Some(l) && l.kind != BACKDROP { l.flat } else { 0.0 }
+    let .Some(z) = land.at(from.x, from.y) else { return .Err("${s.objects[i].name} doesn't go as far as that") }
+    if water is .Some(w) && z < w + 0.1 { return .Err("that is in the water: a river begins on land") }
+    let (low, high) = (std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for h in land.z { if h.is_finite() { low = low.min(h); high = high.max(h) } }
+    let range = (high - low).max(0.1)
+    let (nx, ny) = (land.nx, land.ny)
+    let first = land.nearest(from.x, from.y)
+    // The cheapest way to where it ends: down, through valleys, and not straight.
+    let cost: Vec<f32> = Vec.filled(nx * ny, std.f32.INFINITY)
+    let came: Vec<u32> = Vec.filled(nx * ny, NIL)
+    let next = Nexts { all: [] }
+    cost[first] = 0.0
+    next.put(0.0, first.to_u32())
+    let end: Option<u64> = .None
+    while next.take() is .Some((c, k32)) {
+        let k = k32.to_u64()
+        if c > cost[k] { continue }
+        let (x, y) = (k % nx, k / nx)
+        let h = land.z[k]
+        // Without water it goes to the edge.
+        if (if water is .Some(w) { h < w - 0.05 } else { x == 0 || y == 0 || x == nx - 1 || y == ny - 1 }) && k != first {
+            end = .Some(k)
+            break
+        }
+        for d in 0..8u64 {
+            let (dx, dy) = ([1i64, 1, 0, -1, -1, -1, 0, 1][d], [0i64, 1, 1, 1, 0, -1, -1, -1][d])
+            let (u, v) = (x.to_i64() + dx, y.to_i64() + dy)
+            if u < 0 || v < 0 || u >= nx.to_i64() || v >= ny.to_i64() { continue }
+            let q = v.to_u64() * nx + u.to_u64()
+            let g = land.z[q]
+            if !g.is_finite() { continue }
+            let far = land.step * (if dx != 0 && dy != 0 { 1.4142135f32 } else { 1.0 })
+            let (px, py) = (land.west + u.to_f32() * land.step, land.south + v.to_f32() * land.step)
+            let bends = held_in(0.5 + 1.2 * swell(px / (half * 13.0), py / (half * 13.0), seed.wrapping_add(4001)).0)
+            let pays = far * (0.15 + 2.2 * (g - low) / range + 2.6 * bends) + (g - h).max(0.0) * 16.0
+            // What is flat in the middle is for people.
+            if flat > 0.0 && (px * px + py * py).sqrt() < flat * 1.1 + half * 2.0 { pays += far * 5.0 }
+            // Nor does it run along the edge.
+            if water.is_some() && (u < 3 || v < 3 || u.to_u64() + 3 >= nx || v.to_u64() + 3 >= ny) { pays += far * 4.0 }
+            if c + pays < cost[q] {
+                cost[q] = c + pays
+                came[q] = k32
+                next.put(c + pays, q.to_u32())
+            }
+        }
+    }
+    let .Some(last) = end else { return .Err("it finds no way down from there") }
+    let way: Vec<Vec3> = []
+    let k = last
+    while k != first {
+        way.push(Vec3.new(land.west + (k % nx).to_f32() * land.step, land.south + (k / nx).to_f32() * land.step, 0.0))
+        k = came[k].to_u64()
+    }
+    way.push(Vec3.new(from.x, from.y, 0.0))
+    way.reverse()
+    // Into the lake as far as it is wide.
+    if water.is_some() && way.len() > 2 {
+        let d = way[way.len() - 1].minus(way[std.num.max(way.len(), 7) - 7])
+        if d.length() > 1.0e-3 { way.push(way[way.len() - 1].plus(d.unit().times(half * 1.6 + land.step))) }
+    }
+    if way.len() < 3 { return .Err("that is too near to where it would end") }
+    // Round bends, and no corners of the net.
+    for _ in 0..3 {
+        let was = way.clone()
+        for j in 1..way.len() - 1 {
+            let w = std.num.min(std.num.min(j, way.len() - 1 - j), std.num.max((half * 1.2 / land.step).to_u64(), 2))
+            let sum = Vec3.zero()
+            for q in j - w..j + w + 1 { sum = sum.plus(was[q]) }
+            way[j] = sum.times(1.0 / (2 * w + 1).to_f32())
+        }
+    }
+    let .Some(c) = Curve.through(way, false) else { return .Err("it finds no way down from there") }
+    let n = (c.long() / (half * 2.2).max(5.0)).round().max(3.0).min(400.0).to_u64()
+    let out = [c.spot(c.long() * j.to_f32() / n.to_f32()).0 for j in 0..n + 1]
+    // It winds more than the way that it found.
+    let straight = out.clone()
+    for j in 1..out.len() - 1 {
+        let m = c.long() * j.to_f32() / n.to_f32()
+        let most = ease_of(held_in(m / (half * 8.0))) * ease_of(held_in((c.long() - m) / (half * 8.0)))
+        out[j] = out[j].plus(across_at(straight, j).0.times(half * 4.6 * most * swell(m / (half * 10.0), 0.37, seed.wrapping_add(4003)).0))
+    }
+    // Its water is a little below the land, and never goes up.
+    let least = if water is .Some(w) { w - 0.02 } else { std.f32.NEG_INFINITY }
+    let now = std.f32.INFINITY
+    for j in 0..out.len() {
+        let g = land.at(out[j].x, out[j].y) ?? now
+        // So that it doesn't stand above its banks where they are lower beside it.
+        let (way, _) = across_at(out, j)
+        for q in [-1.0f32, 1.0] { if land.at(out[j].x + way.x * q * half, out[j].y + way.y * q * half) is .Some(b) { g = g.min(b) } }
+        now = now.min((g - 0.15 - deep * 0.15).max(least))
+        out[j].z = now
+    }
+    if water.is_some() { out[out.len() - 1].z = least }
+    .Ok(out)
+}
+priv fn across_at(all: [Vec3], j: u64) -> (Vec3, Vec3) {
+    let d = all[std.num.min(j + 1, all.len() - 1)].minus(all[if j == 0 { 0 } else { j - 1 }])
+    let w = if d.length() > 1.0e-6 { d.unit() } else { Vec3.axis(1) }
+    (Vec3.new(w.y, -w.x, 0.0), w)
+}
+/// What comes next, the least first.
+struct Nexts { all: Vec<(f32, u32)> }
+fn Nexts.put(mut n: Nexts, c: f32, k: u32) {
+    n.all.push((c, k))
+    let i = n.all.len() - 1
+    while i > 0 && n.all[i].0 < n.all[(i - 1) / 2].0 {
+        n.all.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+fn Nexts.take(mut n: Nexts) -> Option<(f32, u32)> {
+    if n.all.is_empty() { return .None }
+    let last = n.all.len() - 1
+    n.all.swap(0, last)
+    let out = n.all.try_pop()
+    let i: u64 = 0
+    while true {
+        let (a, b) = (2 * i + 1, 2 * i + 2)
+        let least = i
+        if a < last && n.all[a].0 < n.all[least].0 { least = a }
+        if b < last && n.all[b].0 < n.all[least].0 { least = b }
+        if least == i { break }
+        n.all.swap(i, least)
+        i = least
+    }
+    out
+}
+
+// ---- in a scene
+pub fn Scene.lay_river(mut s: Scene, i: u64, path: u64, points: [Vec3]) {
+    if s.objects[path].place.to_other(s.objects[i].place) is .Some(back) { s.set_points(path, [back.point(p) for p in points], []) }
+}
+/// Which modifiers of an object are rivers, and which roads.
+pub fn Object.courses(o: Object, road: bool) -> Vec<u64> { [k for k in 0..o.modifiers.len() if o.modifiers[k].is_course() && o.modifiers[k].is_road() == road] }
+/// The land is another one: its rivers find their way anew from where they begin, and then its roads are laid on it again.
+pub fn Scene.lay_again(mut s: Scene, i: u64, rivers: bool) {
+    if s.objects[i].modifiers.is_empty() { return }
+    if rivers { for k in s.objects[i].courses(false) {
+        let m = s.objects[i].modifiers[k]
+        let .Some(p) = m.object else { continue }
+        let .Some(c) = s.curve(p) else { continue }
+        let .Some(back) = s.objects[i].place.inverse() else { continue }
+        if s.river_from(i, back.point(c.spot(0.0).0), m.values[RIVER_WIDE] * 0.5, m.values[RIVER_DEEP], m.values[RIVER_SEED].max(0.0).to_u32()) is .Ok(all) { s.lay_river(i, p, all) }
+    } }
+    for k in s.objects[i].courses(true) {
+        let m = s.objects[i].modifiers[k]
+        if m.object is .Some(p) && s.is_there(p) && s.objects[p].is_path() { let _ = s.lay_road(i, p, m.values[ROAD_WIDE] * 0.5) }
+    }
+}
+
+/// What roads are made of.
+pub const ROAD_LOOKS: [str; 3] = ["Asphalt", "Earth", "Stones"]
+/// The materials of a road: of itself, its lines, and its bridges.
+pub fn road_looks(look: u64) -> Vec<(str, Look, Option<NodeNet>)> {
+    let (name, dark, light, rough, large) = match look {
+        1 => ("Earth road", lit(0.36, 0.27, 0.18), lit(0.50, 0.40, 0.28), 0.95f32, 0.9f32)
+        2 => ("Stone road", lit(0.34, 0.33, 0.32), lit(0.56, 0.54, 0.50), 0.8f32, 2.2f32)
+        _ => ("Asphalt", lit(0.17, 0.17, 0.18), lit(0.24, 0.24, 0.25), 0.85f32, 1.6f32)
+    }
+    [
+        (name, Look { color: [dark[0] * 0.5 + light[0] * 0.5, dark[1] * 0.5 + light[1] * 0.5, dark[2] * 0.5 + light[2] * 0.5], roughness: rough }, .Some(spotted_net(dark, light, rough, large)))
+        ("Road lines", Look { color: lit(0.86, 0.86, 0.82), roughness: 0.7 }, .None)
+        ("Bridge stone", Look { color: lit(0.58, 0.55, 0.50), roughness: 0.85 }, .Some(spotted_net(lit(0.46, 0.43, 0.39), lit(0.66, 0.63, 0.57), 0.85, 1.3)))
+    ]
+}
+pub fn river_look() -> (str, Look, Option<NodeNet>) { ("River water", Look { color: lit(0.09, 0.27, 0.33), roughness: 0.06 }, .Some(water_net())) }
+/// One colour goes over into another, with fine grain.
+priv fn spotted_net(dark: [f32; 3], light: [f32; 3], rough: f32, large: f32) -> NodeNet {
+    let none: [(str, f32); 0] = []
+    let n = NodeNet.new()
+    let p = n.with_node(.Place, "", none)
+    let a = n.with_node(.Noise, "", [("Scale", large), ("Detail", 8.0), ("Roughness", 0.75)])
+    let c = n.with_node(.Ramp, "Linear", none)
+    n.nodes[n.index(c) ?? 0].stops = [(0.32, dark), (0.68, light)]
+    n.nodes[0].ins[2].value = [rough; 3]
+    n.tied([(p, 1, a, 0), (a, 0, c, 0), (c, 0, 0, 0)])
+    n.tidy()
+    n
+}
+/// A landscape gets these materials at its end, unless it has them already in this order. The number of the first one, counted from 1.
+pub fn Scene.stuffs_for(mut s: Scene, i: u64, all: [(str, Look, Option<NodeNet>)]) -> u64 {
+    let n = s.objects[i].looks.len()
+    for k in 0..n {
+        let same = k + all.len() <= n
+        for j in 0..all.len() { if same && s.objects[i].material(k + j) != all[j].0 { same = false } }
+        if same { return k + 1 }
+    }
+    for a in all {
+        s.add_slot(i, a.1, a.0)
+        if a.2 is .Some(net) { s.put_net(i, s.objects[i].looks.len() - 1, .Some(net.clone())) }
+    }
+    n + 1
+}
+/// A road or a river goes over it from now on, or has other values. Rivers come first, as a road has bridges over them, and both before all others.
+pub fn Scene.put_course(mut s: Scene, i: u64, m: Modifier) -> bool {
+    let l = s.objects[i].modifiers.clone()
+    if l.find_index({ o => o.kind == m.kind && o.object == m.object }) is .Some(k) { l[k] = m } else {
+        if l.len() >= STACK { return false }
+        let at: u64 = 0
+        for o in l { if o.is_river() || (o.is_road() && m.is_road()) { at += 1 } }
+        l.push(m)
+        let k = l.len() - 1
+        while k > at { l.swap(k, k - 1); k -= 1 }
+    }
+    s.touch_shape(i)
+    s.objects[i].modifiers = l
+    true
+}

@@ -2,6 +2,21 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.63.0] - 2027-01-02
+
+Wind that is seen in grass and fur, woods with rivers and roads, and weather that leaves traces. `./run.sh meadow`, `./run.sh valley` and `./run.sh storm` show them.
+
+- Wind bends grass, flowers, fur and hair, as it does flags and trees: long and soft ones far, short and stiff ones little, and waves go over a meadow. It is on wherever there is a wind, in the 3D view, drafts and final pictures. Sway says how much, and 0 stops it. The copies of a meadow still share one mesh.
+- A landscape gets a wood of several kinds of trees: more in valleys, none on steep rock, in water or on roads. Far trees are shown in a simpler shape, so the view turns smoothly.
+- A river begins where you click, finds its way down, cuts its bed and ends in the lake. A road goes where you click: the ground under it is made even, and over a river it gets a bridge. What you shaped by hand stays. Both are paths, so cars and people go along them, and when you move their points the land follows.
+- A storm has lightning: a flash that lights the whole scene, a bolt, and thunder that comes later the farther it is, also muffled in a room. It comes by itself by a seed, the same each time, or at a frame that you choose. Flashes never follow each other faster than is safe to watch. Storms of older files stay without it until you turn Lightning up.
+- Drops run down windows in the rain, also seen from inside a room.
+- Feet leave prints in lying snow, worked out from what somebody does, and falling snow fills them again. Clothes and hair get darker in the rain and white in the snow by and by.
+- Cartoons get a drawn bolt, drawn drops and simple prints.
+- A place lower than all that is around it is no longer dry in the rain by mistake.
+- Scripts and AIs have `terrain.forest`, `terrain.river`, `terrain.road`, `render.lightning`, and `sway=` with `fur.set` and `object.scatter`.
+- Not yet: prints of tyres and of things that fall.
+
 ## [0.62.0] - 2027-01-02
 
 A scene or a whole film as a Blender file. `./run.sh toblender` hands the cartoon to your Blender and opens it there; Space plays it.

@@ -1,0 +1,255 @@
+/// Grass, flowers and fur in the wind of the scene. What stands on a meadow in many copies leans by the place of each copy, and strands bend about their root:
+/// so no mesh of a copy is made anew, and what has strands gets them where they are now.
+///
+/// Gusts go along with the wind, so waves run over a meadow. How anything leans at a frame follows from the wind at that frame and from how far the air has
+/// gone since the first one: so a frame is the same whether it is reached by playing or made by itself.
+namespace bee_scene
+
+/// The fronts of gusts go a little slower than the wind itself, and are so many times as far apart as its gusts are large.
+const WAVE_PACE: f32 = 0.7
+const WAVES_APART: f32 = 2.6
+/// A wind that is the same everywhere but for its gusts: which way it blows, how fast, how uneven it is, how far its waves are apart, and how far its air has gone.
+@derive(Copy) struct Gust { way: Vec3, fast: f32, uneven: f32, apart: f32, gone: Vec3 }
+/// What blows at one moment. `near`: what is only felt somewhere, as a fan.
+struct Breeze { all: Vec<Gust>, near: Vec<(bee_physics.Field, f32)>, time: f32, net: Net2 = Net2 {} }
+/// What blows everywhere, already known at the knots of a net on the ground: for the many strands of one thing.
+struct Net2 { west: f32 = 0.0, south: f32 = 0.0, cell: f32 = 0.0, wide: u64 = 0, deep: u64 = 0, air: Vec<Vec3> = [] }
+/// As many knots at most, and how many there are from one wave to the next.
+const NET_MOST: f32 = 8000.0
+const NET_FINE: f32 = 12.0
+/// What the wind has made of the scene at the frame that is shown. Never saved.
+struct Blowing { strewn: Map<u64, Vec<Mat4>> = Map.new(), bent: Set<u64> = Set.new() }
+
+/// Words in the name of a thing, or of a material of it, by which it is a plant.
+const GREENS: [str; 24] = ["grass", "flower", "fern", "bush", "reed", "wheat", "corn", "barley", "leaf", "leaves", "plant", "tree", "weed", "straw", "tulip", "daisy", "rose", "poppy", "clover", "blossom", "petal", "bamboo", "lavender", "tuft"]
+/// Something that grows, so the wind moves it if many of it stand on a meadow; and not a stone.
+pub fn Scene.is_green(s: Scene, i: u64) -> bool {
+    for k in s.with_children([i]) {
+        if tree_in(s.objects[k]).is_some() || s.objects[k].modifiers.any({ m => m.is_fur() }) { return true }
+        if is_green_word(s.objects[k].name) { return true }
+        for n in s.objects[k].called { if is_green_word(n) { return true } }
+    }
+    false
+}
+priv fn is_green_word(name: str) -> bool {
+    let n = name.lower()
+    for w in GREENS { if n.contains(w) { return true } }
+    false
+}
+
+// ---- the wind
+/// Which way a wind blows at a frame, and how fast.
+priv fn blows_then(s: Scene, i: u64, f: i32, turns: bool) -> Vec3 {
+    let .Some(b) = field_at(s.objects[i], f) else { return Vec3.zero() }
+    let m = if turns { place_at(s, i, f).m } else { s.objects[i].place.m }
+    let way = Vec3.new(m[8], m[9], m[10])
+    if way.length() > 1.0e-6 { way.unit().times(b.strength) } else { Vec3.zero() }
+}
+/// `None`: nothing blows.
+priv fn breeze_now(s: Scene) -> Option<Breeze> {
+    let fields = s.fields()
+    if fields.is_empty() { return .None }
+    let (f, part) = drawn_at(s)
+    let out = Breeze { all: [], near: [], time: ((f - s.film.first).to_f32() + part) / s.film.rate }
+    for i in fields {
+        let .Some(b) = field_at(s.objects[i], f) else { continue }
+        if b.kind == FORCE { continue }
+        if b.kind != WIND || b.reach > 0.0 || b.width > 0.0 {
+            for was in blowing_at(s, [i], f) {
+                let o = was.clone()
+                if part > 0.0 { for n in blowing_at(s, [i], f + 1) {
+                    o.1 += (n.1 - o.1) * part
+                    o.0.strength += (n.0.strength - o.0.strength) * part
+                } }
+                if o.0.strength != 0.0 { out.near.push(o) }
+            }
+            continue
+        }
+        let turns = s.is_led(i)
+        let now = blows_then(s, i, f, turns)
+        if part > 0.0 { now = now.plus(blows_then(s, i, f + 1, turns).minus(now).times(part)) }
+        let gone = Vec3.zero()
+        if turns || s.objects[i].motion.of(STRENGTH).is_some() { for k in s.film.first..f { gone = gone.plus(blows_then(s, i, k, turns)) } } else { gone = now.times((f - s.film.first).to_f32()) }
+        gone = gone.plus(now.times(part)).times(1.0 / s.film.rate)
+        let fast = now.length()
+        if fast > 1.0e-3 && fast.is_finite() && gone.is_finite() { out.all.push(Gust { way: now.times(1.0 / fast), fast, uneven: b.gusts, apart: (b.grain * WAVES_APART).max(0.05), gone }) }
+    }
+    if out.all.is_empty() && out.near.is_empty() { .None } else { .Some(out) }
+}
+/// How fast the air goes at a place, with the waves that go over it. `inside`: it is in a room, so only a fan is felt.
+fn Breeze.at(b: Breeze, p: Vec3, inside: bool) -> Vec3 {
+    let sum = if inside { Vec3.zero() } else if b.net.cell > 0.0 { b.net.at(p) } else { b.everywhere(p) }
+    for o in b.near { sum = sum.plus(from_v3(o.0.air_there(to_v3(p), o.1))) }
+    sum
+}
+/// The part of it that is no fan, which only depends on where that is on the ground.
+fn Breeze.everywhere(b: Breeze, p: Vec3) -> Vec3 {
+    let sum = Vec3.zero()
+    for g in b.all {
+        let q = p.minus(g.gone.times(WAVE_PACE))
+        // A front is longer than it is deep.
+        let (along, aside) = (q.x * g.way.x + q.y * g.way.y, q.y * g.way.x - q.x * g.way.y)
+        let large = swell(along / g.apart, aside / (g.apart * 1.9), 4711).0
+        let small = swell(along * 2.7 / g.apart + 5.3, aside * 1.7 / g.apart, 4712).0
+        sum = sum.plus(g.way.times(g.fast * (1.0 + (large * 1.15 + small * 0.45) * (0.45 + 0.75 * g.uneven)).max(0.0)))
+    }
+    sum
+}
+/// The same wind, quicker to ask about places between these.
+fn Breeze.netted(b: Breeze, low: Vec3, high: Vec3) -> Breeze {
+    let out = b.clone()
+    let cell = std.f32.MAX
+    for g in b.all { cell = cell.min(g.apart / NET_FINE) }
+    if b.all.is_empty() || !low.is_finite() || !high.is_finite() { return out }
+    // Its knots are at the same places wherever the thing goes.
+    let from = ((low.x / cell).floor() * cell, (low.y / cell).floor() * cell)
+    let (wide, deep) = ((high.x - from.0) / cell + 2.0, (high.y - from.1) / cell + 2.0)
+    if !(wide * deep < NET_MOST) { return out }
+    let n = Net2 { west: from.0, south: from.1, cell, wide: wide.to_u64(), deep: deep.to_u64(), air: [] }
+    for y in 0..n.deep { for x in 0..n.wide { n.air.push(b.everywhere(Vec3.new(from.0 + x.to_f32() * cell, from.1 + y.to_f32() * cell, 0.0))) } }
+    out.net = move n
+    out
+}
+fn Net2.at(n: Net2, p: Vec3) -> Vec3 {
+    let x = ((p.x - n.west) / n.cell).max(0.0).min((n.wide - 1).to_f32() - 0.001)
+    let y = ((p.y - n.south) / n.cell).max(0.0).min((n.deep - 1).to_f32() - 0.001)
+    let k = y.to_u64() * n.wide + x.to_u64()
+    let (u, v) = (x - x.floor(), y - y.floor())
+    n.air[k].times((1.0 - u) * (1.0 - v)).plus(n.air[k + 1].times(u * (1.0 - v))).plus(n.air[k + n.wide].times((1.0 - u) * v)).plus(n.air[k + n.wide + 1].times(u * v))
+}
+/// How much of the way down something leans in such a wind: nothing ever lies flat.
+@inline priv fn leans_by(fast: f32) -> f32 { 1.0 - (-fast / SWAY_FRESH).exp() }
+/// How far something as high as that gives way, if its seed or its kind doesn't say so: what is short is stiff.
+@inline priv fn gives_of(high: f32) -> f32 { 0.62 * high / (high + 0.25) }
+
+// ---- all of it
+/// Something on a surface moves in the wind: copies that stand there, or strands.
+pub fn Scene.waves(s: Scene) -> bool {
+    let any = false
+    for o in s.objects { if !any && o.is_there() { for m in o.modifiers { if m.on && sways_on(m) { any = true } } } }
+    any && !s.fields().is_empty()
+}
+priv fn sways_on(m: Modifier) -> bool { (m.kind == SCATTER && m.values[SCATTER_SWAY] > 0.0) || (m.kind == FUR && m.values[FUR_SWAY] > 0.0) }
+/// Has all of it lean as it does at the frame that is shown.
+priv fn blow(mut s: Scene) {
+    let breeze: Option<Breeze> = if s.waves() { breeze_now(s) } else { .None }
+    s.blown.strewn.clear()
+    let .Some(b) = breeze else {
+        // What was bent stands straight again.
+        for i in std.mem.take(mut s.blown.bent).items() { if i < s.objects.len() && s.objects[i].coat.is_some() { comb_by(mut s, i, .None, false) } }
+        return
+    }
+    let veil = s.veil()
+    let rooms = room_boxes(s, [i for i in 0..s.objects.len() if s.objects[i].shows(veil) && s.objects[i].what == .Mesh])
+    for i in 0..s.objects.len() {
+        if s.objects[i].modifiers.is_empty() || !s.objects[i].shows(veil) { continue }
+        let inside = is_in_room(rooms, s.objects[i].place.point(Vec3.zero()))
+        for k in s.objects[i].scatters() { if s.objects[i].modifiers[k].values[SCATTER_SWAY] > 0.0 && lean_copies(s, i, k, b, inside) is .Some(l) { s.blown.strewn.insert(spread_key(i, k), l.clone()) } }
+    }
+    // Also what is only there to be copied.
+    for i in 0..s.objects.len() {
+        if s.objects[i].coat.is_none() || s.objects[i].gone || !s.objects[i].modifiers.any({ m => m.on && m.kind == FUR && m.values[FUR_SWAY] > 0.0 }) { continue }
+        comb_by(mut s, i, .Some(b.clone()), is_in_room(rooms, s.objects[i].place.point(Vec3.zero())))
+        let _ = s.blown.bent.insert(i)
+    }
+}
+priv fn is_in_room(rooms: [(Vec3, Vec3)], p: Vec3) -> bool {
+    for r in rooms { if p.x > r.0.x && p.y > r.0.y && p.x < r.1.x && p.y < r.1.y && p.z > r.0.z - 0.5 && p.z < r.1.z + 1.0 { return true } }
+    false
+}
+/// Where the copies of one Scatter are in the scene at the frame that is shown, each from the space of what it is a copy of, without that one's place.
+pub fn Scene.strewn_now(s: Scene, i: u64, k: u64) -> Vec<Mat4> {
+    if s.blown.strewn.get_view(spread_key(i, k)) is .Some(l) { return l[0..l.len()].to_vec() }
+    let place = s.objects[i].place
+    [place.times(w) for w in s.strewn(i, k)]
+}
+
+// ---- copies
+priv fn lean_copies(s: Scene, i: u64, k: u64, b: Breeze, inside: bool) -> Option<Vec<Mat4>> {
+    let all = s.strewn(i, k)
+    if all.is_empty() { return .None }
+    let m = s.objects[i].modifiers[k]
+    let place = s.objects[i].place
+    // How high one is above its place, and how far it gives way.
+    let high: f32 = 0.0
+    let gives: f32 = -1.0
+    for p in s.copied(i, k) {
+        for q in s.meshes[s.objects[p.0].shown].points { high = high.max(p.1.point(q).z) }
+        if gives < 0.0 && tree_in(s.objects[p.0]).is_some() { gives = sways_by(s.objects[p.0]) }
+    }
+    if !(high > 1.0e-4) { return .None }
+    let out: Vec<Mat4> = Vec.with_capacity(all.len())
+    for w in all {
+        let at = place.times(w)
+        let foot = at.point(Vec3.zero())
+        let stem = at.direction(Vec3.new(0.0, 0.0, high))
+        let tall = stem.length()
+        if !(tall > 1.0e-5) || !tall.is_finite() {
+            out.push(at)
+            continue
+        }
+        let up = stem.times(1.0 / tall)
+        let air = b.at(foot.plus(stem.times(0.7)), inside)
+        air = air.minus(up.times(air.dot(up)))
+        let fast = air.length()
+        if !(fast > 1.0e-3) || !fast.is_finite() {
+            out.push(at)
+            continue
+        }
+        let way = air.times(1.0 / fast)
+        // Each also goes to and fro at its own pace; high ones are slow.
+        let own = hash_of(foot.x.to_bits(), foot.y.to_bits(), 91, 3)
+        let pace = std.f32.TAU / (0.55 + 0.9 * tall.sqrt()) * (0.82 + 0.36 * (own & 0xffff).to_f32() / 65536.0)
+        let t = b.time * pace + (own >> 16).to_f32() / 65536.0 * std.f32.TAU
+        let (s1, c1) = t.sin_cos()
+        let gave = if gives >= 0.0 { gives * 1.55 } else { gives_of(tall) }
+        let much = gave * m.values[SCATTER_SWAY] * leans_by(fast)
+        let by = way.times(much * (0.84 + 0.16 * s1)).plus(up.cross(way).times(much * 0.14 * (c1 + 0.5 * (t * 1.618).sin())))
+        out.push(slanted(foot, up, by).times(at))
+    }
+    .Some(out)
+}
+/// A slant that leaves the foot where it is. What leans is as long as before, so its top comes down.
+priv fn slanted(foot: Vec3, up: Vec3, by: Vec3) -> Mat4 {
+    let less = 1.0 / (1.0 + by.dot(by)).sqrt()
+    let v = by.times(less).plus(up.times(less - 1.0))
+    let m = Mat4.identity()
+    for c in 0..3u64 { for r in 0..3u64 { m.m[c * 4 + r] += v.get(r) * up.get(c) } }
+    let back = v.times(foot.dot(up))
+    m.m[12] = -back.x
+    m.m[13] = -back.y
+    m.m[14] = -back.z
+    m
+}
+
+// ---- strands
+/// Puts the strands of an object where they are in that wind, or as they grow.
+priv fn comb_by(mut s: Scene, i: u64, b: Option<Breeze>, inside: bool) {
+    let .Some(k) = s.objects[i].coat else { return }
+    let .Some(w) = s.wools.remove(i) else { return }
+    let size = s.objects[i].coat_size
+    let now = larger_by(s.meshes[s.objects[i].shown], size)
+    if like_faces(w.rest, now) {
+        let less = Vec3.new(1.0 / size.x.max(1.0e-9), 1.0 / size.y.max(1.0e-9), 1.0 / size.z.max(1.0e-9))
+        let to = s.objects[i].place.times(Mat4.placed(Vec3.zero(), Vec3.zero(), less))
+        let here: Option<Breeze> = .None
+        if b is .Some(air) {
+            let (low, high) = (Vec3.new(1.0e30, 1.0e30, 0.0), Vec3.new(-1.0e30, -1.0e30, 0.0))
+            for p in now.points {
+                let q = to.point(p)
+                low = Vec3.new(low.x.min(q.x), low.y.min(q.y), 0.0)
+                high = Vec3.new(high.x.max(q.x), high.y.max(q.y), 0.0)
+            }
+            here = .Some(air.netted(low, high))
+        }
+        // Its faces are as they were: only its points went elsewhere.
+        let coat = std.mem.replace(mut s.meshes[k], Mesh.empty())
+        if coat.points.len() == w.offs.len() && coat.corners.len() == w.strips.corners.len() { w.stand(now, here, to, inside, mut coat) } else { coat = w.blown(now, here, to, inside) }
+        if coat.count() > 0 {
+            fit_coat(mut coat, size)
+            s.meshes[k] = move coat
+            go_stale(mut s, k)
+        }
+    }
+    s.wools.insert(i, move w)
+}

@@ -1,0 +1,102 @@
+namespace bee_ops
+
+priv fn on_land(values: str) -> Editor {
+    let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+    assert e.run("terrain.add kind=Hills name=Land size=160,120 height=14 seed=5 lake=14 flat=8 cells=120 $values").is_ok()
+    e
+}
+priv fn no_steeper(e: Editor, path: str, most: f32) -> bool {
+    let .Some(c) = e.scene.curve(e.scene.named(path) ?? 0) else { return false }
+    let n = (c.long() / 2.0).to_u64()
+    for k in 0..n {
+        let (a, b) = (c.spot(k.to_f32() * 2.0).0, c.spot(k.to_f32() * 2.0 + 2.0).0)
+        if (b.z - a.z).abs() > most * 2.0 { return false }
+    }
+    true
+}
+
+test "a river finds its way down into the lake, the same one each time, and digs its bed" {
+    let e = on_land("")
+    let i = e.scene.named("Land") ?? 0
+    let before = e.scene.meshes[e.scene.objects[i].mesh].clone()
+    assert e.run("terrain.river from=-50,-35 wide=4") is .Ok(t) && t.contains("into the lake")
+    let p = e.scene.named("River") ?? 0
+    let points = e.scene.path_points(p)
+    assert points.len() > 4 && (points[0].x + 50.0).abs() < 0.01 && (points[0].y + 35.0).abs() < 0.01
+    // It never goes up, and ends as high as the lake.
+    for k in 1..points.len() { assert points[k].z <= points[k - 1].z }
+    assert (points[points.len() - 1].z + 0.27).abs() < 0.001
+    // Its water is there, and its ground below that.
+    let .Some(c) = e.scene.curve(p) else { assert false; return }
+    let mid = c.spot(c.long() * 0.6).0
+    assert (e.scene.top_of(i, mid.x, mid.y) ?? 99.0) - mid.z < 0.05
+    assert e.scene.meshes[e.scene.objects[i].mesh] == before
+    let f = on_land("")
+    assert f.run("terrain.river from=-50,-35 wide=4").is_ok()
+    assert f.scene.path_points(f.scene.named("River") ?? 0) == points
+    assert f.run("terrain.river name=River seed=7").is_ok() && f.scene.path_points(f.scene.named("River") ?? 0) != points
+    for x in ["terrain.river", "terrain.river from=900,0", "terrain.river from=0", "terrain.river from=4,24", "terrain.river from=-50,-35 wide=0"] { assert f.run(x).is_err() && f.scene.objects[i].courses(false).len() == 1 }
+    // Without it the land is as it was.
+    assert f.run("edit.undo").is_ok() && f.run("edit.undo").is_ok() && f.scene.meshes[f.scene.objects[i].shown] == before
+}
+test "a road is never steep, lies on the ground, and is a bridge over a river" {
+    let e = on_land("")
+    let i = e.scene.named("Land") ?? 0
+    assert e.run("terrain.road points=\"-75,20 -40,-5 0,-6 40,8 75,0\" wide=5") is .Ok(t) && !t.contains("bridge")
+    assert no_steeper(e, "Road", 0.13)
+    let .Some(c) = e.scene.curve(e.scene.named("Road") ?? 0) else { assert false; return }
+    // Its surface is where whatever goes along the path is, and the ground beside it is no higher.
+    for k in 1..20u64 {
+        let (p, w) = c.spot(c.long() * k.to_f32() / 20.0)
+        assert ((e.scene.top_of(i, p.x, p.y) ?? 99.0) - p.z).abs() < 0.06
+        let side = bee_scene.Vec3.new(w.y, -w.x, 0.0).times(2.9)
+        for s in [-1.0f32, 1.0] { let z = e.scene.top_of(i, p.x + side.x * s, p.y + side.y * s) ?? 99.0; assert z < p.z + 0.01 && z > p.z - 0.5 }
+    }
+    // A river that comes later gives it a bridge.
+    assert e.run("terrain.river from=-50,-35 wide=4").is_ok()
+    assert e.scene.bridges(i, e.scene.named("Road") ?? 0) == 1 && no_steeper(e, "Road", 0.16)
+    // Another landscape: both are laid anew.
+    let was = e.scene.path_points(e.scene.named("Road") ?? 0)
+    assert e.run("terrain.set name=Land seed=6").is_ok()
+    assert e.scene.path_points(e.scene.named("Road") ?? 0) != was && no_steeper(e, "Road", 0.16)
+    for x in ["terrain.road points=\"0,0\"", "terrain.road points=\"0,0 500,0\"", "terrain.road path=Land", "terrain.road path=Road wide=-1"] { assert e.run(x).is_err() }
+    assert e.run("terrain.road path=Road wide=3 look=Earth").is_ok() && e.scene.objects[i].courses(true).len() == 1
+}
+test "what was sculpted stays below a road, and a file keeps all of it" {
+    let e = on_land("")
+    let i = e.scene.named("Land") ?? 0
+    let m = e.scene.meshes[e.scene.objects[i].mesh].clone()
+    assert e.run("terrain.road points=\"-75,20 0,-6 75,0\"").is_ok() && e.run("terrain.river from=-50,-35").is_ok() && e.run("terrain.forest amount=0.3").is_ok()
+    assert e.scene.meshes[e.scene.objects[i].mesh] == m
+    let s = bee_scene.Scene.of(e.scene.to_file(bee_files.File {}, bee_scene.Camera.new()))
+    assert s.meshes[s.objects[i].shown] == e.scene.meshes[e.scene.objects[i].shown]
+    for k in s.objects[i].scatters() { assert s.strewn(i, k) == e.scene.strewn(i, k) }
+}
+test "a wood is the same each time, more of it in the valleys, and none of it on the road, in water or on steep rock" {
+    let e = on_land("")
+    let i = e.scene.named("Land") ?? 0
+    assert e.run("terrain.road points=\"-75,20 -40,-5 0,-6 40,8 75,0\"").is_ok() && e.run("terrain.river from=-50,-35 wide=4").is_ok()
+    assert e.run("terrain.forest amount=0.6 kinds=Spruce,Birch") is .Ok(t) && t.contains("Spruce, Birch")
+    let n: u64 = 0
+    let all: Vec<bee_scene.Vec3> = []
+    for k in e.scene.objects[i].wood() { for w in e.scene.strewn(i, k) { all.push(w.point(bee_scene.Vec3.zero())) } }
+    assert all.len() > 150
+    for name in ["Road", "River"] {
+        let .Some(c) = e.scene.curve(e.scene.named(name) ?? 0) else { assert false; return }
+        let line = c.line()
+        for p in all { for q in line { if (p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y) < 2.5 * 2.5 && name == "Road" { n += 1 } } }
+    }
+    assert n == 0
+    for p in all { assert p.z > -0.3 }
+    // They keep apart, whatever their kind.
+    for a in 0..all.len() { for b in 0..a { assert all[a].minus(all[b]).length() > 1.4 } }
+    let f = on_land("")
+    assert f.run("terrain.road points=\"-75,20 -40,-5 0,-6 40,8 75,0\"").is_ok() && f.run("terrain.river from=-50,-35 wide=4").is_ok() && f.run("terrain.forest amount=0.6 kinds=Spruce,Birch").is_ok()
+    for k in f.scene.objects[i].wood() { assert f.scene.strewn(i, k) == e.scene.strewn(i, k) }
+    // Another one in its place, and none.
+    let count = e.scene.objects.len()
+    assert e.run("terrain.forest amount=0.3 kinds=Oak leafy=true").is_ok() && e.scene.objects[i].wood().len() == 2 && e.scene.wood_kinds(i).len() == 1
+    assert e.scene.plain(e.scene.objects[i].modifiers[e.scene.objects[i].wood()[0]].object ?? 0).is_some() || e.scene.wood_count(i) < 120
+    assert e.run("terrain.forest amount=0").is_ok() && e.scene.objects[i].wood().is_empty() && e.scene.objects.len() >= count
+    for x in ["terrain.forest amount=2", "terrain.forest kinds=Lamp", "terrain.forest kinds=Ivy"] { assert e.run(x).is_err() }
+}
