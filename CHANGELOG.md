@@ -2,6 +2,13 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.57.0] - 2027-01-02
+
+Drafts by the graphics card.
+
+- A draft is made by the graphics card, where there is one that is fast at following rays: sooner than the processor draws it, and it looks nearly like Final, with light that goes from one thing to the next, soft shadows and real mirrors. That holds for F12 and for films.
+- Without such a card, or with Made by at The processor (`device=CPU`), the processor draws drafts as before. All frames of a film are made one way, also when other computers help, and its shots are made again when the way changes.
+
 ## [0.56.0] - 2027-01-02
 
 The graphics card is ready sooner, with the same pictures.
