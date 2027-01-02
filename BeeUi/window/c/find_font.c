@@ -1,6 +1,7 @@
-// Which of the system's fonts has a character that ours lacks.
+// Which of the system's fonts has a character that ours lacks, and which fonts there are.
 #include "bee.h"
 #include <fontconfig/fontconfig.h>
+#include <stdio.h>
 #include <string.h>
 
 static bool readable(FcPattern *p) { // no bitmaps, no colours, and none that is packed for the web
@@ -42,5 +43,35 @@ size_t bee_find_font(uint32_t ch, uint8_t *path, size_t n, uint32_t *which, size
     }
     if (set) FcCharSetDestroy(set);
     if (want) FcPatternDestroy(want);
+    return len;
+}
+
+// Every font here that is made of outlines, one on a line: its name, a tab, its number in its file, a tab, and the file. Gives how long that is; nothing is written if there isn't room for it.
+size_t bee_list_fonts(uint8_t *out, size_t n) {
+    if (!FcInit()) return 0;
+    size_t len = 0;
+    FcPattern *any = FcPatternCreate();
+    FcObjectSet *what = FcObjectSetBuild(FC_FAMILY, FC_STYLE, FC_FILE, FC_INDEX, FC_FONTFORMAT, FC_COLOR, FC_OUTLINE, (char *)0);
+    FcFontSet *all = any && what ? FcFontList(0, any, what) : 0;
+    for (int pass = 0; all && pass < 2; pass++) {
+        size_t at = 0;
+        for (int i = 0; i < all->nfont; i++) {
+            FcPattern *p = all->fonts[i];
+            FcChar8 *family, *style = (FcChar8 *)"", *file; int k = 0;
+            if (!readable(p) || FcPatternGetString(p, FC_FAMILY, 0, &family) != FcResultMatch || FcPatternGetString(p, FC_FILE, 0, &file) != FcResultMatch) continue;
+            FcPatternGetString(p, FC_STYLE, 0, &style);
+            FcPatternGetInteger(p, FC_INDEX, 0, &k);
+            if (k >> 16) continue; // a variation: only the font as it is can be read
+            if (strpbrk((const char *)family, "\t\n") || strpbrk((const char *)style, "\t\n") || strpbrk((const char *)file, "\t\n")) continue;
+            const char *more = !strcmp((const char *)style, "Regular") || !strcmp((const char *)style, "Book") || !*style ? "" : (const char *)style;
+            int l = snprintf(pass ? (char *)out + at : 0, pass ? n - at : 0, "%s%s%s\t%d\t%s\n", (const char *)family, *more ? " " : "", more, k & 0xffff, (const char *)file);
+            if (l > 0) at += (size_t)l;
+        }
+        len = at;
+        if (at >= n) break; // the last byte is for the 0 that snprintf writes
+    }
+    if (all) FcFontSetDestroy(all);
+    if (what) FcObjectSetDestroy(what);
+    if (any) FcPatternDestroy(any);
     return len;
 }
