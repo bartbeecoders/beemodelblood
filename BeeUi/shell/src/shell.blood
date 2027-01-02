@@ -28,6 +28,10 @@ fn Pace.drew(mut p: Pace, now: f64) {
     }
 }
 
+/// Another window of the app. `id` is from 1 to `bee_window.ROOMS`. `w` and `h`: how large it opens, in points. `deep`: what is shown under
+/// the UI is seen in it too. The app describes what is in it in the same pass as all the rest, in `Ui.draw.rooms[id]`, after `Ui.in_room`.
+pub struct Room { pub id: u32, pub title: str, pub w: f32, pub h: f32, pub deep: bool = false }
+
 pub trait App {
     /// Describes the UI. It may run many times for one frame.
     fn pass(mut a: Self, mut u: bee_ui.Ui, s: Stats);
@@ -44,6 +48,12 @@ pub trait App {
     fn title(_a: Self) -> str { "" }
     /// Someone closes the window. `false` keeps it open, as for a question first.
     fn close(mut _a: Self, mut _u: bee_ui.Ui) -> bool { true }
+    /// The windows that it wants besides its own. Asked before and after each pass.
+    fn rooms(_a: Self) -> Vec<Room> { [] }
+    /// One of them is so large now, in points.
+    fn room_sized(mut _a: Self, _id: u32, _w: f32, _h: f32) {}
+    /// Someone closes one, or it couldn't be opened: it goes if the app doesn't want it any more.
+    fn room_shut(mut _a: Self, _id: u32) {}
     /// Lines for the file with what the user prefers, and one of those back: `false` if it isn't the app's.
     fn preferences(_a: Self) -> str { "" }
     fn prefer(mut _a: Self, _line: str) -> bool { false }
@@ -100,6 +110,9 @@ priv struct Runner {
     /// So many wishes about disks have no answer yet.
     due: u64
     title: str
+    /// The rooms that are open, with their titles; and which of them the pointer is over: 0 is the window itself.
+    rooms: Vec<(u32, str)> = []
+    over: u32 = 0
 }
 
 /// More passes than this for one frame are never needed: a menu needs one to open, one to be measured, and one to
@@ -116,6 +129,50 @@ priv fn size(r: Runner, win: bee_window.Window) -> (f32, f32) needs { bee_window
     (s.0.to_f32() / r.ui.zoom, s.1.to_f32() / r.ui.zoom)
 }
 
+/// Opens and closes rooms as the app wants them, and tells the UI where they are. `true` if there are others now.
+priv fn sync_rooms<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A) -> bool needs { bee_window.Shim } {
+    let z = r.ui.zoom
+    let changed = false
+    let wanted = app.rooms()
+    for k in 0..wanted.len() {
+        let id = wanted[k].id
+        if id == 0 || id > bee_window.ROOMS { continue }
+        if r.rooms.find_index({ o => o.0 == id }) is .Some(i) {
+            if r.rooms[i].1 != wanted[k].title {
+                win.title_room(id, wanted[k].title)
+                r.rooms[i].1 = wanted[k].title.clone()
+            }
+        } else if win.open_room(id, wanted[k].title, (wanted[k].w * z).round().to_i32(), (wanted[k].h * z).round().to_i32()) {
+            r.rooms.push((id, wanted[k].title.clone()))
+            changed = true
+        } else {
+            app.room_shut(id)
+            changed = true
+            continue
+        }
+        win.deep_room(id, wanted[k].deep)
+    }
+    let i = r.rooms.len()
+    while i > 0 {
+        i -= 1
+        let id = r.rooms[i].0
+        if wanted.find_index({ w => w.id == id }).is_none() {
+            win.close_room(id)
+            let _ = try r.rooms.remove(i)
+            changed = true
+        }
+    }
+    let seats: Vec<bee_ui.Room> = []
+    if !r.rooms.is_empty() { for n in 0..bee_window.ROOMS + 1 {
+        if win.seat(n) is .Some(s) {
+            let rect = bee_ui.Rect.new(bee_ui.FAR * n.to_f32(), 0.0, s.w.to_f32() / z, s.h.to_f32() / z)
+            seats.push(bee_ui.Room { rect, scale: s.scale * z, x: s.x.to_f32(), y: s.y.to_f32() })
+            if n > 0 { app.room_sized(n, rect.w, rect.h) }
+        } else { seats.push(bee_ui.Room { rect: bee_ui.Rect.new(0.0, 0.0, 0.0, 0.0), scale: 1.0, x: 0.0, y: 0.0 }) }
+    } }
+    r.ui.draw.rooms = seats
+    changed
+}
 priv fn pass<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } {
     r.ui.now = now(r)
     let looked: u64 = 0
@@ -125,14 +182,17 @@ priv fn pass<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A) need
         // The pointer stays where it is in the window.
         if r.ui.zoom != r.zoom {
             let k = r.zoom / r.ui.zoom
-            r.ui.input.x *= k
+            let far = bee_ui.FAR * bee_ui.room_of(r.ui.input.x).to_f32()
+            r.ui.input.x = far + (r.ui.input.x - far) * k
             r.ui.input.y *= k
             r.zoom = r.ui.zoom
         }
+        let _ = sync_rooms(mut r, mut win, mut app)
         r.ui.draw.scale = win.scale() * r.ui.zoom
         r.ui.begin(s.0, s.1)
         app.pass(mut r.ui, r.stats)
         r.ui.end()
+        if sync_rooms(mut r, mut win, mut app) { r.ui.again = true }
         if find_fonts(mut r, mut looked) { r.ui.again = true }
         // At its largest it only starts anew: once, or else the last glyphs would push out the first for ever.
         if r.ui.atlas.full && !anew {
@@ -154,7 +214,8 @@ priv fn pass<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A) need
 /// Which field is typed in, for the window: before a paste too, which belongs to that field.
 priv fn tell_field(r: Runner, mut win: bee_window.Window) needs { bee_window.Shim } {
     let z = r.ui.zoom
-    if r.ui.caret() is .Some(c) { win.typing(c.field, c.rect.x * z, c.rect.y * z, c.rect.w * z, c.rect.h * z) } else { win.no_typing() }
+    // In the window that it is in.
+    if r.ui.caret() is .Some(c) { win.typing(c.field, (c.rect.x - bee_ui.FAR * bee_ui.room_of(c.rect.x).to_f32()) * z, c.rect.y * z, c.rect.w * z, c.rect.h * z) } else { win.no_typing() }
 }
 /// `true` if what was shown lacks glyphs that are there now.
 priv fn find_fonts(mut r: Runner, mut looked: u64) -> bool needs { bee_window.Shim, std.sys.Fs } {
@@ -253,7 +314,7 @@ priv fn take<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, e: b
             r.ui.on_leave()
             false
         }
-        .Close | .Resize { .. } | .Wake => false
+        .Close | .Shut { .. } | .Over { .. } | .Resize { .. } | .Wake => false
     }
     if !mine { app.event(e, mut r.ui) }
     if r.ui.input.needs_pass() { pass(mut r, mut win, mut app) }
@@ -278,6 +339,12 @@ priv fn draw<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, unde
         r.stats.gpu = win.gpu_ms()
     }
     drawn
+}
+
+/// Someone closes a room.
+priv fn shut_room<A: App>(mut r: Runner, mut win: bee_window.Window, mut app: A, room: u32) needs { bee_window.Shim, std.sys.Clock, std.sys.Fs } {
+    if r.ui.types() { finish_field(mut r, mut win, mut app) }
+    app.room_shut(room)
 }
 
 /// Hands on what the app wants of disks, and tells it what came of that. `true` if there was an answer.
@@ -356,9 +423,21 @@ priv fn live<A: App>(mut r: Runner, d: Desk, mut win: bee_window.Window, mut app
                 dirty = true
                 continue
             }
+            if e is .Over { room } {
+                r.over = room
+                continue
+            }
+            if e is .Shut { room } {
+                shut_room(mut r, mut win, mut app, room)
+                dirty = true
+                continue
+            }
             // The app and the UI count in points.
             let z = r.ui.zoom
-            take(mut r, mut win, mut app, if e is .Move { x, y } { bee_window.Event.Move { x: x / z, y: y / z } } else { e })
+            let far = bee_ui.FAR * r.over.to_f32()
+            // What follows the pointer, as with G, stays in the window that it began in: another one is no place beside it.
+            if e is .Move { .. } && app.grabs() && bee_ui.room_of(r.ui.input.x) != r.over.to_u64() { continue }
+            take(mut r, mut win, mut app, if e is .Move { x, y } { bee_window.Event.Move { x: far + x / z, y: y / z } } else { e })
             dirty = true
         }
         if trade(mut r, d, mut app, carry) { dirty = true }

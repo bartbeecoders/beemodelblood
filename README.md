@@ -62,6 +62,10 @@ pointer there does too), split it to the right or below, and close it; the menu 
 Properties. View has Standard layout and Four views: from above, the front and the right, and the one that you had. Each view has its own side and shading, and
 keys go to the one under the pointer. How the window is divided is kept for the next time.
 
+An area can have a window of its own, for a second monitor: by the first of the buttons above it, by Own window in its menu, by dragging the free part of the bar above it out of
+the window, or for any editor by View, In its own window. All windows show the same scene. Closing one puts its area back where it was. They are kept for the next time as well;
+on which monitor they open is up to the desktop. `./run.sh screens` tests it with two monitors, without a screen.
+
 Beside the menus are the pages: Modeling, Sculpting, CAD, UV, Painting, Shading, Animation, Film, Rendering and AI. Each has areas of its own, and Sculpting and
 Painting put the brush in your hand. A click on a tab goes there, and so do Ctrl+PageUp and Ctrl+PageDown; the view goes along. + adds a page, and the right
 button on a tab gives it another name, puts it back as it came, or removes it. `BeeModel/app/src/pages.blood` has them all.

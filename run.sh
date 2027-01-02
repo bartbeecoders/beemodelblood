@@ -94,6 +94,7 @@
 #   ./run.sh saving             test opening and saving in BeeModel, without a window (tools/test_saving.sh)
 #   ./run.sh editing            test selecting, moving, edit mode and undo in BeeModel, without a window (tools/test_editing.sh)
 #   ./run.sh commands           test finding a command by typing, the menus, the numbers of the last step and the undo history (tools/test_commands.sh)
+#   ./run.sh screens            test areas in windows of their own on a second monitor, without a screen (tools/test_screens.sh)
 #   ./run.sh areas              test dividing the window, several views, and the Outliner, without a window (tools/test_areas.sh)
 #   ./run.sh timeline           test keys, the Timeline and the curves, without a window (tools/test_timeline.sh)
 #   ./run.sh speed              how fast BeeModel is on this computer, scene by scene, without a window; names of samples after it measure only those (tools/speed.sh)
@@ -244,6 +245,7 @@ case "$what" in
     saving) build_model; tools/test_saving.sh ;;
     editing) build_model; tools/test_editing.sh ;;
     commands) build_model; tools/test_commands.sh ;;
+    screens) build_model; tools/test_screens.sh ;;
     areas) build_model; tools/test_areas.sh ;;
     timeline) build_model; tools/test_timeline.sh ;;
     filming) build_model; tools/test_film.sh ;;

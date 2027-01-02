@@ -10,13 +10,19 @@ extern service Shim {
     fn next_event(mut out: [i32]) -> i32 = "bee_next_event"
     fn frame_ready() -> i32 = "bee_frame_ready"
     fn work() -> i32 = "bee_work"
-    fn width() -> i32 = "bee_width"
-    fn height() -> i32 = "bee_height"
-    fn pixel_width() -> i32 = "bee_pixel_width"
-    fn pixel_height() -> i32 = "bee_pixel_height"
-    fn scale() -> i32 = "bee_scale"
-    fn set_scale(v: i32) -> () = "bee_set_scale"
-    fn title(title: [u8]) -> () = "bee_title"
+    fn width(room: i32) -> i32 = "bee_width"
+    fn height(room: i32) -> i32 = "bee_height"
+    fn pixel_width(room: i32) -> i32 = "bee_pixel_width"
+    fn pixel_height(room: i32) -> i32 = "bee_pixel_height"
+    fn scale(room: i32) -> i32 = "bee_scale"
+    fn set_scale(room: i32, v: i32) -> () = "bee_set_scale"
+    fn title(room: i32, title: [u8]) -> () = "bee_title"
+    fn room_open(room: i32, title: [u8], w: i32, h: i32) -> i32 = "bee_room_open"
+    fn room_close(room: i32) -> () = "bee_room_close"
+    fn room_deep(room: i32, deep: i32) -> () = "bee_room_deep"
+    fn room_resize(room: i32, w: i32, h: i32) -> () = "bee_room_resize"
+    fn canvas_x(room: i32) -> i32 = "bee_canvas_x"
+    fn canvas_y(room: i32) -> i32 = "bee_canvas_y"
     fn cursor(kind: i32) -> () = "bee_cursor"
     fn copy(text: [u8]) -> () = "bee_copy"
     fn paste() -> () = "bee_paste"
@@ -33,7 +39,7 @@ extern service Shim {
     fn image(which: u32, rgb: [u8], w: u32, h: u32) -> i32 = "bee_image"
     fn image_parts(which: u32, at: [u32], rgb: [u8]) -> i32 = "bee_image_parts"
     fn draw(clear: [f32], ui: [f32]) -> i32 = "bee_draw"
-    fn pixels(mut out: [u8]) -> std.ffi.CSize = "bee_pixels"
+    fn pixels(room: i32, mut out: [u8]) -> std.ffi.CSize = "bee_pixels"
     fn picture(clear: [f32], w: u32, h: u32, mut out: [u8]) -> i32 = "bee_picture"
     fn gpu_ms() -> f32 = "bee_gpu_ms"
     fn gpu_name(mut out: [u8]) -> std.ffi.CSize = "bee_gpu_name"
@@ -52,8 +58,12 @@ pub fn mark(what: i32) -> () needs { Waker } { Waker.mark(what) }
 @derive(Copy, Eq, Show)
 pub enum Event {
     Close,
+    /// Someone closes a room, which is still there.
+    Shut { room: u32 },
     Resize { w: i32, h: i32 },
-    /// In the measure of `size`.
+    /// The pointer is over this one from here on: 0 is the window itself, and the others are its rooms.
+    Over { room: u32 },
+    /// In the measure of `size`, from the corner of the one that it is over.
     Move { x: f32, y: f32 },
     /// 0 left, 1 right, 2 middle; whether it went down; the modifiers.
     Button { which: i32, down: bool, mods: i32 },
@@ -92,7 +102,7 @@ pub fn OpenError.text(e: OpenError) -> str {
     }
 }
 
-/// The one window. A process may open one in its life; a second is refused. It has to be closed.
+/// The one window, with its rooms. A process may open one in its life; a second is refused. It has to be closed.
 pub linear struct Window { priv open: bool }
 
 pub fn Window.open(title: str, w: i32, h: i32, headless: bool) -> Window needs { Shim } fails { OpenError } {
@@ -120,13 +130,38 @@ pub fn Window.next_event(mut win: Window) -> Option<Event> needs { Shim } {
 }
 /// Whether the compositor wants a frame: drawing earlier would only be thrown away.
 pub fn Window.frame_ready(win: Window) -> bool needs { Shim } { Shim.frame_ready() != 0 }
-pub fn Window.size(win: Window) -> (i32, i32) needs { Shim } { (Shim.width(), Shim.height()) }
+pub fn Window.size(win: Window) -> (i32, i32) needs { Shim } { (Shim.width(0), Shim.height(0)) }
 /// The same in pixels, of which a scaled monitor has more.
-pub fn Window.pixel_size(win: Window) -> (i32, i32) needs { Shim } { (Shim.pixel_width(), Shim.pixel_height()) }
-pub fn Window.scale(win: Window) -> f32 needs { Shim } { Shim.scale().to_f32() / 120.0 }
+pub fn Window.pixel_size(win: Window) -> (i32, i32) needs { Shim } { (Shim.pixel_width(0), Shim.pixel_height(0)) }
+pub fn Window.scale(win: Window) -> f32 needs { Shim } { Shim.scale(0).to_f32() / 120.0 }
 /// Only without a window: as if it were on such a monitor.
-pub fn Window.pretend_scale(mut win: Window, scale: f32) -> () needs { Shim } { Shim.set_scale((scale * 120.0 + 0.5).to_i32()) }
-pub fn Window.title(mut win: Window, title: str) -> () needs { Shim } { Shim.title(std.bytes.of_str(title)) }
+pub fn Window.pretend_scale(mut win: Window, scale: f32) -> () needs { Shim } { Shim.set_scale(0, (scale * 120.0 + 0.5).to_i32()) }
+pub fn Window.title(mut win: Window, title: str) -> () needs { Shim } { Shim.title(0, std.bytes.of_str(title)) }
+
+// ---- rooms: more windows of the same program, which come and go, by numbers from 1 to `ROOMS`
+pub const ROOMS: u32 = 8
+/// Where a room is: how large, in the measure of the pointer's positions, and in pixels; how many pixels are in one of that measure; and
+/// its corner in the canvas, the picture of all windows that is drawn.
+@derive(Copy, Eq, Show)
+pub struct Seat { pub w: i32, pub h: i32, pub pixels: (i32, i32), pub scale: f32, pub x: i32, pub y: i32 }
+/// Opens one, so large unless the compositor has it otherwise. `false`: it can't be.
+pub fn Window.open_room(mut win: Window, room: u32, title: str, w: i32, h: i32) -> bool needs { Shim } { Shim.room_open(room.to_i32(), std.bytes.of_str(title), w, h) != 0 }
+pub fn Window.close_room(mut win: Window, room: u32) -> () needs { Shim } { Shim.room_close(room.to_i32()) }
+pub fn Window.title_room(mut win: Window, room: u32, title: str) -> () needs { Shim } { Shim.title(room.to_i32(), std.bytes.of_str(title)) }
+/// Whether what is shown under the UI is seen in it too. The GPU needs less for one without.
+pub fn Window.deep_room(mut win: Window, room: u32, deep: bool) -> () needs { Shim } { Shim.room_deep(room.to_i32(), if deep { 1 } else { 0 }) }
+/// Only without a window: as if someone had made it so large, or had put it on such a monitor.
+pub fn Window.pretend_room(mut win: Window, room: u32, w: i32, h: i32, scale: f32) -> () needs { Shim } {
+    Shim.room_resize(room.to_i32(), w, h)
+    Shim.set_scale(room.to_i32(), (scale * 120.0 + 0.5).to_i32())
+}
+/// `None` if it isn't open. 0 is the window itself.
+pub fn Window.seat(win: Window, room: u32) -> Option<Seat> needs { Shim } {
+    let i = room.to_i32()
+    let w = Shim.width(i)
+    if w == 0 { return .None }
+    .Some(Seat { w, h: Shim.height(i), pixels: (Shim.pixel_width(i), Shim.pixel_height(i)), scale: Shim.scale(i).to_f32() / 120.0, x: Shim.canvas_x(i), y: Shim.canvas_y(i) })
+}
 /// 0 arrow, 1 hand, 2 text, 3 sideways, 4 grabbing, 5 up and down, 6 cross.
 pub fn Window.cursor(mut win: Window, kind: i32) -> () needs { Shim } { Shim.cursor(kind) }
 
@@ -171,12 +206,12 @@ pub fn image_parts(which: u32, at: [u32], rgb: [u8]) -> Drawn needs { Shim } { d
 pub fn Window.draw(mut win: Window, clear: [f32; 4], ui: [f32]) -> Drawn needs { Shim } { drawn_of(Shim.draw(clear, ui)) }
 /// Only what the content works at, for while the window can't be seen.
 pub fn Window.work(mut win: Window) -> Drawn needs { Shim } { drawn_of(Shim.work()) }
-/// The last frame: RGB bytes from the top, or none if it could not be read.
-pub fn Window.pixels(mut win: Window) -> Vec<u8> needs { Shim } {
+/// The last frame, or what a room had of it: RGB bytes from the top, or none if it could not be read.
+pub fn Window.pixels(mut win: Window, room: u32) -> Vec<u8> needs { Shim } {
     let nothing: Vec<u8> = []
-    let want = Shim.pixels(mut nothing).to_u64()
+    let want = Shim.pixels(room.to_i32(), mut nothing).to_u64()
     let out: Vec<u8> = Vec.filled(want, 0)
-    if Shim.pixels(mut out).to_u64() != want { return [] }
+    if Shim.pixels(room.to_i32(), mut out).to_u64() != want { return [] }
     out
 }
 /// What is shown under the UI alone, at a size of its own, whether or not the window can be seen: RGB bytes, row by row from the top. What
@@ -245,7 +280,7 @@ priv fn drawn_of(r: i32) -> Drawn { match r { 1 => .Yes, 0 => .Later, _ => .Lost
 /// What the C says, as an event. Positions come in 1/256.
 priv fn event_of(kind: i32, a: i32, b: i32, c: i32) -> Option<Event> {
     .Some(match kind {
-        1 => Event.Close,
+        1 => if a == 0 { Event.Close } else { Event.Shut { room: a.to_u32() } },
         2 => Event.Resize { w: a, h: b },
         3 => Event.Move { x: a.to_f32() / 256.0, y: b.to_f32() / 256.0 },
         4 => Event.Button { which: a, down: b != 0, mods: c },
@@ -256,6 +291,7 @@ priv fn event_of(kind: i32, a: i32, b: i32, c: i32) -> Option<Event> {
         9 => Event.Paste,
         10 => Event.Compose { bytes: a },
         11 => Event.Wake,
+        12 => Event.Over { room: a.to_u32() },
         _ => return .None,
     })
 }

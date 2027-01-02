@@ -1,4 +1,4 @@
-// The Wayland window and its input. One window, one thread.
+// The Wayland windows and their input. One thread.
 #include "bee.h"
 #include "window/cursor-shape-v1.h"
 #include "window/fractional-scale-v1.h"
@@ -21,8 +21,8 @@
 #include <xkbcommon/xkbcommon.h>
 
 struct wl_display *bee_display;
-struct wl_surface *bee_surface;
-int bee_w, bee_h, bee_pw, bee_ph;
+BeeWin bee_win[BEE_WINDOWS];
+int bee_cw = 1, bee_ch = 1, bee_dw = 1, bee_dh = 1;
 uint32_t bee_serial;
 struct wl_data_device_manager *bee_data;
 struct zwp_text_input_manager_v3 *bee_text_inputs;
@@ -33,8 +33,10 @@ static struct wl_seat *seat;
 static struct wl_pointer *pointer;
 static struct wl_keyboard *keyboard;
 static struct xdg_wm_base *wm;
-static struct xdg_surface *xsurface;
-static struct xdg_toplevel *toplevel;
+// What only this file knows of each window.
+static struct { struct xdg_surface *x; struct xdg_toplevel *top; struct wp_viewport *viewport; struct wp_fractional_scale_v1 *fraction; struct wl_callback *frame; int next_w, next_h; } own[BEE_WINDOWS];
+static int over = -1; // the one under the pointer
+static char app_name[128];
 static struct wp_cursor_shape_manager_v1 *shapes;
 static struct wp_cursor_shape_device_v1 *shape;
 static struct xkb_context *xkb;
@@ -42,21 +44,44 @@ static struct xkb_keymap *keymap;
 static struct xkb_state *keys;
 static uint32_t enter_serial;
 static int cursor_now = -1;
-static bool configured, frame_ready = true;
 static int repeat_fd = -1, repeat_rate = 25, repeat_delay = 400;
 static uint32_t repeat_key;
 static struct xkb_compose_state *compose; // 0 if the locale has none
 static struct wp_viewporter *viewporter;
-static struct wp_viewport *viewport;
 static struct wp_fractional_scale_manager_v1 *scales;
-static int scale = 120; // pixels in 120 of the compositor's
 
-static void sized(void) {
-    bee_pw = (int)(((int64_t)bee_w * scale + 60) / 120); bee_ph = (int)(((int64_t)bee_h * scale + 60) / 120);
-    if (bee_pw < 1) bee_pw = 1;
-    if (bee_ph < 1) bee_ph = 1;
-    if (bee_pw > 16384) bee_pw = 16384; // what a GPU can hold; the compositor stretches it
-    if (bee_ph > 16384) bee_ph = 16384;
+// Where each window is in the canvas: 0 in its corner, then those that are deep, and each where the canvas grows the least.
+static void pack(void) {
+    int order[BEE_WINDOWS], n = 0;
+    for (int pass = 0; pass < 3; pass++) for (int i = 0; i < BEE_WINDOWS; i++) if (bee_win[i].used && (i == 0 ? 0 : bee_win[i].deep ? 1 : 2) == pass) order[n++] = i;
+    bee_cw = bee_ch = bee_dw = bee_dh = 1;
+    for (int k = 0; k < n; k++) {
+        BeeWin *w = &bee_win[order[k]];
+        int64_t best = INT64_MAX; w->x = w->y = 0;
+        // Beside or below one that has its place.
+        for (int c = 0; k && c < k * 4; c++) {
+            const BeeWin *o = &bee_win[order[c / 4]];
+            const int x = c % 4 == 0 ? o->x + o->pw : c % 4 == 1 ? o->x : c % 4 == 2 ? bee_cw : 0, y = c % 4 == 0 ? o->y : c % 4 == 1 ? o->y + o->ph : c % 4 == 2 ? 0 : bee_ch;
+            bool free = true;
+            for (int j = 0; j < k && free; j++) { const BeeWin *q = &bee_win[order[j]]; free = x >= q->x + q->pw || q->x >= x + w->pw || y >= q->y + q->ph || q->y >= y + w->ph; }
+            const int64_t cw = x + w->pw > bee_cw ? x + w->pw : bee_cw, ch = y + w->ph > bee_ch ? y + w->ph : bee_ch;
+            // What a GPU can't hold comes last.
+            const int64_t cost = cw * ch + (cw > 16384 || ch > 16384 ? INT64_MAX / 2 : 0);
+            if (free && cost < best) { best = cost; w->x = x; w->y = y; }
+        }
+        if (w->x + w->pw > bee_cw) bee_cw = w->x + w->pw;
+        if (w->y + w->ph > bee_ch) bee_ch = w->y + w->ph;
+        if (order[k] == 0 || w->deep) { bee_dw = bee_cw; bee_dh = bee_ch; }
+    }
+}
+static void sized(int i) {
+    BeeWin *w = &bee_win[i];
+    w->pw = (int)(((int64_t)w->w * w->scale + 60) / 120); w->ph = (int)(((int64_t)w->h * w->scale + 60) / 120);
+    if (w->pw < 1) w->pw = 1;
+    if (w->ph < 1) w->ph = 1;
+    if (w->pw > 16384) w->pw = 16384; // what a GPU can hold; the compositor stretches it
+    if (w->ph > 16384) w->ph = 16384;
+    pack();
 }
 
 // ---- events: a ring that drops the newest when it is full, but never a release or a close
@@ -96,6 +121,8 @@ int32_t bee_next_event(int32_t *out, size_t n) {
     ring_head = (ring_head + 1) % 1024; ring_n--;
     return 1;
 }
+
+void bee_room_close(int32_t i);
 
 // ---- keyboard
 static int mods(void) {
@@ -179,7 +206,9 @@ static const struct wl_keyboard_listener kb = {kb_keymap, kb_enter, kb_leave, kb
 
 // ---- pointer: positions in 1/256 pixels, as Wayland gives them
 static void pt_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *f, wl_fixed_t x, wl_fixed_t y) {
-    enter_serial = s; cursor_now = -1; bee_push(EV_MOVE, x, y, 0);
+    enter_serial = s; cursor_now = -1;
+    for (int i = 0; i < BEE_WINDOWS; i++) if (f && bee_win[i].used && bee_win[i].surface == f) { if (i != over) bee_push(EV_OVER, i, 0, 0); over = i; }
+    bee_push(EV_MOVE, x, y, 0);
     if (shape) { wp_cursor_shape_device_v1_set_shape(shape, s, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT); cursor_now = 0; }
 }
 static void pt_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *f) { bee_push(EV_LEAVE, 0, 0, 0); }
@@ -237,52 +266,122 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *i,
 static void global_gone(void *d, struct wl_registry *r, uint32_t name) {}
 static const struct wl_registry_listener reg_l = {global, global_gone};
 
-static int next_w, next_h;
+static int which(void *d) { return (int)(intptr_t)d; }
 static void xs_configure(void *d, struct xdg_surface *s, uint32_t serial) {
+    const int i = which(d); BeeWin *w = &bee_win[i];
     xdg_surface_ack_configure(s, serial);
-    if (next_w > 0 && next_h > 0 && (next_w != bee_w || next_h != bee_h)) {
-        bee_w = next_w > 16384 ? 16384 : next_w; bee_h = next_h > 16384 ? 16384 : next_h;
+    if (own[i].next_w > 0 && own[i].next_h > 0) {
+        w->w = own[i].next_w > 16384 ? 16384 : own[i].next_w; w->h = own[i].next_h > 16384 ? 16384 : own[i].next_h;
     }
-    sized(); configured = true; bee_push(EV_RESIZE, bee_w, bee_h, 0);
+    sized(i); w->configured = true;
+    if (i) bee_push(EV_WAKE, 0, 0, 0); else bee_push(EV_RESIZE, w->w, w->h, 0);
 }
-static void set_scale(int v) {
-    if (v < 60 || v > 960 || v == scale) return;
-    scale = v; sized(); bee_push(EV_RESIZE, bee_w, bee_h, 0);
+static void set_scale(int i, int v) {
+    BeeWin *w = &bee_win[i];
+    if (v < 60 || v > 960 || v == w->scale) return;
+    w->scale = v; sized(i);
+    if (i) bee_push(EV_WAKE, 0, 0, 0); else bee_push(EV_RESIZE, w->w, w->h, 0);
 }
-static void fs_scale(void *d, struct wp_fractional_scale_v1 *f, uint32_t v) { set_scale(v > 960 ? 960 : (int)v); }
+static void fs_scale(void *d, struct wp_fractional_scale_v1 *f, uint32_t v) { set_scale(which(d), v > 960 ? 960 : (int)v); }
 static const struct wp_fractional_scale_v1_listener fs_l = {fs_scale};
-int32_t bee_scale(void) { return scale; }
-void bee_set_scale(int32_t v) { if (bee_headless) set_scale(v); } // else the compositor says it
+static bool there(int32_t i) { return i >= 0 && i < BEE_WINDOWS && bee_win[i].used; }
+int32_t bee_scale(int32_t i) { return there(i) ? bee_win[i].scale : 120; }
+void bee_set_scale(int32_t i, int32_t v) { if (bee_headless && there(i)) set_scale(i, v); } // else the compositor says it
 static const struct xdg_surface_listener xs_l = {xs_configure};
-static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) { next_w = w; next_h = h; }
-static void tl_close(void *d, struct xdg_toplevel *t) { bee_push(EV_CLOSE, 0, 0, 0); }
+static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) { own[which(d)].next_w = w; own[which(d)].next_h = h; }
+static void tl_close(void *d, struct xdg_toplevel *t) { bee_push(EV_CLOSE, which(d), 0, 0); }
 static const struct xdg_toplevel_listener tl_l = {.configure = tl_configure, .close = tl_close};
 
-static struct wl_callback *frame_cb;
-static void frame_done(void *d, struct wl_callback *c, uint32_t t) { wl_callback_destroy(c); frame_cb = 0; frame_ready = true; }
+static int64_t ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static int64_t asked; // when window 0 was given its last frame
+static void frame_done(void *d, struct wl_callback *c, uint32_t t) {
+    const int i = which(d);
+    wl_callback_destroy(c); own[i].frame = 0; bee_win[i].ready = true;
+    if (bee_win[i].behind) bee_push(EV_WAKE, 0, 0, 0); // it missed one while it wasn't
+}
 static const struct wl_callback_listener frame_l = {frame_done};
-void bee_frame_requested(void) { // just before a present, which commits it
+void bee_frame_requested(int i) { // just before a present, which commits it
     if (bee_headless) return;
-    if (viewport) wp_viewport_set_destination(viewport, bee_w, bee_h); // whatever the pixels are
-    if (frame_cb) wl_callback_destroy(frame_cb);
-    frame_cb = wl_surface_frame(bee_surface);
-    wl_callback_add_listener(frame_cb, &frame_l, 0);
-    frame_ready = false;
+    if (own[i].viewport) wp_viewport_set_destination(own[i].viewport, bee_win[i].w, bee_win[i].h); // whatever the pixels are
+    if (own[i].frame) wl_callback_destroy(own[i].frame);
+    own[i].frame = wl_surface_frame(bee_win[i].surface);
+    wl_callback_add_listener(own[i].frame, &frame_l, (void *)(intptr_t)i);
+    bee_win[i].ready = bee_win[i].behind = false;
+    if (!i) asked = ms_now();
 }
-void bee_frame_dropped(void) {
-    if (frame_cb) { wl_callback_destroy(frame_cb); frame_cb = 0; }
-    frame_ready = true;
+void bee_frame_dropped(int i) {
+    if (own[i].frame) { wl_callback_destroy(own[i].frame); own[i].frame = 0; }
+    bee_win[i].ready = true;
 }
-int32_t bee_frame_ready(void) { return bee_headless || frame_ready; }
+// Window 0 sets the pace, and the others get what there is when they want it: or else all would be drawn as often as all their monitors
+// together ask for. Only when it can't be seen do they set it.
+enum { ASLEEP = 50 }; // ms without a wish for a frame
+static bool room_ready(void) { for (int i = 1; i < BEE_WINDOWS; i++) if (bee_win[i].used && bee_win[i].configured && bee_win[i].ready) return true; return false; }
+int32_t bee_frame_ready(void) { return bee_headless || bee_win[0].ready || (room_ready() && ms_now() - asked >= ASLEEP); }
+
+// Its surface, and what the compositor knows of it.
+static bool window_new(int i, const char *title) {
+    void *d = (void *)(intptr_t)i; BeeWin *w = &bee_win[i];
+    w->surface = wl_compositor_create_surface(compositor);
+    if (!w->surface) return false;
+    if (viewporter && scales) {
+        own[i].viewport = wp_viewporter_get_viewport(viewporter, w->surface);
+        own[i].fraction = wp_fractional_scale_manager_v1_get_fractional_scale(scales, w->surface);
+        wp_fractional_scale_v1_add_listener(own[i].fraction, &fs_l, d);
+    }
+    own[i].next_w = own[i].next_h = 0;
+    own[i].x = xdg_wm_base_get_xdg_surface(wm, w->surface);
+    xdg_surface_add_listener(own[i].x, &xs_l, d);
+    own[i].top = xdg_surface_get_toplevel(own[i].x);
+    xdg_toplevel_add_listener(own[i].top, &tl_l, d);
+    xdg_toplevel_set_title(own[i].top, title); xdg_toplevel_set_app_id(own[i].top, app_name);
+    wl_surface_commit(w->surface);
+    return true;
+}
+// Another window, `i` from 1 on, so large unless the compositor wants it otherwise. It shows something once that has answered. 1 fine; 0 it can't be.
+int32_t bee_room_open(int32_t i, const uint8_t *title, size_t n, int32_t w, int32_t h) {
+    if (i < 1 || i >= BEE_WINDOWS || bee_win[i].used || !bee_win[0].used) return 0;
+    // As sharp as window 0, until the compositor says what its monitor needs.
+    bee_win[i] = (BeeWin){.used = true, .w = w < 1 ? 1 : w > 8192 ? 8192 : w, .h = h < 1 ? 1 : h > 8192 ? 8192 : h, .scale = bee_win[0].scale, .ready = true, .configured = bee_headless};
+    char name[512];
+    if (n > 511) { n = 511; while (n && (title[n] & 0xc0) == 0x80) n--; }
+    memcpy(name, title, n); name[n] = 0;
+    sized(i);
+    if (bee_headless) return 1;
+    if (window_new(i, name) && gpu_window(i)) return 1;
+    bee_room_close(i);
+    return 0;
+}
+void bee_room_close(int32_t i) {
+    if (i < 1 || i >= BEE_WINDOWS || !bee_win[i].used) return;
+    gpu_window_gone(i);
+    if (own[i].frame) wl_callback_destroy(own[i].frame);
+    if (own[i].fraction) wp_fractional_scale_v1_destroy(own[i].fraction);
+    if (own[i].viewport) wp_viewport_destroy(own[i].viewport);
+    if (own[i].top) xdg_toplevel_destroy(own[i].top);
+    if (own[i].x) xdg_surface_destroy(own[i].x);
+    if (bee_win[i].surface) wl_surface_destroy(bee_win[i].surface);
+    memset(&own[i], 0, sizeof own[i]); bee_win[i] = (BeeWin){};
+    pack();
+    // Not every compositor says that the pointer left what is gone.
+    if (over == i) { over = -1; bee_push(EV_LEAVE, 0, 0, 0); }
+}
+// Whether what is under the UI is seen in it too.
+void bee_room_deep(int32_t i, int32_t deep) { if (i > 0 && there(i) && bee_win[i].deep != (deep != 0)) { bee_win[i].deep = deep != 0; pack(); } }
+// As if it had been made so large by hand; only without a window.
+void bee_room_resize(int32_t i, int32_t w, int32_t h) { if (bee_headless && i > 0 && there(i) && w > 0 && h > 0 && w <= 8192 && h <= 8192) { bee_win[i].w = w; bee_win[i].h = h; sized(i); } }
+// Its corner in the canvas, in pixels.
+int32_t bee_canvas_x(int32_t i) { return there(i) ? bee_win[i].x : 0; }
+int32_t bee_canvas_y(int32_t i) { return there(i) ? bee_win[i].y : 0; }
 
 // 0 fine; 1 no compositor; 2 it lacks something; 3 no GPU; 4 this process has had its one window
 int32_t bee_open(const uint8_t *title, size_t n, int32_t w, int32_t h, int32_t headless) {
     static bool opened;
     if (opened) return 4;
     opened = true;
-    bee_w = w < 1 ? 1 : w > 8192 ? 8192 : w; bee_h = h < 1 ? 1 : h > 8192 ? 8192 : h;
     bee_headless = headless != 0;
-    sized();
+    bee_win[0] = (BeeWin){.used = true, .w = w < 1 ? 1 : w > 8192 ? 8192 : w, .h = h < 1 ? 1 : h > 8192 ? 8192 : h, .scale = 120, .ready = true, .configured = bee_headless};
+    sized(0);
     if (!bee_headless) bee_heed();
     signal(SIGPIPE, SIG_IGN); // who reads our clipboard may stop halfway
     if (!bee_headless) {
@@ -300,31 +399,21 @@ int32_t bee_open(const uint8_t *title, size_t n, int32_t w, int32_t h, int32_t h
         wl_registry_add_listener(wl_display_get_registry(bee_display), &reg_l, 0);
         wl_display_roundtrip(bee_display);
         if (!compositor || !wm || !xkb) return 2;
-        bee_surface = wl_compositor_create_surface(compositor);
         if (seat) bee_clip_seat(seat);
-        if (viewporter && scales) {
-            viewport = wp_viewporter_get_viewport(viewporter, bee_surface);
-            wp_fractional_scale_v1_add_listener(wp_fractional_scale_manager_v1_get_fractional_scale(scales, bee_surface), &fs_l, 0);
-        }
-        xsurface = xdg_wm_base_get_xdg_surface(wm, bee_surface);
-        xdg_surface_add_listener(xsurface, &xs_l, 0);
-        toplevel = xdg_surface_get_toplevel(xsurface);
-        xdg_toplevel_add_listener(toplevel, &tl_l, 0);
-        char name[128]; if (n > 127) n = 127;
-        memcpy(name, title, n); name[n] = 0;
-        xdg_toplevel_set_title(toplevel, name); xdg_toplevel_set_app_id(toplevel, name);
-        wl_surface_commit(bee_surface);
-        while (!configured) if (wl_display_dispatch(bee_display) < 0) return 2;
+        if (n > 127) n = 127;
+        memcpy(app_name, title, n); app_name[n] = 0;
+        if (!window_new(0, app_name)) return 2;
+        while (!bee_win[0].configured) if (wl_display_dispatch(bee_display) < 0) return 2;
     }
     return gpu_open() ? 0 : 3;
 }
 
-void bee_title(const uint8_t *title, size_t n) {
-    if (!toplevel) return;
+void bee_title(int32_t i, const uint8_t *title, size_t n) {
+    if (!there(i) || !own[i].top) return;
     char name[512];
     if (n > 511) { n = 511; while (n && (title[n] & 0xc0) == 0x80) n--; } // not in the middle of a character
     memcpy(name, title, n); name[n] = 0;
-    xdg_toplevel_set_title(toplevel, name);
+    xdg_toplevel_set_title(own[i].top, name);
 }
 
 // Waits up to `ms` (-1: until something happens) and reads what came. 0: the connection is lost.
@@ -337,6 +426,8 @@ int32_t bee_wait(int32_t ms) {
         ms = 0;
     }
     if (ring_n) ms = 0;
+    // A room may have to set the pace: soon it is known whether window 0 sleeps.
+    if (!bee_win[0].ready && room_ready() && ms_now() - asked < ASLEEP && (ms < 0 || ms > ASLEEP)) ms = ASLEEP;
     bool behind = wl_display_flush(bee_display) < 0;
     if (behind && errno != EAGAIN) { wl_display_cancel_read(bee_display); return 0; }
     struct pollfd f[3 + BEE_CLIP_FDS] = {{wl_display_get_fd(bee_display), (short)(POLLIN | (behind ? POLLOUT : 0)), 0}, {repeat_fd, POLLIN, 0}, {wake_fd, POLLIN, 0}};
@@ -354,10 +445,10 @@ int32_t bee_wait(int32_t ms) {
     return wl_display_dispatch_pending(bee_display) >= 0;
 }
 // In the measure of the pointer's positions.
-int32_t bee_width(void) { return bee_w; }
-int32_t bee_height(void) { return bee_h; }
-int32_t bee_pixel_width(void) { return bee_pw; }
-int32_t bee_pixel_height(void) { return bee_ph; }
+int32_t bee_width(int32_t i) { return there(i) ? bee_win[i].w : 0; }
+int32_t bee_height(int32_t i) { return there(i) ? bee_win[i].h : 0; }
+int32_t bee_pixel_width(int32_t i) { return there(i) ? bee_win[i].pw : 0; }
+int32_t bee_pixel_height(int32_t i) { return there(i) ? bee_win[i].ph : 0; }
 
 void bee_close(void) {
     gpu_close();

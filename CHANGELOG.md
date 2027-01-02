@@ -2,6 +2,18 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.69.0] - 2027-01-02
+
+Any area can be torn off into a window of its own, as for a second monitor.
+
+- The new first button at the right above an area puts it in a window of its own, and so does Own window in its menu. Or drag what is free of the bar above it out of the window and let go. Move the new window to your other monitor as any window.
+- View, In its own window opens any editor that way, also one that the main window doesn't show: the Timeline over the whole second monitor, for instance, or a view through the camera.
+- All windows show the same scene at once. A click, a key or a drag works in each, on monitors with another scale too, and keys go to the window in front. Up to eight can be open, and the areas in them split like those in the main window.
+- Close such a window, or press the button above its area, and the area goes back to where it was. All back to the main window, in the same menu, does that for all. Another page leaves the windows open.
+- The windows, their sizes and what is in them are there the next time.
+- New commands: `app.tear` and `app.untear`. `app.areas` lists the windows too.
+- Not yet: dragging from one window into another, as from the Library into a view. Where a window opens is up to the desktop, also the next time. While the main window shows a picture from F12 or the file browser, the others wait.
+
 ## [0.68.0] - 2027-01-02
 
 Films by the graphics card are made sooner, with the same pictures.

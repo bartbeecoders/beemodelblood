@@ -19,9 +19,10 @@
 #define FORMAT BEE_FORMAT
 
 static VkInstance inst; static VkPhysicalDevice phys; static VkDevice dev; static VkQueue queue; static uint32_t family;
-static VkSurfaceKHR surface; static VkSwapchainKHR chain; static VkImage chain_img[8]; static uint32_t chain_n; static VkExtent2D chain_size;
-static VkSemaphore done_sem[8];
-static VkCommandPool pool; static VkCommandBuffer cmd[FRAMES]; static VkFence fence[FRAMES]; static VkSemaphore got_sem[FRAMES];
+// What each window shows its part of the canvas with.
+typedef struct { VkSurfaceKHR surface; VkSwapchainKHR chain; VkImage img[8]; uint32_t n; VkExtent2D size; VkSemaphore done[8], got[BEE_FRAMES]; } Show;
+static Show shows[BEE_WINDOWS];
+static VkCommandPool pool; static VkCommandBuffer cmd[FRAMES]; static VkFence fence[FRAMES];
 static unsigned turn; static VkPhysicalDeviceMemoryProperties mem;
 static VkQueryPool queries; static float ns_per_tick; static uint64_t tick_mask; static bool timed[FRAMES]; static float gpu_ms;
 static char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
@@ -177,35 +178,68 @@ static bool pipeline(VkPipeline *out, const uint32_t *vs, size_t vn, const uint3
     return bee_ok(r, "a pipeline");
 }
 
-static bool chain_new(void) {
-    if (bee_headless) return true;
-    VkSurfaceCapabilitiesKHR c; TRY(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surface, &c));
-    uint32_t n = 64; VkSurfaceFormatKHR f[64]; TRY(vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &n, f));
+static bool chain_new(int i) {
+    Show *o = &shows[i];
+    VkSurfaceCapabilitiesKHR c; TRY(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, o->surface, &c));
+    uint32_t n = 64; VkSurfaceFormatKHR f[64]; TRY(vkGetPhysicalDeviceSurfaceFormatsKHR(phys, o->surface, &n, f));
     if (!n) return false;
     VkSurfaceFormatKHR pick = f[0];
-    for (uint32_t i = 0; i < n; i++) if ((f[i].format == VK_FORMAT_B8G8R8A8_UNORM || f[i].format == VK_FORMAT_R8G8B8A8_UNORM) && f[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { pick = f[i]; break; }
-    n = 16; VkPresentModeKHR m[16]; vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surface, &n, m);
+    for (uint32_t k = 0; k < n; k++) if ((f[k].format == VK_FORMAT_B8G8R8A8_UNORM || f[k].format == VK_FORMAT_R8G8B8A8_UNORM) && f[k].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { pick = f[k]; break; }
+    n = 16; VkPresentModeKHR m[16]; vkGetPhysicalDeviceSurfacePresentModesKHR(phys, o->surface, &n, m);
     VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR; // frame callbacks pace us, so mailbox never tears nor spins
-    for (uint32_t i = 0; i < n; i++) if (m[i] == VK_PRESENT_MODE_MAILBOX_KHR) mode = m[i];
-    chain_size = (VkExtent2D){(uint32_t)bee_pw, (uint32_t)bee_ph};
+    for (uint32_t k = 0; k < n; k++) if (m[k] == VK_PRESENT_MODE_MAILBOX_KHR) mode = m[k];
+    o->size = (VkExtent2D){(uint32_t)bee_win[i].pw, (uint32_t)bee_win[i].ph};
     uint32_t want = c.minImageCount < 3 ? 3 : c.minImageCount;
     if (c.maxImageCount && want > c.maxImageCount) want = c.maxImageCount;
-    VkSwapchainKHR old = chain;
+    VkSwapchainKHR old = o->chain;
     VkCompositeAlphaFlagBitsKHR alpha = c.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
-    VkResult r = vkCreateSwapchainKHR(dev, &(VkSwapchainCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface, .minImageCount = want, .imageFormat = pick.format, .imageColorSpace = pick.colorSpace, .imageExtent = chain_size, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .preTransform = c.currentTransform, .compositeAlpha = alpha, .presentMode = mode, .clipped = VK_TRUE, .oldSwapchain = old}, 0, &chain);
+    VkResult r = vkCreateSwapchainKHR(dev, &(VkSwapchainCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = o->surface, .minImageCount = want, .imageFormat = pick.format, .imageColorSpace = pick.colorSpace, .imageExtent = o->size, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT, .preTransform = c.currentTransform, .compositeAlpha = alpha, .presentMode = mode, .clipped = VK_TRUE, .oldSwapchain = old}, 0, &o->chain);
     if (old) vkDestroySwapchainKHR(dev, old, 0);
-    if (!bee_ok(r, "the swapchain")) { chain = 0; return false; }
-    chain_n = 8;
-    return vkGetSwapchainImagesKHR(dev, chain, &chain_n, chain_img) == VK_SUCCESS; // more than 8 is refused
+    if (!bee_ok(r, "the swapchain")) { o->chain = 0; return false; }
+    o->n = 8;
+    return vkGetSwapchainImagesKHR(dev, o->chain, &o->n, o->img) == VK_SUCCESS; // more than 8 is refused
 }
+static bool chain_fits(int i) { const Show *o = &shows[i]; return o->chain && o->size.width == (uint32_t)bee_win[i].pw && o->size.height == (uint32_t)bee_win[i].ph; }
 static bool resize(void) {
-    if (tw == bee_pw && th == bee_ph && (bee_headless || (chain && chain_size.width == (uint32_t)bee_pw && chain_size.height == (uint32_t)bee_ph))) return true;
-    vkDeviceWaitIdle(dev);
-    bee_img_free(&target); tw = th = 0;
-    if (!bee_img_new(&target, bee_pw, bee_ph, FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SAMPLE_COUNT_1_BIT)) return false;
-    if (!chain_new()) return false;
-    tw = bee_pw; th = bee_ph;
+    if (tw != bee_cw || th != bee_ch) {
+        vkDeviceWaitIdle(dev);
+        bee_img_free(&target); tw = th = 0;
+        if (!bee_img_new(&target, bee_cw, bee_ch, FORMAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SAMPLE_COUNT_1_BIT)) return false;
+        tw = bee_cw; th = bee_ch;
+    }
+    if (!bee_headless) for (int i = 0; i < BEE_WINDOWS; i++) if (bee_win[i].used && bee_win[i].configured && !chain_fits(i)) {
+        vkDeviceWaitIdle(dev);
+        // Without one a room shows nothing, and is tried again in the next frame.
+        if (!chain_new(i) && !i) return false;
+    }
+    // The content makes its own images anew, and nothing may still use those.
+    static int dw, dh;
+    if (dw != bee_dw || dh != bee_dh) { vkDeviceWaitIdle(dev); dw = bee_dw; dh = bee_dh; }
     return true;
+}
+static bool show_new(int i) {
+    Show *o = &shows[i];
+    for (int k = 0; k < 8; k++) TRY(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, 0, &o->done[k]));
+    for (int k = 0; k < FRAMES; k++) TRY(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, 0, &o->got[k]));
+    return true;
+}
+static bool surface_new(int i) { return OK(vkCreateWaylandSurfaceKHR(inst, &(VkWaylandSurfaceCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, .display = bee_display, .surface = bee_win[i].surface}, 0, &shows[i].surface)); }
+bool gpu_window(int i) {
+    VkBool32 can = VK_FALSE;
+    if (!dev || lost || !surface_new(i)) return false;
+    vkGetPhysicalDeviceSurfaceSupportKHR(phys, family, shows[i].surface, &can);
+    return can && show_new(i);
+}
+void gpu_window_gone(int i) {
+    Show *o = &shows[i];
+    if (dev) {
+        vkDeviceWaitIdle(dev);
+        for (int k = 0; k < 8; k++) vkDestroySemaphore(dev, o->done[k], 0);
+        for (int k = 0; k < FRAMES; k++) vkDestroySemaphore(dev, o->got[k], 0);
+        if (o->chain) vkDestroySwapchainKHR(dev, o->chain, 0);
+    }
+    if (o->surface) vkDestroySurfaceKHR(inst, o->surface, 0);
+    *o = (Show){};
 }
 
 int32_t bee_image(uint32_t which, const uint8_t *rgb, size_t n, uint32_t w, uint32_t h);
@@ -214,7 +248,7 @@ bool gpu_open(void) {
     const char *layer = "VK_LAYER_KHRONOS_validation"; uint32_t layers = 0;
     if (getenv("BEE_VALIDATE")) { VkLayerProperties l[64]; uint32_t n = 64; vkEnumerateInstanceLayerProperties(&n, l); for (uint32_t i = 0; i < n; i++) if (!strcmp(l[i].layerName, layer)) layers = 1; if (!layers) fprintf(stderr, "beeui: BEE_VALIDATE is set, but the validation layer isn't installed\n"); }
     TRY(vkCreateInstance(&(VkInstanceCreateInfo){.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &(VkApplicationInfo){.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "BeeUi", .apiVersion = VK_API_VERSION_1_3}, .enabledLayerCount = layers, .ppEnabledLayerNames = &layer, .enabledExtensionCount = bee_headless ? 0 : 2, .ppEnabledExtensionNames = ie}, 0, &inst));
-    if (!bee_headless) TRY(vkCreateWaylandSurfaceKHR(inst, &(VkWaylandSurfaceCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, .display = bee_display, .surface = bee_surface}, 0, &surface));
+    if (!bee_headless && !surface_new(0)) return false;
     VkPhysicalDevice all[16]; uint32_t n = 16; vkEnumeratePhysicalDevices(inst, &n, all);
     int best = -1;
     for (uint32_t i = 0; i < n; i++) {
@@ -228,7 +262,7 @@ bool gpu_open(void) {
         if (!f12.shaderSampledImageArrayNonUniformIndexing || !f12.descriptorBindingPartiallyBound || !f12.descriptorBindingSampledImageUpdateAfterBind) continue;
         VkQueueFamilyProperties q[16]; uint32_t qn = 16; vkGetPhysicalDeviceQueueFamilyProperties(all[i], &qn, q);
         for (uint32_t k = 0; k < qn; k++) {
-            VkBool32 can = bee_headless; if (!bee_headless) vkGetPhysicalDeviceSurfaceSupportKHR(all[i], k, surface, &can);
+            VkBool32 can = bee_headless; if (!bee_headless) vkGetPhysicalDeviceSurfaceSupportKHR(all[i], k, shows[0].surface, &can);
             if ((q[k].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT) || !can) continue;
             int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
             const char *want = getenv("BEE_GPU"); if (want && strstr(p.deviceName, want)) score += 10;
@@ -280,9 +314,8 @@ bool gpu_open(void) {
     pipes_open();
     TRY(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family}, 0, &pool));
     TRY(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = FRAMES}, cmd));
-    for (int i = 0; i < 8; i++) TRY(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, 0, &done_sem[i]));
+    if (!show_new(0)) return false;
     for (int i = 0; i < FRAMES; i++) {
-        TRY(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, 0, &got_sem[i]));
         TRY(vkCreateFence(dev, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT}, 0, &fence[i]));
     }
     TRY(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 * FRAMES}, 0, &queries));
@@ -409,13 +442,21 @@ int32_t bee_draw(const float *clear, size_t clear_n, const float *ui, size_t ui_
     if (timed[f] && ns_per_tick > 0) { uint64_t t[2]; if (vkGetQueryPoolResults(dev, queries, f * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) gpu_ms = (float)((t[1] - t[0]) & tick_mask) * ns_per_tick * 1e-6f; }
     if (ui_n && ui_buf[f].size < ui_n * 4) { bee_buf_free(&ui_buf[f]); if (!bee_buf_new(&ui_buf[f], ui_n * 8, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false)) return 0; }
     if (ui_n) memcpy(ui_buf[f].p, ui, ui_n * 4);
-    if (content && !content->prepare(tw, th, f)) return lost ? -1 : 0;
-    uint32_t img = 0;
+    if (content && !content->prepare(bee_dw, bee_dh, f)) return lost ? -1 : 0;
+    // Those that want a frame, and the image that each of them gets.
+    int to[BEE_WINDOWS]; uint32_t img[BEE_WINDOWS]; uint32_t many = 0; bool again = false;
     if (!bee_headless) {
-        VkResult r = vkAcquireNextImageKHR(dev, chain, 1000000000ull, got_sem[f], 0, &img);
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) { chain_size.width = 0; return 0; }
-        if (r == VK_TIMEOUT || r == VK_NOT_READY) return 0;
-        if (!bee_ok(r, "acquiring an image")) return -1;
+        for (int i = 0; i < BEE_WINDOWS; i++) {
+            if (!bee_win[i].used || !bee_win[i].configured) continue;
+            bee_win[i].behind = true;
+            if (!bee_win[i].ready) continue;
+            VkResult r = shows[i].chain ? vkAcquireNextImageKHR(dev, shows[i].chain, 1000000000ull, shows[i].got[f], 0, &img[many]) : VK_NOT_READY;
+            if (r == VK_ERROR_OUT_OF_DATE_KHR) shows[i].size.width = 0;
+            if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_TIMEOUT || r == VK_NOT_READY) { again = true; continue; }
+            if (!bee_ok(r, "acquiring an image")) return -1;
+            to[many++] = i;
+        }
+        if (!many) return 0;
     }
     vkResetFences(dev, 1, &fence[f]);
     VkCommandBuffer c = cmd[f];
@@ -435,6 +476,12 @@ int32_t bee_draw(const float *clear, size_t clear_n, const float *ui, size_t ui_
     VkRenderingAttachmentInfo ua = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = target.v, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = content ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     memcpy(ua.clearValue.color.float32, clear, 16);
     vkCmdBeginRendering(c, &(VkRenderingInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = whole, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ua});
+    if (content && (tw > bee_dw || th > bee_dh)) { // the content ends before these
+        VkClearRect rest[2]; uint32_t n = 0;
+        if (tw > bee_dw) rest[n++] = (VkClearRect){{{bee_dw, 0}, {(uint32_t)(tw - bee_dw), (uint32_t)th}}, 0, 1};
+        if (th > bee_dh) rest[n++] = (VkClearRect){{{0, bee_dh}, {(uint32_t)(tw < bee_dw ? tw : bee_dw), (uint32_t)(th - bee_dh)}}, 0, 1};
+        vkCmdClearAttachments(c, 1, &(VkClearAttachment){VK_IMAGE_ASPECT_COLOR_BIT, 0, ua.clearValue}, n, rest);
+    }
     if (ui_n) {
         vkCmdSetViewport(c, 0, 1, &(VkViewport){0, 0, (float)tw, (float)th, 0, 1}); vkCmdSetScissor(c, 0, 1, &whole);
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe);
@@ -445,24 +492,30 @@ int32_t bee_draw(const float *clear, size_t clear_n, const float *ui, size_t ui_
     }
     vkCmdEndRendering(c);
     bee_barrier(c, target.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, cs, cw, VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    if (!bee_headless) {
-        bee_barrier(c, chain_img[img], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT, 0, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    for (uint32_t k = 0; k < many; k++) {
+        const Show *o = &shows[to[k]]; const BeeWin *w = &bee_win[to[k]]; const VkImage at = o->img[img[k]];
+        bee_barrier(c, at, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT, 0, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkImageSubresourceLayers l = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        vkCmdBlitImage(c, target.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, chain_img[img], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkImageBlit){.srcSubresource = l, .srcOffsets = {{0}, {tw, th, 1}}, .dstSubresource = l, .dstOffsets = {{0}, {(int)chain_size.width, (int)chain_size.height, 1}}}, VK_FILTER_NEAREST);
-        bee_barrier(c, chain_img[img], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, 0);
+        vkCmdBlitImage(c, target.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, at, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &(VkImageBlit){.srcSubresource = l, .srcOffsets = {{w->x, w->y, 0}, {w->x + w->pw, w->y + w->ph, 1}}, .dstSubresource = l, .dstOffsets = {{0}, {(int)o->size.width, (int)o->size.height, 1}}}, VK_FILTER_NEAREST);
+        bee_barrier(c, at, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, 0);
     }
     if (tick_mask) vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, queries, f * 2 + 1);
     if (!OK(vkEndCommandBuffer(c))) return -1;
-    VkSemaphoreSubmitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = got_sem[f], .stageMask = VK_PIPELINE_STAGE_2_BLIT_BIT}, sig = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = done_sem[img], .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
-    if (!OK(vkQueueSubmit2(queue, 1, &(VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = !bee_headless, .pWaitSemaphoreInfos = &wait, .commandBufferInfoCount = 1, .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = c}, .signalSemaphoreInfoCount = !bee_headless, .pSignalSemaphoreInfos = &sig}, fence[f]))) return -1;
+    VkSemaphoreSubmitInfo wait[BEE_WINDOWS], sig[BEE_WINDOWS];
+    for (uint32_t k = 0; k < many; k++) {
+        wait[k] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = shows[to[k]].got[f], .stageMask = VK_PIPELINE_STAGE_2_BLIT_BIT};
+        sig[k] = (VkSemaphoreSubmitInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = shows[to[k]].done[img[k]], .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    }
+    if (!OK(vkQueueSubmit2(queue, 1, &(VkSubmitInfo2){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = many, .pWaitSemaphoreInfos = wait, .commandBufferInfoCount = 1, .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = c}, .signalSemaphoreInfoCount = many, .pSignalSemaphoreInfos = sig}, fence[f]))) return -1;
     number_of[f] = frame_no; timed[f] = true; frame_no++; turn = (turn + 1) % FRAMES;
-    if (!bee_headless) {
-        bee_frame_requested();
-        VkResult r = vkQueuePresentKHR(queue, &(VkPresentInfoKHR){.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img], .swapchainCount = 1, .pSwapchains = &chain, .pImageIndices = &img});
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) { chain_size.width = 0; bee_frame_dropped(); return 0; }
+    for (uint32_t k = 0; k < many; k++) {
+        Show *o = &shows[to[k]];
+        bee_frame_requested(to[k]);
+        VkResult r = vkQueuePresentKHR(queue, &(VkPresentInfoKHR){.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &o->done[img[k]], .swapchainCount = 1, .pSwapchains = &o->chain, .pImageIndices = &img[k]});
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) { o->size.width = 0; bee_frame_dropped(to[k]); again = true; continue; }
         if (!bee_ok(r, "presenting")) return -1;
     }
-    return 1;
+    return !again;
 }
 
 // Between frames, when none can be shown: only what the content works at. As bee_draw.
@@ -482,18 +535,21 @@ int32_t bee_work(void) {
     number_of[f] = frame_no; timed[f] = false; frame_no++; turn = (turn + 1) % FRAMES;
     return 1;
 }
-// The last frame as RGB bytes, row by row from the top. Its size in bytes; filled only if it fits.
-size_t bee_pixels(uint8_t *out, size_t n) {
-    size_t want = (size_t)tw * (size_t)th * 3;
-    if (!want || n < want) return want;
+// What the last frame had of a window, as RGB bytes, row by row from the top. Its size in bytes; filled only if it fits.
+size_t bee_pixels(int32_t i, uint8_t *out, size_t n) {
+    if (i < 0 || i >= BEE_WINDOWS || !bee_win[i].used || !target.i) return 0;
+    const BeeWin *w = &bee_win[i];
+    const size_t many = (size_t)w->pw * (size_t)w->ph, want = many * 3;
+    if (w->x + w->pw > tw || w->y + w->ph > th) return 0; // it came after that frame
+    if (n < want) return want;
     VkCommandBuffer c; vkDeviceWaitIdle(dev);
-    if (!bee_buf_new(&shot, (size_t)tw * (size_t)th * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) return 0;
+    if (!bee_buf_new(&shot, many * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) return 0;
     if (!now_begin(&c)) { bee_buf_free(&shot); return 0; }
-    vkCmdCopyImageToBuffer(c, target.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot.b, 1, &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {(uint32_t)tw, (uint32_t)th, 1}});
+    vkCmdCopyImageToBuffer(c, target.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot.b, 1, &(VkBufferImageCopy){.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset = {w->x, w->y, 0}, .imageExtent = {(uint32_t)w->pw, (uint32_t)w->ph, 1}});
     vkCmdPipelineBarrier2(c, &(VkDependencyInfo){.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &(VkMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT}});
     if (!now_end(c)) { bee_buf_free(&shot); return 0; }
     const uint8_t *p = shot.p;
-    for (size_t i = 0; i < (size_t)tw * (size_t)th; i++) memcpy(out + i * 3, p + i * 4, 3);
+    for (size_t k = 0; k < many; k++) memcpy(out + k * 3, p + k * 4, 3);
     bee_buf_free(&shot);
     return want;
 }
@@ -525,16 +581,15 @@ void gpu_close(void) {
     if (dev) {
         vkDeviceWaitIdle(dev);
         if (content) { content->close(); content = 0; }
-        for (int i = 0; i < FRAMES; i++) { bee_buf_free(&ui_buf[i]); vkDestroyFence(dev, fence[i], 0); vkDestroySemaphore(dev, got_sem[i], 0); }
-        for (int i = 0; i < 8; i++) vkDestroySemaphore(dev, done_sem[i], 0);
+        for (int i = 0; i < FRAMES; i++) { bee_buf_free(&ui_buf[i]); vkDestroyFence(dev, fence[i], 0); }
+        for (int i = 0; i < BEE_WINDOWS; i++) gpu_window_gone(i);
         bee_img_free(&target); bee_img_free(&atlas); bee_img_free(&images[0]); bee_img_free(&images[1]); bee_img_free(&images[2]); bee_img_free(&images[3]); bee_img_free(&images[4]); bee_img_free(&images[5]); vkDestroySampler(dev, smooth, 0);
         vkDestroyPipeline(dev, ui_pipe, 0); vkDestroyPipelineCache(dev, pipes, 0); pipes = 0;
         vkDestroyPipelineLayout(dev, layout, 0); vkDestroyDescriptorPool(dev, dpool, 0); vkDestroyDescriptorSetLayout(dev, dsl, 0);
         vkDestroySampler(dev, sampler, 0); vkDestroyQueryPool(dev, queries, 0); vkDestroyCommandPool(dev, pool, 0);
-        if (chain) vkDestroySwapchainKHR(dev, chain, 0);
         vkDestroyDevice(dev, 0); dev = 0;
     }
-    if (surface) vkDestroySurfaceKHR(inst, surface, 0);
+    if (shows[0].surface) vkDestroySurfaceKHR(inst, shows[0].surface, 0);
     if (inst) vkDestroyInstance(inst, 0);
-    surface = 0; inst = 0;
+    shows[0].surface = 0; inst = 0;
 }

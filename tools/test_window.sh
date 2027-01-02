@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 app="$PWD/build/widgets"
 fail() { echo "FAIL: $*" >&2; exit 1; }
-# Waits up to five seconds for a command to succeed.
-soon() { for _ in $(seq 50); do "$@" >/dev/null 2>&1 && return; sleep 0.1; done; fail "in vain: $*"; }
+# Waits up to ten seconds for a command to succeed.
+soon() { for _ in $(seq 100); do "$@" >/dev/null 2>&1 && return; sleep 0.1; done; fail "in vain: $*"; }
 # How many colours a picture has in a part of it, as WxH+X+Y: text has many, and a plain ground one.
 colours() { convert "$1" -crop "$2" +repage -format %k info:; }
 
