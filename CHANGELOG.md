@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.58.0] - 2027-01-02
+## [0.59.0] - 2027-01-02
 
 Poses that go from one character to another, and the faces of characters from GLB files. `./run.sh poses` opens both.
 
