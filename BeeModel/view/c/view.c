@@ -547,7 +547,7 @@ static bool pipeline(VkPipeline *out, const uint32_t *vs, size_t vn, const uint3
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_LINE_WIDTH};
     VkPipelineColorBlendAttachmentState at = {.blendEnable = k.blend, .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .colorWriteMask = k.blind ? 0 : 15};
     VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &k.color, .depthAttachmentFormat = k.depth ? DEPTH : VK_FORMAT_UNDEFINED};
-    VkResult r = vkCreateGraphicsPipelines(dev, 0, 1, &(VkGraphicsPipelineCreateInfo){
+    VkResult r = vkCreateGraphicsPipelines(dev, bee_pipes(), 1, &(VkGraphicsPipelineCreateInfo){
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2, .pStages = st, .pVertexInputState = &in,
         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = k.lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
         .pViewportState = &(VkPipelineViewportStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1},
@@ -562,11 +562,38 @@ static bool pipeline(VkPipeline *out, const uint32_t *vs, size_t vn, const uint3
 }
 static bool culling(void) {
     VkShaderModule m = bee_shader(cull_cs, sizeof cull_cs);
-    VkResult r = vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout,
+    VkResult r = vkCreateComputePipelines(dev, bee_pipes(), 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}}, 0, &cull_pipe);
     vkDestroyShaderModule(dev, m, 0);
     return bee_ok(r, "a pipeline of the view");
 }
+// Each on a thread of its own: see bee_side_by_side.
+enum {MAKES = 17};
+static bool made[MAKES];
+static bool make_one(uint32_t i) {
+    const VkSampleCountFlagBits one = VK_SAMPLE_COUNT_1_BIT;
+    switch (i) {
+        case 0: return pipeline(&mesh_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, false});
+        case 1: return pipeline(&depth_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, false, true});
+        case 2: return pipeline(&seen_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, false, false, false, false});
+        case 3: return pipeline(&grid_pipe, grid_vs, sizeof grid_vs, grid_fs, sizeof grid_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false, false});
+        case 4: return pipeline(&sky_pipe, full_vs, sizeof full_vs, sky_fs, sizeof sky_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false, false});
+        case 5: return pipeline(&mask_pipe, mask_vs, sizeof mask_vs, mask_fs, sizeof mask_fs, (Kind){VK_FORMAT_R32_UINT, one, true, true, true, false, false, false});
+        case 6: return pipeline(&there_pipe, mesh_vs, sizeof mesh_vs, there_fs, sizeof there_fs, (Kind){VK_FORMAT_R32G32_UINT, one, true, true, true, false, false, false});
+        case 7: return pipeline(&ink_pipe, full_vs, sizeof full_vs, ink_fs, sizeof ink_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false, false});
+        case 8: return pipeline(&outline_pipe, full_vs, sizeof full_vs, outline_fs, sizeof outline_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false, false});
+        case 9: return pipeline(&wire_pipe, wire_vs, sizeof wire_vs, edit_fs, sizeof edit_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, true});
+        case 10: return culling();
+    }
+    const uint32_t seen = (i - 11) / 3;
+    const Kind k = {BEE_FORMAT, SAMPLES, false, true, false, true, !seen, false};
+    switch ((i - 11) % 3) {
+        case 0: return pipeline(&edit_pipe[seen][0], tint_vs, sizeof tint_vs, edit_fs, sizeof edit_fs, k);
+        case 1: return pipeline(&edit_pipe[seen][1], line_vs, sizeof line_vs, edit_fs, sizeof edit_fs, k);
+        default: return pipeline(&edit_pipe[seen][2], dot_vs, sizeof dot_vs, dot_fs, sizeof dot_fs, k);
+    }
+}
+static void make(uint32_t i) { made[i] = make_one(i); }
 static const BeeContent content = {prepare, record, bee_trace_record, close_};
 // Needs an open window. 1 fine; 0 it can't.
 int32_t bee_view_open(void) {
@@ -591,24 +618,11 @@ int32_t bee_view_open(void) {
         bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = (VkDescriptorSetLayout[]){dsl, bee_pictures_layout()}, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)}}, 0, &layout), "the view's layout") &&
         bee_ok(vkCreateDescriptorPool(dev, &(VkDescriptorPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = FRAMES, .poolSizeCount = 3, .pPoolSizes = sizes}, 0, &pool), "the view's descriptors");
     for (int i = 0; ok && i < FRAMES; i++) ok = bee_ok(vkAllocateDescriptorSets(dev, &(VkDescriptorSetAllocateInfo){.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &dsl}, &dset[i]), "the view's descriptors");
-    const VkSampleCountFlagBits one = VK_SAMPLE_COUNT_1_BIT;
-    ok = ok && pipeline(&mesh_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, false}) &&
-        pipeline(&depth_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, false, true}) &&
-        pipeline(&seen_pipe, mesh_vs, sizeof mesh_vs, mesh_fs, sizeof mesh_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, false, false, false, false}) &&
-        pipeline(&grid_pipe, grid_vs, sizeof grid_vs, grid_fs, sizeof grid_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false, false}) &&
-        pipeline(&sky_pipe, full_vs, sizeof full_vs, sky_fs, sizeof sky_fs, (Kind){BEE_FORMAT, SAMPLES, false, true, false, true, false, false}) &&
-        pipeline(&mask_pipe, mask_vs, sizeof mask_vs, mask_fs, sizeof mask_fs, (Kind){VK_FORMAT_R32_UINT, one, true, true, true, false, false, false}) &&
-        pipeline(&there_pipe, mesh_vs, sizeof mesh_vs, there_fs, sizeof there_fs, (Kind){VK_FORMAT_R32G32_UINT, one, true, true, true, false, false, false}) &&
-        pipeline(&ink_pipe, full_vs, sizeof full_vs, ink_fs, sizeof ink_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false, false}) &&
-        pipeline(&outline_pipe, full_vs, sizeof full_vs, outline_fs, sizeof outline_fs, (Kind){BEE_FORMAT, one, false, false, false, true, false, false}) &&
-        pipeline(&wire_pipe, wire_vs, sizeof wire_vs, edit_fs, sizeof edit_fs, (Kind){BEE_FORMAT, SAMPLES, true, true, true, false, false, true}) && culling();
-    for (int seen = 0; ok && seen < 2; seen++) {
-        const Kind k = {BEE_FORMAT, SAMPLES, false, true, false, true, !seen, false};
-        ok = pipeline(&edit_pipe[seen][0], tint_vs, sizeof tint_vs, edit_fs, sizeof edit_fs, k) && pipeline(&edit_pipe[seen][1], line_vs, sizeof line_vs, edit_fs, sizeof edit_fs, k) && pipeline(&edit_pipe[seen][2], dot_vs, sizeof dot_vs, dot_fs, sizeof dot_fs, k);
-    }
+    if (ok) { bee_side_by_side(make, MAKES); for (int i = 0; i < MAKES; i++) ok = ok && made[i]; }
     if (!ok) { close_(); return 0; }
     open_ = true;
     bee_trace_open(g);
+    bee_pipes_keep();
     bee_set_content(&content);
     return 1;
 }

@@ -3,10 +3,16 @@
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include "bee_gpu.h"
 #include "bee.h"
+#include <errno.h>
 #include <math.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define FRAMES BEE_FRAMES
 #define UI_STRIDE 80 // 20 floats: rect, uv, colour, clip, shape
@@ -39,6 +45,64 @@ bool bee_ok(VkResult r, const char *what) {
 }
 #define OK(x) bee_ok((x), #x)
 #define TRY(x) do { if (!OK(x)) return false; } while (0)
+
+// ---- what the driver makes of the shaders
+// That takes it seconds, and not every driver remembers it. The file is for one GPU and one version of its driver: a driver
+// trusts what it is given, so nothing of another one, and nothing cut off or damaged, gets there.
+#define KEPT_MOST (64u << 20) // what older versions of the shaders left adds up: then it begins anew
+typedef struct { char what[8]; uint32_t vendor, device, driver, zero; uint8_t id[VK_UUID_SIZE]; uint64_t size, sum; } Kept;
+static VkPipelineCache pipes; static uint64_t pipes_sum;
+VkPipelineCache bee_pipes(void) { return pipes; }
+static uint64_t sum_of(const uint8_t *p, size_t n) { uint64_t h = 14695981039346656037ull; for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull; return h; }
+static Kept kept_head(void) {
+    VkPhysicalDeviceProperties q; vkGetPhysicalDeviceProperties(phys, &q);
+    Kept k = {.what = "BEEPIPE1", .vendor = q.vendorID, .device = q.deviceID, .driver = q.driverVersion}; memcpy(k.id, q.pipelineCacheUUID, VK_UUID_SIZE);
+    return k;
+}
+// `make`: its folders too. False: there is no place for it.
+static bool kept_path(char *out, size_t n, bool make) {
+    const char *c = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
+    const Kept k = kept_head();
+    const int w = c && c[0] == '/' ? snprintf(out, n, "%s/beemodel-blood/shaders-%x-%x", c, k.vendor, k.device) : h && h[0] == '/' ? snprintf(out, n, "%s/.cache/beemodel-blood/shaders-%x-%x", h, k.vendor, k.device) : -1;
+    if (w < 0 || (size_t)w >= n) return false;
+    if (make) for (char *s = out + 1; (s = strchr(s, '/')); *s++ = '/') { *s = 0; if (mkdir(out, 0700) && errno != EEXIST) { *s = '/'; return false; } }
+    return true;
+}
+static void pipes_open(void) {
+    char path[1024]; uint8_t *d = 0; size_t n = 0; Kept k; const Kept mine = kept_head(); pipes_sum = 0;
+    FILE *f = kept_path(path, sizeof path, false) ? fopen(path, "rb") : 0;
+    if (f) {
+        if (fread(&k, sizeof k, 1, f) == 1 && !memcmp(&k, &mine, offsetof(Kept, size)) && k.size && k.size <= KEPT_MOST && (d = malloc(k.size)) && fread(d, 1, k.size, f) == k.size && sum_of(d, k.size) == k.sum) { n = k.size; pipes_sum = k.sum; }
+        fclose(f);
+    }
+    if (vkCreatePipelineCache(dev, &(VkPipelineCacheCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n, .pInitialData = n ? d : 0}, 0, &pipes) != VK_SUCCESS) pipes = 0;
+    free(d);
+}
+void bee_pipes_keep(void) {
+    size_t n = 0; char path[1024], part[1060];
+    if (!pipes || vkGetPipelineCacheData(dev, pipes, &n, 0) != VK_SUCCESS || !n || n > KEPT_MOST) return;
+    uint8_t *d = malloc(n); if (!d) return;
+    Kept k = kept_head();
+    if (vkGetPipelineCacheData(dev, pipes, &n, d) == VK_SUCCESS && (k.sum = sum_of(d, n)) != pipes_sum && kept_path(path, sizeof path, true)) {
+        // Another BeeModel may write it too: whole or not at all.
+        k.size = n; snprintf(part, sizeof part, "%s.%ld", path, (long)getpid());
+        FILE *f = fopen(part, "wb");
+        if (f) {
+            const bool good = fwrite(&k, sizeof k, 1, f) == 1 && fwrite(d, 1, n, f) == n;
+            if (fclose(f) || !good || rename(part, path)) unlink(part); else pipes_sum = k.sum;
+        }
+    }
+    free(d);
+}
+typedef struct { void (*make)(uint32_t); uint32_t n; atomic_uint next; } Side;
+static void *side(void *p) { Side *s = p; for (uint32_t i; (i = atomic_fetch_add(&s->next, 1)) < s->n;) s->make(i); return 0; }
+void bee_side_by_side(void (*make)(uint32_t i), uint32_t n) {
+    Side s = {.make = make, .n = n}; pthread_t t[32]; uint32_t more = 0;
+    const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    while (more < 32 && more + 1 < n && (long)more + 1 < cores && !pthread_create(&t[more], 0, side, &s)) more++;
+    side(&s);
+    while (more) pthread_join(t[--more], 0);
+}
 
 static int mem_type(uint32_t bits, VkMemoryPropertyFlags want) {
     for (uint32_t i = 0; i < mem.memoryTypeCount; i++) if ((bits >> i & 1) && (mem.memoryTypes[i].propertyFlags & want) == want) return (int)i;
@@ -93,7 +157,7 @@ static bool pipeline(VkPipeline *out, const uint32_t *vs, size_t vn, const uint3
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineColorBlendAttachmentState at = {.blendEnable = VK_TRUE, .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .colorWriteMask = 15};
     VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &fmt, .depthAttachmentFormat = VK_FORMAT_UNDEFINED};
-    VkResult r = vkCreateGraphicsPipelines(dev, 0, 1, &(VkGraphicsPipelineCreateInfo){
+    VkResult r = vkCreateGraphicsPipelines(dev, bee_pipes(), 1, &(VkGraphicsPipelineCreateInfo){
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &ri, .stageCount = 2, .pStages = st, .pVertexInputState = in,
         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topo},
         .pViewportState = &(VkPipelineViewportStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1},
@@ -207,6 +271,7 @@ bool gpu_open(void) {
     VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE, .shaderDemoteToHelperInvocation = VK_TRUE, .pNext = &f12};
     TRY(vkCreateDevice(phys, &(VkDeviceCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &one}, .enabledExtensionCount = den, .ppEnabledExtensionNames = de, .pEnabledFeatures = &want_features}, 0, &dev));
     vkGetDeviceQueue(dev, family, 0, &queue);
+    pipes_open();
     TRY(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family}, 0, &pool));
     TRY(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = FRAMES}, cmd));
     for (int i = 0; i < 8; i++) TRY(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}, 0, &done_sem[i]));
@@ -457,7 +522,7 @@ void gpu_close(void) {
         for (int i = 0; i < FRAMES; i++) { bee_buf_free(&ui_buf[i]); vkDestroyFence(dev, fence[i], 0); vkDestroySemaphore(dev, got_sem[i], 0); }
         for (int i = 0; i < 8; i++) vkDestroySemaphore(dev, done_sem[i], 0);
         bee_img_free(&target); bee_img_free(&atlas); bee_img_free(&images[0]); bee_img_free(&images[1]); bee_img_free(&images[2]); bee_img_free(&images[3]); bee_img_free(&images[4]); vkDestroySampler(dev, smooth, 0);
-        vkDestroyPipeline(dev, ui_pipe, 0);
+        vkDestroyPipeline(dev, ui_pipe, 0); vkDestroyPipelineCache(dev, pipes, 0); pipes = 0;
         vkDestroyPipelineLayout(dev, layout, 0); vkDestroyDescriptorPool(dev, dpool, 0); vkDestroyDescriptorSetLayout(dev, dsl, 0);
         vkDestroySampler(dev, sampler, 0); vkDestroyQueryPool(dev, queries, 0); vkDestroyCommandPool(dev, pool, 0);
         if (chain) vkDestroySwapchainKHR(dev, chain, 0);

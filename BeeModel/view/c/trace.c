@@ -597,14 +597,17 @@ static const uint32_t trace_cs[] = {
 }, traced_fs[] = {
 #include "view/traced.frag.inc"
 };
-static bool pipes(void) {
-    VkShaderModule m = bee_shader(trace_cs, sizeof trace_cs), k = bee_shader(clean_cs, sizeof clean_cs), v = bee_shader(full_vs, sizeof full_vs), s = bee_shader(traced_fs, sizeof traced_fs);
-    bool ok = bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &(VkDescriptorSetLayout){bee_pictures_layout()}, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){push_stages, 0, 64}}, 0, &layout), "the tracer") &&
-        bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64}}, 0, &show_layout), "the tracer") &&
-        bee_ok(vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}}, 0, &trace_pipe), "the tracer") &&
-        bee_ok(vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = k, .pName = "main"}}, 0, &clean_pipe), "the tracer");
+// One of its compute shaders; 0 if that can't be.
+static VkPipeline computes(const uint32_t *code, size_t size) {
+    VkPipeline p = 0; VkShaderModule m = bee_shader(code, size);
+    if (!m || vkCreateComputePipelines(dev, bee_pipes(), 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"}}, 0, &p) != VK_SUCCESS) p = 0;
+    vkDestroyShaderModule(dev, m, 0);
+    return p;
+}
+static void shows(void) {
+    VkShaderModule v = bee_shader(full_vs, sizeof full_vs), s = bee_shader(traced_fs, sizeof traced_fs);
     const VkFormat color = BEE_FORMAT;
-    ok = ok && bee_ok(vkCreateGraphicsPipelines(dev, 0, 1, &(VkGraphicsPipelineCreateInfo){
+    if (!v || !s || !bee_ok(vkCreateGraphicsPipelines(dev, bee_pipes(), 1, &(VkGraphicsPipelineCreateInfo){
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &(VkPipelineRenderingCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &color, .depthAttachmentFormat = VK_FORMAT_D32_SFLOAT},
         .stageCount = 2, .pStages = (VkPipelineShaderStageCreateInfo[]){{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = v, .pName = "main"}, {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = s, .pName = "main"}},
         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
@@ -615,22 +618,8 @@ static bool pipes(void) {
         .pDepthStencilState = &(VkPipelineDepthStencilStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthCompareOp = VK_COMPARE_OP_ALWAYS},
         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &(VkPipelineColorBlendAttachmentState){.colorWriteMask = 15}},
         .pDynamicState = &(VkPipelineDynamicStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = (VkDynamicState[]){VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}},
-        .layout = show_layout}, 0, &show_pipe), "the tracer");
-    vkDestroyShaderModule(dev, m, 0); vkDestroyShaderModule(dev, k, 0); vkDestroyShaderModule(dev, v, 0); vkDestroyShaderModule(dev, s, 0);
-    // What a picture needs besides: none of it has to be there. Its grain goes out here only where there are numbers of 64 bits, and
-    // where 256 threads may share what fit.comp keeps.
-    VkPhysicalDeviceProperties q; vkGetPhysicalDeviceProperties(phys, &q);
-    // BEE_NO_NEAT=1: none of it, as it was before all this; BEE_NO_FIT=1: the grain alone is left to the processor.
-    if (ok && !getenv("BEE_NO_NEAT")) {
-        // A shader with numbers of 64 bits may not even be handed to a GPU that has none.
-        VkShaderModule t = bee_shader(tidy_cs, sizeof tidy_cs), u = doubles && !getenv("BEE_NO_FIT") ? bee_shader(fit_cs, sizeof fit_cs) : 0, w = bee_shader(calm_cs, sizeof calm_cs);
-        if (!t || vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = t, .pName = "main"}}, 0, &tidy_pipe) != VK_SUCCESS) tidy_pipe = 0;
-        if (!w || vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = w, .pName = "main"}}, 0, &calm_pipe) != VK_SUCCESS) calm_pipe = 0;
-        neat_can = tidy_pipe && u && q.limits.maxComputeSharedMemorySize >= GROUP * ((TILE + 6) * (TILE + 6) * 4 + TILE * (TILE + 6) * 4) && q.limits.maxComputeWorkGroupInvocations >= TILE * TILE && q.limits.maxComputeWorkGroupSize[0] >= TILE && q.limits.maxComputeWorkGroupSize[1] >= TILE &&
-            vkCreateComputePipelines(dev, 0, 1, &(VkComputePipelineCreateInfo){.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = u, .pName = "main"}}, 0, &fit_pipe) == VK_SUCCESS;
-        vkDestroyShaderModule(dev, t, 0); vkDestroyShaderModule(dev, u, 0); vkDestroyShaderModule(dev, w, 0);
-    }
-    return ok;
+        .layout = show_layout}, 0, &show_pipe), "the tracer")) show_pipe = 0;
+    vkDestroyShaderModule(dev, v, 0); vkDestroyShaderModule(dev, s, 0);
 }
 // The same tracer as one shader of a ray tracing pipeline. False: then it stays a compute shader.
 static bool pipeline(void) {
@@ -644,7 +633,7 @@ static bool pipeline(void) {
     uint8_t handle[256];
     if (!size || size > sizeof handle || step > 4096) return false;
     VkShaderModule m = bee_shader(trace_gen, sizeof trace_gen);
-    bool ok = m && create(dev, 0, 0, 1, &(VkRayTracingPipelineCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, .stageCount = 1, .pStages = &(VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR, .module = m, .pName = "main"},
+    bool ok = m && create(dev, 0, bee_pipes(), 1, &(VkRayTracingPipelineCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR, .stageCount = 1, .pStages = &(VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR, .module = m, .pName = "main"},
         .groupCount = 1, .pGroups = &(VkRayTracingShaderGroupCreateInfoKHR){.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR, .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR, .generalShader = 0, .closestHitShader = VK_SHADER_UNUSED_KHR, .anyHitShader = VK_SHADER_UNUSED_KHR, .intersectionShader = VK_SHADER_UNUSED_KHR},
         .maxPipelineRayRecursionDepth = 1, .layout = layout}, 0, &ray_pipe) == VK_SUCCESS;
     vkDestroyShaderModule(dev, m, 0);
@@ -654,6 +643,33 @@ static bool pipeline(void) {
     memcpy((uint8_t *)ray_table.p + (at - a), handle, size);
     ray_gen = (VkStridedDeviceAddressRegionKHR){at, size, size};
     return true;
+}
+// What the driver has to make of them takes seconds the first time, most of all the tracer: so they are made side by side.
+// Of the tracer only the one that is used.
+enum {TRACES, CLEANS, SHOWS, TIDIES, CALMS, FITS, MAKES};
+static bool by_pipe, fits_too;
+static void make(uint32_t i) {
+    switch (i) {
+        case TRACES: piped = by_pipe && pipeline(); if (!piped) trace_pipe = computes(trace_cs, sizeof trace_cs); break;
+        case CLEANS: clean_pipe = computes(clean_cs, sizeof clean_cs); break;
+        case SHOWS: shows(); break;
+        case TIDIES: tidy_pipe = computes(tidy_cs, sizeof tidy_cs); break;
+        case CALMS: calm_pipe = computes(calm_cs, sizeof calm_cs); break;
+        case FITS: if (fits_too) fit_pipe = computes(fit_cs, sizeof fit_cs); break;
+    }
+}
+static bool pipes(void) {
+    if (!(bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &(VkDescriptorSetLayout){bee_pictures_layout()}, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){push_stages, 0, 64}}, 0, &layout), "the tracer") &&
+        bee_ok(vkCreatePipelineLayout(dev, &(VkPipelineLayoutCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &(VkPushConstantRange){VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64}}, 0, &show_layout), "the tracer"))) return false;
+    // What a picture needs besides: none of it has to be there. Its grain goes out here only where there are numbers of 64 bits, and
+    // where 256 threads may share what fit.comp keeps: a shader with such numbers may not even be handed to a GPU that has none.
+    VkPhysicalDeviceProperties q; vkGetPhysicalDeviceProperties(phys, &q);
+    // BEE_NO_NEAT=1: none of it, as it was before all this; BEE_NO_FIT=1: the grain alone is left to the processor.
+    const bool neat_too = !getenv("BEE_NO_NEAT");
+    fits_too = neat_too && doubles && !getenv("BEE_NO_FIT") && q.limits.maxComputeSharedMemorySize >= GROUP * ((TILE + 6) * (TILE + 6) * 4 + TILE * (TILE + 6) * 4) && q.limits.maxComputeWorkGroupInvocations >= TILE * TILE && q.limits.maxComputeWorkGroupSize[0] >= TILE && q.limits.maxComputeWorkGroupSize[1] >= TILE;
+    bee_side_by_side(make, neat_too ? MAKES : TIDIES);
+    neat_can = tidy_pipe && fit_pipe;
+    return (piped || trace_pipe) && clean_pipe && show_pipe;
 }
 // Without ray hardware everything else works. The pictures have to be open.
 void bee_trace_open(const BeeGpu *g) {
@@ -668,13 +684,13 @@ void bee_trace_open(const BeeGpu *g) {
     scratch_step = a.minAccelerationStructureScratchOffsetAlignment ? a.minAccelerationStructureScratchOffsetAlignment : 256; ns_per_tick = p.properties.limits.timestampPeriod;
     tick_mask = p.properties.limits.timestampComputeAndGraphics && ns_per_tick > 0 ? UINT64_MAX : 0;
     if (g->ray_pipes) { cs_stage |= VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR; push_stages |= VK_SHADER_STAGE_RAYGEN_BIT_KHR; }
-    rays = pipes() && bee_ok(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = FRAMES * 2}, 0, &queries), "the tracer");
-    if (!rays) { rays = true; bee_trace_close(); return; }
     // Measured on NVIDIA's cards alone, where it is 5 to 37 % faster: elsewhere it stays a compute shader, unless BEE_TRACE_PIPE=1 says otherwise (0: never).
     fine = getenv("BEE_ALL_DETAIL") ? 1 : 0;
     const char *e = getenv("BEE_TRACE_PIPE");
     VkPhysicalDeviceProperties q; vkGetPhysicalDeviceProperties(phys, &q);
-    if (g->ray_pipes && (e ? e[0] == '1' : q.vendorID == 0x10de)) piped = pipeline();
+    by_pipe = g->ray_pipes && (e ? e[0] == '1' : q.vendorID == 0x10de);
+    rays = pipes() && bee_ok(vkCreateQueryPool(dev, &(VkQueryPoolCreateInfo){.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = FRAMES * 2}, 0, &queries), "the tracer");
+    if (!rays) { rays = true; bee_trace_close(); return; }
 }
 void bee_trace_close(void) {
     if (!rays) return;

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Measures how fast BeeModel is on this computer, scene by scene, without a window: how long a scene takes to open, a frame of the 3D view, a draft, and a final
-# picture by the graphics card and by the processor.
+# picture by the graphics card and by the processor. By the card it makes two: the first has to bring it all there is of the scene. And how long the card needs to get
+# ready, at the very first start of a version and at every one after that.
 #   tools/speed.sh                       the scenes below, by build/beemodel
 #   tools/speed.sh fur trees             only these
 #   BEEMODEL=../old/build/beemodel tools/speed.sh      another version, to compare
@@ -19,7 +20,10 @@ version="$(ask --version | head -n 1)"
 set_up="run render.set width=${size%x*} height=${size#*x} noise=0"
 seconds() { local s; s="$(grep -o 'samples, [0-9.]* s' <<<"$1" | tail -n 1 | grep -o '[0-9.]* s$' || true)"; echo "${s:--}"; }
 echo "$version: pictures of $size with $samples samples, drafts with 16"
-printf '%-11s %9s %12s %9s %9s %11s\n' scene opens "3D view" draft "by card" "by processor"
+ready() { grep -o 'first frame: cpu [0-9.]*' <<<"$(ask "${scenes[0]}" --do "bench 1")" | grep -o '[0-9.]*$' || echo "-"; }
+new="$(ready)"; old="$(ready)"
+echo "The graphics card is ready after $new ms the first time, after $old ms from then on"
+printf '%-11s %9s %12s %9s %9s %9s %11s\n' scene opens "3D view" draft "by card" "the next" "by processor"
 card=""
 for s in "${scenes[@]}"; do
     a=$(now); ask "$s" --do title >/dev/null; opens=$(( ($(now) - a) / 1000000 ))
@@ -27,9 +31,10 @@ for s in "${scenes[@]}"; do
     frame="$(grep -o 'gpu [0-9.]* ms' <<<"$view" | cut -d' ' -f2- || true)"
     [ -n "$card" ] || card="$(grep -o 'shapes, .*' <<<"$view" | cut -d' ' -f2- || true)"
     draft="$(seconds "$(ask "$s" --do "$set_up samples=16; run render.start quality=Draft; run render.told")")"
-    said="$(ask "$s" --do "$set_up samples=$samples; run render.start quality=Final device=GPU; run render.told")"
-    by_card="$(seconds "$said")"; grep -q 'on the graphics card' <<<"$said" || by_card="-"
+    said="$(ask "$s" --do "$set_up samples=$samples; run render.start quality=Final device=GPU; run render.told; run render.start quality=Final device=GPU; run render.told")"
+    by_card="-"; next="-"
+    if [ "$(grep -c 'on the graphics card' <<<"$said")" = 2 ]; then by_card="$(seconds "$(grep 'on the graphics card' <<<"$said" | head -n 1)")"; next="$(seconds "$said")"; fi
     by_hand="$(seconds "$(ask "$s" --do "$set_up samples=$samples; run render.start quality=Final device=CPU; run render.told")")"
-    printf '%-11s %6d ms %12s %9s %9s %11s\n' "$s" "$opens" "${frame:--}" "$draft" "$by_card" "$by_hand"
+    printf '%-11s %6d ms %12s %9s %9s %9s %11s\n' "$s" "$opens" "${frame:--}" "$draft" "$by_card" "$next" "$by_hand"
 done
 echo "The graphics card: ${card:-none was found}. '-': that couldn't be measured."

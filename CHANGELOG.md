@@ -2,6 +2,14 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.55.0] - 2027-01-02
+
+The graphics card is ready sooner, with the same pictures.
+
+- What the graphics card's driver makes of BeeModel's shaders is kept, in `~/.cache/beemodel-blood`, and isn't made again at every start. Until now the first picture of a script, and a window that opens, could wait for all of it. A new driver makes it anew, and the folder can be deleted at any time.
+- The first time it is made on several cores at once, and only for the kind of tracer that the card uses, in place of both.
+- `./run.sh speed` tells how long the card needs to get ready, the first time and from then on, and how long the picture after the first one takes.
+
 ## [0.54.0] - 2027-01-01
 
 Faster, with the same pictures to the last dot. `./run.sh speed` measures it on your own computer.
