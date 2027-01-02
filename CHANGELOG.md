@@ -15,6 +15,18 @@ A scene or a whole film as a Blender file. `./run.sh toblender` hands the cartoo
 - Scripts have `file.export path=film.blend`, and an AI that may use files can write one too.
 - Not yet: face shapes that come back in from Blender files, and strands of hair and fur.
 
+## [0.61.0] - 2027-01-02
+
+Shorter ways to a command, and back.
+
+- The menus are shorter: Add, Object, Mesh and View have sub menus for what belongs together, as buildings, trees, lights or physics.
+- The right button in the 3D view opens a round menu with eight things around the pointer: for objects, for the mesh in edit mode, or for an empty place. Click one, or hold the button and pull towards it. More… has the whole list, and Edit, Settings, Look brings that list back for good.
+- F3 finds any command by what you type: "bev" and Enter bevels what is selected. Other words for it work too, as "copy" for Duplicate. What it still needs is asked for in the same field, and what you found lately comes first.
+- The numbers of what you did last are in a small panel at the bottom left of the view. A change does it again with that, and it stays one step to undo. F9 types in the first number. It works for the last step of the AI assistant too.
+- Edit, Undo history… (Ctrl+Alt+Z) lists all steps. A click goes back to one, or forward again. What the assistant did for one request is together there, and one click takes all of it back. New commands: `edit.history`, `edit.change`, and `steps` for `edit.undo` and `edit.redo`.
+- New talk, which begins another conversation with the AI assistant, is always at the top of its panel. Before, it was only there when the panel was wide. Earlier talks are kept until BeeModel is closed, and you can go on with them.
+
+
 ## [0.60.0] - 2027-01-02
 
 Doors that open, and rooms that light the street. `./run.sh door` shows both: Mika leaves a house at night, by ready actions alone. Space plays it.
