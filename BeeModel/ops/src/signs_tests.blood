@@ -1,0 +1,130 @@
+namespace bee_ops
+
+/// An empty scene at which the fonts of BeeModel are at hand.
+priv fn own_type_files() -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let out: Vec<Vec<u8>> = []
+    for p in ["BeeModel/view/fonts/TitanOne-Regular.ttf", "BeeModel/view/fonts/BalsamiqSans-Bold.ttf", "BeeUi/window/c/LiberationSans-Regular.ttf"] { out.push((try std.sys.Fs.read(p)).ok() ?? []) }
+    out
+}
+priv fn typed(order: str) -> Editor needs { std.sys.Fs } {
+    let e = Editor.new(bee_scene.Scene.bare())
+    e.own_types(own_type_files())
+    assert e.types.len() == 3 && e.run(order).is_ok()
+    e
+}
+test "words stand in the scene, are changed, and undo brings back what they were" { provide { std.sys.Host } {
+    let e = typed("object.add kind=Text words=\"Één bij\" name=Sign high=2 at=1,2,3 color=1,0,0")
+    let i = e.scene.named("Sign") ?? 999
+    assert e.scene.lettering(i) is .Some(l) && l.words == "Één bij" && l.font == "Titan One" && l.size == 2.0 && l.thick == 0.5
+    assert e.scene.is_as_set(i) && e.scene.long(i).z > 2.0 && e.scene.long(i).y == 0.5 && e.scene.objects[i].at == bee_scene.Vec3.new(1.0, 2.0, 3.0)
+    assert e.scene.types.len() == 1 && e.run("scene.list") is .Ok(t) && t.contains("text words=\"Één bij\" font=\"Titan One\" high=2 thick=0.5")
+    let was = e.scene.long(i)
+    assert e.run("letters.set words=\"The End\" font=\"balsamiq sans\" thick=0.3 edges=0.05 align=Left").is_ok()
+    assert e.scene.lettering(i) is .Some(l) && l.words == "The End" && l.font == "Balsamiq Sans" && l.size == 2.0 && e.scene.long(i).y == 0.3
+    assert e.run("edit.undo").is_ok() && e.scene.says_now(i) == "Één bij" && e.scene.long(i) == was && e.scene.is_as_set(i)
+    assert e.run("edit.redo").is_ok() && e.scene.says_now(i) == "The End"
+    for o in ["letters.set words=\" \"", "letters.set high=0", "letters.set font=Nothing", "letters.set name=Nobody high=2", "letters.set space=11", "object.add kind=Text", "object.add kind=Cube words=Hello", "object.add kind=Text words=\"${std.text.join(["abcdefghij" for _ in 0..31], "")}\""] { assert e.run(o).is_err() }
+    assert e.scene.says_now(i) == "The End"
+    // Named after what it says.
+    assert e.run("object.add kind=Text words=\"Welcome to the longest street of the whole village\"").is_ok() && e.scene.active is .Some(k) && e.scene.objects[k].name.starts_with("Welcome to the")
+} }
+test "a file keeps the words with their font, and only what is used" { provide { std.sys.Host } {
+    let e = typed("object.add kind=Text words=\"λbee\" name=Sign")
+    // Greek isn't in its own font, so another one went along.
+    assert [t.name.clone() for t in e.scene.types] == ["Titan One", "Liberation Sans"]
+    assert e.run("object.add kind=Text words=Gone font=\"Balsamiq Sans\"").is_ok() && e.run("object.delete").is_ok()
+    let f = e.scene.to_file(bee_files.File {}, e.camera)
+    assert f.types.len() == 2 && f.letters.len() == 1
+    let (d, lost) = (bee_files.write(f), false)
+    let .Some(back) = (try bee_files.read(d)).ok() else { assert false; return }
+    let o = Editor.new(bee_scene.Scene.of(back))
+    let i = o.scene.named("Sign") ?? 999
+    assert o.scene.missing.is_empty() && o.scene.is_as_set(i) && o.scene.lettering(i) == e.scene.lettering(e.scene.named("Sign") ?? 999)
+    // It can be changed where nobody has that font.
+    assert o.run("letters.set words=\"λ and more\"").is_ok() && o.scene.is_as_set(i)
+    // One whose maker doesn't let it go along is only named, and asked for where it is to be had.
+    let data = own_type_files()[0].clone()
+    let at: u64 = 0
+    for k in 0..std.bytes.load_u16_be(data, 4).to_u64() { if std.bytes.load_u32_be(data, 12 + k * 16) == 0x4f53_2f32 { at = std.bytes.load_u32_be(data, 12 + k * 16 + 8).to_u64() } }
+    assert at > 0
+    data[at + 8] = 0
+    data[at + 9] = 2
+    let r = Editor.new(bee_scene.Scene.bare())
+    assert r.add_type(bee_files.Typeface { name: "Kept back", data: data.clone() }) && r.run("object.add kind=Text words=Secret font=\"Kept back\" name=S").is_ok()
+    let kept = r.scene.to_file(bee_files.File {}, r.camera)
+    assert kept.types.len() == 1 && kept.types[0].name == "Kept back" && kept.types[0].data.is_empty()
+    let n = Editor.new(bee_scene.Scene.of(kept))
+    assert n.scene.is_as_set(n.scene.named("S") ?? 999) && n.run("letters.set words=Other") is .Err(w) && w.contains("isn't on this computer")
+    n.installed = [Installed { name: "Kept back", path: "/x.ttf", which: 0 }]
+    assert n.run("letters.set words=Other") is .Err(w) && w.contains("is being read") && n.wants == "Kept back"
+    assert n.add_type(bee_files.Typeface { name: "Kept back", data }) && n.run("letters.set words=Other").is_ok() && !lost
+} }
+test "what was shaped by hand isn't lost without asking, and what has other shapes isn't words any more" { provide { std.sys.Host } {
+    let e = typed("object.add kind=Text words=OK name=Sign")
+    let i = e.scene.named("Sign") ?? 999
+    assert e.run("sculpt.stroke kind=Draw at=0,-0.1,0.5 radius=0.5 strength=1").is_ok()
+    assert !e.scene.is_as_set(i) && e.run("letters.set words=No").is_err() && e.run("letters.apart").is_err()
+    assert e.run("letters.set words=Yes anew=true").is_ok() && e.scene.is_as_set(i) && e.scene.says_now(i) == "Yes"
+    assert e.run("physics.shatter count=3").is_ok() && e.scene.writings().is_empty()
+} }
+/// The box around these, as it is seen.
+priv fn box_about(s: bee_scene.Scene, ids: [u64]) -> (bee_scene.Vec3, bee_scene.Vec3) { s.extent(ids) ?? (bee_scene.Vec3.zero(), bee_scene.Vec3.zero()) }
+test "letters apart are where they were, and fall one after the other" { provide { std.sys.Host } {
+    let e = typed("object.add kind=Text words=\"Één bij\" name=Title at=1,2,3 turn=10,0,30")
+    assert e.run("object.set scale=1,1,2").is_ok()
+    let i = e.scene.named("Title") ?? 999
+    e.scene.settle(true)
+    let (low, high) = box_about(e.scene, [i])
+    assert e.run("letters.apart fall=true every=5 bounce=0.5") is .Ok(t) && t.contains("6 letters")
+    let all = e.scene.selected()
+    assert all.len() == 6 && !e.scene.is_there(i)
+    let (a, b) = box_about(e.scene, all)
+    assert a.minus(low).length() < 1.0e-3 && b.minus(high).length() < 1.0e-3
+    let says = [e.scene.says_now(k) for k in all]
+    assert std.text.join(says, "") == "Éénbij" && all.all({ k => e.scene.is_as_set(k) && e.scene.objects[k].folder == e.scene.objects[all[0]].folder })
+    let until: Vec<f32> = [if e.scene.objects[k].rigid is .Some(r) { r.until } else { -1.0 } for k in all]
+    assert until == [0.0, 6.0, 11.0, 16.0, 21.0, 26.0]
+    // Each is a word of its own, and all that are selected get another font at once.
+    assert e.run("letters.set font=\"Liberation Sans\"").is_ok() && all.all({ k => if e.scene.lettering(k) is .Some(l) { l.font == "Liberation Sans" } else { false } })
+    assert e.run("edit.undo").is_ok() && e.run("edit.undo").is_ok() && e.scene.is_there(i) && e.scene.writings() == [i]
+} }
+test "the first letter falls and bounces while the last is still up" { provide { std.sys.Host } {
+    let e = typed("object.add kind=Plane name=Floor")
+    assert e.run("object.set size=30,30,1").is_ok() && e.run("physics.add kind=Passive bounce=0.6").is_ok()
+    assert e.run("object.add kind=Text words=Bij name=Title at=0,0,2").is_ok() && e.run("letters.apart fall=true every=30 bounce=0.6").is_ok()
+    let all = e.scene.selected()
+    let low: f32 = 99.0
+    let back: f32 = 0.0
+    for f in 1..45u64 {
+        assert e.run("time.go to=$f").is_ok()
+        let z = e.scene.objects[all[0]].place.point(bee_scene.Vec3.zero()).z
+        if z < low { low = z } else { back = back.max(z - low) }
+        assert (e.scene.objects[all[2]].place.point(bee_scene.Vec3.zero()).z - 2.0).abs() < 1.0e-3
+    }
+    assert low < 0.3 && back > 0.1
+} }
+test "the words follow the language of the film" { provide { std.sys.Host } {
+    let e = typed("object.add kind=Text words=\"Fresh honey\" name=Window")
+    let i = e.scene.named("Window") ?? 999
+    for o in ["object.add kind=Text words=12 name=Number", "language.add name=Dutch", "language.add name=French"] { assert e.run(o).is_ok() }
+    // A number is the same in all languages.
+    assert e.scene.to_tell("nl").len() == 1 && e.scene.to_tell("nl")[0].how == .Missing && e.run("language.list name=Dutch") is .Ok(t) && t.contains("of=Letters object=\"Window\"")
+    assert e.run("language.tell name=Dutch of=Letters object=Window words=\"Verse honing\"").is_ok() && e.scene.says_now(i) == "Fresh honey" && e.scene.to_tell("nl")[0].how == .Fine
+    let wide = e.scene.long(i).x
+    assert e.run("language.show name=Dutch").is_ok() && e.scene.says_now(i) == "Verse honing" && e.scene.long(i).x != wide && e.scene.is_as_set(i)
+    // Typed while it is shown, it is what it says there.
+    assert e.run("letters.set name=Window words=Honing").is_ok() && e.scene.says_now(i) == "Honing" && e.scene.lettering(i) is .Some(l) && l.words == "Fresh honey"
+    let back = bee_scene.Scene.of(e.scene.to_file(bee_files.File {}, e.camera))
+    assert back.says_now(back.named("Window") ?? 999) == "Honing" && back.is_told()
+    // In one that nobody translated it stays as it was made, and changed there it is to be told anew.
+    assert e.run("language.show name=French").is_ok() && e.scene.says_now(i) == "Fresh honey" && e.scene.long(i).x == wide
+    assert e.run("language.show name=English").is_ok() && e.run("letters.set name=Window words=\"Old honey\"").is_ok() && e.scene.to_tell("nl")[0].how == .Changed
+    assert e.run("language.remove name=Dutch").is_ok() && e.scene.lettering(i) is .Some(l) && l.others.is_empty()
+} }
+test "the scene with letters is whole" { provide { std.sys.Host } {
+    let f = signed_file(own_type_files())
+    let s = bee_scene.Scene.of(f)
+    assert s.is_sound() && s.missing.is_empty() && s.movie.shots.len() == 2 && s.writings().len() == 13 && f.types.len() == 3
+    for i in s.writings() { assert s.is_as_set(i) }
+    assert clean(f)
+} }
