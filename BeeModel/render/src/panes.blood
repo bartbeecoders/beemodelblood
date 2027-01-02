@@ -1,0 +1,131 @@
+/// Lit rooms behind glass, which light what is before them: each wall of a building is a lamp whose panes shine as its rooms do on the whole. `trace.comp` has the
+/// same. What is seen of the rooms themselves is `rooms.blood` of the scene.
+namespace bee_render
+
+/// So many walls light something, and with them there are so many lamps at most: others would only make a picture take longer, or have more grain. What the rest
+/// of them give is found by chance alone.
+const WALLS: u64 = 24
+const LAMPS_IN_ALL: u64 = 60
+/// A thing with more walls than that has round ones.
+const SIDES: u64 = 6
+/// How many places of its panes a draft and what is drawn ask.
+const PANES_ASKED: u64 = 6
+/// The lamps in a room give more light than what one sees of it: so much more falls on what isn't a mirror.
+const ROOM_GAIN: f32 = 14.0
+/// And so much of it gets past the bars and the sides of the windows, for those who don't follow rays.
+const PAST_BARS: f32 = 0.4
+/// How much of `ROOM_GAIN` is left so near a pane: its own frame and sill don't shine like lamps.
+@inline fn near_panes(far: f32) -> f32 { (far * far / (far * far + 1.0)).max(1.0 / ROOM_GAIN) }
+/// From where a pane is looked through: across, and up from below, as from a street.
+priv const PEEKS: [(f32, f32); 3] = [(0.0, 0.1), (0.7, 0.5), (-0.7, 0.5)]
+
+/// How far something is before the wall, as a part of how far away: nothing of its light goes back.
+@inline fn Lit.before(l: Lit, d: bee_scene.Vec3, far: f32) -> f32 {
+    let k = -d.dot(l.dir)
+    if k > 0.0 { (k / far.sqrt()).max(0.1) } else { 1.0e-3 }
+}
+/// All its panes together, roughly: some of them stand for the others, so close by each is as wide as its share, and nothing is in the way.
+fn Lit.sample_rooms(l: Lit, p: bee_scene.Vec3) -> Option<Way> {
+    let all = grey(0.0)
+    for k in 0..PANES_ASKED {
+        let t = l.tris[std.num.min(first_over(l.sums, (k.to_f32() + 0.5) / PANES_ASKED.to_f32() * l.whole()), l.tris.len() - 1)]
+        let d = t[0].plus(t[1].plus(t[2]).times(1.0 / 3.0)).minus(p)
+        let far = d.dot(d)
+        let c = -d.dot(l.dir)
+        if c > 0.0 && far > 1.0e-8 { all = all.plus(d.times(c / ((far + 2.0) * (far + 2.0)))) }
+    }
+    let much = all.length()
+    if !(much > 0.0) { return .None }
+    .Some(Way { dir: all.times(1.0 / much), far: l.at.minus(p).length(), light: l.color.times(much * PAST_BARS * l.whole() / PANES_ASKED.to_f32()), often: 0.0 })
+}
+/// Which lamp a place that glows is, if it is one that is asked.
+@inline fn Stage.lamp_at(s: Stage, h: Spot) -> Option<u64> {
+    if h.lamp >= s.lamps.len() { return .None }
+    let n = s.lamps[h.lamp].walls.to_u64()
+    if n == 0 { return .Some(h.lamp) }
+    for k in h.lamp..h.lamp + n { if s.lamps[k].dir.dot(h.flat) > 0.9 { return .Some(k) } }
+    .None
+}
+
+priv struct Wall { looks: bee_scene.Vec3, tris: Vec<[bee_scene.Vec3; 3]>, sums: Vec<f32>, light: bee_scene.Vec3, all: f32 }
+/// The walls of a mesh, or of what is of one slot of it, behind which there is light. Of something round there are none.
+fn lit_walls(m: bee_scene.Mesh, part: Option<u16>, to: bee_scene.Mat4, size: bee_scene.Vec3, around: bee_scene.Box01, tape: bee_scene.Tape, drawn: bool, rays: u32) -> Vec<Lit> {
+    let walls: Vec<Wall> = []
+    let p = m.places()
+    for t in m.triangles(part) {
+        let a = p[t.0[0].to_u64()]
+        let e = p[t.0[1].to_u64()].minus(a)
+        let g = p[t.0[2].to_u64()].minus(a)
+        let (x, y) = (to.direction(e), to.direction(g))
+        let n = x.cross(y)
+        let area = n.length() * 0.5
+        let own = mul(e, size).cross(mul(g, size)).unit()
+        if !(area > 0.0) || own.z.abs() > 0.8 { continue }
+        let light = grey(0.0)
+        let across = vec(-own.y, own.x, 0.0).unit()
+        for at in [(0.2f32, 0.2f32), (0.6, 0.2), (0.2, 0.6), (0.33, 0.33)] {
+            let q = a.plus(e.times(at.0)).plus(g.times(at.1))
+            for w in PEEKS {
+                let way = across.times(w.0).plus(vec(0.0, 0.0, w.1)).minus(own)
+                let f = tape.run(bee_scene.PointOn { own: q, whole: around.at(q), normal: mul(own, size), flat: mul(own, size), size, part: around.times, long: around.long, lean: [grey(0.0); 2], way, drawn }, [])
+                light = light.plus(f.glow)
+            }
+        }
+        light = light.times(ROOM_GAIN / 12.0)
+        let much = bright(light)
+        if !(much > 1.0e-4) || !much.is_finite() { continue }
+        let looks = n.unit()
+        if to.volume() < 0.0 { looks = looks.times(-1.0) }
+        let k = walls.find_index({ o => o.looks.dot(looks) > 0.95 }) ?? walls.len()
+        if k == walls.len() {
+            if k >= SIDES { return [] }
+            walls.push(Wall { looks, tris: [], sums: [], light: grey(0.0), all: 0.0 })
+        }
+        walls[k].all += area * much
+        walls[k].light = walls[k].light.plus(light.times(area))
+        walls[k].tris.push([to.point(a), x, y])
+        walls[k].sums.push(walls[k].all)
+    }
+    let out: Vec<Lit> = []
+    for w in move walls {
+        let color = w.light.times(1.0 / w.all)
+        let (looks, sums) = (w.looks, w.sums.clone())
+        if Lit.glowing(w.tris.clone(), color, rays, false) is .Some(l) { out.push(Lit { dir: looks, sums, walls: 1, ..l }) }
+    }
+    out
+}
+/// From nearer than so many times its size somebody may look at a lamp in a hall.
+priv const NEAR_HALL: f32 = 25.0
+/// Of all walls with lit rooms those become lamps which matter most to who looks from there. And of the lamps behind shut doors the one of the hall where they are.
+fn Props.windows(mut k: Props, eye: bee_scene.Vec3) {
+    for h in move std.mem.take(mut k.halls) { if h.1.at.minus(eye).length() < h.1.size * NEAR_HALL {
+        k.items[h.0].lamp = k.lamps.len()
+        k.lamps.push(h.1.clone())
+    } }
+    let all = std.mem.take(mut k.rooms)
+    if all.is_empty() { return }
+    let order: Vec<(f32, u64)> = []
+    for i in 0..all.len() {
+        let l = all[i].1
+        let d = l.at.minus(eye)
+        let far = d.dot(d).max(l.size * l.size).max(1.0e-6)
+        order.push((l.whole() / far * (if d.dot(l.dir) < 0.0 { 1.0f32 } else { 0.1f32 }), i))
+    }
+    order.sort_by({ (a: (f32, u64), b: (f32, u64)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } })
+    let most = std.num.min(WALLS, if k.lamps.len() < LAMPS_IN_ALL { LAMPS_IN_ALL - k.lamps.len() } else { 0 })
+    let asked: Vec<bool> = Vec.filled(all.len(), false)
+    for n in 0..std.num.min(most, order.len()) { asked[order[n].1] = true }
+    let first = k.lamps.len()
+    for i in 0..all.len() {
+        if !asked[i] { continue }
+        // Those of one item lie beside each other.
+        let item = all[i].0
+        if k.items[item].lamp == NO_LAMP { k.items[item].lamp = k.lamps.len() }
+        k.lamps.push(all[i].1.clone())
+    }
+    for i in k.items { if i.lamp != NO_LAMP && i.lamp >= first {
+        let n: u32 = 0
+        for a in 0..all.len() { if asked[a] && k.items[all[a].0].lamp == i.lamp { n += 1 } }
+        for j in 0..n.to_u64() { k.lamps[i.lamp + j].walls = n - j.to_u32() }
+    } }
+}

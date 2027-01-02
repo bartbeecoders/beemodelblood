@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.61.0] - 2027-01-02
+## [0.62.0] - 2027-01-02
 
 Wind that is seen in grass and fur, woods with rivers and roads, and weather that leaves traces. `./run.sh meadow`, `./run.sh valley` and `./run.sh storm` show them.
 
@@ -16,6 +16,26 @@ Wind that is seen in grass and fur, woods with rivers and roads, and weather tha
 - A place lower than all that is around it is no longer dry in the rain by mistake.
 - Scripts and AIs have `terrain.forest`, `terrain.river`, `terrain.road`, `render.lightning`, and `sway=` with `fur.set` and `object.scatter`.
 - Not yet: prints of tyres and of things that fall.
+## [0.60.0] - 2027-01-02
+
+Doors that open, and rooms that light the street. `./run.sh door` shows both: Mika leaves a house at night, by ready actions alone. Space plays it.
+
+- The door of every building turns on its hinge: Door, in Properties, Modifiers, from 0 to 1, with keys if you like. Wide doors of glass have two leaves. Behind it is a hall with a lamp, whose light falls on the steps when the door is open.
+- Two new actions, Open and Close: the hand goes to the handle and along with it as far as the arm reaches, and the door gets its keys by itself. Walk to a building now ends at its door, outside or in the hall, where the handle is in reach.
+- Rooms with the light on light what is before their windows, in Final pictures, in drafts and with the cartoon look. Those walls count that matter most in the picture, 24 at most. The night street of `./run.sh buildings` takes about 15% longer for it in a final picture and 10% in a draft, on the processor.
+- The steps before a door are three, so that small characters get up. Buildings in older files get a hall too.
+- `building.set name=House door=1`, `key.insert name=House what=Door value=1`, `action.add who=Mika act=Open to=House`; `building.list` tells where somebody stands to open each door.
+
+## [0.59.0] - 2027-01-02
+
+Poses that go from one character to another, and the faces of characters from GLB files. `./run.sh poses` opens both.
+
+- Copy pose takes how a character stands, and Paste pose puts it on another one, large or small, with the feet on the ground and keys at the frame that is shown. Paste mirrored exchanges left and right. Select some bones for those alone.
+- The library has a shelf of poses with pictures: 14 ready ones, as Hero, Thinking or Kneeling, and room for your own. Stride and Passing with their mirror images are a walk.
+- A pose can be held as an action, Pose, and blends with the actions beside it.
+- GLB and VRM files bring the face shapes of their characters along, with what moves them. Each has a slider with keys in Properties, Object, Shapes. Names of ARKit, VRM, VRoid, MMD and BeeModel itself are known, so moods, blinking and Say work at once; for other names you choose what each shape means.
+- A character that goes out as GLB and comes back makes the same faces. Most moods are within a few millimetres of before; the eyelids of a laugh are about a centimetre off on Mika, as such a file can only add shapes up.
+- Commands: `pose.copy`, `pose.paste`, `pose.save`, `pose.forget`, `pose.list`, `shape.set`, `shape.list`, and `action.add act=Pose pose=Hero`.
 
 ## [0.58.0] - 2027-01-02
 

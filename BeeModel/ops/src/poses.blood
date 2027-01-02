@@ -1,0 +1,119 @@
+/// Poses by commands: taken from somebody, put on them or others, mirrored, and kept in the library; and as an action.
+namespace bee_ops
+
+/// A pose that was copied, and which bones it is about: none for all of them.
+@derive(Eq)
+pub struct Copied { pub pose: bee_files.Pose, pub parts: Vec<str> }
+
+priv fn pose_order(mut e: Editor, id: str, g: bee_commands.Given) -> Result<str, str> {
+    match id {
+        "pose.copy" => copy_pose(mut e, g)
+        "pose.paste" => paste_pose(mut e, g)
+        "pose.save" => save_pose(mut e, g)
+        "pose.forget" => e.poses.forget(g.text("name") ?? "", "pose")
+        "pose.list" => .Ok(e.poses.told())
+        _ => .Err("no command \"$id\"")
+    }
+}
+/// The bones of somebody that are selected, without the top one: what a pose calls them.
+priv fn bones_chosen(s: bee_scene.Scene, folder: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in s.selected() { if s.objects[i].is_bone() && s.bone_called(folder, i) is .Some(n) { out.push(n) } }
+    out
+}
+priv fn who_poses(s: bee_scene.Scene, g: bee_commands.Given) -> Result<u32, str> { one_of_them(s, g, .None) }
+priv fn copy_pose(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let folder = match who_poses(e.scene, g) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+    let name = folder_called(e.scene, folder)
+    let p = match e.scene.pose_of(folder) { .Ok(p) => p, .Err(why) => return .Err(why.clone()) }
+    p.name = "As $name"
+    let parts: Vec<str> = if g.text("who").is_some() || g.flag("all") == .Some(true) { [] } else { bones_chosen(e.scene, folder) }
+    let what = if parts.is_empty() { "the pose of $name" } else if parts.len() == 1 { "how ${parts[0]} of $name is turned" } else { "how ${parts.len()} bones of $name are turned" }
+    e.copied = .Some(Copied { pose: p, parts })
+    .Ok("Copied $what: pose.paste puts it on, also mirrored, and on others")
+}
+/// The one that is meant by its name: of the library, of the film, or one that comes with BeeModel, which is worked out for who takes it.
+priv fn pose_meant(e: Editor, name: str, folder: u32) -> Result<bee_files.Pose, str> {
+    let n = name.trim().clone()
+    if e.poses.find(n) is .Some(i) {
+        let .Ok(f) = try bee_files.read(e.poses.own[i].data) else { return .Err("the file of $n can't be read") }
+        if !f.poses.is_empty() { return .Ok(bee_files.Pose { name: e.poses.own[i].name.clone(), ..f.poses[0].clone() }) }
+    }
+    if bee_scene.ready_pose_named(n) is .Some(k) { return e.scene.ready_pose(folder, k) }
+    if e.scene.poses.find_index({ p => std.text.lower(p.name) == std.text.lower(n) }) is .Some(i) { return .Ok(e.scene.poses[i].clone()) }
+    .Err("there is no pose $n. There are ${std.text.join(e.poses.names(), ", ")}")
+}
+priv fn paste_pose(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    e.scene.settle(true)
+    if g.text("name").is_some() && g.text("from").is_some() { return .Err("give either name or from") }
+    let folder = match who_poses(e.scene, g) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+    let who = folder_called(e.scene, folder)
+    let parts: Vec<str> = []
+    let p = bee_files.Pose {}
+    if g.text("name") is .Some(n) { match pose_meant(e, n, folder) { .Ok(o) => p = o, .Err(why) => return .Err(why.clone()) } } else if g.text("from") is .Some(n) {
+        let from = match role_named(e.scene, n, bee_scene.SOMEBODY) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+        match e.scene.pose_of(from) { .Ok(o) => p = o, .Err(why) => return .Err(why.clone()) }
+    } else if e.copied is .Some(c) {
+        p = c.pose.clone()
+        parts = c.parts.clone()
+    } else { return .Err("no pose is copied yet: pose.copy takes that of who is selected, or give the name of one of ${std.text.join(e.poses.names(), ", ")}") }
+    let mirror = g.flag("mirror") == .Some(true)
+    if mirror {
+        p = bee_scene.mirrored_pose(p)
+        parts = [bee_scene.other_side(b) ?? b.clone() for b in parts]
+    }
+    // A whole one only for the bones that are selected, if it is some of them.
+    if parts.is_empty() && g.text("who").is_none() && g.flag("all") != .Some(true) { parts = bones_chosen(e.scene, folder) }
+    let f = e.scene.frame()
+    let keyed = g.flag("key") != .Some(false)
+    if e.scene.acts_then(folder, f) is .Some(k) { return .Err("$who does something at frame $f, ${bee_scene.action_name(k)}, and the bones have their keys from that: action.add act=Pose puts a pose among the actions, or go to another frame") }
+    let n = e.scene.take_pose(folder, p, parts, keyed)
+    if n == 0 { return .Err("$who has none of the bones that this pose is about") }
+    let face = ""
+    if parts.is_empty() && g.flag("face") != .Some(false) && p.dials.len() == 12 && e.scene.face_in(folder) is .Some(i) { face = put_look(mut e.scene, folder, i, p.dials, keyed) }
+    .Ok("$who stands as in ${p.name}${if mirror { ", mirrored" } else { "" }}${if parts.is_empty() { "" } else { ", with $n bone${if n == 1 { "" } else { "s" }}" }}${if keyed { ", with keys at frame $f" } else { "" }}$face")
+}
+/// The face too, unless actions have it.
+priv fn put_look(mut s: bee_scene.Scene, folder: u32, i: u64, dials: [f32], keyed: bool) -> str {
+    if s.acts_of(folder).any({ a => bee_scene.is_face(a.kind) }) { return ". The face is as its actions have it" }
+    let d: [f32; 12] = [0.0; 12]
+    for k in 0..12u64 { d[k] = bee_scene.dial_within(k, dials[k]) }
+    s.set_dials(i, d)
+    if keyed {
+        let f = s.frame().to_f32()
+        s.edit_keys([i], { (_i: u64, mut m: bee_scene.Motion) -> () => for k in 0..12u32 { m.put(bee_scene.DIALS_FROM + k, f, d[k.to_u64()], .None) } })
+    }
+    ""
+}
+priv fn save_pose(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let name = (g.text("name") ?? "").trim().clone()
+    if !is_name(name) || name.len() > bee_scene.POSE_NAME { return .Err("a pose needs a name of 1 to ${bee_scene.POSE_NAME} letters") }
+    let about = (g.text("about") ?? "").trim().clone()
+    if about.len() > 300 { return .Err("say in a few words what it is like") }
+    let folder = match who_poses(e.scene, g) { .Ok(f) => f, .Err(why) => return .Err(why.clone()) }
+    let p = match e.scene.pose_of(folder) { .Ok(p) => p, .Err(why) => return .Err(why.clone()) }
+    p.id = 1
+    p.name = name.clone()
+    p.about = if about.is_empty() { "as ${folder_called(e.scene, folder)} stood" } else { about }
+    let f = bee_files.File {}
+    f.poses.push(move p)
+    if e.poses.keep(name, bee_files.write(f), g.flag("replace") == .Some(true)) is .Err(why) { return .Err(why.clone()) }
+    .Ok("$name is in the library: pose.paste name=${bee_commands.quoted(name)} puts it on")
+}
+
+// ---- as an action
+/// Which pose an action Pose is from now on, and whether it is mirrored.
+priv fn told_pose(mut e: Editor, folder: u32, mut a: bee_files.Act, g: bee_commands.Given) -> Result<(), str> {
+    if a.kind != bee_scene.POSE { return if g.text("pose").is_some() || g.flag("mirror").is_some() { .Err("only act=Pose has a pose, and can be mirrored") } else { .Ok(()) } }
+    if e.scene.unfit(folder, a.kind) is .Some(why) { return .Err(why) }
+    let had = e.scene.pose_in(a)
+    if had.is_none() { a.side = 0 }
+    if g.flag("mirror") is .Some(m) { a.side = if m { 1 } else { 0 } }
+    if g.text("pose") is .Some(n) {
+        match pose_meant(e, n, folder) { .Ok(p) => a.toward = e.scene.pose_for(p), .Err(why) => return .Err(why.clone()) }
+    } else if had.is_none() {
+        let .Some(c) = e.copied else { return .Err("which pose? Give pose, one of ${std.text.join(e.poses.names(), ", ")}, or copy one first") }
+        a.toward = e.scene.pose_for(c.pose)
+    }
+    .Ok(())
+}
