@@ -2,6 +2,19 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.62.0] - 2027-01-02
+
+A scene or a whole film as a Blender file. `./run.sh toblender` hands the cartoon to your Blender and opens it there; Space plays it.
+
+- File, Export… has the kind Blender. The Blender that is on your computer, 4.2 or newer, writes the file, so it fits that version. Without one BeeModel says what to do; `BEE_BLENDER=/path/to/blender` names one that it doesn't find by itself.
+- Meshes, materials with their nodes and pictures, lights, cameras, the sky with its times of day, folders, bones and keys go along, and so do the modifiers that Blender has too, which can still be changed there. What bones, actions, physics and paths do is there frame by frame, and faces are shape keys.
+- The shots of a film are markers on the timeline, each with its camera, and the sound of the film is in it.
+- The cartoon look is a group of nodes for EEVEE, and ink is drawn by Freestyle, in pictures only.
+- What Blender hasn't the same is listed afterwards: fur, fog, rain, liquids that move, the rooms behind windows, cards with text and a few more.
+- Such a file comes back into BeeModel with the same things, places and materials. Somebody in it is bones and meshes then, until `film.cast name=Mika` makes a character of them again.
+- Scripts have `file.export path=film.blend`, and an AI that may use files can write one too.
+- Not yet: face shapes that come back in from Blender files, and strands of hair and fur.
+
 ## [0.61.0] - 2027-01-02
 
 Shorter ways to a command, and back.
@@ -12,6 +25,7 @@ Shorter ways to a command, and back.
 - The numbers of what you did last are in a small panel at the bottom left of the view. A change does it again with that, and it stays one step to undo. F9 types in the first number. It works for the last step of the AI assistant too.
 - Edit, Undo history… (Ctrl+Alt+Z) lists all steps. A click goes back to one, or forward again. What the assistant did for one request is together there, and one click takes all of it back. New commands: `edit.history`, `edit.change`, and `steps` for `edit.undo` and `edit.redo`.
 - New talk, which begins another conversation with the AI assistant, is always at the top of its panel. Before, it was only there when the panel was wide. Earlier talks are kept until BeeModel is closed, and you can go on with them.
+
 
 ## [0.60.0] - 2027-01-02
 
