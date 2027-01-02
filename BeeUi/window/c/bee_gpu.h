@@ -33,3 +33,8 @@ bool bee_img_new(BeeImg *i, int w, int h, VkFormat f, VkImageUsageFlags use, VkS
 void bee_img_free(BeeImg *i);
 VkShaderModule bee_shader(const uint32_t *code, size_t bytes);
 void bee_barrier(VkCommandBuffer c, VkImage i, VkImageAspectFlags a, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 s0, VkAccessFlags2 a0, VkPipelineStageFlags2 s1, VkAccessFlags2 a1);
+// What the driver made of the shaders before, kept in a file from one start to the next: for every pipeline that is made. Null if there is none.
+VkPipelineCache bee_pipes(void);
+void bee_pipes_keep(void); // writes that file, if there is something new in it: once all pipelines are made
+// make(0) to make(n - 1), on as many threads as there are cores; returns when all are done.
+void bee_side_by_side(void (*make)(uint32_t i), uint32_t n);

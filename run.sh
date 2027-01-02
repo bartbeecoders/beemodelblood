@@ -119,6 +119,7 @@
 #   ./run.sh stepping           test footsteps, bumps and music that makes room, without a window (tools/test_effects.sh)
 #   ./run.sh drawing            test the cartoon look, without a window (tools/test_cartoon.sh)
 #   ./run.sh drafting           test drafts in pictures and films, and compare them with what rays make, without a window (tools/test_draft.sh)
+#   ./run.sh starting           test that what the graphics card needs is kept from one start to the next, without a window (tools/test_kept_shaders.sh)
 #   ./run.sh leaving            test films that are made in the background, and by several computers, without a window (tools/test_leaving.sh)
 #   ./run.sh publishing         test where things come from, credits and the folder for YouTube, without a window (tools/test_youtube.sh)
 #   ./run.sh bending            test cloth, soft bodies, wind, particles and liquid in BeeModel, without a window (tools/test_bending.sh)
@@ -253,6 +254,7 @@ case "$what" in
     shooting) build_model; tools/test_camera.sh ;;
     titling) build_model; tools/test_titles.sh "$@" ;;
     drafting) build_model; tools/test_draft.sh ;;
+    starting) build_model; tools/test_kept_shaders.sh ;;
     leaving) build_model; tools/test_leaving.sh ;;
     drawing) build_model; tools/test_cartoon.sh ;;
     talking) build_model; tools/test_faces.sh ;;
