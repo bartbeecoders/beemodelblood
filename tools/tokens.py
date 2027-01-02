@@ -8,7 +8,8 @@ was when its number in MOST was written down: make it smaller again, or write do
 import base64, concurrent.futures, json, math, os, re, struct, subprocess, sys, tempfile, time
 
 # A little more than each takes now, without what is told first: that has a limit of its own, with room for some new commands.
-TOLD = 5600
+# 0.67.0: 200 more for the tool "library", without which it would build what the library or the net has.
+TOLD = 5800
 MOST = {"table": 2050, "six chairs": 3050, "five mistakes": 2700, "lid": 1850, "crates": 2500, "colour": 1000, "tablecloth": 2900, "door": 950, "film": 5000, "tree": 950}
 
 

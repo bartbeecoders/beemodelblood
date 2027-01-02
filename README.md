@@ -405,6 +405,20 @@ and `BEE_PROPS` name. In a script of the window that is `run set.add like=Kitche
 `run prop.add like=Stool beside=Mika side=Left`, `run character.add like=Mika in=Kitchen`, `run set.save name=Kitchen as=Mine`, `run prop.save name=Perch about="a stool for birds"`, and
 `run set.list` and `run prop.list`. `./run.sh staging` tests all this.
 
+### Materials, and things from the net
+
+`./run.sh library` opens six teapots with the Library beside them, on its page Materials. Select something, click a material, and Make it of that; in the Material tab of Properties, From the library…
+leads there, and Keep in the library saves the one that is shown, with its picture and its nodes. All that is your own has Its name and What it is below its picture: both can be changed, and Find goes by them.
+
+Online looks at three free libraries: [Poly Haven](https://polyhaven.com) and [ambientCG](https://ambientcg.com), where all is CC0, and the [sample models of Khronos](https://github.com/KhronosGroup/glTF-Sample-Assets),
+which each have a licence of their own. Get it into the library keeps a model as a prop, or a material, with who made it, its page and its licence: that goes into the credits of a film that has it. Textures come with 1K, and a material has its
+picture and how rough it is on the whole. Nothing is asked of the net before that page is open or the assistant looks there, and it needs the program `curl`. Those libraries see what you look for, and the name and version of BeeModel. Lists and small pictures
+are kept in `~/.cache/beemodel-blood/online` (or where `BEE_ONLINE` says) for a day; that folder can be deleted.
+
+Materials of your own are `.bee` files in `~/.local/share/beemodel-blood/materials`, or in the folder that `BEE_MATERIALS` names. In a script of the window that is `run material.use like=Gold`, `run material.save name=Ruby about="red and clear"`,
+`run library.list find=wood`, `run library.describe kind=Prop name=Perch about="a stool for birds" rename=Stool` and, with `BEE_ONLINE` set, `run library.online from="Poly Haven" find=chair` and `run library.get from=Khronos name=Duck`. An AI has
+the tool `library`. `./run.sh shelves` tests all this, with a stand-in for the libraries on the net.
+
 ### Trees, bushes and ivy
 
 `./run.sh trees` opens four shots: every kind round, every kind with single leaves, ivy on a wall with plants in pots, and a wood of a hundred trees. Space plays it, and the wind comes and goes.

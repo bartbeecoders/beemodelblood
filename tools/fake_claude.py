@@ -51,7 +51,7 @@ for line in sys.stdin:
             break
         if tool == "die":
             sys.exit("the fake one died")
-        if tool in ("look", "picture", "commands", "change", "proposal", "file", "film", "check", "undo"):
+        if tool in ("look", "picture", "commands", "change", "proposal", "file", "film", "check", "library", "undo"):
             use = f"use-{number}"
             given = json.loads(given or "{}")
             say({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": use, "name": f"mcp__{name}__{tool}", "input": given}]}})
