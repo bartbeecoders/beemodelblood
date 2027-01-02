@@ -211,7 +211,10 @@ int32_t bee_trace_picture(const float *v, size_t n, uint32_t w, uint32_t h, uint
     if (shot.room.b && keeps) { forget(); kept.room = shot.room; kept.back = back.b; kept.sheet = neat.sheet; kept.spare = neat.spare; kept.out = neat.out; kept.w = shot.w; kept.h = shot.h; kept.whole = neat.want; shot.room = (Room){}; back.b = (BeeBuf){}; memset(&neat, 0, sizeof neat); }
     scrap();
     back.asked = back.there = false; back.form = 0; rounds = done_a = done_b = 0; memset(&turn, 0, sizeof turn);
-    if (!n) { later((Tree){}, (Room){}, left.b); later((Tree){}, (Room){}, free_back); memset(&left, 0, sizeof left); free_back = (BeeBuf){}; return 1; }
+    // One that was left is still fetched, also if there was no room for the next.
+    if (!n) { later((Tree){}, (Room){}, free_back); free_back = (BeeBuf){}; return 1; }
+    // BEE_NO_ROOM=3: as if there was no room for every third one, to try what comes of that.
+    static uint32_t nth; const char *no = getenv("BEE_NO_ROOM"); if (no && atoi(no) > 0 && ++nth % (uint32_t)atoi(no) == 0) return 0;
     if (!rays || n != CAMERA || !w || !h || w > 32768 || h > 32768) return 0;
     const VkDeviceSize half = (VkDeviceSize)w * h * GRAIN;
     const bool again_ = kept.room.b && kept.w == w && kept.h == h;
@@ -265,7 +268,7 @@ void bee_trace_ask(void) { if (shot.room.b && !back.there) back.asked = true; }
 // trace.glsl has them. After the last piece the next may be asked for. 1 it is there.
 // The picture is complete and on its way to the processor: that goes on while the next one is made, and bee_trace_left fetches it then. How many
 // numbers a pixel it has (see bee_trace_read), or 0: it isn't so far, or the one before is still on its way.
-void bee_trace_left_drop(void) { later((Tree){}, (Room){}, free_back); free_back = left.b; memset(&left, 0, sizeof left); }
+void bee_trace_left_drop(void) { later((Tree){}, (Room){}, free_back); free_back = (BeeBuf){}; if (shot.room.b) free_back = left.b; else later((Tree){}, (Room){}, left.b); memset(&left, 0, sizeof left); }
 uint32_t bee_trace_leave(void) {
     if (!keeps || !shot.room.b || !back.there || !back.whole || left.there) return 0;
     const uint32_t each = back.form == 1 ? 8 : back.form == 2 ? 4 : 16;
