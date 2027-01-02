@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.58.0] - 2027-01-02
+## [0.60.0] - 2027-01-02
 
 Doors that open, and rooms that light the street. `./run.sh door` shows both: Mika leaves a house at night, by ready actions alone. Space plays it.
 
