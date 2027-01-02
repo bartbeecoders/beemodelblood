@@ -2,6 +2,18 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.63.0] - 2027-01-02
+
+A magnet: what you move snaps to other things. `./run.sh magnet` has a cup for a table, a lantern for a roof and a wall for another wall.
+
+- The magnet is in the head of the 3D view, and Shift+Tab turns it on and off, also while you move something. Ctrl leaves it free for a moment; without the magnet, Ctrl snaps.
+- Beside it you choose to what: whole steps, points, edges, middles of edges, faces, or anything that is near. A mark shows where it holds on, and the line below says to what.
+- On a face a thing stands or leans without a gap. With X, Y or Z it goes only that way, until it touches: so a wall ends where another one begins. "Lie flat on faces" turns it too, as a lamp on a sloping roof.
+- It works for the points of a mesh in edit mode and for those of a path as well.
+- Object, Put on the active one: what is selected goes on top of the one that you clicked last, under it or against a side, until they touch. The AI assistant has it too: `object.put name=Cup on=Table`, `side=Right`, `flat=true`, `gap=0.01`.
+- New commands: `transform.magnet` and `object.put`.
+- Not yet: turning something so that it snaps, and snapping to the middle of a face.
+
 ## [0.61.0] - 2027-01-02
 
 Shorter ways to a command, and back.
