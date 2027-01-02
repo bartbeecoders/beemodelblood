@@ -2,6 +2,15 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.65.0] - 2027-01-02
+
+Scenes with trees, buildings and several sets open sooner, and look just the same.
+
+- On the processor that it was measured on, the samples `trees`, `sets` and `buildings` open 30 to 38% sooner, `fog` and `weather` about 20%. A saved file with trees opens in 0.35 s instead of 0.6 s. Scenes with fur, a meadow or only characters open hardly sooner.
+- The skin of trees and characters is worked out for eight places at once.
+- Where a camera can stand, and whether something is before a face, is looked up only in the part of the scene that matters for it. So checking the shots of a film takes about half as long.
+- `./run.sh speed` has a new column, "film frame": how long the graphics card takes for a frame of a film.
+
 ## [0.64.0] - 2027-01-02
 
 A magnet: what you move snaps to other things. `./run.sh magnet` has a cup for a table, a lantern for a roof and a wall for another wall.
