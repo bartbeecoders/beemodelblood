@@ -47,7 +47,7 @@ FILES
     rm "$new/one"
     rm -rf "$to/atlas"
     mv "$new" "$to/atlas"
-    echo "Atlas is ready, in $to/atlas: choose it in BeeModel under Edit, Settings, Text to speech"
+    echo "Atlas is ready, in $to/atlas: choose it in BeeModel under Edit, Settings, Sound"
     exit
 fi
 case $(uname -m) in
