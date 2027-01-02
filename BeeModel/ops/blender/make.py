@@ -531,10 +531,16 @@ def dress(o, d):
         for name, at, now in d["shapes"]:
             s = o.shape_key_add(name=name, from_mix=False)
             s.data.foreach_set("co", arr(at, len(me.vertices) * 3))
+        kinds = list(me.shape_keys.key_blocks)[1:]
+        w = arr(d["weights"], FN * len(d["shapes"])).reshape(FN, -1) if "weights" in d else None
+        for i, s in enumerate(kinds):
+            # Blender keeps a value within its slider, which ends at 0 and 1 unless it is told otherwise.
+            now = d["shapes"][i][2]
+            s.slider_min = max(-10.0, min(0.0, now, w[:, i].min() if w is not None else 0.0))
+            s.slider_max = min(10.0, max(1.0, now, w[:, i].max() if w is not None else 1.0))
             s.value = now
-        if "weights" in d:
-            w = arr(d["weights"], FN * len(d["shapes"])).reshape(FN, -1)
-            for i, s in enumerate(list(me.shape_keys.key_blocks)[1:]): run(me.shape_keys, 'key_blocks["%s"].value' % bpy.utils.escape_identifier(s.name), 0, w[:, i])
+        if w is not None:
+            for i, s in enumerate(kinds): run(me.shape_keys, 'key_blocks["%s"].value' % bpy.utils.escape_identifier(s.name), 0, w[:, i])
     if "frames" in d:
         # As it is at each of these frames, one after another.
         k = me.shape_keys if me.shape_keys else None

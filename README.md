@@ -904,6 +904,7 @@ File, Export… writes all that is shown, or only what is selected, for other pr
 | STEP | CAD | Solids with flat faces, names and colours, in millimetres |
 | 3MF | 3D printing in colours | One thing of several parts, with their names and colours, in millimetres |
 | USDZ | iPhones, iPads and Macs, also in the room | Materials and pictures; nothing moves |
+| Blender | Working on in Blender | The whole scene: materials with their nodes, lights, cameras, sky, folders, bones, keys, modifiers, and the shots of a film |
 | Web page | Anybody with a browser, on a computer or a phone | The model and a viewer in one file, with the cartoon look and what moves |
 
 For games, select a character and choose Each ready action for Movement. The GLB then has each action as an animation with its name, 26 for somebody on two legs. They go
@@ -923,6 +924,14 @@ that F12 made before the model. May be saved adds a button that saves the model 
 and somebody who knows how can take it out. It needs a browser with WebGL 2. Rooms behind windows are plain glass there, and trees and streets make pages of 10 to 30 MB, which may be too large for mail.
 `./run.sh page` makes three. In a script: `run file.export path=mika.html clips=all picture=true save=true`. `./run.sh paging` tests it, and
 the viewer is in `BeeModel/ops/page`: run `tools/gen_page.py` after a change there. Not yet: other shots in one page, cameras that move with the film, and the live scene on a phone beside you.
+
+A Blender file (.blend) is written by the Blender that is on your computer, 4.2 or newer, so it fits that version. BeeModel finds it among your programs and where Flatpak,
+Snap and Steam put it; otherwise start BeeModel with `BEE_BLENDER=/path/to/blender`. It works in the background, without a window and without your settings and add-ons, and that takes some seconds.
+The shots of a film are markers on the timeline, each with its camera, so Space plays the film in Blender as here. Keys stay keys, and modifiers that Blender has too can still be changed there. What bones, actions,
+physics and paths do is there frame by frame. Faces and shapes of a mesh are shape keys. The cartoon look is a group of nodes, for EEVEE, and ink is drawn by Freestyle, in pictures only.
+Afterwards BeeModel lists what Blender hasn't the same, such as fur, fog, rain and cards with text. A file that comes back into BeeModel has the same things, places and materials; people are bones and meshes
+then, and can't be given actions any more. `./run.sh toblender` hands the cartoon to Blender and opens it there. In a script: `run file.export path=film.blend`. `./run.sh blendout` tests it, and
+what runs in Blender is `BeeModel/ops/blender/make.py`: run `tools/gen_make.py` after a change there.
 
 The page of File, Export… shows how large it is going to be. Afterwards BeeModel says what such a file couldn't hold, and what isn't closed or is inside out.
 A file is written as a whole or not at all, and those of other programs beside it stay as they are. In a script:

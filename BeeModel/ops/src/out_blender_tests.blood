@@ -1,0 +1,95 @@
+namespace bee_ops
+
+priv fn told_blender(mut s: bee_scene.Scene, selected: bool) -> ForBlender {
+    match move for_blender(mut s, [], selected, { () -> bool => false }) {
+        .Ok(b) => b
+        .Err(why) => {
+            dbg(why)
+            ForBlender { table: "", numbers: [], files: [], objects: 0, moving: 0, shots: 0, notes: [] }
+        }
+    }
+}
+/// That part of the table, as Blender's own Python reads it.
+priv fn part_told(b: ForBlender, name: str) -> bee_mcp.Json {
+    match move bee_mcp.Json.read(b.table) {
+        .Ok(t) => if t.get(name) is .Some(v) { v.clone() } else { .Null }
+        .Err(_) => .Null
+    }
+}
+
+test "a film goes to Blender with its shots, and the scene stays as it was" {
+    let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+    for l in ["object.add kind=Cube name=One", "object.add kind=Camera name=Left at=-5,0,0", "object.add kind=Camera name=Right at=5,0,0", "shot.add name=First seconds=1 camera=Left", "shot.add name=Second seconds=0.5 camera=Right"] {
+        if e.run(l) is .Err(why) {
+            dbg("$l: $why")
+            assert false
+        }
+    }
+    let before = e.scene.objects.len()
+    let b = told_blender(mut e.scene, false)
+    assert b.shots == 2 && b.objects == 3 && e.scene.objects.len() == before
+    let shots = part_told(b, "shots").as_list()
+    // Each with its name, the frame that it begins at, and its camera by its place among the objects.
+    assert shots.len() == 2 && shots[0].as_list()[0].as_text() == .Some("First") && shots[1].as_list()[1].as_number() == .Some(25.0)
+    let there = part_told(b, "objects").as_list()
+    assert there.len() == 3
+    for k in 0..2 {
+        let at = (shots[k].as_list()[2].as_number() ?? 99.0).to_u64()
+        assert at < 3 && there[at].word("name") == ["Left", "Right"][k]
+    }
+}
+
+test "only what is selected, and a scene without lights says so" {
+    let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+    assert e.run("object.add kind=Cube name=One").is_ok() && e.run("object.add kind=Cube name=Two").is_ok()
+    let b = told_blender(mut e.scene, true)
+    assert b.objects == 1 && b.table.contains("\"Two\"") && !b.table.contains("\"One\"") && b.notes.any({ n => n.contains("no lights") })
+    assert e.run("object.add kind=Light").is_ok()
+    let c = told_blender(mut e.scene, false)
+    assert c.objects == 3 && !c.notes.any({ n => n.contains("no lights") })
+}
+
+test "a sky that changes all the time has a few pictures of each shot" {
+    // Two shots in which it stays, and one of 100 frames in which it goes on.
+    let all = Whole { cuts: [1, 11, 21, 121], sky_at: [(1, 0), (11, 1)] }
+    for k in 0..100 { all.sky_at.push((21 + k.to_i32(), 2 + k)) }
+    let some = some_skies(all)
+    assert some[0] == (1, 0) && some[1] == (10, 0) && some[2] == (11, 1) && some[3] == (20, 1) && some[4] == (21, 2) && some[some.len() - 1] == (120, 101)
+    assert some.len() <= SKIES_MOST + 6
+    for k in 1..some.len() { assert some[k].0 > some[k - 1].0 }
+    // One that goes on with the sky of the one before, and changes later.
+    let same = some_skies(Whole { cuts: [1, 11, 21], sky_at: [(1, 0), (15, 1)] })
+    assert same == [(1, 0), (10, 0), (11, 0), (14, 0), (15, 1), (20, 1)]
+}
+
+test "the shapes of a head go to Blender by their names" {
+    provide { std.sys.Host } {
+        let d = (try std.sys.Fs.read("BeeModel/gltf/samples/arkit_head.glb")).ok() ?? []
+        let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+        assert e.bring(again(.Glb, d), "ada.glb", true).is_ok()
+        let b = told_blender(mut e.scene, false)
+        assert b.table.contains("\"shapes\":[[\"jawOpen\",") && b.table.contains("\"eyeBlinkLeft\"")
+    }
+}
+
+test "what Blender made of ours comes back as it was" {
+    provide { std.sys.Host } {
+        // BeeModel's own export of a few things, by Blender 5.3.
+        let d = (try std.sys.Fs.read("BeeModel/blend/samples/ours_53.blend")).ok() ?? []
+        let e = Editor.new(bee_scene.Scene.of(bee_files.File {}))
+        assert e.bring(again(.Blend, d), "ours.blend", true).is_ok()
+        let s: view bee_scene.Scene = e.scene
+        let (box, ball, arm) = (s.named("Box") ?? 999, s.named("Ball") ?? 999, s.named("Arm") ?? 999)
+        let (low, high, spot) = (s.named("Low") ?? 999, s.named("High") ?? 999, s.named("Spot") ?? 999)
+        assert box < 999 && ball < 999 && arm < 999 && low < 999 && high < 999 && spot < 999
+        let t = s.objects[box].looks[0].toon
+        assert t.steps == 3 && (t.dark - 0.35).abs() < 1.0e-3 && (t.ink - 4.0).abs() < 1.0e-3
+        assert s.folder(s.objects[box].folder) is .Some(f) && s.folders[f].name == "Things"
+        assert s.objects[box].modifiers.any({ m => m.kind == bee_scene.BEVEL }) && !s.objects[ball].modifiers.any({ m => m.kind == bee_scene.BEVEL })
+        assert (s.objects[ball].looks[0].finish.dirt - 0.6).abs() < 1.0e-3
+        // The skeleton is no thing of its own here, and an Empty is one.
+        assert s.objects[low].is_bone() && s.objects[high].is_bone() && s.objects[high].hung is .Some(h) && h.to == low && s.objects[high].motion.tracks.len() > 0
+        assert s.objects[spot].what == .Other && !s.objects[spot].is_bone() && s.objects[arm].modifiers.any({ m => m.kind == bee_scene.SKELETON })
+        assert !s.objects.any({ o => o.name.contains("keleton") })
+    }
+}
