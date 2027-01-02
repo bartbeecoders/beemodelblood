@@ -226,4 +226,4 @@ def main():
         assert a[0] == "rig" and os.path.isdir(a[1]), a
         boned(a[3], *read_body(a[2]))
     else: sys.exit(f"{name}: it stands in for trellis-cli and skintokens-cli")
-main()
+if __name__ == "__main__": main()

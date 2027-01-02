@@ -1,7 +1,7 @@
 /// Movement in a glTF file: it has times in seconds, and here are frames.
 namespace bee_gltf
 
-/// How a node moves. `what`: 0 its place, 1 its turn, 2 its scale; `how`: 0 it jumps, 1 evenly, 2 with slopes: then `values` has
+/// How a node moves. `what`: 0 its place, 1 its turn, 2 its scale, 3 how much there is of each of the shapes of its mesh; `how`: 0 it jumps, 1 evenly, 2 with slopes: then `values` has
 /// that before, the value and that after for each time.
 /// `from`, `until`: it counts only from that second on, and before that one.
 struct Way { node: u64, what: u64, how: u64, times: Vec<f32>, values: Vec<f32>, from: f32 = 0.0, until: f32 = std.f32.INFINITY }
@@ -78,8 +78,8 @@ fn ways_of(d: Data, mut lost: bee_blend.Losses, mut said: Vec<(str, f32, f32)>) 
                 continue
             }
             let what: u64 = match j.word(path) { "translation" => 0, "rotation" => 1, "scale" => 2, _ => 3 }
-            if what == 3 {
-                lost.miss("shape keys")
+            if what == 3 && j.word(path) != "weights" {
+                lost.miss("movement of what isn't an object")
                 continue
             }
             let .Some(k) = j.whole(c, ["sampler"]) else { continue }
@@ -144,10 +144,82 @@ fn standing(j: Json, n: u32, all: [Way], t: f32) -> [f64; 16] {
     let size = j.three(j.get(n, "scale"), 1.0)
     for w in all {
         if t < w.from || t >= w.until { continue }
+        if w.what == 3 { continue }
         let v = w.at(t)
         if w.what == 0 { at = [v[0], v[1], v[2]] } else if w.what == 1 { turn = [v[3], v[0], v[1], v[2]] } else { size = [v[0], v[1], v[2]] }
     }
     bee_blend.times(bee_blend.moved(at), bee_blend.times(bee_blend.spun(turn), bee_blend.scaled(size)))
+}
+/// How much there is of the shape `k` of `n` at that time.
+priv fn Way.slide(w: Way, t: f32, k: u64, n: u64) -> f32 {
+    let many = w.before(t)
+    let i = many.saturating_sub(1)
+    let a = w.of_shape(i, 1, k, n)
+    if many == 0 || many >= w.times.len() || !(w.times[many] > w.times[i]) || w.how == 0 { return a }
+    let long = w.times[many] - w.times[i]
+    let u = (t - w.times[i]) / long
+    let b = w.of_shape(many, 1, k, n)
+    if w.how != 2 { return a + (b - a) * u }
+    let (u2, u3) = (u * u, u * u * u)
+    (2.0 * u3 - 3.0 * u2 + 1.0) * a + long * (u3 - 2.0 * u2 + u) * w.of_shape(i, 2, k, n) + (3.0 * u2 - 2.0 * u3) * b + long * (u3 - u2) * w.of_shape(many, 0, k, n)
+}
+priv fn Way.of_shape(w: Way, i: u64, part: u64, k: u64, n: u64) -> f32 {
+    let at = (if w.how == 2 { i * 3 + part } else { i }) * n + k
+    if at < w.values.len() { w.values[at] } else { 0.0 }
+}
+/// How much there is of each shape at each frame.
+priv fn Reader.slide(mut r: Reader, from: f32, to: f32) {
+    for o in r.formed.clone() {
+        let (a, b) = of_node(r.ways, o.1)
+        let mine: Vec<u64> = [k for k in a..b if r.ways[k].what == 3]
+        if mine.is_empty() { continue }
+        if (to - from + 1.0) * o.2.to_f32() > 4.0e6 {
+            r.w.lost.miss("movement: there is too much of it")
+            return
+        }
+        for k in 0..o.2 {
+            let usual: f32 = if k < r.w.things[o.0].much.len() { r.w.things[o.0].much[k] } else { 0.0 }
+            let all: Vec<(f32, f32)> = []
+            let f = from
+            while f <= to {
+                let v = usual
+                let t = f / RATE
+                for i in mine { if t >= r.ways[i].from && t < r.ways[i].until { v = r.ways[i].slide(t, k, o.2) } }
+                all.push((f, if v.is_finite() { v } else { 0.0 }))
+                f += 1.0
+            }
+            let keys = needed(all)
+            if keys.len() > 1 { r.w.things[o.0].slides.push(bee_blend.Slides { form: k, keys }) } else if !keys.is_empty() {
+                while r.w.things[o.0].much.len() <= k { r.w.things[o.0].much.push(0.0) }
+                r.w.things[o.0].much[k] = keys[0].1
+            }
+        }
+    }
+}
+/// Those of them between which it goes evenly.
+priv fn needed(all: [(f32, f32)]) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    if all.is_empty() { return out }
+    out.push(all[0])
+    if all.all({ a => (a.1 - all[0].1).abs() < 1.0e-5 }) { return out }
+    // How steep it can go on from the last one and pass all since near enough.
+    let (low, high) = (std.f32.NEG_INFINITY, std.f32.INFINITY)
+    let last: u64 = 0
+    for i in 1..all.len() {
+        let long = all[i].0 - all[last].0
+        let way = (all[i].1 - all[last].1) / long
+        if way < low || way > high {
+            last = i - 1
+            out.push(all[last])
+            low = std.f32.NEG_INFINITY
+            high = std.f32.INFINITY
+            long = all[i].0 - all[last].0
+        }
+        low = low.max((all[i].1 - all[last].1 - 1.0e-4) / long)
+        high = high.min((all[i].1 - all[last].1 + 1.0e-4) / long)
+    }
+    out.push(all[all.len() - 1])
+    out
 }
 /// Where all that moves is at each frame.
 fn Reader.move_all(mut r: Reader) {
@@ -162,11 +234,12 @@ fn Reader.move_all(mut r: Reader) {
     to = (to.min(40_000.0) * RATE - 0.01).ceil()
     // A single moment is how it stands, and no film.
     if to > from || r.joints.is_empty() { r.w.film = .Some(bee_blend.Film { first: from.to_i32(), last: to.max(from).to_i32(), now: from, rate: RATE }) }
+    r.slide(from, to)
     // What is under something that moves.
     let stirs: Vec<bool> = []
     for s in r.steps {
         let (a, b) = of_node(r.ways, s.node)
-        stirs.push(b > a || (s.under < stirs.len() && stirs[s.under]))
+        stirs.push(r.ways[a..b].any({ w => w.what < 3 }) || (s.under < stirs.len() && stirs[s.under]))
     }
     r.theirs.retain({ t => stirs[t.step] })
     if (to - from + 1.0) * std.num.max(r.steps.len() + r.joints.len(), r.theirs.len()).to_f32() > 4.0e6 {
