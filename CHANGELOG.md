@@ -2,6 +2,20 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.67.0] - 2027-01-02
+
+The Library has materials, and free models and materials from the net. `./run.sh library` opens six teapots with the library beside them.
+
+- Materials is a new page of the Library: 32 ready ones, as gold, glass, wood, marble, rust and wax, each with a picture. Select something, click one, and Make it of that. Keep in the library, in the Material tab of Properties, puts a material of your own there, with its picture and its nodes.
+- Online, beside it, looks for models and materials at Poly Haven and ambientCG, where all is free for everything (CC0), and among the sample models of Khronos, which each have a licence of their own. What you get is in your library from then on, also without the net, and who made it is in the credits of a film that has it.
+- Nothing is asked of the net before you open that page, or the assistant looks there for you. It goes through the program `curl`, and only to those libraries, which see BeeModel's name and version and what you look for.
+- Everything of your own in the library has a name and a few words that say what it is. Both can be changed there, and it is found by them.
+- The assistant finds things in the library and on the net, gets them, and keeps what it makes. It can't change or take out what you put there.
+- A prop can also be a light, a camera or anything else without a shape, alone or in a group.
+- A prop or a character with a picture on it came out of the library without that picture, once the film was saved and opened again. It keeps it now.
+- New commands: `material.use`, `material.save`, `material.forget`, `library.list`, `library.describe`, `library.online`, `library.get` and `library.stop`. Other AI programs have a new tool, `library`.
+- Not yet: what makes a surface uneven (normal maps and bumps) and where it is rough or of metal, from the net's materials: they have their picture, and how rough they are on the whole. Skies and Sketchfab, which needs an account, aren't there either.
+
 ## [0.66.0] - 2027-01-02
 
 An Outliner that is easier to work with: folders, names, any order, and a picture of what the pointer rests on. `./run.sh film` has a list with folders to try it in.

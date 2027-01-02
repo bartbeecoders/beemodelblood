@@ -1,0 +1,597 @@
+/// Free models and materials from the net: the page of the library that shows what the libraries there have, and the threads that fetch it. All of it goes
+/// through the program curl, and only when the user or the assistant looks for something.
+namespace beemodel
+
+/// The page of the library after its shelves.
+const ONLINE: u32 = 5
+/// So many are shown, and so many more each time.
+priv const AT_ONCE: u64 = 24
+/// A list is asked for anew after a day, in nanoseconds.
+priv const LIST_STAYS: i64 = 86_400_000_000_000
+priv const MS: u64 = 1_000_000
+priv const FETCHERS: u64 = 3
+
+/// What the threads know: where lists and small pictures are kept; "" if nothing is fetched, as for a script that doesn't say where. `base`: another computer
+/// in place of the libraries, for tests. `agent`: what the program calls itself there, as Poly Haven asks for.
+struct Shopping { folder: str, base: str, agent: str }
+enum Quest { List { key: str, shop: u32, kind: u32, find: str }, Pictures(Vec<(str, str)>), Get { nth: u64, offer: bee_ops.Offer, name: str } }
+enum Find { Listed { key: str, got: Result<Vec<bee_ops.Offer>, str> }, Pictured(Vec<(str, Option<Vec<u8>>)>), Got { nth: u64, offer: bee_ops.Offer, name: str, got: Result<(Vec<u8>, Vec<str>), str> } }
+linear struct Harbour { quests: std.sync.Channel<Quest>, finds: std.sync.Channel<Find>, ended: std.sync.Atomic<u64> }
+/// The same for whoever works with it. `ended`: those that were asked for up to this one aren't wanted any more.
+struct Quay { quests: view std.sync.Channel<Quest>, finds: view std.sync.Channel<Find>, ended: view std.sync.Atomic<u64> }
+priv fn end_to(a: std.sync.Atomic<u64>, n: u64) { a.store(n, .Release) }
+priv fn ended_to(a: std.sync.Atomic<u64>) -> u64 { a.load(.Acquire) }
+fn Harbour.new() -> Harbour { Harbour { quests: std.sync.Channel.unbounded<Quest>(), finds: std.sync.Channel.unbounded<Find>(), ended: std.sync.Atomic.new(0u64) } }
+fn Harbour.quay(h: Harbour) -> Quay { Quay { quests: h.quests, finds: h.finds, ended: h.ended } }
+fn Harbour.close(move h: Harbour) {
+    let Harbour { quests, finds, ended } = h
+    std.sync.Channel.release(move quests)
+    std.sync.Channel.release(move finds)
+    let _ = std.sync.Atomic.into_inner(move ended)
+}
+fn Quay.shut(q: Quay) {
+    end_to(q.ended, std.u64.MAX)
+    std.sync.Channel.close(q.quests)
+}
+
+/// Something that is fetched.
+priv struct Fetching { nth: u64, offer: bee_ops.Offer, name: str }
+/// Something that is to be fetched once the list is there that has it. `what`: its id or its name.
+priv struct Wish2 { nth: u64, shop: u32, kind: u32, what: str, name: str }
+struct Online {
+    priv shop: u32 = 0
+    priv kind: u32 = bee_ops.OF_PROPS
+    /// What is typed, since when, and what of it a library was asked for that looks for words itself.
+    priv find: str = ""
+    priv since: f64 = 0.0
+    priv asked: str = ""
+    /// By `key_of`; and those that are asked for.
+    priv lists: Map<str, Result<Vec<bee_ops.Offer>, str>> = Map.new()
+    priv awaited: Set<str> = Set.new()
+    priv quests: Vec<Quest> = []
+    /// The pictures that were asked for, how many haven't come, and those that came.
+    priv seen: Set<str> = Set.new()
+    priv unseen: u64 = 0
+    priv arrived: Vec<(str, Option<Vec<u8>>)> = []
+    priv shown: u64 = AT_ONCE
+    priv like: str = ""
+    priv gets: Vec<Fetching> = []
+    priv wishes: Vec<Wish2> = []
+    priv count: u64 = 0
+    priv stops: u64 = 0
+    /// What came of those with these numbers, for an AI; and what is in the library of each that came, by its page.
+    priv ends: Vec<(u64, Result<str, str>)> = []
+    priv got: Map<str, str> = Map.new()
+    /// A script waits until all is there.
+    priv holds: bool = true
+    /// There is a place for it on the disk.
+    on: bool = false
+    news: bool = false
+}
+fn Online.seen_any(o: Online) -> bool { !o.seen.is_empty() }
+fn Online.works(o: Online) -> bool { o.holds && o.fetches() }
+priv fn Online.fetches(o: Online) -> bool { !o.quests.is_empty() || !o.awaited.is_empty() || !o.gets.is_empty() || !o.wishes.is_empty() || o.unseen > 0 }
+priv fn key_of(shop: u32, kind: u32, find: str) -> str { "$shop $kind ${if bee_ops.shop_looks(shop) { std.text.lower(find.trim()) } else { "" }}" }
+
+const ONLINE_COMMANDS: [bee_commands.Command; 3] = [
+    bee_commands.Command { id: "library.online", label: "Look for it online", args: "find:text from:Poly_Haven|ambientCG|Khronos kind:Models|Materials background:flag", about: "shows what a free library on the net has: find: only what has all these words" },
+    bee_commands.Command { id: "library.get", label: "Get it into the library", args: "name:text! from:Poly_Haven|ambientCG|Khronos kind:Models|Materials as:text background:flag", about: "fetches a model or a material from a free library on the net and keeps it in the library here, with who made it and its licence: name: what it is called there; as: what it is called here" },
+    bee_commands.Command { id: "library.stop", label: "Stop fetching", args: "", about: "what is still being fetched from the net isn't wanted any more" },
+]
+priv fn kind_word(t: str) -> u32 { if t == "Materials" { bee_ops.OF_MATERIALS } else { bee_ops.OF_PROPS } }
+/// One of `ONLINE_COMMANDS`; `None` if it is none.
+fn online_order(mut m: Model, now: f64, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = ONLINE_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match ONLINE_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    if id == "library.stop" {
+        if m.online.gets.is_empty() && m.online.wishes.is_empty() { return .Some(.Err("nothing is being fetched")) }
+        m.online.stops = m.online.count
+        for w in std.mem.take(mut m.online.wishes) { m.online.ends.push((w.nth, .Err("it was stopped"))) }
+        return .Some(.Ok("Stopped"))
+    }
+    if !m.online.on { return .Some(.Err(NO_PLACE)) }
+    let shop = bee_ops.shop_named(g.text("from") ?? "") ?? m.online.shop
+    let kind = if g.text("kind") is .Some(t) { kind_word(t) } else if bee_ops.shop_has(shop, m.online.kind) { m.online.kind } else if shop == bee_ops.AMBIENT_CG { bee_ops.OF_MATERIALS } else { bee_ops.OF_PROPS }
+    if !bee_ops.shop_has(shop, kind) { return .Some(.Err("${bee_ops.SHOPS[shop.to_u64()].0} has no ${if kind == bee_ops.OF_PROPS { "models" } else { "materials" }}")) }
+    m.online.holds = g.flag("background") != .Some(true)
+    if id == "library.get" {
+        let _ = wish_for(mut m, shop, kind, g.text("name") ?? "", g.text("as") ?? "")
+        return .Some(.Ok(""))
+    }
+    show_library(mut m, ONLINE, "")
+    m.online.shop = shop
+    m.online.kind = kind
+    m.online.find = g.text("find") ?? ""
+    m.online.since = now - 10.0
+    m.online.like = ""
+    m.online.shown = AT_ONCE
+    m.online.drop_wrong()
+    m.online.want(shop, kind, m.online.find)
+    .Some(.Ok(""))
+}
+const NO_PLACE: str = "a script gets nothing from the net, unless BEE_ONLINE says in which folder to keep it"
+/// What went wrong is tried again.
+priv fn Online.drop_wrong(mut o: Online) {
+    let keys: Vec<str> = []
+    for k in o.lists.keys_view() { if (try o.lists.get(k)).ok() is .Some(r) && r.is_err() { keys.push(k.clone()) } }
+    for k in keys { let _ = o.lists.remove(k) }
+}
+priv fn Online.want(mut o: Online, shop: u32, kind: u32, find: str) {
+    let key = key_of(shop, kind, find)
+    if o.lists.contains(key) || !o.awaited.insert(key.clone()) { return }
+    o.quests.push(.List { key, shop, kind, find: find.clone() })
+}
+/// Gives the number that it has.
+priv fn wish_for(mut m: Model, shop: u32, kind: u32, what: str, name: str) -> u64 {
+    m.online.count += 1
+    m.online.drop_wrong()
+    let n = m.online.count
+    m.online.wishes.push(Wish2 { nth: n, shop, kind, what: what.trim().clone(), name: name.trim().clone() })
+    grant(mut m)
+    n
+}
+/// What is wished for is fetched once it is known what it is.
+priv fn grant(mut m: Model) {
+    for w in std.mem.take(mut m.online.wishes) {
+        let key = key_of(w.shop, w.kind, w.what)
+        let low = std.text.lower(w.what)
+        let found: Option<bee_ops.Offer> = .None
+        // It can be in any list of that library that is here.
+        for k in m.online.lists.keys_view() { if k.starts_with("${w.shop} ${w.kind} ") && (try m.online.lists.get(k)).ok() is .Some(r) && r is .Ok(l) { for o in l { if found.is_none() && (o.id == w.what || std.text.lower(o.name) == low) { found = .Some(o.clone()) } } } }
+        if found is .Some(o) {
+            fetch_offer(mut m, w.nth, o, w.name)
+            continue
+        }
+        if (try m.online.lists.get(key)).ok() is .Some(r) {
+            let why = match r { .Err(why) => why.clone(), .Ok(_) => "${bee_ops.SHOPS[w.shop.to_u64()].0} has nothing called ${w.what}" }
+            m.doc.ed.say(why, true)
+            m.online.ends.push((w.nth, .Err(why)))
+            continue
+        }
+        m.online.want(w.shop, w.kind, w.what)
+        m.online.wishes.push(w.clone())
+    }
+}
+priv fn fetch_offer(mut m: Model, nth: u64, o: bee_ops.Offer, name: str) {
+    let called = m.doc.ed.shelf_at(o.kind).free_name(if name.is_empty() { o.name.clone() } else { name.clone() })
+    m.online.quests.push(.Get { nth, offer: o.clone(), name: called.clone() })
+    m.online.gets.push(Fetching { nth, offer: o.clone(), name: called })
+    m.doc.ed.say("Getting ${o.name} from ${bee_ops.SHOPS[o.shop.to_u64()].0}…", false)
+}
+
+priv fn capital(t: str) -> str { if t.is_empty() { "" } else { "${std.text.upper(t[..1])}${t[1..]}" } }
+
+// ---- between here and the threads
+/// Where that is, if the program works with a window; a script says it itself.
+fn shopping_here(scripted: bool) -> Shopping needs { std.sys.Env } {
+    let agent = std.sys.Env.var_non_empty("BEE_AGENT") ?? "BeeModel/$VERSION"
+    let base = std.sys.Env.var_non_empty("BEE_SHOPS") ?? ""
+    let at = ""
+    if std.sys.Env.var("BEE_ONLINE") is .Some(d) && d.starts_with("/") { at = d.clone() } else if scripted {} else if std.sys.Env.var("XDG_CACHE_HOME") is .Some(d) && d.starts_with("/") { at = "$d/beemodel-blood/online" } else if std.sys.Env.var("HOME") is .Some(h) && h.starts_with("/") { at = "$h/.cache/beemodel-blood/online" }
+    Shopping { folder: at, base, agent: bee_ops.on_a_line(agent, 200) }
+}
+fn carry_online(mut m: Model, q: Quay) {
+    for o in move std.mem.take(mut m.online.quests) { let _ = q.quests.send(move o) }
+    if m.online.stops > ended_to(q.ended) { end_to(q.ended, m.online.stops) }
+    while q.finds.try_recv().ok() is .Some(f) {
+        m.online.news = true
+        match f {
+            .Listed { key, got } => {
+                let _ = m.online.awaited.remove(key)
+                m.online.lists.insert(key.clone(), got.clone())
+            }
+            .Pictured(l) => {
+                m.online.unseen = m.online.unseen.saturating_sub(l.len())
+                if m.library.kind == ONLINE { for p in l { m.online.arrived.push(p.clone()) } }
+            }
+            .Got { nth, offer, name, got } => landed(mut m, nth, offer, name, got)
+        }
+    }
+    if m.online.news { grant(mut m) }
+}
+priv fn landed(mut m: Model, nth: u64, o: bee_ops.Offer, name: str, got: Result<(Vec<u8>, Vec<str>), str>) {
+    m.online.gets.retain({ g => g.nth != nth })
+    let r: Result<str, str> = match got {
+        .Err(why) => .Err("${o.name} can't be had: $why")
+        .Ok(d) => match m.doc.ed.keep_online(o.kind, name, d.0) {
+            .Err(why) => .Err(why.clone())
+            .Ok(new) => {
+                m.online.got.insert(o.page.clone(), new.clone())
+                let lacks = if d.1.is_empty() { "" } else { " Not here: ${std.text.join(d.1[..std.num.min(d.1.len(), 3)].to_vec(), "; ")}." }
+                let use = if o.kind == bee_ops.OF_PROPS { "prop.add like=${bee_commands.quoted(new)}" } else { "material.use like=${bee_commands.quoted(new)}" }
+                m.online.ends.push((nth, .Ok("It is in the library as ${bee_commands.quoted(new)}: $use brings it into the scene. ${capital(o.credit())}$lacks")))
+                .Ok("$new is in the library, ${o.credit()}$lacks")
+            }
+        }
+    }
+    match r {
+        .Ok(t) => m.doc.ed.say(t, false)
+        .Err(why) => {
+            m.doc.ed.say(why, true)
+            m.online.ends.push((nth, .Err(why.clone())))
+        }
+    }
+    m.view.changed()
+}
+
+// ---- for an AI
+/// What the tool "library" is asked for: the answer, if it can be told at once, or what to wait for. `may`: it may change something.
+fn ai_library(mut m: Model, given: bee_mcp.Json, may: bool) -> Result<Awaited, Result<str, str>> {
+    let word = given.word("kind")
+    let kind: Option<u32> = .None
+    for k in 0..bee_ops.SHELF_NAMES.len() { if bee_ops.SHELF_NAMES[k].0 == word { kind = .Some(k.to_u32()) } }
+    if !word.is_empty() && kind.is_none() { return .Err(.Err("\"kind\" is one of ${std.text.join([s.0.clone() for s in bee_ops.SHELF_NAMES], ", ")}")) }
+    let from = bee_ops.shop_named(given.word("from"))
+    if from.is_none() && !given.word("from").is_empty() { return .Err(.Err("\"from\" is one of ${std.text.join([s.0.clone() for s in bee_ops.SHOPS], ", ")}")) }
+    if given.word("do") == "get" {
+        if !may { return .Err(.Err("The user lets you look, and not change anything. Ask the user to let you edit first.")) }
+        if !m.online.on { return .Err(.Err(NO_PLACE)) }
+        let .Some(shop) = from else { return .Err(.Err("\"from\" is needed: which library has it?")) }
+        let want = kind ?? (if shop == bee_ops.AMBIENT_CG { bee_ops.OF_MATERIALS } else { bee_ops.OF_PROPS })
+        if !bee_ops.shop_has(shop, want) { return .Err(.Err("${bee_ops.SHOPS[shop.to_u64()].0} has no such things")) }
+        if given.word("id").is_empty() { return .Err(.Err("\"id\" is needed: find tells it")) }
+        return .Ok(.Fetched { nth: wish_for(mut m, shop, want, given.word("id"), bee_ops.on_a_line(given.word("as"), 100)) })
+    }
+    if given.word("do") != "find" { return .Err(.Err("\"do\" is find or get")) }
+    if !given.says("online") { return .Err(.Ok(m.doc.ed.library_told(given.word("find"), kind, given.says("own")))) }
+    if !m.online.on { return .Err(.Err(NO_PLACE)) }
+    m.online.drop_wrong()
+    for p in places_for(from, kind) { m.online.want(p.0, p.1, given.word("find")) }
+    .Ok(.Found { from, kind, find: given.word("find"), own: given.says("own") })
+}
+priv fn places_for(from: Option<u32>, kind: Option<u32>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for s in 0..bee_ops.SHOPS.len().to_u32() { for k in [bee_ops.OF_PROPS, bee_ops.OF_MATERIALS] { if (from.is_none() || from == .Some(s)) && (kind.is_none() || kind == .Some(k)) && bee_ops.shop_has(s, k) { out.push((s, k)) } } }
+    out
+}
+/// What was found, once all have answered or it `ends`.
+fn online_found(m: Model, from: Option<u32>, kind: Option<u32>, find: str, own: bool, ends: bool) -> Option<Result<str, str>> {
+    let out: Vec<str> = []
+    for p in places_for(from, kind) {
+        let name = bee_ops.SHOPS[p.0.to_u64()].0.clone()
+        let what = if p.1 == bee_ops.OF_PROPS { "Props" } else { "Materials" }
+        let .Some(r) = (try m.online.lists.get(key_of(p.0, p.1, find))).ok() else {
+            if !ends { return .None }
+            out.push("$name hasn't answered yet: ask again.")
+            continue
+        }
+        match r {
+            .Err(why) => out.push(why.clone())
+            .Ok(l) => {
+                let some = bee_ops.offers_with(l, find)
+                if !some.is_empty() { out.push("From $name, kind $what${if p.0 == bee_ops.KHRONOS { ", each with a licence of its own" } else { ", free for everything (CC0)" }}:\n${bee_ops.offers_told(some, 20)}") }
+            }
+        }
+    }
+    .Some(.Ok("In the library here:\n${m.doc.ed.library_told(find, kind, own)}\n${if out.is_empty() { "Online there is nothing with all these words: try one alone, in English." } else { std.text.join(out, "\n") }}"))
+}
+/// What became of the one with that number, once.
+fn online_end(mut m: Model, nth: u64) -> Option<Result<str, str>> {
+    let .Some(i) = m.online.ends.find_index({ e => e.0 == nth }) else { return .None }
+    if (try m.online.ends.remove(i)).ok() is .Some(e) { .Some(e.1.clone()) } else { .None }
+}
+
+// ---- the threads
+/// Fetches what is asked for until `Quay.quests` is closed.
+fn keep_shops(q: Quay, g: Shopping) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..FETCHERS { hands.push_linear(fork { go_shopping(q, g) }) }
+        Vec.drain_with(move hands, { move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+priv fn go_shopping(q: Quay, g: Shopping) needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    while (try q.quests.recv()).ok() is .Some(o) {
+        let f: Find = match move o {
+            .List { key, shop, kind, find } => {
+                let got = ask_list(q, g, shop, kind, find)
+                .Listed { key, got }
+            }
+            .Pictures(l) => .Pictured(ask_pictures(q, g, l))
+            .Get { nth, offer, name } => {
+                let got = ask_offer(q, g, nth, offer, name)
+                let told = offer.clone()
+                if got is .Ok(r) { told = r.2.clone() }
+                let data: Result<(Vec<u8>, Vec<str>), str> = match got { .Ok(r) => .Ok((r.0.clone(), r.1.clone())), .Err(why) => .Err(why.clone()) }
+                .Got { nth, offer: told, name, got: data }
+            }
+        }
+        let _ = q.finds.send(move f)
+        bee_window.wake()
+    }
+}
+priv fn mark_in(t: str) -> str { "${std.hash.crc32(std.bytes.of_str(t))}-${t.len()}" }
+priv fn ask_list(q: Quay, g: Shopping, shop: u32, kind: u32, find: str) -> Result<Vec<bee_ops.Offer>, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let url = bee_ops.shop_list(shop, kind, find)
+    let at = "${g.folder}/list-${mark_in(url)}.json"
+    let old = (try std.sys.Fs.stat(at)).ok()
+    let fresh = if old is .Some(s) { (std.sys.Clock.wall().ns - s.modified.ns).abs() < LIST_STAYS } else { false }
+    if fresh && read_offers(at, shop, kind) is .Some(l) { return .Ok(l) }
+    let why = match fetch(q, g, 0, shop, [(url, "list")], 60, { (folder: str) -> Option<str> => take_home("$folder/list", at, shop, kind) }) { .Ok(_) => "", .Err(w) => w.clone() }
+    // An old list is better than none.
+    if read_offers(at, shop, kind) is .Some(l) { .Ok(l) } else { .Err(if why.is_empty() { "${bee_ops.SHOPS[shop.to_u64()].0}: its list isn't as BeeModel knows it" } else { why }) }
+}
+/// Only a list that can be read is kept. Gives why it isn't.
+priv fn take_home(from: str, to: str, shop: u32, kind: u32) -> Option<str> needs { std.sys.Fs } {
+    if read_offers(from, shop, kind).is_none() { return .Some("its list isn't as BeeModel knows it") }
+    if (try std.sys.Fs.rename(from, to)).is_err() { .Some("$to can't be written") } else { .None }
+}
+priv fn read_offers(at: str, shop: u32, kind: u32) -> Option<Vec<bee_ops.Offer>> needs { std.sys.Fs } {
+    let .Ok(d) = try std.sys.Fs.read(at) else { return .None }
+    bee_ops.offers_in(shop, kind, std.text.from_utf8_lossy(d)).ok()
+}
+/// Each as a tile for the page, or `None`.
+priv fn ask_pictures(q: Quay, g: Shopping, all: [(str, str)]) -> Vec<(str, Option<Vec<u8>>)> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let wants: Vec<(str, str)> = []
+    for p in all { if bee_ops.is_shop_address(p.1) && !is_there(picture_at(g, p.1)) { wants.push((p.1.clone(), mark_in(p.1))) } }
+    if !wants.is_empty() {
+        let _ = fetch(q, g, 0, 0, wants, 60, { (folder: str) -> Option<str> =>
+            for w in wants { let _ = try std.sys.Fs.rename("$folder/${w.1}", picture_at(g, w.0)) }
+            .None
+        })
+    }
+    [(p.0.clone(), if (try std.sys.Fs.read(picture_at(g, p.1))).ok() is .Some(d) && bee_exchange.read_picture(d) is .Ok(i) && !i.light { .Some(tile_from(i)) } else { .None }) for p in all]
+}
+priv fn picture_at(g: Shopping, url: str) -> str { "${g.folder}/picture-${mark_in(url)}" }
+/// As large as a tile, each pixel the mean of those that it is made of: all of it if it stands on nothing, or else its middle.
+priv fn tile_from(p: bee_exchange.Image) -> Vec<u8> {
+    let (w, h) = (TILE.to_u64(), TILE_HIGH[ONLINE.to_u64()].to_u64())
+    let (wide, high) = (p.w.to_f32(), p.h.to_f32())
+    let bare = p.dots[3] == 0
+    let (across, along) = (wide / w.to_f32(), high / h.to_f32())
+    let k = if bare { across.max(along) * 1.06 } else { across.min(along) }
+    let (left, top) = ((wide - k * w.to_f32()) * 0.5, (high - k * h.to_f32()) * 0.5)
+    let out: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for y in 0..h { for x in 0..w {
+        let (mid_x, mid_y) = (left + (x.to_f32() + 0.5) * k, top + (y.to_f32() + 0.5) * k)
+        if mid_x < 0.0 || mid_y < 0.0 || mid_x >= wide || mid_y >= high {
+            for c in 0..3 { out.push((TILE_BACK[c] * 255.0 + 0.5).to_u8()) }
+            continue
+        }
+        let (x0, y0) = ((left + x.to_f32() * k).max(0.0).to_u64(), (top + y.to_f32() * k).max(0.0).to_u64())
+        let x1 = std.num.clamp((left + (x + 1).to_f32() * k).max(0.0).to_u64(), x0 + 1, p.w.to_u64())
+        let y1 = std.num.clamp((top + (y + 1).to_f32() * k).max(0.0).to_u64(), y0 + 1, p.h.to_u64())
+        x0 = std.num.min(x0, x1 - 1)
+        y0 = std.num.min(y0, y1 - 1)
+        let sum: [f32; 3] = [0.0, 0.0, 0.0]
+        let n: f32 = 0.0
+        for j in y0..y1 { for i in x0..x1 {
+            let at = (j * p.w.to_u64() + i) * 4
+            let a = p.dots[at + 3].to_f32() / 255.0
+            for c in 0..3 { sum[c] += p.dots[at + c].to_f32() * a + TILE_BACK[c] * 255.0 * (1.0 - a) }
+            n += 1.0
+        } }
+        for c in 0..3 { out.push((sum[c] / n + 0.5).to_u8()) }
+    } }
+    out
+}
+/// The file for the library, what of it can't be shown, and what is known of it now.
+priv fn ask_offer(q: Quay, g: Shopping, nth: u64, offer: bee_ops.Offer, name: str) -> Result<(Vec<u8>, Vec<str>, bee_ops.Offer), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let text = ""
+    if !offer.first().is_empty() {
+        match move fetch_all(q, g, nth, offer.shop, [bee_ops.Load { url: offer.first(), path: "first" }], 60) { .Ok(l) => { text = std.text.from_utf8_lossy(l[0].1) }, .Err(why) => return .Err(why) }
+    }
+    let o = offer.told(text)
+    let loads = match o.loads(text) { .Ok(l) => l.clone(), .Err(why) => return .Err(why.clone()) }
+    let files = match move fetch_all(q, g, nth, o.shop, loads, 900) { .Ok(l) => l, .Err(why) => return .Err(why) }
+    if ended_to(q.ended) >= nth { return .Err("it was stopped") }
+    match o.kept(name, files) { .Ok(r) => .Ok((r.0.clone(), r.1.clone(), o)), .Err(why) => .Err(why.clone()) }
+}
+/// All of these files as they are, with the paths that they have among each other; or why one didn't come.
+priv fn fetch_all(q: Quay, g: Shopping, nth: u64, shop: u32, loads: [bee_ops.Load], seconds: u32) -> Result<Vec<(str, Vec<u8>)>, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let wants: Vec<(str, str)> = [(loads[i].url.clone(), "file$i") for i in 0..loads.len()]
+    let r = fetch(q, g, nth, shop, wants, seconds, { (folder: str) -> Option<str> =>
+        let all: u64 = 0
+        for i in 0..loads.len() {
+            let .Ok(d) = try std.sys.Fs.read("$folder/file$i") else { return .Some("not all of it came") }
+            all += d.len()
+            if all > bee_ops.LARGEST_LOAD { return .Some("it is too large") }
+            out.push((loads[i].path.clone(), d))
+        }
+        .None
+    })
+    match r { .Ok(_) => .Ok(out), .Err(why) => .Err(why.clone()) }
+}
+/// Gets these addresses into files of a folder that is there only as long as `take` has it, which says what is wrong with them. `nth`: see `Quay`; 0 for what ends
+/// only with the program.
+priv fn fetch(q: Quay, g: Shopping, nth: u64, shop: u32, wants: [(str, str)], seconds: u32, take: (str) -> Option<str>) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let who = bee_ops.SHOPS[shop.to_u64()].0.clone()
+    for w in wants { if !bee_ops.is_shop_address(w.0) { return .Err("$who isn't where it should be") } }
+    let _ = try std.sys.Fs.make_dir_all(g.folder)
+    let .Ok(d) = move try std.test.TempDir.new_in(g.folder, "part") else { return .Err("${g.folder} can't be written") }
+    defer d.close_quiet()
+    let list = ""
+    for w in wants { list.push("url = \"${if g.base.is_empty() { w.0.clone() } else { "${g.base}/${w.0[8..]}" }}\"\noutput = \"${d.path().replace("\\", "\\\\").replace("\"", "\\\"")}/${w.1}\"\n") }
+    if (try std.sys.Fs.write("${d.path()}/wants", std.bytes.of_str(list))).is_err() { return .Err("${g.folder} can't be written") }
+    let c = std.sys.command("curl")
+    let ways = if g.base.is_empty() { "=https" } else { "=http,https" }
+    for a in ["--disable", "--silent", "--show-error", "--fail", "--globoff", "--location", "--max-redirs", "5", "--proto", ways.clone(), "--proto-redir", ways.clone(), "--connect-timeout", "20", "--max-time", "$seconds", "--max-filesize", "${bee_ops.LARGEST_LOAD}", "--retry", "2", "--parallel", "--parallel-max", "6", "--user-agent", g.agent.clone(), "--header", "Accept: image/png, image/jpeg;q=0.9, application/json;q=0.9, */*;q=0.1", "--config", "${d.path()}/wants"] { std.sys.arg(mut c, a) }
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true }) { .Ok(k) => k, .Err(_) => return .Err("the program curl isn't on this computer: BeeModel gets things from the net with it") }
+    let wrong = std.bytes.Bytes.new()
+    let fine: Option<bool> = .None
+    while fine.is_none() {
+        if (try child.wait_within(100 * MS)).ok() is .Some(e) && e.is_some() { fine = .Some(e == .Some(.Code { code: 0 })) }
+        let _ = try child.read_stderr_within(mut wrong, 0)
+        let ended = ended_to(q.ended)
+        if fine.is_none() && (ended == std.u64.MAX || (nth > 0 && ended >= nth)) {
+            child.abort()
+            return .Err("it was stopped")
+        }
+    }
+    let _ = try child.read_stderr_within(mut wrong, 0)
+    let said = std.text.from_utf8_lossy(wrong.view_range(0, wrong.len()))
+    child.abort()
+    if fine != .Some(true) {
+        // Of several pictures some may have come.
+        if nth == 0 && wants.len() > 1 { let _ = take(d.path()) }
+        return .Err(why_curl(who, said))
+    }
+    if take(d.path()) is .Some(why) { .Err("$who: $why") } else { .Ok(()) }
+}
+/// "curl: (6) Could not resolve host: ..", for whoever reads it.
+priv fn why_curl(who: str, said: str) -> str {
+    let line = ""
+    for l in said.lines() { if l.starts_with("curl: (") { line = l.clone() } }
+    for n in ["(5)", "(6)", "(7)", "(28)", "(35)", "(52)", "(56)", "(97)"] { if line.starts_with("curl: $n") { return "$who can't be reached. Is this computer online?" } }
+    if line.starts_with("curl: (63)") { return "$who: it is too large" }
+    if line.is_empty() { "$who didn't answer" } else { "$who: ${bee_ops.shorter(bee_ops.on_a_line(line, 200), 160)}" }
+}
+
+// ---- the page
+/// Pictures that came go to where the other pictures of the library are.
+fn hang_pictures(mut m: Model) needs { bee_window.Shim } {
+    let all = std.mem.take(mut m.online.arrived)
+    if all.is_empty() || m.library.kind != ONLINE || m.blind { return }
+    for p in all {
+        let .Some(d) = p.1 else { continue }
+        m.library.put_tile(p.0, d)
+    }
+    m.library.send()
+}
+fn online_page(mut m: Model, mut u: bee_ui.Ui, wide: f32) {
+    let shops = u.row(24.0)
+    let w = shops.w / bee_ops.SHOPS.len().to_f32()
+    for k in 0..bee_ops.SHOPS.len() {
+        if u.choice_in(bee_ui.Rect.new(shops.x + k.to_f32() * w, shops.y, w - 2.0, shops.h), bee_ops.SHOPS[k].0, m.online.shop.to_u64() == k) { turn_shop(mut m, k.to_u32(), m.online.kind) }
+        u.tip("${bee_ops.SHOPS[k].2} ${bee_ops.SHOPS[k].1}")
+    }
+    let shop = m.online.shop
+    if bee_ops.shop_has(shop, bee_ops.OF_PROPS) && bee_ops.shop_has(shop, bee_ops.OF_MATERIALS) {
+        let two = u.row(24.0)
+        for p in [("Models", bee_ops.OF_PROPS, 0.0f32), ("Materials##online", bee_ops.OF_MATERIALS, 0.5f32)] { if u.choice_in(bee_ui.Rect.new(two.x + p.2 * two.w, two.y, two.w * 0.5 - 2.0, two.h), p.0, m.online.kind == p.1) { turn_shop(mut m, shop, p.1) } }
+    }
+    let (name, _, about) = bee_ops.SHOPS[m.online.shop.to_u64()]
+    let find = m.online.find.clone()
+    if u.field_in(u.row(u.theme.row), "Find online", mut find, "Find: chair, barrel, wood…", true) {
+        m.online.find = find
+        m.online.since = u.now
+        m.online.shown = AT_ONCE
+    }
+    u.tip("In English, as $name names its things")
+    u.explain("From $name: $about")
+    if !m.online.on {
+        u.explain(NO_PLACE)
+        return
+    }
+    let (shop, kind) = (m.online.shop, m.online.kind)
+    // A library that looks for the words itself is asked once nobody types any more.
+    if bee_ops.shop_looks(shop) && m.online.asked != m.online.find {
+        let left = 0.7 - (u.now - m.online.since)
+        if left > 0.0 { u.wake_in(left.to_f32() + 0.01) } else { m.online.asked = m.online.find.clone() }
+    }
+    let asks = if bee_ops.shop_looks(shop) { m.online.asked.clone() } else { "" }
+    let key = key_of(shop, kind, asks)
+    m.online.want(shop, kind, asks)
+    let some: Vec<bee_ops.Offer> = []
+    let why: Option<str> = .None
+    let waits = true
+    if (try m.online.lists.get(key)).ok() is .Some(r) {
+        waits = false
+        match r { .Ok(l) => { some = bee_ops.offers_with(l, if bee_ops.shop_looks(shop) { "" } else { m.online.find }) }, .Err(w) => { why = .Some(w.clone()) } }
+    }
+    if waits { u.explain("Asking $name what it has…") } else if why is .Some(w) {
+        u.explain(w)
+        if u.button("Try again") { m.online.drop_wrong() }
+    } else if some.is_empty() { u.explain("$name has nothing like that. Try one word, in English.") }
+    offer_tiles(mut m, mut u, some[..std.num.min(some.len(), m.online.shown)], wide)
+    if some.len() > m.online.shown { if m.online.shown >= PORTRAITS { u.explain("There are ${some.len() - m.online.shown} more: look for a word.") } else if u.button("Show more of ${some.len()}") { m.online.shown += AT_ONCE } }
+}
+priv fn turn_shop(mut m: Model, shop: u32, kind: u32) {
+    let to = if bee_ops.shop_has(shop, kind) { kind } else if kind == bee_ops.OF_PROPS { bee_ops.OF_MATERIALS } else { bee_ops.OF_PROPS }
+    if m.online.shop == shop && m.online.kind == to { return }
+    m.online.shop = shop
+    m.online.kind = to
+    m.online.shown = AT_ONCE
+    m.online.like = ""
+    m.online.drop_wrong()
+    forget_tiles(mut m)
+}
+/// Nothing that was pictured is on the screen any more.
+fn forget_tiles(mut m: Model) {
+    m.library.clear_tiles()
+    m.online.seen.clear()
+    m.online.arrived.clear()
+}
+priv fn offer_tiles(mut m: Model, mut u: bee_ui.Ui, all: [bee_ops.Offer], wide: f32) {
+    // There is room for so many pictures; then it begins anew.
+    if all.any({ o => !o.picture.is_empty() && !m.online.seen.contains(o.page) }) && m.online.seen.len() + all.len() > PORTRAITS + AT_ONCE { forget_tiles(mut m) }
+    let wants: Vec<(str, str)> = []
+    m.library.plan(PORTRAITS + AT_ONCE)
+    for o in all { if !o.picture.is_empty() && !m.blind && m.online.seen.insert(o.page.clone()) { wants.push((o.page.clone(), o.picture.clone())) } }
+    m.online.unseen += wants.len()
+    let at: u64 = 0
+    while at < wants.len() {
+        let end = std.num.min(at + 6, wants.len())
+        m.online.quests.push(.Pictures(wants[at..end].to_vec()))
+        at = end
+    }
+    let room = (wide - 22.0).max(60.0)
+    let many = ((room + 8.0) / 104.0).floor().max(2.0)
+    let w = (room - (many - 1.0) * 8.0) / many
+    let k: u64 = 0
+    while k < all.len() {
+        let row = u.row(w + 26.0)
+        for n in 0..many.to_u64() { if k + n < all.len() {
+            let o = all[k + n].clone()
+            let r = bee_ui.Rect.new((row.x + n.to_f32() * (w + 8.0)).round(), row.y, w.round(), w + 22.0)
+            let on = m.online.like == o.page
+            let its = u.line_in(r, bee_ui.Rect.new(r.x, r.y, 0.0, 0.0), o.name, on)
+            let at = bee_ui.Rect.new(r.x, r.y, r.w, w)
+            if !m.library.draw_tile(mut u, at, o.page) { u.icon(at, if o.kind == bee_ops.OF_PROPS { .Cube } else { .Material }, u.theme.dim) }
+            u.draw.border(at, 3.0, if on { 2.0 } else { 1.0 }, if on { u.theme.accent } else if its.hot { u.theme.text.fade(0.6) } else { u.theme.outline.fade(0.6) })
+            name_below(mut u, bee_ui.Rect.new(r.x, r.y + w, r.w, 22.0), o.name, on)
+            u.tip(if o.about.is_empty() { o.name.clone() } else { o.about.clone() })
+            if its.clicked { m.online.like = if on { "" } else { o.page.clone() } }
+        } }
+        k += many.to_u64()
+    }
+}
+/// The one that was clicked, if it is in a list that is here.
+fn chosen_offer(m: Model) -> Option<bee_ops.Offer> {
+    if m.online.like.is_empty() { return .None }
+    for k in m.online.lists.keys_view() { if k.starts_with("${m.online.shop} ${m.online.kind} ") && (try m.online.lists.get(k)).ok() is .Some(r) && r is .Ok(l) { for o in l { if o.page == m.online.like { return .Some(o.clone()) } } } }
+    .None
+}
+fn chosen_online(mut m: Model, mut u: bee_ui.Ui, o: bee_ops.Offer) {
+    u.heading(o.name)
+    if !o.about.is_empty() { u.explain(o.about) }
+    u.explain("${capital(o.credit())} ${o.page}")
+    u.space(4.0)
+    let model = o.kind == bee_ops.OF_PROPS
+    let from = bee_commands.quoted(bee_ops.SHOPS[o.shop.to_u64()].0)
+    if m.online.gets.any({ g => g.offer.page == o.page }) {
+        u.split(2)
+        u.label("Getting it…")
+        if u.button("Stop") { let _ = m.run(u, "library.stop") }
+        return
+    }
+    if m.online.got.lookup(o.page) is .Some(name) && m.doc.ed.shelf_at(o.kind).find(name).is_some() {
+        u.explain("It is in the library as $name, with its source.")
+        u.split(2)
+        if model {
+            if u.button("Add to the film##online") { let _ = m.run(u, "prop.add like=${bee_commands.quoted(name)}") }
+        } else if u.button("Make what is selected of it##online") { let _ = m.run(u, "material.use like=${bee_commands.quoted(name)}") }
+        if u.button("Show it there") {
+            open_shelf(mut m, o.kind)
+            choose_portrait(mut m, name)
+        }
+        return
+    }
+    if u.button("Get it into the library") { let _ = m.run(u, "library.get name=${bee_commands.quoted(o.id)} from=$from kind=${if model { "Models" } else { "Materials" }}") }
+    u.tip("${if model { "The model with its colours, for every film" } else { "As a material, for every film" }}. Who made it and its licence come along, for the credits")
+}
+
+test "a small picture shows all of what stands on nothing, and the middle of any other" {
+    let red: [u8; 4] = [200, 0, 0, 255]
+    let dots: Vec<u8> = []
+    for _ in 0..100 * 20 { for v in red { dots.push(v) } }
+    let (w, h) = (TILE.to_u64(), TILE_HIGH[ONLINE.to_u64()].to_u64())
+    let full = tile_from(bee_exchange.Image { w: 100, h: 20, dots: dots.clone() })
+    assert full.len() == w * h * 3 && full[0] == 200 && full[1] == 0
+    dots[3] = 0
+    let all = tile_from(bee_exchange.Image { w: 100, h: 20, dots })
+    let mid = (h / 2 * w + w / 2) * 3
+    assert all.len() == w * h * 3 && all[0] < 80 && all[mid] == 200
+}
