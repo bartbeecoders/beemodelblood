@@ -199,12 +199,33 @@ bool meets(Lamp l, vec3 p, vec3 dir, out float t) {
     t = b - sqrt(k);
     return t > 0.0;
 }
+// ---- panes.blood: lit rooms behind the panes of a wall, whose lamp has 2 + how many walls its object has from there on in cone.x
+const uint PANES_ASKED = 6;
+const float ROOM_GAIN = 14.0, PAST_BARS = 0.4;
+float near_panes(float far) { return max(far * far / (far * far + 1.0), 1.0 / ROOM_GAIN); }
+float before_wall(Lamp l, vec3 d, float far) { const float k = -dot(d, l.dir.xyz); return k > 0.0 ? max(k / sqrt(far), 0.1) : 1e-3; }
+bool sample_rooms(Lamp l, vec3 p, out Way w) {
+    const uint first = floatBitsToUint(l.color.w), n = floatBitsToUint(l.cone.z);
+    vec3 all = vec3(0);
+    w.light = l.color.xyz; w.often = 0.0; w.far = length(l.at.xyz - p); w.dir = l.dir.xyz;
+    for (uint k = 0u; k < PANES_ASKED; k++) {
+        float a = (float(k) + 0.5) / float(PANES_ASKED) * l.dir.w;
+        const uint t = first + within(Numbers(job.numbers), first + n * 9, n, a) * 9;
+        const vec3 d = vec3(number(t), number(t + 1), number(t + 2)) + (vec3(number(t + 3), number(t + 4), number(t + 5)) + vec3(number(t + 6), number(t + 7), number(t + 8))) / 3.0 - p;
+        const float far = dot(d, d), c = -dot(d, l.dir.xyz);
+        if (c > 0.0 && far > 1e-8) all += d * (c / ((far + 2.0) * (far + 2.0)));
+    }
+    const float much = length(all);
+    if (!(much > 0.0)) return false;
+    w.dir = all / much; w.light = l.color.xyz * (much * PAST_BARS * l.dir.w / float(PANES_ASKED));
+    return true;
+}
 float guess(Lamp l, vec3 p) {
     uint kind = uint(l.at.w);
     float c = max(l.color.x, max(l.color.y, l.color.z)), size = l.x.w, glow = l.y.w;
     vec3 d = l.at.xyz - p;
     float far = max(max(dot(d, d), size * size), 1e-8);
-    if (kind == 4u) return c * l.dir.w * 0.5 / far;
+    if (kind == 4u) return c * l.dir.w * 0.5 / far * (l.cone.x > 2.0 ? before_wall(l, d, far) : 1.0);
     if (kind == 5u) return c * glow;
     if (kind == 1u) return c * (size > 0.0 ? glow * PI * size * (2.0 - size) : glow);
     if (kind == 3u) { float k = -dot(d, l.dir.xyz); return k > -size ? c * glow * l.dir.w / far * max(k / sqrt(far), 0.05) : 0.0; }
@@ -227,7 +248,7 @@ bool lamp_sample(Lamp l, vec3 p, vec2 u, out Way w) {
         w.dir = q / w.far;
         float c = abs(dot(w.dir, normalize(cross(e, g))));
         if (c <= 1e-5) return false;
-        w.light = l.color.xyz; w.often = w.far * w.far / (c * all);
+        w.light = l.color.xyz * (l.cone.x > 2.0 ? near_panes(w.far) : 1.0); w.often = w.far * w.far / (c * all);
         return true;
     }
     if (kind == 5u) {
@@ -310,6 +331,14 @@ Odds odds_at(vec3 p) {
     o.sum = 0.0;
     for (uint i = 0; i < n; i++) o.sum += max(guess(l.v[i], p), o.least);
     return o;
+}
+// Of an object with lit rooms: the lamp of the wall on which that is.
+uint wall_of(uint i, vec3 flat_) {
+    Lamps l = Lamps(job.lamps);
+    const float n = l.v[i].cone.x - 2.0;
+    if (n <= 0.0) return i;
+    for (uint k = 0u; float(k) < n; k++) if (dot(l.v[i + k].dir.xyz, flat_) > 0.9) return i + k;
+    return NONE;
 }
 float odds_of(Odds o, uint i) { return job.size.w > MANY ? 1.0 / float(job.size.w) : o.sum > 0.0 ? max(guess(Lamps(job.lamps).v[i], o.at), o.least) / o.sum : 0.0; }
 uint odds_pick(Odds o, float u) {
@@ -476,7 +505,8 @@ vec3 toon(Spot h, Matter m, vec3 color) {
         const uint kind = uint(l.at.w);
         if (kind == 5u || (uint(l.cone.w) >> 1 & MATT) == 0u) continue;
         Way w;
-        if (!lamp_sample(l, start, kind == 3u || kind == 4u ? vec2(0.5) : vec2(0), w)) continue;
+        const bool rooms_ = kind == 4u && l.cone.x > 2.0;
+        if (!(rooms_ ? sample_rooms(l, start, w) : lamp_sample(l, start, kind == 3u || kind == 4u ? vec2(0.5) : vec2(0), w))) continue;
         const vec3 there = w.often > 0.0 ? w.light / w.often : w.light;
         const float b = bright(there);
         if (!(b > 0.0) || isinf(b)) continue;
@@ -486,7 +516,7 @@ vec3 toon(Spot h, Matter m, vec3 color) {
         if (!(c > 0.0) || !(above || low)) continue;
         const vec3 from = h.round + (low ? h.looks : h.flat_) * (h.slack * 4.0);
         const float less = h.slack * 8.0 + length(h.round - h.at);
-        float k = passes(from, w.dir, w.far * 0.9999 - less);
+        float k = rooms_ ? 1.0 : passes(from, w.dir, w.far * 0.9999 - less);
         if (k > 0.0 && (uint(l.cone.w) & 1u) != 0u) k -= passes(from, w.dir, w.far * 1.0001 + less);
         if (!(k > 0.0)) continue;
         got += b * c * k; lit += there * (c * k);
@@ -795,7 +825,8 @@ bool onward() {
     if (first && m.toon.z > 0.0 && inked(h, m, dir)) { sum += m.ink.xyz * walk.seen; walk.base = m.ink.xyz; walk.looks = h.looks; return true; }
     const bool open_here = open; const vec3 before = walk.base;
     if (open) { walk.base *= inner ? min(color + m.glow.xyz, vec3(1)) : glows ? vec3(1) : color; walk.looks = h.looks; open = bounce < 4 && m.glow.w < 0.2 && max(m.base.w, m.clear.y) > 0.5; }
-    if (glows) add(left * m.glow.xyz * (!first && h.lamp != NONE ? part(often, h.far * h.far / (max(abs(dot(h.flat_, dir)), 1e-6) * lamp.v[h.lamp].dir.w) * odds_of(last, h.lamp)) : 1.0), bounce > 1);
+    if (glows && h.lamp != NONE) h.lamp = wall_of(h.lamp, h.flat_);
+    if (glows) add(left * m.glow.xyz * (!first && h.lamp != NONE ? part(often, h.far * h.far / (max(abs(dot(h.flat_, dir)), 1e-6) * lamp.v[h.lamp].dir.w) * odds_of(last, h.lamp)) * (rays == MATT && lamp.v[h.lamp].cone.x > 2.0 ? ROOM_GAIN * near_panes(h.far) : 1.0) : 1.0), bounce > 1);
     if (bounce > bounces) return true;
     if (m.toon.x > 0.0) {
         const vec3 c = toon(h, m, color);
