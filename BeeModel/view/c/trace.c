@@ -57,7 +57,9 @@ static Job job[JOBS], shot; static uint32_t jobs; static BeeBuf bath; // how lig
 // the picture, the others into the second. Then the next moment is waited for. `asks`: which tiles are calm is asked only at its end.
 static struct { bool on, asks; uint32_t from, mid, end; } turn;
 static uint32_t rounds, done_a, done_b; // of the picture: passes over it; and samples in each of its halves
-static struct { BeeBuf b; bool asked, there; uint32_t frame, a, b_, form /* 0 all of both halves; 1 the light alone, and that without its grain; 2 the light alone */; } back; // on its way to the processor
+static struct { BeeBuf b; bool asked, there, whole; uint32_t frame, a, b_, form /* 0 all of both halves; 1 the light alone, and that without its grain; 2 the light alone */; } back; // on its way to the processor
+// The same of the picture before, which is still on its way while the GPU works at the next one: see bee_trace_leave. `free_back`: room for the one after that.
+static struct { BeeBuf b; bool there; uint32_t frame, a, b_; size_t n; } left; static BeeBuf free_back;
 // The grain goes out of a picture on the GPU too, where that can do it: tidy.comp and fit.comp, which do what clean.rt does.
 // What they need, and how far they are. `out`: for each pixel the light of both halves together, then that without its grain.
 static struct { bool asked, want; Room sheet, spare, out; uint32_t across, down, stage /* 0 nothing yet; 1 it is at the first half, 2 at the second; 3 done */, row; } neat;
@@ -209,11 +211,13 @@ int32_t bee_trace_picture(const float *v, size_t n, uint32_t w, uint32_t h, uint
     if (shot.room.b && keeps) { forget(); kept.room = shot.room; kept.back = back.b; kept.sheet = neat.sheet; kept.spare = neat.spare; kept.out = neat.out; kept.w = shot.w; kept.h = shot.h; kept.whole = neat.want; shot.room = (Room){}; back.b = (BeeBuf){}; memset(&neat, 0, sizeof neat); }
     scrap();
     back.asked = back.there = false; back.form = 0; rounds = done_a = done_b = 0; memset(&turn, 0, sizeof turn);
-    if (!n) return 1;
+    if (!n) { later((Tree){}, (Room){}, left.b); later((Tree){}, (Room){}, free_back); memset(&left, 0, sizeof left); free_back = (BeeBuf){}; return 1; }
     if (!rays || n != CAMERA || !w || !h || w > 32768 || h > 32768) return 0;
     const VkDeviceSize half = (VkDeviceSize)w * h * GRAIN;
     const bool again_ = kept.room.b && kept.w == w && kept.h == h;
-    if (again_) { shot.room = kept.room; back.b = kept.back; kept.room = (Room){}; kept.back = (BeeBuf){}; }
+    if (again_) { shot.room = kept.room; back.b = kept.back; kept.room = (Room){}; kept.back = (BeeBuf){};
+        if (!back.b.b && !bee_buf_new(&back.b, half * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) { room_free(&shot.room); back.b = (BeeBuf){}; return 0; }
+    }
     else if (!room_new(&shot.room, half * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) { shot.room = (Room){}; return 0; }
     else if (!bee_buf_new(&back.b, half * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) { room_free(&shot.room); back.b = (BeeBuf){}; return 0; }
     bee_moment(4);
@@ -252,17 +256,36 @@ uint32_t bee_trace_owes(void) { return rays && gone_n > 0; }
 // `on`: pictures of one size follow each other from now on, as in a film, and each takes over the room of the one before it.
 void bee_trace_keep(uint32_t on) { keeps = on != 0; if (!keeps) forget(); }
 // And whether what was asked for is there; and how many numbers a pixel that is: see bee_trace_read.
-void bee_trace_goes(uint32_t *out, size_t n) { if (n < 3) return; out[0] = shot.done; out[1] = still_life.samples; out[2] = !shot.room.b; if (n > 3) out[3] = back.there && bee_frames() - back.frame > FRAMES; if (n > 4) out[4] = back.form == 1 ? 8 : back.form == 2 ? 4 : 16; }
+void bee_trace_goes(uint32_t *out, size_t n) { if (n < 3) return; out[0] = shot.done; out[1] = still_life.samples; out[2] = !shot.room.b; if (n > 3) out[3] = back.there && bee_frame_done(back.frame); if (n > 4) out[4] = back.form == 1 ? 8 : back.form == 2 ? 4 : 16; }
 void bee_trace_ask(void) { if (shot.room.b && !back.there) back.asked = true; }
 // Fetches a piece of what was asked for, beginning at the number `from`, and how many passes each half has had. It comes in
 // one of three forms. 4 numbers a pixel: the light of both halves together, and how many rays that was. 8 numbers, of a
 // picture that is complete and whose grain was taken out here: the same, then for each pixel four for the light without
 // its grain. 16 numbers, of a complete picture whose grain the processor has to take out: eight a pixel for each half, as
 // trace.glsl has them. After the last piece the next may be asked for. 1 it is there.
+// The picture is complete and on its way to the processor: that goes on while the next one is made, and bee_trace_left fetches it then. How many
+// numbers a pixel it has (see bee_trace_read), or 0: it isn't so far, or the one before is still on its way.
+void bee_trace_left_drop(void) { later((Tree){}, (Room){}, free_back); free_back = left.b; memset(&left, 0, sizeof left); }
+uint32_t bee_trace_leave(void) {
+    if (!keeps || !shot.room.b || !back.there || !back.whole || left.there) return 0;
+    const uint32_t each = back.form == 1 ? 8 : back.form == 2 ? 4 : 16;
+    left.b = back.b; left.there = true; left.frame = back.frame; left.a = back.a; left.b_ = back.b_; left.n = (size_t)shot.w * shot.h * each;
+    if (free_back.b && free_back.size != left.b.size) bee_buf_free(&free_back);
+    back.b = free_back; free_back = (BeeBuf){}; back.there = false;
+    return each;
+}
+// As bee_trace_read, of the one that was left.
+int32_t bee_trace_left(float *out, size_t n, uint64_t from, uint32_t *samples, size_t sn) {
+    if (!left.there || sn < 2 || from > left.n || n > left.n - from || !bee_frame_done(left.frame)) return 0;
+    if (!from) bee_moment(5);
+    memcpy(out, (const float *)left.b.p + from, n * 4); samples[0] = left.a; samples[1] = left.b_;
+    if (from + n == left.n) bee_trace_left_drop();
+    return 1;
+}
 int32_t bee_trace_read(float *out, size_t n, uint64_t from, uint32_t *samples, size_t sn) {
     const size_t all = shot.room.b ? (size_t)shot.w * shot.h * (back.form == 1 ? 8 : back.form == 2 ? 4 : 16) : 0;
     if (!all || sn < 2 || from > all || n > all - from) return 0;
-    if (!back.there || bee_frames() - back.frame <= FRAMES) return 0;
+    if (!back.there || !bee_frame_done(back.frame)) return 0;
     if (!from) bee_moment(5);
     memcpy(out, (const float *)back.b.p + from, n * 4); samples[0] = back.a; samples[1] = back.b_;
     if (from + n == all) back.there = false;
@@ -503,6 +526,7 @@ static void develop(VkCommandBuffer c, unsigned f, double *paths) {
     }
     // All of it is there: its grain goes out, in frames that follow no rays, so that it is known what each of the two takes.
     const bool whole = j->done >= x->samples, clean_ = whole && neat.want && done_a && done_b;
+    if (whole && keeps && !back.there) back.asked = true; // the next one waits for it
     if (clean_ && neat.stage < 3 && paths_of[f] == 0) neaten(c, f, *paths * cost);
     if (back.asked && !j->row && j->done && !(clean_ && neat.stage < 3)) {
         // What the processor gets: the light without its grain too; or all there is, if it has to take the grain out itself; or else no more than it shows.
@@ -517,7 +541,7 @@ static void develop(VkCommandBuffer c, unsigned f, double *paths) {
         if (form) vkCmdCopyBuffer(c, neat.out.b, back.b.b, 1, &(VkBufferCopy){.size = (VkDeviceSize)j->w * j->h * (form == 1 ? 32 : 16)});
         else vkCmdCopyBuffer(c, j->room.b, back.b.b, 1, &(VkBufferCopy){.size = j->room.size});
         wait_for(c, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_HOST_BIT | CS_STAGE, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        back.asked = false; back.there = true; back.frame = bee_frames(); bee_moment(9); back.a = done_a; back.b_ = done_b; back.form = form;
+        back.asked = false; back.there = true; back.whole = whole; back.frame = bee_frames(); bee_moment(9); back.a = done_a; back.b_ = done_b; back.form = form;
     }
 }
 // Its trees and all that shaders read of it. False: not in this frame.
@@ -699,7 +723,7 @@ void bee_trace_close(void) {
     if (!rays) return;
     for (uint32_t i = 0; i < gone_n; i++) { destroy_as(dev, gone[i].t.as, 0); room_free(&gone[i].t.room); room_free(&gone[i].r); bee_buf_free(&gone[i].b); }
     for (uint32_t i = 0; i < blas_n; i++) { destroy_as(dev, blas[i].as, 0); room_free(&blas[i].room); }
-    room_free(&scratch); room_free(&shot.room); bee_buf_free(&back.b); bee_buf_free(&bath); room_free(&neat.sheet); room_free(&neat.spare); room_free(&neat.out);
+    room_free(&scratch); room_free(&shot.room); bee_buf_free(&back.b); bee_buf_free(&left.b); bee_buf_free(&free_back); memset(&left, 0, sizeof left); bee_buf_free(&bath); room_free(&neat.sheet); room_free(&neat.spare); room_free(&neat.out);
     bee_buf_free(&calm.marks); memset(&calm, 0, sizeof calm); keeps = false; vkDestroyPipeline(dev, calm_pipe, 0); calm_pipe = 0;
     room_free(&kept.room); bee_buf_free(&kept.back); room_free(&kept.sheet); room_free(&kept.spare); room_free(&kept.out); memset(&kept, 0, sizeof kept);
     for (uint32_t i = 0; i < JOBS; i++) { room_free(&job[i].room); room_free(&job[i].clean); }

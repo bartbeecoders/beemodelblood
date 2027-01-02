@@ -183,7 +183,14 @@ fn go_to_frame(mut scene: bee_scene.Scene, w: Wish, f: i32, stop: bee_render.Hal
     !stop.is_over()
 }
 fn blank(size: (u32, u32)) -> bee_render.Picture { bee_render.Picture { w: size.0, h: size.1, rgb: Vec.filled(size.0.to_u64() * size.1.to_u64() * 3, 0) } }
+/// What is done for a frame, in the order of the frames. `Seated`: the graphics card makes it; `Same`: it looks as the one before; `Bare`: nothing of the
+/// scene is seen; `Alone`: it is made when it is its turn.
+enum Work { Seated { seat: Seated, blur: Option<bee_render.Exposure> }, Same, Bare, Alone { scene: bee_scene.Scene } }
+/// What goes on top of it: see `How`.
+struct Step { f: i32, work: Work, items: Vec<bee_letter.Item>, touches: bee_scene.Touches, card: bool }
+fn Step.is_seated(s: Step) -> bool { match s.work { .Seated { .. } => true, _ => false } }
 /// The pictures one after another. `write` gives why one can't be written.
+/// While the graphics card makes one, the one before is developed and written, and the scene is made ready for the one after.
 priv fn roll(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camera, w: Wish, gpu: Option<bool>, mut how: How, mut next: Option<Order>, mut last: Option<bee_render.Exposed>, write: (bee_render.Picture, i32) -> Option<str>) -> Rolled needs { bee_window.Waker, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let stop = bee_render.Halt.of(t.ended, id)
     let r = Rolled { reel: Reel { first: w.first, last: w.last, now: w.first } }
@@ -193,58 +200,113 @@ priv fn roll(t: Tray, id: u64, move scene: bee_scene.Scene, eye: bee_scene.Camer
     let clean = scene.setup.denoise
     // It can go on longer than the scene says.
     if !w.shots { scene.film.last = std.num.max(scene.film.last, w.last) }
+    let size = (scene.setup.width, scene.setup.height)
     let began = std.sys.Clock.now()
     let seen: Option<bee_scene.Sighted> = .None
-    let done: Option<bee_render.Picture> = .None
-    for f in w.first..w.last + 1 {
-        r.reel.now = f
-        bee_window.mark(1)
-        if stop.is_over() { break }
+    let bare: Option<bee_render.Picture> = .None
+    let line: Vec<Step> = []
+    // How many more than the one that is waited for the card may have: none if it didn't take the last one.
+    let ahead: u64 = 1
+    let f = w.first
+    let over = false
+    how.early = []
+    while !stop.is_over() && r.wrong.is_none() {
+        if f > w.last { over = true }
         // Those that are there are done.
-        if w.kind == .Pictures && !w.again && kind_of(frame_file(w.path, f)).is_some() {
+        if !over && w.kind == .Pictures && !w.again && kind_of(frame_file(w.path, f)).is_some() {
             r.reel.kept += 1
+            f += 1
             continue
         }
-        if !go_to_frame(mut scene, w, f, stop) { break }
-        bee_window.mark(2)
-        let size = (scene.setup.width, scene.setup.height)
-        how.dress(scene, f)
-        how.items = if scene.shot_now() is .Some(k) { bee_ops.written(scene, how.case, k, scene.frame(), size.0.to_u64(), size.1.to_u64()) } else { [] }
-        if scene.shot_now() is .Some(k) && scene.movie.shots[k].card.is_some() {
-            let p = how.lettered(blank(size))
-            show_picture(t, p, how.turn)
-            if write(p, f) is .Some(why) {
-                r.wrong = .Some(why.clone())
-                return r
+        if !over {
+            bee_window.mark(1)
+            if line.is_empty() { r.reel.now = f }
+            if go_to_frame(mut scene, w, f, stop) {
+                line.push(step_of(t, id, mut scene, eye, size, f, gpu, mut how, mut seen))
+                f += 1
+            } else { over = true }
+        }
+        while !line.is_empty() && (over || !line[0].is_seated() || line.count({ s => s.is_seated() }) > ahead) {
+            let .Some(step) = (try line.remove(0)).ok() else { break }
+            let Step { f: at, work, items, touches, card } = move step
+            how.items = items
+            how.touches = touches
+            how.frame = at
+            how.card = card
+            r.reel.now = at
+            let made = false
+            let fresh = true
+            match move work {
+                .Seated { seat, blur } => match move await_seat(t, seat, .Some(r.reel), false, mut how, mut next) {
+                    .Ok(e) => {
+                        last = e
+                        made = true
+                        ahead = 1
+                    }
+                    .Err(back) => {
+                        ahead = 0
+                        last = make(t, id, move back, eye, blur, .Some(r.reel), mut how, mut next)
+                    }
+                }
+                .Alone { scene: own } => { last = expose(t, id, move own, eye, .Some(r.reel), gpu, mut how, mut next) }
+                .Same => { fresh = false }
+                .Bare => {
+                    fresh = false
+                    let p = how.lettered(blank(size))
+                    show_picture(t, p, how.turn)
+                    r.wrong = write(p, at)
+                    if r.wrong.is_some() { break }
+                    r.reel.done += 1
+                    continue
+                }
             }
-            r.reel.done += 1
-            continue
-        }
-        // A drawing that stays is made once, unless the camera moves. What is written on it doesn't stay.
-        let sight = scene.sighted()
-        let same = if seen is .Some(o) { o == sight } else { false }
-        if done.is_none() || !same {
-            last = expose(t, id, scene.clone(), eye, .Some(r.reel), gpu, mut how, mut next)
             // Half a picture is none.
             if stop.is_over() { break }
-            let .Some(e) = last else { break }
-            bee_window.mark(7)
-            done = .Some(e.develop(tone, clean))
-            seen = .Some(sight)
+            if fresh {
+                bare = .None
+                bee_window.mark(7)
+                if last is .Some(e) { bare = .Some(e.develop(tone, clean)) }
+            }
+            let .Some(b) = bare else {
+                over = true
+                line.clear()
+                break
+            }
+            let p = how.lettered(b.clone())
+            if made { show_picture(t, p, how.turn) }
+            bee_window.mark(8)
+            r.wrong = write(p, at)
+            if r.wrong.is_some() { break }
+            r.reel.done += 1
+            let took = ((std.sys.Clock.now() - began).to_f64() / 1.0e9).to_f32()
+            r.reel.left = took / r.reel.done.to_f32() * (r.reel.many() - r.reel.done - r.reel.kept).to_f32()
         }
-        let .Some(bare) = done else { break }
-        let p = how.lettered(bare.clone())
-        bee_window.mark(8)
-        if write(p, f) is .Some(why) {
-            r.wrong = .Some(why.clone())
-            return r
-        }
-        r.reel.done += 1
-        let took = ((std.sys.Clock.now() - began).to_f64() / 1.0e9).to_f32()
-        r.reel.left = took / r.reel.done.to_f32() * (r.reel.many() - r.reel.done - r.reel.kept).to_f32()
+        if over { break }
     }
+    // What the card was asked for beyond that isn't wanted any more.
+    how.early = []
+    for s in line { if s.work is .Seated { seat, .. } { rise(t, seat.nth) } }
+    if r.wrong.is_some() { return r }
     r.stopped = r.reel.done + r.reel.kept < r.reel.many()
     r
+}
+/// The scene is at that frame. `seen`: how it was seen when it was made the last time. A drawing that stays is made once, unless the camera moves. What is
+/// written on it doesn't stay.
+priv fn step_of(t: Tray, id: u64, mut scene: bee_scene.Scene, eye: bee_scene.Camera, size: (u32, u32), f: i32, gpu: Option<bool>, mut how: How, mut seen: Option<bee_scene.Sighted>) -> Step needs { bee_window.Waker, std.sys.Clock, std.tasks.Tasks } {
+    bee_window.mark(2)
+    let items = if scene.shot_now() is .Some(k) { bee_ops.written(scene, how.case, k, scene.frame(), size.0.to_u64(), size.1.to_u64()) } else { [] }
+    let card = if scene.shot_now() is .Some(k) { scene.movie.shots[k].card.is_some() } else { false }
+    let sight = scene.sighted()
+    let same = if seen is .Some(o) { o == sight } else { false }
+    let work: Work = if card { .Bare } else if same { .Same } else {
+        seen = .Some(sight)
+        let own = if scene.shutter().is_some() { scene.clone() } else { scene.held() }
+        if bee_render.is_drawn(own.setup) || gpu == .Some(false) { .Alone { scene: move own } } else {
+            let blur = readied(t, id, mut own, eye)
+            .Seated { seat: seat(t, id, move own, eye, blur, gpu, true), blur }
+        }
+    }
+    Step { f, work: move work, items, touches: scene.touches(), card }
 }
 const NO_FFMPEG: str = "a video needs ffmpeg, which isn't on this computer. Install it, or choose .png for a folder of pictures"
 /// The video is made beside where it will be, and is gone if it doesn't come so far.

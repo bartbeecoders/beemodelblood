@@ -25,6 +25,7 @@ typedef struct {
 const BeeGpu *bee_gpu(void); // null before a window is open, or once the GPU is lost
 void bee_set_content(const BeeContent *content);
 uint32_t bee_frames(void);
+bool bee_frame_done(uint32_t no); // whether the GPU is done with the frame of this number
 
 bool bee_ok(VkResult r, const char *what); // says what failed; notes a lost device
 bool bee_buf_new(BeeBuf *b, VkDeviceSize size, VkBufferUsageFlags use, bool read);

@@ -74,8 +74,10 @@ struct Render {
     device: Option<bool> = .None
     /// Why the GPU didn't make one, until that is said.
     note: str = ""
-    /// The next one that the GPU is to make, the one that it makes, and up to which one they are over.
-    sitting: Option<Sitting> = .None
+    /// The next ones that the GPU is to make, the one that it makes, and up to which one they are over. `left`: the one before it, of a film, which
+    /// is still on its way from the GPU.
+    sittings: Vec<Sitting> = []
+    left: Option<Feed> = .None
     /// See `Board`.
     card: Option<(bool, bool)> = .None
     wonders: bool = false
@@ -127,8 +129,8 @@ fn Render.carry(mut r: Render, t: Tray, nth: u64, setup: bee_scene.Setup, touche
         r.queue = queue
         r.helpers = helpers
     }
-    let (sitting, risen, taken, note) = t.board.with { mut b => (std.mem.take(mut b.sitting), b.risen, b.taken, std.mem.replace(mut b.note, "")) }
-    if sitting.is_some() { r.sitting = sitting }
+    let (sittings, risen, taken, note) = t.board.with { mut b => (std.mem.replace(mut b.waiting, []), b.risen, b.taken, std.mem.replace(mut b.note, "")) }
+    for s in move sittings { r.sittings.push(move s) }
     let card = r.card
     r.wonders = t.board.with { mut b =>
         if card.is_some() { b.card = card }
@@ -163,12 +165,14 @@ fn Render.told(r: Render) -> str {
     "${r.whole[0]} × ${r.whole[1]}    ${p.rays} of ${p.of} samples, $time${if p.gpu { " on the graphics card" } else { "" }}$how${if p.lit { "    No lights in the scene: lit as in a studio" } else { "" }}"
 }
 /// The GPU works at one, or is to.
-fn Render.hurries(r: Render) -> bool { r.sitting.is_some() || r.feed.is_some() || r.wonders }
+fn Render.hurries(r: Render) -> bool { !r.sittings.is_empty() || r.left.is_some() || r.feed.is_some() || r.wonders }
 /// In each frame: gives the GPU the next one, and takes what it has.
 fn Render.trace(mut r: Render, mut v: bee_view.View) needs { bee_view.Shim } {
     r.card = .Some((v.traced.can, v.traced.fast))
     let films = r.films && r.works()
-    if std.mem.take(mut r.sitting) is .Some(s) {
+    fetch_left(mut r, mut v)
+    if r.can_begin(v) {
+        let .Some(s) = (try r.sittings.remove(0)).ok() else { return }
         r.feed = .None
         let Sitting { nth, id, scene, eye, blur, gpu, keeps } = move s
         if id <= r.ended { return }
@@ -228,10 +232,39 @@ fn Render.trace(mut r: Render, mut v: bee_view.View) needs { bee_view.Shim } {
     } else if !goes.1 && !f.fed && (f.rays >= f.of || since >= f.wait) { v.shot_ask() }
     r.feed = .Some(move f)
 }
+/// What there is of the picture before goes to the thread that develops it.
+priv fn fetch_left(mut r: Render, mut v: bee_view.View) needs { bee_view.Shim } {
+    let .Some(l) = std.mem.take(mut r.left) else { return }
+    if l.nth <= r.risen || r.id <= r.ended {
+        v.shot_left_drop()
+        return
+    }
+    if v.shot_left(mut l.grains, l.there) is .Some(got) {
+        l.there = got.0
+        if l.there == l.grains.len() {
+            r.orders.push(Order.Fed { nth: l.nth, grains: std.mem.replace(mut l.grains, []), rays: got.1, last: true })
+            return
+        }
+    }
+    r.left = .Some(move l)
+}
+/// Whether the next one can begin: the last one is over, or of a film and all there, though it isn't here yet.
+priv fn Render.can_begin(mut r: Render, v: bee_view.View) -> bool needs { bee_view.Shim } {
+    if r.sittings.is_empty() { return false }
+    let .Some(f) = std.mem.take(mut r.feed) else { return true }
+    if f.fed || f.nth <= r.risen || r.id <= r.ended { return true }
+    if f.keeps && r.sittings[0].keeps && f.there == 0 && r.left.is_none() && v.shot_leave() is .Some(n) {
+        f.grains = Vec.filled(f.size * n, 0.0f32)
+        r.left = .Some(move f)
+        return true
+    }
+    r.feed = .Some(move f)
+    false
+}
 /// This GPU shows no scene at all.
 fn Render.trace_not(mut r: Render) {
     r.card = .Some((false, false))
-    if std.mem.take(mut r.sitting) is .Some(s) { r.orders.push(Order.Refused { nth: s.nth, scene: s.scene.clone(), eye: s.eye, why: "" }) }
+    for s in move std.mem.replace(mut r.sittings, []) { r.orders.push(Order.Refused { nth: s.nth, scene: s.scene.clone(), eye: s.eye, why: "" }) }
 }
 /// The processor makes it, with the scene that the GPU had.
 priv fn refuse(mut r: Render, mut v: bee_view.View, nth: u64, eye: bee_scene.Camera) needs { bee_view.Shim } {
