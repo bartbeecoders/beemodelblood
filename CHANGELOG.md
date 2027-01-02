@@ -2,6 +2,18 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
+## [0.66.0] - 2027-01-02
+
+An Outliner that is easier to work with: folders, names, any order, and a picture of what the pointer rests on. `./run.sh film` has a list with folders to try it in.
+
+- Rest the pointer on an object, a group or a folder: a card beside the list shows a picture of it, with its faces, size and materials. Of a camera it shows what that sees. The list's menu turns it off.
+- Drag something between two rows and it goes there, so the list has any order that you like, folders too. In the middle of a row it goes on the object or into the folder, as before. A shut folder opens while you hold something over it, and near its ends the list scrolls.
+- F2 renames what is selected, right in the list, and Tab goes on to the next name. With several selected it asks for one name that each gets with a number, or for a part of their names to replace.
+- New folder has a picture of its own below the list. The right button on the empty part of the list has New folder, Sort by name, Tidy, Open all and Shut all; that of a folder has Rename, Sort by name and Delete with all in it.
+- The order is in the `.bee` file. Older versions open such a file too, but without that order.
+- New commands: `object.rename`, `folder.order` and `folder.sort`, and `folder.remove contents=true`.
+- Not yet: a list of pictures instead of names, and dragging from the Outliner to another program.
+
 ## [0.65.0] - 2027-01-02
 
 Scenes with trees, buildings and several sets open sooner, and look just the same.

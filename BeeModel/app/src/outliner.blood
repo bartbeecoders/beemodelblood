@@ -15,7 +15,7 @@ struct Made { nth: u64, state: u64, turn: u64 }
 /// What is dragged through the list, and what it is over.
 enum Load { Objects(Vec<u64>), Folder(u32) }
 @derive(Copy, Eq)
-enum Onto { Below, Folder(u32), Object(u64), Nowhere }
+enum Onto { Below, Folder(u32), Object(u64), Nowhere, Beside(u64, bool), FolderBeside(u32, bool) }
 
 @derive(Eq)
 enum Called { Object(u64), Folder(u32), Group(str) }
@@ -41,6 +41,13 @@ struct Outline {
     naming: Option<Naming> = .None
     load: Option<Load> = .None
     onto: Onto = .Below
+    /// Since when it has been over that.
+    held: Onto = .Below
+    since: f64 = 0.0
+    /// A name was left with Tab, or Shift and Tab (`true`): that of the next line is typed then.
+    hop: Option<(Called, bool)> = .None
+    /// This line is to be brought into view in that area.
+    reveal: Option<(u32, Called)> = .None
     /// What is typed in the filter of each area.
     filters: Map<u32, str> = Map.new()
 }
@@ -52,6 +59,10 @@ const ROW: f32 = 17.0
 const STEP: f32 = 14.0
 const MARK: f32 = 21.0
 const LOW: f32 = 28.0
+/// How near to its edge a row is hit for what goes beside it, as a part of its height.
+const EDGE: f32 = 0.28
+/// So long something is held over what is shut, in seconds, until that opens.
+const OPENS_AFTER: f64 = 0.7
 const NONE: u64 = 0xffff_ffff_ffff_ffff
 
 // ---- which lines there are
@@ -71,11 +82,10 @@ priv fn kin_of(s: bee_scene.Scene) -> Kin {
     for k in 0..s.folders.len() { places.insert(s.folders[k].id, k + 1) }
     let inside: Vec<u64> = [places.lookup(o.folder) ?? 0 for o in s.objects]
     let k = Kin { inside, nested: Vec.filled(n, false), here: Chain.new(s.folders.len() + 1, n), kids: Chain.new(n, n) }
-    // The last first, so that each chain has the order of the scene.
-    let i = n
-    while i > 0 {
-        i -= 1
-        if !s.is_there(i) { continue }
+    // The last first, so that each chain has the order of the list.
+    let all: Vec<u64> = [i for i in 0..n if s.is_there(i)]
+    if s.is_sorted() { all = s.as_listed(all) }
+    while all.try_pop() is .Some(i) {
         k.here.put(k.inside[i], i)
         if s.objects[i].hung is .Some(h) && s.is_there(h.to) && k.inside[h.to] == k.inside[i] && s.objects[h.to].group == s.objects[i].group {
             k.nested[i] = true
@@ -160,7 +170,7 @@ fn found(m: Model, area: u32) -> Option<Vec<u64>> {
     let s: view bee_scene.Scene = m.doc.ed.scene
     let folders: Set<u32> = Set.new()
     for f in s.folders { if std.text.lower(f.name).contains(text) { let _ = folders.insert(f.id) } }
-    .Some([i for i in 0..s.objects.len() if s.is_there(i) && (folders.contains(s.objects[i].folder) || std.text.lower(s.objects[i].name).contains(text) || std.text.lower(s.objects[i].group).contains(text))])
+    .Some(s.as_listed([i for i in 0..s.objects.len() if s.is_there(i) && (folders.contains(s.objects[i].folder) || std.text.lower(s.objects[i].name).contains(text) || std.text.lower(s.objects[i].group).contains(text))]))
 }
 /// The lines of everything, made again only if something is different.
 priv fn take_lines(mut m: Model) -> Lines {
@@ -197,6 +207,12 @@ fn outliner(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
     // Under the list is as good as below all rows, when it is full.
     if mine { m.list.onto = .Below }
     let n = lines.all.len()
+    if m.list.reveal is .Some(r) && r.0 == a.id {
+        if lines.all.find_index({ l => called_by(lines, l) == r.1 }) is .Some(k) { u.bring_into_view(u.row_at(k, ROW)) }
+        m.list.reveal = .None
+        u.again = true
+    }
+    let under = u.row_at(n, ROW).y
     let seen = u.rows(n, ROW)
     for k in seen.first..seen.end {
         match lines.all[k] {
@@ -205,12 +221,56 @@ fn outliner(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
             .One { i, deep, open, away } => object_line(mut m, mut u, a.id, i, deep, open, away, lines.order)
         }
     }
+    if std.mem.take(mut m.list.hop) is .Some(h) { next_name(mut m, mut u, a.id, lines, h.0, h.1) }
+    if mine && m.list.load.is_some() { carry_on(mut m, mut u, list) }
+    if u.input.pressed[1] && !u.has_menu() && list.has(u.input.x, u.input.y) && u.input.y > under { u.open_popup(LISTED) }
     u.about(ALL)
     u.end_rows(n, ROW, seen)
     u.end_panel()
     if some.is_none() { m.list.lines = .Some((made, move lines)) }
     if mine { show_load(m, mut u, list) }
     if low > 0.0 { foot(mut m, mut u, a, bee_ui.Rect.new(b.x, b.y + b.h - low, b.w, low)) }
+}
+priv fn called_by(l: Lines, one: Line) -> Called { match one { .Folder(id, _) => .Folder(id), .Group(g, _) => .Group(l.groups[g].0.clone()), .One { i, .. } => .Object(i) } }
+priv fn next_name(mut m: Model, mut u: bee_ui.Ui, area: u32, lines: Lines, from: Called, back: bool) {
+    let .Some(k) = lines.all.find_index({ l => called_by(lines, l) == from }) else { return }
+    if (back && k == 0) || (!back && k + 1 >= lines.all.len()) { return }
+    let of = called_by(lines, lines.all[if back { k - 1 } else { k + 1 }])
+    let .Some(name) = name_by(m, of) else { return }
+    m.list.reveal = .Some((area, of.clone()))
+    m.list.naming = .Some(Naming { of, text: name, area })
+    u.again = true
+}
+fn name_by(m: Model, of: Called) -> Option<str> {
+    match of {
+        .Object(i) => if m.doc.ed.scene.is_there(i) { .Some(m.doc.ed.scene.objects[i].name.clone()) } else { .None }
+        .Folder(id) => if m.doc.ed.scene.folder(id) is .Some(k) { .Some(m.doc.ed.scene.folders[k].name.clone()) } else { .None }
+        .Group(g) => .Some(g.clone())
+    }
+}
+/// While something is dragged: near the ends the list scrolls, and what is shut opens if it is held over that for a while.
+priv fn carry_on(mut m: Model, mut u: bee_ui.Ui, list: bee_ui.Rect) {
+    let y = u.input.y
+    let by: f32 = if y < list.y + 14.0 { -5.0 } else if y > list.y + list.h - 14.0 { 5.0 } else { 0.0 }
+    if by != 0.0 {
+        u.scroll_more(by)
+        u.wake_in(0.016)
+    }
+    let onto = m.list.onto
+    if m.list.held != onto {
+        m.list.held = onto
+        m.list.since = u.now
+    }
+    let shut = match onto { .Folder(f) => m.list.shut.contains(f), .Object(i) => m.list.closed.contains(i), _ => false }
+    if !shut { return }
+    let left = OPENS_AFTER - (u.now - m.list.since)
+    if left > 0.0 {
+        u.wake_in((left + 0.01).to_f32())
+        return
+    }
+    match onto { .Folder(f) => { let _ = m.list.shut.remove(f) }, .Object(i) => { let _ = m.list.closed.remove(i) }, _ => {} }
+    m.list.turn += 1
+    u.again = true
 }
 priv fn told_found(m: Model, mut u: bee_ui.Ui, ids: [u64]) {
     let s: view bee_scene.Scene = m.doc.ed.scene
@@ -283,9 +343,17 @@ priv fn name_field(mut m: Model, mut u: bee_ui.Ui, area: u32, at: bee_ui.Rect, o
     }
     if n.fresh { u.type_into("New name") }
     n.fresh = false
+    let tab = u.input.key == bee_ui.TAB || u.input.key == bee_ui.SHIFT_TAB
+    let back = u.input.shift || u.input.key == bee_ui.SHIFT_TAB
     let done = u.field_in(at, "New name", mut n.text, "", false)
     let typed = if done { Option<str>.Some(n.text.trim().clone()) } else { Option<str>.None }
-    if u.types() { m.list.naming = .Some(n) } else { u.again = true }
+    if u.types() { m.list.naming = .Some(n) } else {
+        u.again = true
+        if tab {
+            u.stays()
+            m.list.hop = .Some((of.clone(), back))
+        }
+    }
     .Some(typed)
 }
 /// Two clicks on a name.
@@ -294,20 +362,49 @@ priv fn begin_name(mut m: Model, mut u: bee_ui.Ui, area: u32, of: Called, name: 
     m.list.naming = .Some(Naming { of: of.clone(), text: name.clone(), area })
     u.again = true
 }
-/// Something is dragged over a row: an object goes on the object of the row, or into its folder; a folder goes into its folder.
-priv fn over_row(mut m: Model, mut u: bee_ui.Ui, ground: bee_ui.Rect, folder: u32, object: Option<u64>) {
+/// Something is dragged over a row that begins at `x`: an object goes on the object of the row, or into its folder; a folder goes into its folder.
+/// Near the edges of a row it goes before or after that: `beside` is the object that counts there, and `open`: what is in it follows below.
+priv fn over_row(mut m: Model, mut u: bee_ui.Ui, ground: bee_ui.Rect, x: f32, folder: u32, object: Option<u64>, beside: Option<u64>, open: bool) {
     if m.list.load.is_none() || !ground.has(u.input.x, u.input.y) { return }
+    let part = (u.input.y - ground.y) / ground.h
+    let edge: Option<bool> = if part < EDGE { .Some(false) } else if part > 1.0 - EDGE && !open { .Some(true) } else { .None }
     let good = true
     m.list.onto = .Folder(folder)
     match m.list.load {
-        .Some(.Objects(v)) => if object is .Some(i) {
-            for p in v { if p == i || m.doc.ed.scene.above(i).contains(p) { good = false } }
+        .Some(.Objects(v)) => if edge is .Some(after) && beside is .Some(i) && (object.is_none() || is_kin(m, v, i)) {
+            good = !is_over(m, v, i)
+            m.list.onto = if good { .Beside(i, after) } else { .Nowhere }
+        } else if object is .Some(i) {
+            good = !is_over(m, v, i)
             m.list.onto = if good { .Object(i) } else { .Nowhere }
         } else { good = folder != 0 }
-        .Some(.Folder(f)) => good = folder != 0 && !bee_scene.folder_within(m.doc.ed.scene.folders, folder, f)
+        .Some(.Folder(f)) => if edge is .Some(after) && object.is_none() && beside.is_none() {
+            let around = if m.doc.ed.scene.folder(folder) is .Some(k) { m.doc.ed.scene.folders[k].inside } else { 0u32 }
+            good = folder != f && !(around != 0 && bee_scene.folder_within(m.doc.ed.scene.folders, around, f))
+            m.list.onto = if good { .FolderBeside(folder, after) } else { .Nowhere }
+        } else { good = folder != 0 && !bee_scene.folder_within(m.doc.ed.scene.folders, folder, f) }
         .None => {}
     }
-    if good { u.draw.border(ground, 2.0, 1.5, u.theme.name) }
+    if !good { return }
+    let line: Option<bool> = match m.list.onto { .Beside(_, after) => .Some(after), .FolderBeside(_, after) => .Some(after), _ => .None }
+    if line is .Some(after) {
+        let y = if after { ground.y + ground.h } else { ground.y }
+        u.draw.rect(bee_ui.Rect.new(x + 3.0, y - 1.0, (ground.x + ground.w - x - 6.0).max(0.0), 2.0), 1.0, u.theme.name)
+        u.draw.border(bee_ui.Rect.new(x - 3.0, y - 3.5, 7.0, 7.0), 3.5, 1.5, u.theme.name)
+    } else { u.draw.border(ground, 2.0, 1.5, u.theme.name) }
+}
+/// Whether one of these is that object, or has it hanging on it.
+priv fn is_over(m: Model, ids: [u64], i: u64) -> bool {
+    let above = m.doc.ed.scene.above(i)
+    for p in ids { if p == i || above.contains(p) { return true } }
+    false
+}
+/// Among the parts of a group only its own have an order.
+priv fn is_kin(m: Model, ids: [u64], i: u64) -> bool {
+    let s: view bee_scene.Scene = m.doc.ed.scene
+    if s.objects[i].group.is_empty() { return true }
+    for p in ids { if s.objects[p].group != s.objects[i].group { return false } }
+    true
 }
 /// How many there are, at the right of a name.
 priv fn name_and_count(mut u: bee_ui.Ui, at: bee_ui.Rect, name: str, n: u64, ink: bee_ui.Color) {
@@ -336,6 +433,7 @@ priv fn folder_line(mut m: Model, mut u: bee_ui.Ui, area: u32, id: u32, deep: u6
         if done is .Some(new) && new != name { m.doc.ed.set_folder(id, .Some(new), .None, .None) }
     } else {
         let its = u.line_in(at, ground, "$name##folder", all || m.list.folder == .Some(id))
+        if its.hot { m.peek.at = .Some((.Folder(id), ground)) }
         if u.carries() && m.list.load.is_none() { m.list.load = .Some(.Folder(id)) }
         if its.clicked && m.list.load.is_none() { choose_folder(mut m, u, id, parts) }
         begin_name(mut m, mut u, area, .Folder(id), name)
@@ -351,7 +449,7 @@ priv fn folder_line(mut m: Model, mut u: bee_ui.Ui, area: u32, id: u32, deep: u6
     }
     u.tip("Click: the next colour")
     marks(mut m, mut u, r, name, parts)
-    over_row(mut m, mut u, ground, id, .None)
+    over_row(mut m, mut u, ground, x, id, .None, .None, open && (!parts.is_empty() || m.doc.ed.scene.folders.any({ f => f.inside == id })))
 }
 priv fn pick(mut m: Model, id: u32) {
     m.list.folder = .Some(id)
@@ -387,6 +485,7 @@ priv fn group_line(mut m: Model, mut u: bee_ui.Ui, area: u32, name: str, parts: 
         if done is .Some(new) && m.doc.ed.rename_group(name, new) && m.list.opened.remove(name) { let _ = m.list.opened.insert(new) }
     } else {
         let its = u.line_in(at, ground, "$name##group", all)
+        if its.hot { m.peek.at = .Some((.Group(name.clone()), ground)) }
         if u.carries() && m.list.load.is_none() { m.list.load = .Some(.Objects(parts.to_vec())) }
         if its.clicked && m.list.load.is_none() {
             m.list.folder = .None
@@ -404,7 +503,7 @@ priv fn group_line(mut m: Model, mut u: bee_ui.Ui, area: u32, name: str, parts: 
     fold(mut m, mut u, bee_ui.Rect.new(x - 3.0, r.y, 18.0, r.h), "Open $name", open, .Group(name.clone()))
     u.icon_of(bee_ui.Rect.new(x + 15.0, r.y, 18.0, r.h), .Group, 15.0, u.theme.name)
     marks(mut m, mut u, r, name, parts)
-    over_row(mut m, mut u, ground, m.doc.ed.scene.folder_of(parts[0]), .None)
+    over_row(mut m, mut u, ground, x, m.doc.ed.scene.folder_of(parts[0]), .None, .Some(parts[0]), open)
 }
 /// The picture of an object, and its colour.
 priv fn picture_of(o: bee_scene.Object) -> (bee_ui.Icon, bee_ui.Color) {
@@ -439,6 +538,7 @@ priv fn object_line(mut m: Model, mut u: bee_ui.Ui, area: u32, i: u64, deep: u64
         if done is .Some(new) { m.doc.ed.rename(i, new) }
     } else {
         let its = u.line_in(at, ground, "$name##row", on)
+        if its.hot { m.peek.at = .Some((.Object(i), ground)) }
         if u.carries() && m.list.load.is_none() { m.list.load = .Some(.Objects(if on { m.doc.ed.scene.selected() } else { [i] })) }
         if its.clicked && m.list.load.is_none() { choose_one(mut m, u, i, visible, order) }
         begin_name(mut m, mut u, area, .Object(i), name)
@@ -463,7 +563,7 @@ priv fn object_line(mut m: Model, mut u: bee_ui.Ui, area: u32, i: u64, deep: u64
     // A parent has its arrow where others have their colour; its picture is of that then.
     u.icon_of(bee_ui.Rect.new(x + 17.0, r.y, 18.0, r.h), icon, 15.0, (if open.is_some() { tint.mix(u.theme.text, 0.25) } else { u.theme.text.fade(0.8) }).fade(faint))
     marks(mut m, mut u, r, name, [i])
-    over_row(mut m, mut u, ground, m.doc.ed.scene.folder_of(i), .Some(i))
+    over_row(mut m, mut u, ground, x, m.doc.ed.scene.folder_of(i), .Some(i), if away { .None } else { .Some(i) }, open == .Some(true))
 }
 priv fn choose_one(mut m: Model, u: bee_ui.Ui, i: u64, visible: bool, order: [u64]) {
     m.list.folder = .None
@@ -497,7 +597,9 @@ priv fn show_load(m: Model, mut u: bee_ui.Ui, list: bee_ui.Rect) {
     }
     let to = match m.list.onto {
         .Nowhere => "not here"
-        .Object(i) => s.objects[i].name.clone()
+        .Object(i) => "on ${s.objects[i].name}"
+        .Beside(i, after) => "${if after { "after" } else { "before" }} ${if s.objects[i].group.is_empty() || !is_group_row(m, i) { s.objects[i].name } else { s.objects[i].group }}"
+        .FolderBeside(f, after) => "${if after { "after" } else { "before" }} ${s.name_of_folder(f)}"
         .Folder(f) => if off { "no parent" } else if s.folder(f) is .Some(k) { s.folders[k].name.clone() } else { "no folder" }
         .Below => if off { "no parent" } else { "no folder" }
     }
@@ -511,6 +613,8 @@ priv fn show_load(m: Model, mut u: bee_ui.Ui, list: bee_ui.Rect) {
     u.text_fit(bee_ui.Rect.new(r.x + 8.0, r.y, r.w - 14.0, r.h), text, u.theme.text)
     u.draw.pop_clip()
 }
+/// A group that is shut is one row, by its first part.
+priv fn is_group_row(m: Model, i: u64) -> bool { !m.list.opened.contains(m.doc.ed.scene.objects[i].group) }
 /// What is dragged is let go: over an Outliner it goes where that said, and elsewhere nothing comes of it.
 fn drop_load(mut m: Model, mut u: bee_ui.Ui) {
     if m.list.load.is_none() { return }
@@ -526,8 +630,8 @@ fn drop_load(mut m: Model, mut u: bee_ui.Ui) {
         .Objects(v) => if to is .Object(p) {
             m.doc.ed.drop_on(v, .Some(p))
             let _ = m.list.closed.remove(p)
-        } else if comes_off(m, v, to) { m.doc.ed.drop_on(v, .None) } else { m.doc.ed.drop_in_folder(v, if to is .Folder(f) { f } else { 0 }) }
-        .Folder(f) => {
+        } else if to is .Beside(i, after) { m.doc.ed.drop_beside(v, i, after) } else if comes_off(m, v, to) { m.doc.ed.drop_on(v, .None) } else { m.doc.ed.drop_in_folder(v, if to is .Folder(f) { f } else { 0 }) }
+        .Folder(f) => if to is .FolderBeside(t, after) { m.doc.ed.folder_beside(f, t, after) } else {
             let into = if to is .Folder(t) { t } else if to is .Object(i) { m.doc.ed.scene.folder_of(i) } else { 0u32 }
             if into != f { m.doc.ed.set_folder(f, .None, .None, .Some(into)) }
         }
@@ -544,7 +648,7 @@ priv fn foot(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, r: bee_ui.Rect) {
     let text = m.list.filters.lookup(a.id) ?? ""
     let any = !text.is_empty()
     let wide = r.w > 230.0
-    let left = (r.w - 8.0 - (if wide { 86.0 } else { 0.0 }) - (if any { 26.0 } else { 0.0 })).max(40.0)
+    let left = (r.w - 8.0 - (if wide { 108.0 } else { 0.0 }) - (if any { 26.0 } else { 0.0 })).max(40.0)
     let at = u.slot(left)
     if u.field_in(at, "Find", mut text, "Filter by name", true) { m.list.filters.insert(a.id, text) }
     u.tip("Shows only the objects with this in their names, or that of their group or folder")
@@ -560,9 +664,11 @@ priv fn foot(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, r: bee_ui.Rect) {
         let b = u.slot(42.0)
         if u.button_in(b, "Tidy") { let _ = m.run(u, "folder.tidy") }
         u.tip("Sorts what is in no folder: lights, cameras, and what has the same name but for its number")
-        let c = u.slot(26.0)
-        if u.button_as(c, "New folder", "+") { make_folder(mut m, mut u, a.id) }
+        let c = u.slot(48.0)
+        if u.button_as(c, "New folder", "") { make_folder(mut m, mut u, a.id) }
         u.tip("A new folder, with what is selected in it; or in the folder that was clicked last")
+        u.icon_of(bee_ui.Rect.new(c.x + 5.0, c.y, 20.0, c.h), .Folder, 16.0, u.theme.name)
+        u.icon_of(bee_ui.Rect.new(c.x + 25.0, c.y, 18.0, c.h), .Plus, 13.0, u.theme.text)
     }
     u.end_panel()
 }
@@ -602,11 +708,16 @@ fn folder_items(m: Model, mut u: bee_ui.Ui, now: Option<u32>) -> Option<u32> {
     to
 }
 const FOLDER: str = "folder"
+const LISTED: str = "listed"
 const INTO: str = "folders"
 /// The menu of a folder, and that of the folders to go to.
 fn folder_menus(mut m: Model, mut u: bee_ui.Ui) {
     if u.popup(FOLDER) {
         if m.list.folder is .Some(id) && m.doc.ed.scene.folder(id) is .Some(k) { of_folder(mut m, mut u, id, m.doc.ed.scene.folders[k].clone()) }
+        u.end_menu()
+    }
+    if u.popup(LISTED) {
+        of_list(mut m, mut u)
         u.end_menu()
     }
     if u.popup(INTO) {
@@ -622,6 +733,11 @@ fn folder_menus(mut m: Model, mut u: bee_ui.Ui) {
         u.end_menu()
     }
 }
+/// The one under the pointer, or the first one that there is, or 0.
+fn outliner_here(m: Model) -> u32 {
+    for a in m.desk.shown { if a.id == m.desk.here && a.kind == OUTLINER { return a.id } }
+    outliner_shown(m)
+}
 /// The first one that there is, or 0.
 priv fn outliner_shown(m: Model) -> u32 {
     for a in m.desk.shown { if a.kind == OUTLINER { return a.id } }
@@ -633,11 +749,12 @@ priv fn of_folder(mut m: Model, mut u: bee_ui.Ui, id: u32, f: bee_files.Folder) 
     for a in m.desk.shown { if a.id == m.desk.here && a.kind == OUTLINER { here = a.id } }
     u.group(f.name)
     u.picture(.Edit)
-    if u.item("Rename##folder", "") { m.list.naming = .Some(Naming { of: .Folder(id), text: f.name.clone(), area: here }) }
+    if u.item("Rename##folder", RENAME_KEY) { m.list.naming = .Some(Naming { of: .Folder(id), text: f.name.clone(), area: here }) }
     u.picture(.Select)
     if u.item("Select what is in it", "") { choose_folder(mut m, u, id, m.doc.ed.scene.in_folder(id)) }
     u.picture(.Plus)
     if u.item("New folder in it", "") { make_folder(mut m, mut u, here) }
+    if u.item("Sort by name##folder", "") { let _ = m.run(u, "folder.sort name=${bee_commands.quoted(f.name)}") }
     if f.inside != 0 && u.item("Out of its folder", "") { m.doc.ed.set_folder(id, .None, .None, .Some(0)) }
     u.group("In the film")
     let role: Option<u32> = if m.doc.ed.scene.role_of(id) is .Some(k) { .Some(m.doc.ed.scene.movie.roles[k].kind) } else { .None }
@@ -651,4 +768,29 @@ priv fn of_folder(mut m: Model, mut u: bee_ui.Ui, id: u32, f: bee_files.Folder) 
     u.picture(.Trash)
     if u.item("Remove folder", "") { m.doc.ed.remove_folder(id) }
     u.tip("What is in it stays, one folder up")
+    if u.item("Delete with all in it", "") { let _ = m.run(u, "folder.remove name=${bee_commands.quoted(f.name)} contents=true") }
+    u.tip("The folder, the folders in it and every object in them. Ctrl+Z brings them back")
+}
+/// The menu of the list itself, under the right button where there is no row.
+priv fn of_list(mut m: Model, mut u: bee_ui.Ui) {
+    u.picture(.Plus)
+    if u.item("New folder##list", "") { make_folder(mut m, mut u, outliner_here(m)) }
+    u.group("")
+    if u.item("Sort by name", "") { let _ = m.run(u, "folder.sort") }
+    u.tip("The whole list, also what is in folders. Dragging puts single rows elsewhere")
+    if u.item("Tidy##list", "") { let _ = m.run(u, "folder.tidy") }
+    u.tip("Sorts what is in no folder: lights, cameras, and what has the same name but for its number")
+    u.group("")
+    if u.item("Open all", "") {
+        m.list.shut.clear()
+        m.list.closed.clear()
+        m.list.turn += 1
+    }
+    if u.item("Shut all", "") {
+        for f in m.doc.ed.scene.folders { let _ = m.list.shut.insert(f.id) }
+        m.list.turn += 1
+    }
+    u.group("")
+    if u.item_if("Preview pictures", if m.peek.on { "✓" } else { "" }, true, false) { m.peek.on = !m.peek.on }
+    u.tip("A picture of what the pointer rests on")
 }
