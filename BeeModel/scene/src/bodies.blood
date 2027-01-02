@@ -50,9 +50,68 @@ priv fn lumps_far(all: [Blob], p: Vec3) -> f32 {
     for l in all { d = if l.cuts { -melted(-d, lump_far(l, p), l.soft) } else { melted(d, lump_far(l, p), l.soft) } }
     d
 }
-/// Which way is out.
-priv fn lump_out(all: [Blob], p: Vec3, e: f32) -> Vec3 {
-    at3(lumps_far(all, at3(p.x + e, p.y, p.z)) - lumps_far(all, at3(p.x - e, p.y, p.z)), lumps_far(all, at3(p.x, p.y + e, p.z)) - lumps_far(all, at3(p.x, p.y - e, p.z)), lumps_far(all, at3(p.x, p.y, p.z + e)) - lumps_far(all, at3(p.x, p.y, p.z - e))).times(0.5 / e)
+/// Eight places at once: the same numbers to the last bit, as each step is the same one.
+@derive(Copy)
+priv struct Octet { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8> }
+@inline(always) priv fn all8(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+@inline(always) priv fn lesser8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(b < a, b, a) }
+@inline(always) priv fn greater8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(b > a, b, a) }
+@inline(always) priv fn long8(x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.sqrt(x * x + y * y + z * z) }
+/// As `lump_far`.
+@inline(always) priv fn lump_far8(l: Blob, at: Octet) -> simd<f32, 8> {
+    let no = all8(0.0)
+    let one = all8(1.0)
+    let px = at.x - all8(l.a.x)
+    // Not shorter: what is added and taken away again leaves its mark in the last bit.
+    let py = (all8(l.a.y) + (at.y - all8(l.a.y)) / all8(l.flat)) - all8(l.a.y)
+    let pz = at.z - all8(l.a.z)
+    let d = match l.sort {
+        .Limb => {
+            let along = l.b.minus(l.a)
+            let (ax, ay, az) = (all8(along.x), all8(along.y), all8(along.z))
+            let t = lesser8(one, greater8(no, (px * ax + py * ay + pz * az) / all8(greater(1.0e-12, along.dot(along)))))
+            long8(px - ax * t, py - ay * t, pz - az * t) - (all8(l.ra) + all8(l.rb - l.ra) * t)
+        }
+        .Ball => {
+            let (bx, by, bz) = (all8(l.b.x), all8(l.b.y), all8(l.b.z))
+            let (ux, uy, uz) = (px / bx, py / by, pz / bz)
+            let w = long8(ux / bx, uy / by, uz / bz)
+            let u = long8(ux, uy, uz)
+            std.simd.f32x8.select(w < all8(1.0e-6), all8(-l.b.x.min(l.b.y).min(l.b.z)), u * (u - one) / w)
+        }
+        .Block => {
+            let ra = all8(l.ra)
+            let qx = std.simd.f32x8.abs(px) - all8(l.b.x) + ra
+            let qy = std.simd.f32x8.abs(py) - all8(l.b.y) + ra
+            let qz = std.simd.f32x8.abs(pz) - all8(l.b.z) + ra
+            long8(greater8(no, qx), greater8(no, qy), greater8(no, qz)) + lesser8(no, greater8(greater8(qx, qy), qz)) - ra
+        }
+    }
+    d * all8(lesser(1.0, l.flat))
+}
+/// As `melted`.
+@inline(always) priv fn melted8(a: simd<f32, 8>, b: simd<f32, 8>, soft: f32) -> simd<f32, 8> {
+    if soft <= 0.0 { return lesser8(a, b) }
+    let h = greater8(all8(0.0), all8(soft) - std.simd.f32x8.abs(a - b)) / all8(soft)
+    lesser8(a, b) - h * h * all8(soft) * all8(0.25)
+}
+/// As `lumps_far`.
+priv fn lumps_far8(all: [Blob], p: Octet) -> [f32; 8] {
+    let d = all8(1.0e9)
+    for l in all {
+        let far = lump_far8(l, p)
+        d = if l.cuts { std.simd.f32x8.neg(melted8(std.simd.f32x8.neg(d), far, l.soft)) } else { melted8(d, far, l.soft) }
+    }
+    d.to_array()
+}
+/// How far a place is from the outside, and which way is out.
+priv fn lump_out(all: [Blob], p: Vec3, e: f32) -> (f32, Vec3) {
+    let d = lumps_far8(all, Octet {
+        x: std.simd.f32x8.from_array([p.x + e, p.x - e, p.x, p.x, p.x, p.x, p.x, p.x])
+        y: std.simd.f32x8.from_array([p.y, p.y, p.y + e, p.y - e, p.y, p.y, p.y, p.y])
+        z: std.simd.f32x8.from_array([p.z, p.z, p.z, p.z, p.z + e, p.z - e, p.z, p.z])
+    })
+    (d[6], at3(d[0] - d[1], d[2] - d[3], d[4] - d[5]).times(0.5 / e))
 }
 /// Where the front is, looked at from there: along Y, from -Y. The same depth as the middle if nothing is there.
 priv fn face_at(all: [Blob], x: f32, z: f32) -> Vec3 {
@@ -149,10 +208,19 @@ priv fn fars_in(r: Room, b: Blocks) -> Vec<f32> {
         while x < r.n[0] {
             let k = b.nth(x, y, z)
             let end = std.num.min(x + CELLS_TOGETHER, r.n[0])
-            while x < end {
-                far.push(if b.within[k] { -1.0 } else { lumps_far(b.near[k], blob_spot(r, x, y, z)) })
-                x += 1
+            if b.within[k] || b.near[k].is_empty() {
+                while x < end {
+                    far.push(if b.within[k] { -1.0 } else { 1.0e9 })
+                    x += 1
+                }
+                continue
             }
+            let p = blob_spot(r, x, y, z)
+            let xs: [f32; 8] = [0.0; 8]
+            for i in 0..8u64 { xs[i] = blob_spot(r, x + i, y, z).x }
+            let d = lumps_far8(b.near[k], Octet { x: std.simd.f32x8.from_array(xs), y: all8(p.y), z: all8(p.z) })
+            for i in 0..end - x { far.push(d[i]) }
+            x = end
         }
     } }
     far
@@ -188,10 +256,10 @@ priv fn points_in(blocks: Blocks, r: Room, far: [f32]) -> (Vec<u32>, Vec<Vec3>) 
         let all: [Blob] = blocks.near[blocks.nth(x, y, z)]
         // Right onto the outside, but not out of its cell.
         for _ in 0..2 {
-            let g = lump_out(all, p, r.cell * 0.05)
+            let (d, g) = lump_out(all, p, r.cell * 0.05)
             let k = g.dot(g)
             if k < 0.01 { break }
-            let step = g.times(lumps_far(all, p) / k)
+            let step = g.times(d / k)
             p = p.minus(if step.length() > r.cell * 0.4 { step.unit().times(r.cell * 0.4) } else { step })
         }
         has[nth_in(r, x, y, z)] = points.len().to_u32()
