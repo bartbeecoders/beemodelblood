@@ -51,6 +51,26 @@ rain="$(loud 0.5)"; snow="$(loud 3.5)"; storm="$(loud 6.5)"; room="$(loud 9.5)"
 ((storm > rain && rain > room * 5 / 4 && room > 100 && snow < rain)) || fail "it sounds wrong: $rain rain, $snow snow, $storm storm, $room in the kitchen"
 echo "ok: rain is heard ($rain), a storm more ($storm), and less in the kitchen ($room)"
 
+# Lightning: from the panel and by a command, a flash in the view for a moment, and thunder after it, the same each time.
+said="$(do_it --size 1280x1500 --do 'wait 1; run render.weather kind=Storm; run render.lightning amount=0; run time.go to=30; run app.tab name=Render; wait 1; reveal "Loudness of it"; reveal "Strike at this frame"; click Strike at this frame; wait 1; dump; click Without the one at 30; wait 1; run render.lightning')"
+has 'slider "Lightning"'; has 'button "Without the one at 30"'; has 'No lightning strikes'
+said="$(do_it storm --size 900x700 --do 'wait 1; run shot.go name=Lightning; run time.go to=35; bench 2; shot before.ppm; run time.go to=36; bench 2; shot flash.ppm; run time.go to=70; bench 2; shot after.ppm')"
+all=(0.1 0.35 0.6 0.7)
+before="$(light before.ppm "${all[@]}")"; flash="$(light flash.ppm "${all[@]}")"; after="$(light after.ppm "${all[@]}")"
+((flash > before * 3 / 2 && flash > after * 3 / 2)) || fail "no flash: $before, $flash and then $after"
+said="$(do_it storm --do "run render.film path=$HOME/one.wav")"; mv one.wav all.wav
+quiet="$(loud 0.4)"; roll="$(loud 2.9)"
+((roll > quiet * 5 / 4)) || fail "no thunder: $quiet, and then $roll"
+echo "ok: lightning lights the view ($before, $flash, $after), and thunder follows ($quiet, $roll)"
+
+# Prints in the snow: as many at a frame however it is reached. And drops that run down the window of the kitchen.
+said="$(do_it storm --size 900x700 --do 'wait 1; run shot.go name=Snow; run time.go to=340; bench 2; shot p1.ppm; run time.go to=180; bench 2; shot p2.ppm; run time.go to=340; bench 2; shot p3.ppm')"
+cmp -s p1.ppm p3.ppm || fail "frame 340 has other prints the second time: $said"
+! cmp -s p1.ppm p2.ppm || fail "nobody walks in the snow: $said"
+said="$(do_it weather --size 900x700 --do 'wait 1; run shot.go name="In the kitchen"; run time.go to=220; bench 2; shot k1.ppm; run time.go to=280; bench 2; shot k2.ppm')"
+! cmp -s k1.ppm k2.ppm || fail "nothing runs down the window: $said"
+echo "ok: feet leave the same prints each time, and drops run down a window"
+
 if command -v ffmpeg >/dev/null; then
     small='run render.set width=320 height=180 samples=16 noise=0'
     go='run shot.go name=Snow; run time.go to=100'

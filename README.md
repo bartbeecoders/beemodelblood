@@ -248,8 +248,10 @@ is too steep for them, on which material of the ground, how far from each other,
 Nothing grows through a bench, a house or a path: a copy only stands where it has room. Nothing grows either where somebody walks by an action. What moves isn't in the way. Small flowers do
 grow under a bench that is high enough.
 
+Where a wind blows, as in this sample, grass and flowers bend with it, and waves go over the meadow. Sway, in Modifiers, Scatter, says how much: 1 is as grass does, 0 not at all, and things without stalks stand still from the start.
+
 All copies share one mesh, so 10,000 of them turn smoothly in the view, and a file keeps only the numbers. GLB and USDZ files have the mesh once too; OBJ, STL, STEP and 3MF files have each copy in full.
-Apply, in Modifiers, makes an object of each copy, to move it by itself. Not yet: painting where they grow, several things in one Scatter, and grass that bends in the wind by itself.
+Apply, in Modifiers, makes an object of each copy, to move it by itself. Not yet: painting where they grow, and several things in one Scatter.
 
 In scripts: `run object.scatter on=Meadow like="Tall grass" count=10000`, `run object.scatter on=Meadow what=Stone count=50 upright=0 sizes=0.6`. `run object.scatter on=Meadow count=500` changes the last one.
 
@@ -660,9 +662,35 @@ by itself from what falls. Wind is in metres a second, and flags, hair and cloth
 
 What falls is made anew for each frame around whoever looks, near drops small and far ones larger and fewer. Each drop has its place in the world, so a camera moves through them, and a frame always looks the same. A map of how high everything is, seen from above and 80 metres
 wide, says what is under a roof: there nothing falls, and nothing gets wet or white. A folder in which two things or more have a name that ends in "wall" is a room, and has a roof for the weather though it has none to be seen. A shot that shows only rooms is dry, and hears the rain muffled.
-Characters get a little wet, but snow doesn't lie on them. In `View` and `Draft` puddles mirror only the sky; final pictures show the houses in them.
+Skin gets a little wet, clothes and hair darker and darker in the rain, and white from above in the snow: after about a quarter of a minute they are as they get. In `View` and `Draft` puddles mirror only the sky; final pictures show the houses in them.
 
 In a script that is `run render.weather kind=Snow amount=1.5 lying=0.9 wind=3 toward=90`, `run render.weather off=true`, `run shot.set name=Home weather=Storm falls=1` and `run key.insert name=Weather what=Amount value=0 frame=1`. `./run.sh weathers` tests all this.
+
+Rain runs down the glass of windows, also those of a room that is seen from inside, as in the kitchen: drops that sit there, and some that run down and leave a wet way. That holds for glass and for the windows of the library.
+
+`./run.sh storm` opens a night with lightning, and a walk through the snow. A storm has lightning by itself: a flash that lights the whole scene, its bolt in the sky, and the thunder, which comes 3 seconds later for each kilometre, sharp when it is near, a low roll when it is far, and muffled in a room.
+Properties, Render, Weather has Lightning, how much there is, and Chance of it, a number that has it strike at other times. Each strike is the same every time. Strike at this frame puts one where the camera looks. Two are never nearer to each other than a second and a half, and one
+shines up twice at most, since faster flashes are dangerous for some who see them. Until the weather is a storm, rain and snow have none.
+
+Feet leave prints in lying snow, where each came down, worked out from what somebody does: a frame has the same ones however it is reached. Snow that goes on falling fills them again in a minute and a half. In a cartoon they are flat spots, and a bolt is a broad zigzag.
+
+In a script that is `run render.lightning at=96 toward=110 far=700`, `run render.lightning at=96 off=true`, `run render.lightning amount=1.5 seed=4`, and `run render.lightning` tells when it strikes. Not yet: tyres and things that fall leave no prints, and wet clothes dry at once when the shot changes to one without rain.
+
+### Solid letters
+
+`./run.sh letters` opens two shots: a title whose letters fall one after the other and bounce, and a shop with its name above it, a number on its door, and a window that says "Fresh honey", or "Verse honing" when the film is shown in Dutch. Space plays them, and F12 makes a picture.
+
+Add, Text puts a word in the scene, upright and to be read from the front (-Y), on the line that its letters stand on. Properties, Object, Text has its values: the words, of which Enter begins another line, the font, how high a capital letter is, how thick the letters are, how far their
+edges are rounded, and the space between letters and between lines, where 1 is as the font has it. Font has Titan One, Balsamiq Sans and Liberation Sans, which come with BeeModel, then all TrueType and OpenType fonts of your computer, and Open a font… takes one from a file.
+The font goes along in the .bee file, so the words can be changed where nobody has it; if its maker forbids that, only its name does, and the shapes stay. Letters that it lacks come from the other fonts of BeeModel. Letters that run into each other, as in handwriting, become one shape.
+
+What comes of it is an ordinary mesh. After you shaped it by hand other words would undo that, so the panel has only Make it anew then. Letters apart makes an object of each letter, in a folder, which can still get another font or thickness. Let them fall does the same, and has each fall
+4 frames after the one before it, from the frame that is shown; what they fall on needs physics of the kind Passive. Letters that push each other as they fall need more space between them.
+
+If the film is in several languages, the words are in its list of what there is to translate, unless they are only a number. What you type in Properties is for the language that is shown.
+
+In a script that is `run object.add kind=Text words="The End" high=1 thick=0.3 edges=0.03 font="Balsamiq Sans"`, `run letters.set words="Fin" space=1.1 lines=0.9 align=Left`, `run letters.apart fall=true every=4 bounce=0.5`, `run letters.fonts with=serif`, `run file.font path=my.ttf`, and
+`run language.tell name=Dutch of=Letters object="The End" words="Einde"`. `./run.sh lettering` tests all this.
 
 ### Landscapes
 
@@ -676,6 +704,15 @@ Its colours are nodes that go by height and slope, and follow when its height ch
 
 In a script that is `run terrain.add kind=Hills size=200,200 height=30 seed=4`, `run terrain.add kind=Backdrop around=Street`, `run terrain.set lake=12 look=Autumn`, `run terrain.height at=12,-4`, and `run terrain.put deep=0.05`, which stands what is selected on it. `./run.sh lands` tests all this.
 
+`./run.sh valley` opens a wooded valley: a river finds its way into a lake, and a car drives through the wood and over a bridge. Space plays it.
+
+With a landscape selected, Properties, Object, Roads, rivers and a wood has three buttons. River… waits for a click where it begins: it goes down from there by itself, digs its bed, and ends in the lake or at the edge. Road… waits for clicks along its way, and Enter or the right button ends it:
+the ground under it is made even, without what was shaped by hand beside it being lost, and where it meets a river it gets a bridge. A wood has an amount, and its kinds of trees: more grow in valleys, none on steep rock, in water or on roads.
+
+Roads and rivers are ordinary paths: Change points moves them, and the land follows; Object, Go along a path has a car or somebody follow them; Modifiers, Road or River has how wide they are, the look of a road, and how deep a river is. Trees far away are shown in a simpler shape, so that the view turns smoothly.
+
+In a script that is `run terrain.river from=40,60 wide=6`, `run terrain.road points="-60,0 0,10 60,5" wide=5 look=Asphalt`, or `path=Road` for a path that is there, and `run terrain.forest amount=0.5 kinds=Spruce,Birch seed=3`. The same seed gives the same wood and the same river.
+
 ### Fur, hair and grass
 
 `./run.sh fur` opens two shots: a dog, a cat and a girl with hair on a lawn, and a plush bear and a cat on a carpet. Space plays them, and F12 makes a picture with all strands.
@@ -684,6 +721,7 @@ Select an object, and Add modifier, Fur, in Properties, Modifiers lets fur grow 
 stick together and curl, where they lean, and how much of them has another colour at the tips. Material slot lets it grow on one material only, and Only on top where the shape looks up, as grass does. An object can have several. The strands have the colour of the skin under them, its picture too.
 
 Fur goes along with bones, cloth and soft bodies: each strand stays at its place on the skin, and it has the same strands in each frame, so nothing flickers. Another Seed gives others. The strands are made when they are shown, so a file keeps only the values.
+A wind moves them: long and soft strands bend far, short and stiff ones little. Sway says how much, 0 not at all; plush and carpet begin with that.
 The 3D view shows up to 30,000 strands on an object, and 3,500 on one that bends, which are broader for that; a picture has up to 200,000. In a cartoon the line of ink goes around the animal and not around each strand.
 
 Measured on 4 cores of a cloud computer without a graphics card, at 1280 × 720 with 16 samples, from the command to the picture:
@@ -697,7 +735,7 @@ In a film at 960 × 540 a frame of the lawn took 15 s with fur and 4 s without, 
 
 In a script that is `run fur.add who=Bruno look=Fur length=0.05 tips=0.35 color=0.95,0.7,0.4`, which finds the parts of a character by itself, `run fur.add name=Lawn look=Grass top=true`, `run fur.set name=Lawn length=0.12` and `run fur.remove who=Bruno`. `./run.sh furs` tests all this.
 
-Not yet: wind doesn't move fur, files for other programs leave the strands out, and where it grows can't be painted.
+Not yet: files for other programs leave the strands out, and where it grows can't be painted.
 
 ### Drafts
 
