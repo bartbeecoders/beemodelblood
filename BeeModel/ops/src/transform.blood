@@ -38,6 +38,20 @@ pub struct Transform {
     pub middle: bee_scene.Vec3
     pub shift: bool = false
     pub ctrl: bool = false
+    /// The magnet: what moves snaps, and Ctrl leaves it free; without it, Ctrl snaps. `onto`: to what, or else to steps. `lies`: on a face it lies flat.
+    magnet: bool = false
+    onto: Option<bee_scene.Hold> = .None
+    lies: bool = false
+    /// What it holds on to now, and what that is called.
+    pub caught: Option<bee_scene.Caught> = .None
+    priv called: str = ""
+    /// The turn that lays it flat there.
+    priv lean: Option<(bee_scene.Vec3, f32)> = .None
+    /// Where all its points were; and the one that the pointer took it by, once that was looked for.
+    priv body: Vec<bee_scene.Vec3> = []
+    priv grip: Option<bee_scene.Vec3> = .None
+    priv gripped: bool = false
+    priv there: Option<bee_scene.Magnet> = .None
     /// It belongs with the step before it: they are undone as one.
     pub joins: bool = false
     priv items: Vec<Item> = []
@@ -73,7 +87,7 @@ pub fn Transform.new(way: Way, s: bee_scene.Scene, ids: [u64], x: f32, y: f32) -
         if s.active == .Some(i) { lead = items.len() }
         items.push(Item { id: i, was: s.stand(i), own: s.objects[i].own() })
     }
-    Transform { items, lead, ..plain_transform(way, s.middle(ids), x, y) }
+    Transform { items, lead, body: s.body(s.with_children(ids)), ..plain_transform(way, s.middle(ids), x, y) }
 }
 priv fn plain_transform(way: Way, middle: bee_scene.Vec3, x: f32, y: f32) -> Transform { Transform { way, name: way.name(), middle, start: (x, y), real: (x, y), slow: (x, y), value: rest(way) } }
 /// All points of a mesh, with how far each is from the nearest of these in the scene. The nearest are first.
@@ -90,6 +104,7 @@ priv fn point_transform(way: Way, s: bee_scene.Scene, i: u64, points: [u32], rea
     let was: Vec<(u32, bee_scene.Vec3, f32)> = if reach.is_some() { all_from(s, i, points) } else { [(p, s.meshes[s.objects[i].mesh].point_at(p), 0.0) for p in points] }
     let t = plain_transform(way, middle_of(to, [w.1 for w in was if w.2 == 0.0]), x, y)
     t.reach = reach
+    t.body = [to.point(w.1) for w in was if w.2 == 0.0]
     t.part = .Some(Part { object: i, to, back, was })
     .Some(t)
 }
@@ -137,6 +152,7 @@ fn Transform.widen(mut t: Transform, mut s: bee_scene.Scene, reach: f32) -> Opti
     let on = t.reach.is_none()
     if on { p.was = all_from(s, p.object, [w.0 for w in p.was]) }
     t.reach = if on { .Some(reach) } else { .None }
+    t.there = .None
     t.part = .Some(p)
     .Some(on)
 }
@@ -164,6 +180,9 @@ pub fn Transform.become(mut t: Transform, way: Way) {
     if t.name == t.way.name() { t.name = way.name() }
     t.frame = .None
     t.way = way
+    t.gripped = false
+    t.caught = .None
+    t.lean = .None
     t.lock = .None
     t.own = false
     t.start = t.real
@@ -380,13 +399,112 @@ priv fn wanted(t: Transform, eye: bee_scene.Sight) -> bee_scene.Vec3 {
         if t.way == .Scale && t.typed[1].is_empty() && t.typed[2].is_empty() && sum_of(t.typed[0]) is .Some(v) { for i in f { out = out.with(i, v) } }
         return out
     }
-    let .Some(v) = pointed(t, eye) else { return t.value }
+    let free = pointed(t, eye)
+    if t.caught is .Some(h) { return toward(t, h, free ?? t.value) }
+    let .Some(v) = free else { return t.value }
     if !(v.length() < 1.0e6) { return t.value }
-    if !t.ctrl { return v }
+    if !t.steps() { return v }
     let step: f32 = match t.way { .Move => (if t.sheet.is_some() { 0.125f32 } else { 1.0f32 }) * (if t.shift { 0.1f32 } else { 1.0f32 }), .Rotate => if t.shift { 1.0 } else { 5.0 }, .Scale | .Inset | .Bevel | .Slide | .Ring | .Knife => if t.shift { 0.01 } else { 0.1 } }
     bee_scene.Vec3.new(snapped(v.x, step), snapped(v.y, step), snapped(v.z, step))
 }
 priv fn snapped(v: f32, step: f32) -> f32 { (v / step).round() * step }
+/// It goes by whole steps. The magnet is for the scene, and not for a map.
+priv fn Transform.steps(t: Transform) -> bool {
+    if t.sheet.is_some() || !t.way.is_free() { return t.ctrl }
+    if t.onto.is_none() { t.magnet != t.ctrl } else { t.ctrl && t.way != .Move }
+}
+/// It holds on to what is near.
+priv fn Transform.seeks(t: Transform) -> bool { t.onto.is_some() && t.way == .Move && t.sheet.is_none() && t.magnet != t.ctrl && !is_typed(t) }
+/// How near, in points of the view.
+priv const GRASP: f32 = 14.0
+/// Finds what is near the pointer to hold on to. `through`: also what is hidden.
+fn Transform.look_for(mut t: Transform, s: bee_scene.Scene, eye: bee_scene.Sight, through: bool) {
+    t.caught = .None
+    t.lean = .None
+    let .Some(what) = t.onto else { return }
+    if !t.seeks() { return }
+    if !t.gripped {
+        t.gripped = true
+        t.grip = .None
+        let best = (GRASP * 0.7, 0.0f32)
+        for p in t.body { if eye.pixel(p) is .Some(d) {
+            let off = apart(d, t.start)
+            let deep = -p.dot(eye.axes.back)
+            // Of those behind each other the nearest to the eye.
+            if off < best.0 - 1.0 || (off <= best.0 + 1.0 && t.grip.is_some() && deep < best.1) {
+                best = (off, deep)
+                t.grip = .Some(p)
+            }
+        } }
+    }
+    let fits = if t.there is .Some(n) { n.fits(eye) } else { false }
+    if !fits {
+        let part: Option<(u64, Vec<u32>)> = if t.part is .Some(p) { .Some((p.object, [w.0 for w in p.was if t.reach.is_none() || w.2 < (t.reach ?? 0.0)])) } else { .None }
+        let moving = if part.is_some() { [] } else { s.with_children([i.id for i in t.items]) }
+        t.there = .Some(bee_scene.Magnet.of(s, eye, moving, part))
+    }
+    if t.there is .Some(n) { t.caught = n.seek(t.real.0, t.real.1, GRASP, what, through) }
+    let .Some(h) = t.caught else { return }
+    t.called = s.objects[h.of].name.clone()
+    if t.lies && t.part.is_none() && h.out is .Some(n) {
+        let own = bee_scene.Stand { at: bee_scene.Vec3.zero(), turn: t.items[t.lead].was.turn, scale: rest(.Scale) }.place()
+        t.lean = bee_scene.lying([own.direction(bee_scene.Vec3.axis(0)), own.direction(bee_scene.Vec3.axis(1)), own.direction(bee_scene.Vec3.axis(2))], n)
+    }
+}
+/// How far it goes in the scene by these numbers.
+priv fn in_scene(t: Transform, item: u64, v: bee_scene.Vec3) -> bee_scene.Vec3 {
+    if t.lock == .None { return v }
+    let by = bee_scene.Vec3.zero()
+    for a in 0..3 { by = by.plus(axis(t, item, a).times(v.get(a))) }
+    by
+}
+/// As far as it takes to get there, along what it is locked to: with all of it on the side of a face that the eye sees and the nearest of
+/// it on that; or with the point that it was taken by, or else the one that is nearest there, on a point or an edge.
+priv fn toward(t: Transform, h: bee_scene.Caught, free: bee_scene.Vec3) -> bee_scene.Vec3 {
+    let axes: [bee_scene.Vec3; 3] = [axis(t, t.lead, 0), axis(t, t.lead, 1), axis(t, t.lead, 2)]
+    let on: [bool; 3] = [true; 3]
+    for a in 0..3 { on[a] = match t.lock { .None => true, .Axis(b) => a == b, .Plane(b) => a != b } }
+    let d = bee_scene.Vec3.zero()
+    if h.out is .Some(n) {
+        let r = if t.lean is .Some(l) { bee_scene.Mat4.turned(l.0, l.1) } else { bee_scene.Mat4.identity() }
+        let low = std.f32.INFINITY
+        for p in t.body { low = low.min(r.direction(p.minus(t.middle)).dot(n)) }
+        if !low.is_finite() { low = 0.0 }
+        d = h.at.minus(t.middle.plus(n.times(low)))
+        if t.lock == .None { return d }
+        // Only along those axes, but still onto the face, if they lead there.
+        let out = bee_scene.Vec3.zero()
+        let miss = d.dot(n)
+        let much: f32 = 0.0
+        for a in 0..3 { if on[a] {
+            let k = axes[a].dot(n)
+            out = out.with(a, d.dot(axes[a]))
+            miss -= d.dot(axes[a]) * k
+            much += k * k
+        } }
+        if much > 0.0025 { for a in 0..3 { if on[a] { out = out.with(a, out.get(a) + axes[a].dot(n) * miss / much) } } }
+        return out
+    }
+    let from = t.grip
+    if from.is_none() {
+        let by = in_scene(t, t.lead, free)
+        let least = std.f32.INFINITY
+        for p in t.body {
+            let w = h.at.minus(p.plus(by))
+            let far = w.dot(w) * 1.0e-3
+            for a in 0..3 { if on[a] { far += w.dot(axes[a]) * w.dot(axes[a]) } }
+            if far < least {
+                least = far
+                from = .Some(p)
+            }
+        }
+    }
+    d = h.at.minus(from ?? t.middle)
+    if t.lock == .None { return d }
+    let out = bee_scene.Vec3.zero()
+    for a in 0..3 { if on[a] { out = out.with(a, d.dot(axes[a])) } }
+    out
+}
 /// Puts the objects where the pointer, or what was typed, says: from where they were, each time.
 pub fn Transform.apply(mut t: Transform, mut s: bee_scene.Scene, eye: bee_scene.Sight) {
     t.value = wanted(t, eye)
@@ -408,15 +526,11 @@ pub fn Transform.apply(mut t: Transform, mut s: bee_scene.Scene, eye: bee_scene.
         s.objects[i.id].at = i.own.at
         s.objects[i.id].turn = i.own.turn
         s.objects[i.id].scale = i.own.scale
-        if v == rest(t.way) { continue }
+        if v == rest(t.way) && t.lean.is_none() { continue }
         s.stand_at(i.id, match t.way {
             .Move => {
-                let by = v
-                if t.lock != .None {
-                    by = bee_scene.Vec3.zero()
-                    for a in 0..3 { by = by.plus(axis(t, k, a).times(v.get(a))) }
-                }
-                bee_scene.Stand { at: i.was.at.plus(by), ..i.was }
+                let was = if t.lean is .Some(l) { turned(i.was, bee_scene.Mat4.turned(l.0, l.1), t.middle) } else { i.was }
+                bee_scene.Stand { at: was.at.plus(in_scene(t, k, v)), ..was }
             }
             .Rotate => turned(i.was, bee_scene.Mat4.turned(if t.lock is .Axis(a) { axis(t, k, a) } else { eye.axes.back.times(-1.0) }, v.x), t.middle)
             _ => scaled(i.was, v, t.own, t.middle)
@@ -439,11 +553,9 @@ fn Transform.as_order(t: Transform, edits: bool, eye: bee_scene.Sight, made: str
     if t.own && t.items.len() > 1 { return .None }
     let near = if t.reach is .Some(r) && edits { " reach=$r" } else { "" }
     if t.way == .Move {
-        let by = v
-        if t.lock != .None {
-            by = bee_scene.Vec3.zero()
-            for a in 0..3 { by = by.plus(axis(t, 0, a).times(v.get(a))) }
-        }
+        // It was turned too, which no command does in one.
+        if t.lean.is_some() { return .None }
+        let by = in_scene(t, 0, v)
         let by = "by=${by.x},${by.y},${by.z}"
         if t.name == "Extrude" { return .Some(if t.frame.is_some() && t.lock == .Axis(2) { "mesh.extrude along=${v.z}" } else { "mesh.extrude $by" }) }
         if t.name == "Duplicate" { return .Some("mesh.duplicate $by") }
@@ -485,8 +597,7 @@ priv fn places_of(t: Transform, p: Part, eye: bee_scene.Sight) -> Vec<(u32, bee_
     let axes: [bee_scene.Vec3; 3] = [axis(t, 0, 0), axis(t, 0, 1), axis(t, 0, 2)]
     match t.way {
         .Move => {
-            let by = if t.lock == .None { v } else { axes[0].times(v.x).plus(axes[1].times(v.y)).plus(axes[2].times(v.z)) }
-            let d = p.back.direction(by)
+            let d = p.back.direction(in_scene(t, 0, v))
             moved_points(p.was, t.reach, d)
         }
         .Rotate => turned_points(p.was, t.reach, p.to, p.back, if t.lock is .Axis(a) { axes[a] } else { eye.axes.back.times(-1.0) }, v.x, t.middle)
@@ -558,6 +669,7 @@ pub fn Transform.says(t: Transform) -> str {
         out.push("   narrower where there is no room")
         break
     } } }
+    if t.caught is .Some(h) { out.push("   on ${match h.what { .Point => "a point", .Edge => "an edge", .Middle => "the middle of an edge", _ => "a face" }} of ${t.called}${if t.lean.is_some() { ", lying flat" } else { "" }}") }
     if t.reach is .Some(r) { out.push("   reach ${std.text.fmt_f32_fixed_ties_even(r, 2)}") }
     if t.frame.is_some() {
         out.push("   out of the surface; X, Y or Z: another way")
