@@ -26,6 +26,7 @@
 #   ./run.sh weather            a street in the rain, in the snow and in a storm at night, and a kitchen that stays dry: Shift+Space plays it, F12 makes a picture
 #   ./run.sh letters            words as solid letters: a title that falls letter by letter and bounces, and a shop with its name, a number on its door and a window that says it in Dutch too: Space plays it
 #   ./run.sh buildings          a street of ten buildings with lit rooms behind their windows, by day, at night, past the windows and as a cartoon: Space plays it
+#   ./run.sh door               Mika leaves a house at night, by ready actions: the door opens, and the windows light the street: Space plays it
 #   ./run.sh trees              every kind of tree, round and with single leaves, ivy on a wall, plants in pots, and a wood of a hundred trees in the wind: Space plays it
 #   ./run.sh game               Mika as a file for games, build/mika.glb, with bones, 26 movements and a face: it opens in Godot and in Blender, and here it plays them one after another
 #   ./run.sh print              a coaster with a bee for a 3D printer, in two colours: it is in build/coaster.3mf for your slicer, and File, Export… makes it again at another size
@@ -197,7 +198,7 @@ case "$what" in
     make-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --render "$@" ;;
     help-film) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --help-film "$@" ;;
     render) build_model; exe="$PWD/build/beemodel"; cd "$from"; exec "$exe" --still "$@" ;;
-    bend | flow | gears | meadow | versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | photo | fog | weather | trees | fur | land | buildings | letters | mistakes | camera | cloth | soft | wind | rain | water | float | chest | characters | sets | actions | hands | words | robin | poses | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
+    bend | flow | gears | meadow | versions | languages | series | titles | falling | breaking | squash | swing | animals | blur | sky | cartoonsky | photo | fog | weather | trees | fur | land | buildings | door | letters | mistakes | camera | cloth | soft | wind | rain | water | float | chest | characters | sets | actions | hands | words | robin | poses | path | faces | voices | effects | cartoon | draft | youtube | film | script | moving | bones | nodes | paint | shaping | sculpt | weights | sketch | cad | cuts | rounds) build_model; exec build/beemodel "$what" "$@" ;;
     blender) build_model; exec build/beemodel BeeModel/blend/samples/blender.blend "$@" ;;
     rig) build_model; exec build/beemodel BeeModel/blend/samples/bones.blend "$@" ;;
     toys) build_model; exec build/beemodel BeeModel/gltf/samples/toys.glb "$@" ;;

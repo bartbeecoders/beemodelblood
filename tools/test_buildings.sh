@@ -58,6 +58,13 @@ print(f'between them {off:.2f} of 255, and {lit:.1%} of the picture is lit windo
 sys.exit(not (off < 2.0 and lit > 0.02))
 P
 
+# A door opens by a key, by its number in Properties and by who leaves the house; then more of the picture is lit, in front of it too. And lit windows light the ground.
+said="$(do_it --size 1280x1100 --do 'run building.add style=Gable name=House; run app.tab name=Modifiers; wait 1; dump; run key.insert name=House what=Door frame=1 value=0; run key.insert name=House what=Door frame=25 value=1; run key.list name=House')"
+has 'number "Door" 0'; has 'House: Door 1:0, 25:1'
+said="$(do_it --size 1280x1100 --do 'run building.add style=Gable name=House; run character.add like=Mika at=0,-9,0 facing=180; run action.add who=Mika act=Walk to=House start=1; run action.add who=Mika act=Open to=House; run app.tab name=Film; wait 1; dump; run action.list; run key.list name=House')"
+has 'act=Open'; has 'House: Door '; has 'menu "Door of" House'
+said="$(do_it door --do 'run shot.list; run action.list who=Mika')"; has 'Out of the door'; has 'act=Close'
+
 # The sample.
 said="$(do_it buildings --do 'run shot.list; run building.list')"
 has 'Past the windows'; [ "$(grep -c '^name=.* style=' <<<"$said")" = 20 ] || fail "not twice ten buildings: $said"

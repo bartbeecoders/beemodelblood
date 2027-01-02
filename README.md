@@ -410,13 +410,19 @@ In a script that is `run tree.add kind=Oak height=6 seed=3 at=2,1,0`, `run tree.
 Add, Building… puts up a brick building, a canal house, a stucco house, a block of flats or an office tower. They are in the Library too, among the props for a street, with Another one like it until you like the one in the picture. Each is an object with the modifier Building: Properties, Modifiers
 has its Style, Floors, Width and Depth in metres, Seed, Lit rooms (how many of them, from 0 to 1), Dirt and Shop. A file keeps only those numbers. Its walls, trim, windows, roof and door are materials of their own; those that you change by hand stay as you made them. It looks to -Y: `facing=` turns it.
 
-The rooms aren't there. Each pane is flat, and for each of its dots BeeModel works out what a ray would meet in a room behind it: walls, a lamp, a couch, shelves, somebody. So they shift as the camera goes by, in the 3D view and in films, on the processor and on the graphics card alike. They don't light the
-street, and nothing can go into them. A street of ten took about twice as long as ten plain boxes on a processor.
+The rooms aren't there. Each pane is flat, and for each of its dots BeeModel works out what a ray would meet in a room behind it: walls, a lamp, a couch, shelves, somebody. So they shift as the camera goes by, in the 3D view and in films, on the processor and on the graphics card alike. Nothing can go into them.
+A street of ten took about twice as long as ten plain boxes on a processor.
+
+Those with the light on do light what is before them, in pictures and films: final ones, drafts and those with the cartoon look. Each wall counts as one lamp, as bright as its rooms are on the whole, and only the 24 walls do that matter most in the picture, so a street at night takes about 15% longer.
+The 3D view shows that light in Rendered only.
+
+`./run.sh door` opens an evening in which Mika leaves a house by ready actions alone. Behind the door of every building is a hall with a lamp. Door, in Properties, Modifiers, says how far it is open, from 0 to 1, and can have keys. The actions Open and Close do it by hand: select the building, then Add
+for Mika, Open. The hand goes to the handle and along with it as far as the arm reaches, and the door gets its keys for that by itself. Walk to a building ends at its door, where the handle is in reach: outside, or in the hall for who is in there. How much, in Properties, is how far it opens.
 
 For a model of your own, use the ready material Rooms in the node editor on its glass: Room is how wide, deep and high each of them is in metres, and Begin where the first one begins. Its output Glow goes to the input Glow of Surface, and the Strength of the material says how bright they are. Old wall
 is the other new one: streaks of rain, and dark at the foot.
 
-In a script that is `run building.add style=Brick floors=5 width=12 seed=2 at=0,0,0`, `run building.add style=Gable beside="Brick building" side=Right`, `run building.add style=Stucco shop=true color=0.6,0.7,0.65`, `run building.set name="Brick building" floors=7 lit=0.8 dirt=0`, `run building.again`
+In a script that is `run building.add style=Brick floors=5 width=12 seed=2 at=0,0,0`, `run building.set name=House door=1`, `run action.add who=Mika act=Open to=House`, `run building.add style=Gable beside="Brick building" side=Right`, `run building.add style=Stucco shop=true color=0.6,0.7,0.65`, `run building.set name="Brick building" floors=7 lit=0.8 dirt=0`, `run building.again`
 and `run building.list`. `./run.sh building` tests all this.
 
 ### Actions
