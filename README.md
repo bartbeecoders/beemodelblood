@@ -664,6 +664,22 @@ Characters get a little wet, but snow doesn't lie on them. In `View` and `Draft`
 
 In a script that is `run render.weather kind=Snow amount=1.5 lying=0.9 wind=3 toward=90`, `run render.weather off=true`, `run shot.set name=Home weather=Storm falls=1` and `run key.insert name=Weather what=Amount value=0 frame=1`. `./run.sh weathers` tests all this.
 
+### Solid letters
+
+`./run.sh letters` opens two shots: a title whose letters fall one after the other and bounce, and a shop with its name above it, a number on its door, and a window that says "Fresh honey", or "Verse honing" when the film is shown in Dutch. Space plays them, and F12 makes a picture.
+
+Add, Text puts a word in the scene, upright and to be read from the front (-Y), on the line that its letters stand on. Properties, Object, Text has its values: the words, of which Enter begins another line, the font, how high a capital letter is, how thick the letters are, how far their
+edges are rounded, and the space between letters and between lines, where 1 is as the font has it. Font has Titan One, Balsamiq Sans and Liberation Sans, which come with BeeModel, then all TrueType and OpenType fonts of your computer, and Open a font… takes one from a file.
+The font goes along in the .bee file, so the words can be changed where nobody has it; if its maker forbids that, only its name does, and the shapes stay. Letters that it lacks come from the other fonts of BeeModel. Letters that run into each other, as in handwriting, become one shape.
+
+What comes of it is an ordinary mesh. After you shaped it by hand other words would undo that, so the panel has only Make it anew then. Letters apart makes an object of each letter, in a folder, which can still get another font or thickness. Let them fall does the same, and has each fall
+4 frames after the one before it, from the frame that is shown; what they fall on needs physics of the kind Passive. Letters that push each other as they fall need more space between them.
+
+If the film is in several languages, the words are in its list of what there is to translate, unless they are only a number. What you type in Properties is for the language that is shown.
+
+In a script that is `run object.add kind=Text words="The End" high=1 thick=0.3 edges=0.03 font="Balsamiq Sans"`, `run letters.set words="Fin" space=1.1 lines=0.9 align=Left`, `run letters.apart fall=true every=4 bounce=0.5`, `run letters.fonts with=serif`, `run file.font path=my.ttf`, and
+`run language.tell name=Dutch of=Letters object="The End" words="Einde"`. `./run.sh lettering` tests all this.
+
 ### Landscapes
 
 `./run.sh land` opens five shots: somebody comes over a hill, and then a lake in the mountains, dunes, an island in the sea, and a street with hills far behind it. Shift+Space plays them, and F12 makes a picture.
