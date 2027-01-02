@@ -22,12 +22,13 @@ const ENOUGH: u64 = 32_768
 const TALK_HOW: str = "You are the assistant inside BeeModel, a 3D modeller. The user talks with you in a narrow panel beside the 3D view, and sees at once what you do there.\n- Do the work with the tools of the server beemodel-blood. You have no others: no files of your own, no shell, no web.\n- Write little, in the user's language: a sentence or two. Plain text only: no headings, tables or code, and no Markdown but short lists with \"- \".\n- If something isn't said, choose what makes sense and say what you chose, instead of asking. Ask only if a wrong guess would cost much work.\n- \"This\", \"it\" and \"these\" mean what the user has selected. What is selected comes with the message, in square brackets at its end.\n- If the user gives a picture to model after, look at it well first: which parts there are, how they meet, and their proportions. Build it from simple parts in metres, in one group, and compare a picture of the scene with it at the end.\n- If something becomes a proposal, wait for the answer with the tool, once.\n- Look at your result with `picture` before you say that it is done, if its shape matters. After work on shots of a film use `check`, and put right what it finds."
 
 const GLANCE: bee_commands.Command = bee_commands.Command { id: "assistant.picture", label: "Add a picture", args: "path:text", about: "a picture for the next message to the assistant; without a path you choose it" }
-const TALK_COMMANDS: [bee_commands.Command; 6] = [
+const TALK_COMMANDS: [bee_commands.Command; 7] = [
     bee_commands.Command { id: "app.assistant", label: "Assistant", args: "", about: "shows the assistant, and types in it" },
     bee_commands.Command { id: "assistant.say", label: "Say to the assistant", args: "text:text! background:flag", about: "asks it for something; background: a script doesn't wait for it" },
     bee_commands.Command { id: "assistant.stop", label: "Stop the assistant", args: "", about: "it leaves what it is at. What it did stays" },
     bee_commands.Command { id: "assistant.wait", label: "Wait for the assistant", args: "", about: "for scripts: goes on once it is done" },
-    bee_commands.Command { id: "assistant.new", label: "New talk", args: "", about: "begins another talk with the assistant" },
+    bee_commands.Command { id: "assistant.new", label: "New talk", args: "", about: "begins another conversation with the assistant; this one is kept" },
+    bee_commands.Command { id: "assistant.back", label: "Earlier talk", args: "number:number!", about: "goes on with an earlier conversation: 1 is the one before this" },
     bee_commands.Command { id: "assistant.set", label: "Set the assistant", args: "may:Look|Edit|Files model:Usual|Opus|Sonnet|Haiku selection:flag", about: "what it may do, its model, and whether it hears what is selected" },
 ]
 
@@ -41,7 +42,19 @@ struct Glimpse { name: str, kind: str, data: Vec<u8> }
 @derive(Copy, Eq)
 enum Reach { Off, Door, On }
 
+/// A talk that another one followed.
+struct Talked { talk: str, items: Vec<Item> }
+/// What it was about: the first that the user said there.
+fn Talked.title(t: Talked) -> str {
+    for i in t.items { if i.by == .You { return bee_ops.shorter(bee_ops.on_a_line(i.text, 400), 60) } }
+    "A talk"
+}
+/// So many of them are kept, until the window is closed.
+const TALKS: u64 = 10
+
 struct Assistant {
+    /// Those before this one, the last one last.
+    earlier: Vec<Talked> = []
     /// The number of the talk, by which it can be taken up again.
     talk: str = ""
     items: Vec<Item> = []
@@ -162,19 +175,36 @@ fn talk_order(mut m: Model, now: f64, order: str) -> Option<Result<str, str>> {
             .Ok("")
         }
         "assistant.new" => {
-            end_talk(mut m.assistant)
-            // The next one owns nothing, and what this one proposed is gone.
-            m.doc.ed.as_agent(true)
-            m.doc.ed.agent_leaves()
-            m.assistant.items.clear()
-            m.assistant.talk = ""
-            m.assistant.picture = .None
+            leave_talk(mut m)
             m.assistant.typing = true
-            m.view.changed()
             .Ok("")
+        }
+        "assistant.back" => {
+            let n = m.assistant.earlier.len()
+            let k = (g.number("number") ?? 1.0).round()
+            if k < 1.0 || k > n.to_f32() { .Err(if n == 0 { "there is no earlier talk" } else { "there are $n earlier talks" }) } else if m.assistant.earlier.try_remove(n - k.to_u64()) is .Some(t) {
+                leave_talk(mut m)
+                m.assistant.talk = t.talk.clone()
+                m.assistant.items = t.items.clone()
+                m.assistant.typing = true
+                .Ok("")
+            } else { .Err("there is no such talk") }
         }
         _ => set_it(mut m, g)
     })
+}
+/// This talk ends, and is kept with the earlier ones. The next one is empty.
+priv fn leave_talk(mut m: Model) {
+    end_talk(mut m.assistant)
+    // The next one owns nothing, and what this one proposed is gone.
+    m.doc.ed.as_agent(true)
+    m.doc.ed.agent_leaves()
+    let items = std.mem.take(mut m.assistant.items)
+    let talk = std.mem.take(mut m.assistant.talk)
+    if !items.is_empty() { m.assistant.earlier.push(Talked { talk, items }) }
+    if m.assistant.earlier.len() > TALKS { let _ = m.assistant.earlier.try_remove(0) }
+    m.assistant.picture = .None
+    m.view.changed()
 }
 priv fn set_it(mut m: Model, g: bee_commands.Given) -> Result<str, str> {
     let may = g.text("may") ?? ""
@@ -236,6 +266,10 @@ fn tell_it(mut m: Model, now: f64, shown: str, all: str) {
     begin_talk(mut m, now, all, .None, .None)
 }
 priv fn begin_talk(mut m: Model, now: f64, all: str, picture: Option<(str, Vec<u8>)>, move sent: Option<(str, Option<Glimpse>)>) {
+    // Its steps belong to what it was asked for.
+    let asked = ""
+    for i in m.assistant.items { if i.by == .You { asked = i.text.clone() } }
+    m.doc.ed.request(bee_ops.shorter(bee_ops.on_a_line(asked, 1000), 120))
     m.assistant.says.push(bee_mcp.asks(all, picture))
     m.assistant.sent = move sent
     m.assistant.on = true
@@ -368,7 +402,7 @@ priv fn it_ended(mut a: Assistant, begun: bool, wrong: str) {
 }
 
 // ---- the panel
-fn talk_head(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
+fn talk_head(mut m: Model, mut u: bee_ui.Ui) {
     u.space(6.0)
     if u.chooser("May", TALK_SHOWN[m.assistant.may]) {
         u.group("What may the assistant do here?")
@@ -380,12 +414,33 @@ fn talk_head(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
         for k in 0..MODELS.len() { if u.item_if(MODELS_SHOWN[k], "", !m.assistant.works() || k == m.assistant.model, k == m.assistant.model) { let _ = m.run(u, "assistant.set model=${MODELS[k]}") } }
         u.group("")
         if u.item_if("New talk##menu", "", !m.assistant.items.is_empty(), false) { let _ = m.run(u, "assistant.new") }
+        if !m.assistant.earlier.is_empty() && u.sub("Earlier talks") {
+            earlier_talks(mut m, mut u)
+            u.end_sub()
+        }
         u.end_menu()
     }
-    if !m.assistant.items.is_empty() && a.rect.w > 400.0 {
-        if u.button("New talk") { let _ = m.run(u, "assistant.new") }
-        u.tip("Begins again: it forgets this talk. The scene stays.")
+}
+/// Above the talk: another one, or one of those before it.
+priv fn talk_bar(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area, r: bee_ui.Rect) {
+    u.panel("talks${a.id}", r)
+    let line = u.row(u.theme.row)
+    let n = m.assistant.earlier.len()
+    let half = if n == 0 { line.w } else { ((line.w - 4.0) * 0.5).floor() }
+    if u.button_in(bee_ui.Rect.new(line.x, line.y, half, line.h), "New talk") { let _ = m.run(u, "assistant.new") }
+    u.tip("Begins another conversation, which knows nothing of this one. The scene stays, and this talk is kept: Earlier talks")
+    if n > 0 && u.chooser_in(bee_ui.Rect.new(line.x + half + 4.0, line.y, line.w - half - 4.0, line.h), "Earlier talks", "Earlier talks") {
+        earlier_talks(mut m, mut u)
+        u.end_menu()
     }
+    u.end_panel()
+}
+priv fn earlier_talks(mut m: Model, mut u: bee_ui.Ui) {
+    let n = m.assistant.earlier.len()
+    for k in 1..=n { if u.item("${m.assistant.earlier[n - k].title()}##talk$k", "") {
+        let _ = m.run(u, "assistant.back number=$k")
+        break
+    } }
 }
 fn talk_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
     let r = inner(a)
@@ -393,7 +448,9 @@ fn talk_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
     // In a narrow one each thing has a row of its own.
     let narrow = r.w < 250.0
     let low = ((t.row + 3.0) * (if narrow { 4.0f32 } else { 2.0 }) + t.pad * 2.0).min(r.h)
-    let top = bee_ui.Rect.new(r.x, r.y, r.w, (r.h - low).max(0.0))
+    let bar = if m.assistant.items.is_empty() { 0.0f32 } else { (t.row + t.pad * 2.0).min(r.h - low) }
+    if bar > 0.0 { talk_bar(mut m, mut u, a, bee_ui.Rect.new(r.x, r.y, r.w, bar)) }
+    let top = bee_ui.Rect.new(r.x, r.y + bar, r.w, (r.h - low - bar).max(0.0))
     u.panel("talk${a.id}", top)
     u.stay_at_end()
     let wide = (r.w - t.pad * 2.0 - 8.0).max(20.0)
@@ -403,6 +460,19 @@ fn talk_area(mut m: Model, mut u: bee_ui.Ui, a: bee_ui.Area) {
             let l = u.wrap(begins[k], wide)
             u.lines(l, 0.0, if k == 0 { t.text } else { t.dim }, .None)
             u.space(8.0)
+        }
+        let n = m.assistant.earlier.len()
+        if n > 0 { u.lines(["Earlier talks, to go on with:"], 0.0, t.text, .None) }
+        for k in 1..=n {
+            let title = m.assistant.earlier[n - k].title()
+            let line = u.row(t.row)
+            let its = u.line_in(line, line, "$title##earlier$k", false)
+            u.icon_of(bee_ui.Rect.new(line.x + 4.0, line.y, 14.0, line.h), .Sparkle, 12.0, t.dim)
+            u.text_fit(bee_ui.Rect.new(line.x + 24.0, line.y, line.w - 28.0, line.h), title, t.text)
+            if its.clicked {
+                let _ = m.run(u, "assistant.back number=$k")
+                break
+            }
         }
     }
     for k in 0..m.assistant.items.len() { say_item(mut m.assistant.items[k], mut u, wide) }

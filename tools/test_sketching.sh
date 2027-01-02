@@ -25,7 +25,7 @@ away="move 1100 790"
 empty="run select.all; run object.delete"
 
 # A rectangle of typed sizes with a hole in it, by the menu, keys and clicks; each is a step to undo.
-said="$(do_it --do "$empty; click Add; click Sketch, flat; dump; key R; move 300 600; press left; release left; move 600 300; key 3; key .; key 5; key Tab; key 2; key Enter; key C; move 450 480; press left; release left; move 480 480; key .; key 2; key 5; key Enter; key Escape; run sketch.list; dump; key ctrl+z; run sketch.list")"
+said="$(do_it --do "$empty; click Add; click Sketch; click Sketch, flat; dump; key R; move 300 600; press left; release left; move 600 300; key 3; key .; key 5; key Tab; key 2; key Enter; key C; move 450 480; press left; release left; move 480 480; key .; key 2; key 5; key Enter; key Escape; run sketch.list; dump; key ctrl+z; run sketch.list")"
 has 'tool "Line" true'; has 'button "Leave the sketch"'; has 'rule 5: Long trait 1 = 3.5'; has 'rule 6: Long trait 2 = 2'; has 'radius 0.25'; has 'Extrude, 1 m'; has 'It can still be moved in 4 ways'; has 'number "Radius 5" 0.25'
 [[ "$(grep -c 'trait 5: circle' <<<"$said")" == 1 ]] || fail "the circle isn't undone: $said"
 [[ "$(grep -c "No solid: " <<<"$said")" == 1 ]] || fail "there is no solid: $said"

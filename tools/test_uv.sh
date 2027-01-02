@@ -20,11 +20,11 @@ begin="run app.layout kind=UV; run select.object name=Cube"
 six="$begin; run uv.seams_sharp; run uv.unwrap"
 
 # Without a map it says how to get one; and U asks in the view.
-said="$(do_it --do "$begin; dump; click As a box; run uv.told; key ctrl+z; run uv.told; move 700 600; key U; dump; click Unwrap in patches; run uv.told; key ctrl+z; click Object; dump")"
+said="$(do_it --do "$begin; dump; click As a box; run uv.told; key ctrl+z; run uv.told; move 700 600; key U; dump; click Unwrap in patches; run uv.told; key ctrl+z; click Object; click Unwrap; dump")"
 has 'button "Unwrap"'
 is "as a box" "$(told 1)" "Cube: 0 seams, 6 islands, 65% of the picture is used, angles are off by 0.0°, sizes by 0%"
 is "undone" "$(told 2)" "Cube: no map, 0 seams"
-has 'item "Seams where it bends"'; has 'item "Unwrap…"'
+has 'item "Seams where it bends"'; has 'submenu "Unwrap"'
 is "in patches" "$(told 3)" "$(told 1)"
 echo "ok: a mesh is unwrapped from the editor and by U"
 
@@ -59,7 +59,7 @@ is "packed" "$(told 3)" "$flat"
 echo "ok: places, islands and packing by keys"
 
 # Seams in edit mode, by keys and the menu; what is selected there is what the editor is about.
-said="$(do_it --do "$begin; key Tab; move 700 600; key 2; key A; key shift+s; run uv.told; key ctrl+z; run mesh.select_none; key 3; run mesh.select_facing way=0,0,1; key 2; click Mesh; click Mark as seam; run uv.told; key U; click Unwrap along the seams; run uv.told; key 3; dump; key alt+s; run uv.told; shot a.ppm; key ctrl+z; shot b.ppm")"
+said="$(do_it --do "$begin; key Tab; move 700 600; key 2; key A; key shift+s; run uv.told; key ctrl+z; run mesh.select_none; key 3; run mesh.select_facing way=0,0,1; key 2; click Mesh; click Seams and sharp edges; click Mark as seam; run uv.told; key U; click Unwrap along the seams; run uv.told; key 3; dump; key alt+s; run uv.told; shot a.ppm; key ctrl+z; shot b.ppm")"
 is "all edges" "$(told 1)" "Cube: no map, 12 seams"
 is "four of them" "$(told 2)" "Cube: no map, 4 seams"
 [[ "$(told 3)" == "Cube: 4 seams, 2 islands,"* || "$(told 3)" == "Cube: 4 seams, "* ]] || fail "along them: $said"

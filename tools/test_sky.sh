@@ -25,7 +25,7 @@ P
 look() { read -r r g b <<<"$(mean "$1" 0.15 0.12 0.5 0.2)"; }
 
 # The panels: a sky from the menu, its hour, and the sky of one colour again.
-said="$(do_it --size 1280x1100 --do 'wait 1; click Add; wait 1; click Sky; wait 1; click Hour; wait 1; click Evening; wait 1; run app.tab name=Render; wait 1; dump; run select.none; run render.sky off=true; wait 1; dump; click Sky; wait 1; click By the time of day; wait 1; dump')"
+said="$(do_it --size 1280x1100 --do 'wait 1; click Add; wait 1; click Sky and weather; click Sky; wait 1; click Hour; wait 1; click Evening; wait 1; run app.tab name=Render; wait 1; dump; run select.none; run render.sky off=true; wait 1; dump; click Sky; wait 1; click By the time of day; wait 1; dump')"
 has 'menu "Hour" Evening, 17:00'; has 'menu "Sky" By the time of day'; has 'menu "Sky" One colour'
 echo "ok: a sky comes from the menu Add, has an hour in Properties, and goes again"
 

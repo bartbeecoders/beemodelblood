@@ -30,7 +30,7 @@ said="$(do_it birch.bee --do 'run tree.list')"; has 'name="Birch" kind=Birch loo
 [ "$(stat -c %s birch.bee)" -lt 200000 ] || fail "a tree is kept as its numbers alone, and the file has $(stat -c %s birch.bee) bytes"
 
 # The menu, with ivy on what is selected.
-said="$(do_it --size 1280x1100 --do 'wait 1; click Cube; wait 1; click Add; wait 1; click Tree or bush…; wait 1; click Ivy on Cube; wait 1; run app.tab name=Modifiers; wait 1; dump; run tree.list')"
+said="$(do_it --size 1280x1100 --do 'wait 1; click Cube; wait 1; click Add; wait 1; click Tree or bush; wait 1; click Ivy on Cube; wait 1; run app.tab name=Modifiers; wait 1; dump; run tree.list')"
 has 'menu "Grows on" Cube'; has 'name="Ivy" kind=Ivy'
 
 # In the wind a frame shows the same by playing and by itself, and another one than without wind. The foot stays.

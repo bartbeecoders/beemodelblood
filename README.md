@@ -81,8 +81,20 @@ In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run app
 
 A click selects, a drag draws a box, and Shift adds to it. G moves what is selected, R turns it and S scales it: X, Y or Z then keeps to
 an axis (twice for its own one, with Shift for the other two), numbers are typed, Ctrl goes in steps and Shift slowly. A click or Enter
-keeps it; the right button or Escape cancels. The tools at the edge of the view do the same with a drag. The Object menu, which is under the right button too, has the rest,
+keeps it; the right button or Escape cancels. The tools at the edge of the view do the same with a drag. The Object menu has the rest,
 with its keys. End puts what is selected on the ground: its lowest point goes to a height of 0, and a group stays together. Ctrl+Z undoes and Ctrl+Shift+Z redoes.
+
+The right button opens a round menu with eight things around the pointer: for objects, for the mesh in edit mode, or for an empty place. Click one, or hold the button and pull towards it,
+which soon goes without looking. More… has all the others, as a list. Whoever wants that list at once chooses it in Edit, Settings, Look.
+
+F3 finds any command by what you type: "bev" and Enter bevels what is selected. Each line says in which menu it is, which key it has, and below the list what it does. Other words
+for it work too, as "copy" for Duplicate. What it still needs is asked for in the same field, what can't be done now is grey, and what you found lately comes first.
+
+A small panel at the bottom left of the view has the numbers of what you did last: change the width of a bevel, the size of a new cylinder or how far something was moved, and the
+step is done again with that. It stays one step to undo. F9 types in its first number, and a click on its title folds it. It goes with the next step, or when something else is selected.
+
+Ctrl+Alt+Z, or Edit, Undo history…, lists all steps, the newest at the bottom. A click on one goes back to it, or forward again. What the AI assistant did for one request is together there,
+and Take back undoes all of it. In scripts: `run edit.history`, `run edit.undo steps=5`, `run edit.change name=width value=0.2`, `run app.find text=bev`. `./run.sh commands` tests all this.
 
 `BeeModel/ops/src/table.blood` has every command and key once; menus and scripts use them from there: `run object.move by=1,0,0` in a
 `--do` script, and `run scene.list` prints the objects. `BeeUi/commands` reads them, for any app. `./run.sh editing` tests all this.
@@ -170,7 +182,7 @@ them, which needs `rustc` and a checkout of beemodelrt; `./run.sh weaving quick`
 
 ## Unwrapping, and the UV editor
 
-View, With the UV editor puts it beside the view. It shows how the faces of the active object lie on its picture. U, or Object, Unwrap, unwraps: along
+View, Layout, With the UV editor puts it beside the view. It shows how the faces of the active object lie on its picture. U, or Object, Unwrap, unwraps: along
 the seams, in patches that need none, or as seen from a box, a cylinder, a ball or the view; in edit mode only the faces that are selected.
 Seams are cut in edit mode: select edges, then Shift+S, and Alt+S takes them away. They are red in the view. "Seams where it bends" marks every sharp edge.
 
@@ -241,7 +253,7 @@ In scripts: `run object.gear name=Large teeth=24 module=2 height=8 bore=5`, `run
 
 `./run.sh meadow` opens a hill with 10,000 tufts of grass, 900 flowers, rocks and birches, a bench, and Mika, for whom a way stays free.
 
-Select the ground, and Object, Scatter on it… has grass, flowers, mushrooms, rocks, bushes and trees from the library. To scatter something of your own, select it, then the ground with Shift,
+Select the ground, and Object, Scatter on it has grass, flowers, mushrooms, rocks, bushes and trees from the library. To scatter something of your own, select it, then the ground with Shift,
 and choose "What else is selected"; what hangs on it goes along. Properties, Modifiers, Scatter has how many there are, how different in size and turn, how upright they are, where it
 is too steep for them, on which material of the ground, how far from each other, and the seed, which puts them elsewhere. Several things can share one ground.
 
@@ -938,7 +950,8 @@ A file is written as a whole or not at all, and those of other programs beside i
 
 The AI menu opens the assistant: a panel in which you talk with Claude. It is the Claude Code of this computer with your own account, so that has to be
 installed and signed in (`claude`, once, in a terminal). It gets BeeModel's tools and nothing else: no files, no shell and no web. What you write, and what it
-sees of the scene, goes to Anthropic; nothing starts before you send something.
+sees of the scene, goes to Anthropic; nothing starts before you send something. New talk, at the top of the panel, begins another conversation; the one before is
+kept until BeeModel is closed, and Earlier talks goes on with it.
 
 The same menu lets other AI programs of yours into the window: to look, to edit, and to use files, until you turn it off or close it. "Copy the
 command for Claude Code" gives the line that connects it. Any other program that knows MCP can start `build/beemodel --mcp`.

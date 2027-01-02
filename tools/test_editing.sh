@@ -89,9 +89,9 @@ for p in "a b" "b c"; do read -r x y <<<"$p"; ! cmp -s "$x.ppm" "$y.ppm" || fail
 echo "ok: what is near goes along"
 
 # Normals that were set by hand are saved, and given up.
-said="$(do_it --do "$cube; key Tab; key 3; run mesh.select_all; run mesh.shade smooth=true; run mesh.select_facing way=0,0,1; move 1000 700; click Mesh; click Normals from faces; key Tab; run scene.list; key ctrl+s; type ~/looks; key Enter; title")"
+said="$(do_it --do "$cube; key Tab; key 3; run mesh.select_all; run mesh.shade smooth=true; run mesh.select_facing way=0,0,1; move 1000 700; click Mesh; click Shading and sides; click Normals from faces; key Tab; run scene.list; key ctrl+s; type ~/looks; key Enter; title")"
 has "normals=set-by-hand"; has "looks.bee"
-said="$(do_it looks.bee --do "run scene.list; run select.object name=Box; key Tab; key 3; run mesh.select_all; click Mesh; click Automatic normals; run scene.list")"
+said="$(do_it looks.bee --do "run scene.list; run select.object name=Box; key Tab; key 3; run mesh.select_all; click Mesh; click Shading and sides; click Automatic normals; run scene.list")"
 [[ "$(grep -c 'normals=set-by-hand' <<<"$said")" == 1 ]] || fail "normals set by hand in a file: $said"
 echo "ok: normals set by hand"
 said="$(do_it falling --do "run app.tab name=Physics; key Right; key Right; dump; key Space; wait 2; dump; key Space; dump; key shift+Right; dump; key shift+Left; dump; run scene.list")"

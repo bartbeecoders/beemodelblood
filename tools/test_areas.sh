@@ -22,7 +22,7 @@ number() { grep "^number \"$1\"" <<<"$said" | sed -n "${2}p"; }
 
 # ---- areas
 usual="below 0.36 area 2 Outliner area 3 Properties"
-said="$(do_it --do "run app.areas; move 300 300; key ctrl+Space; dump; key ctrl+Space; run app.areas; click Split below; run app.areas; click Close area; run app.areas; click View; click Four views; run app.areas; click View; click Standard layout; wait 1; run app.areas; run app.split; run app.split; run app.split; try app.split; try app.split")"
+said="$(do_it --do "run app.areas; move 300 300; key ctrl+Space; dump; key ctrl+Space; run app.areas; click Split below; run app.areas; click Close area; run app.areas; click View; click Layout; click Four views; run app.areas; click View; click Layout; click Standard layout; wait 1; run app.areas; run app.split; run app.split; run app.split; try app.split; try app.split")"
 [[ "$(areas 1)" == "beside 0.75 area 1 3D_View $usual" && "$(areas 2)" == "$(areas 1)" ]] || fail "how it begins, and filled: $said"
 hasnt "nowhere"; [[ "$(grep -c '^menu "Editor 2"' <<<"$said")" == 0 ]] || fail "one fills the window, and the Outliner is there: $said"
 [[ "$(areas 3)" == "beside 0.75 below 0.5 area 1 3D_View area 4 3D_View $usual" && "$(areas 4)" == *"3D_View $usual" && "$(areas 4)" != *3D_View*3D_View* ]] || fail "split and closed: $said"
@@ -48,7 +48,7 @@ said="$(do_it --do "click Page AI; dump; click Page Shading; dump; click Page UV
 has 'menu "Editor 16" Assistant'; has 'menu "Editor 9" Node editor'; has 'menu "Editor 8" UV editor'; has 'menu "Editor 7" Timeline'
 [[ "$(tab_of Rendered)" == 1 && "$(tab_of 'Render tab')" == 1 ]] || fail "the page Rendering: $said"
 # What is changed on one stays there, the view goes along, and keys go from one to the next and round.
-said="$(do_it --do "click Split below; run app.areas; key ctrl+PageDown; run app.areas; dump; key ctrl+PageUp; run app.areas; key ctrl+PageUp; dump; click Page Modeling; move 300 300; click View; click Top; click Page Animation; dump; shot top.ppm")"
+said="$(do_it --do "click Split below; run app.areas; key ctrl+PageDown; run app.areas; dump; key ctrl+PageUp; run app.areas; key ctrl+PageUp; dump; click Page Modeling; move 300 300; click View; click From a side; click Top; click Page Animation; dump; shot top.ppm")"
 [[ "$(areas 1)" == *3D_View*3D_View* && "$(areas 2)" != *3D_View*3D_View* && "$(areas 3)" == "$(areas 1)" && "$(chosen 1)" == Sculpting && "$(chosen 2)" == AI ]] || fail "areas of its own, and keys: $said"
 # One of your own; another name; gone; and all of it is there the next time.
 said="$(do_it --layout "$tmp/pages" --do "click Page Film; click Add page; click Like this one; click Page Page; press right; release right; click Rename…; key ctrl+a; type My cuts; key Enter; run app.areas; dump; run app.page name=CAD; run app.page_remove; click Page UV; click Page My cuts; try app.page name=Nothing; dump; close")"
