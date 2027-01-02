@@ -1,0 +1,341 @@
+/// Poses: how somebody stands, taken from one, and put on that one or another, as it is or mirrored. A pose knows how each bone is turned away from its rest as seen from Root, and
+/// which way that went at rest: so arms that rest at another height still go where those went. The hips are as high as the legs are long, and feet that stood on the ground do so
+/// again, whoever has them.
+///
+/// A scene knows a pose that somebody stands in as an action by its number. None is ever changed or taken away there, as an undo may bring back what needs it; files keep those that
+/// something needs.
+namespace bee_scene
+
+/// So many letters can the name of a pose have.
+pub const POSE_NAME: u64 = 60
+
+pub fn Scene.pose_at(s: Scene, id: u32) -> Option<u64> { if id == 0 { .None } else { s.poses.find_index({ p => p.id == id }) } }
+/// The pose that an action is, if it is one for that.
+pub fn Scene.pose_in(s: Scene, a: bee_files.Act) -> Option<u64> { if a.kind == POSE { s.pose_at(a.toward) } else { .None } }
+/// The number that a pose has in this scene: that of one that is the same, or a new one.
+pub fn Scene.pose_for(mut s: Scene, p: bee_files.Pose) -> u32 {
+    let last: u32 = 0
+    for o in s.poses {
+        if o.name == p.name && o.lift == p.lift && o.soles == p.soles && o.dials == p.dials && o.bones == p.bones { return o.id }
+        last = std.num.max(last, o.id)
+    }
+    s.poses.push(bee_files.Pose { id: last + 1, ..p.clone() })
+    last + 1
+}
+priv fn poses_in(players: [bee_files.Player], mut out: Vec<u32>) { for p in players { for a in p.acts { if a.kind == POSE && a.toward != 0 && !out.contains(a.toward) { out.push(a.toward) } } } }
+priv fn keep_poses(s: Scene, mut f: bee_files.File) {
+    let used: Vec<u32> = []
+    poses_in(s.movie.players, mut used)
+    for t in s.movie.takes { poses_in(t.players, mut used) }
+    for t in s.movie.tongues { for d in t.shots { if d.dub is .Some(x) { poses_in(x.players, mut used) } } }
+    f.poses = [o.clone() for o in s.poses if has_id(used, o.id)]
+}
+
+// ---- turns in four numbers
+priv fn turn_as(q: [f32; 4]) -> Mat4 { turn_of(q[0], q[1], q[2], q[3]) }
+priv fn four_of(t: Mat4) -> [f32; 4] {
+    let m = t.m
+    let (xx, yy, zz) = (m[0], m[5], m[10])
+    let w = (1.0 + xx + yy + zz).max(0.0).sqrt() * 0.5
+    let x = (1.0 + xx - yy - zz).max(0.0).sqrt() * 0.5
+    let y = (1.0 - xx + yy - zz).max(0.0).sqrt() * 0.5
+    let z = (1.0 - xx - yy + zz).max(0.0).sqrt() * 0.5
+    let q: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    // By the largest of them, as the small ones are rounded.
+    if w >= x && w >= y && w >= z { q = [(m[6] - m[9]) / (4.0 * w), (m[8] - m[2]) / (4.0 * w), (m[1] - m[4]) / (4.0 * w), w] } else if x >= y && x >= z { q = [x, (m[1] + m[4]) / (4.0 * x), (m[8] + m[2]) / (4.0 * x), (m[6] - m[9]) / (4.0 * x)] } else if y >= z { q = [(m[1] + m[4]) / (4.0 * y), y, (m[6] + m[9]) / (4.0 * y), (m[8] - m[2]) / (4.0 * y)] } else { q = [(m[8] + m[2]) / (4.0 * z), (m[6] + m[9]) / (4.0 * z), z, (m[1] - m[4]) / (4.0 * z)] }
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt()
+    if !(n > 1.0e-6) { return [0.0, 0.0, 0.0, 1.0] }
+    [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
+}
+/// Only how it turns, without its place and its size.
+priv fn only_turn(m: Mat4) -> Mat4 {
+    let y = column(m, 1).unit()
+    let x = column(m, 0)
+    x = x.minus(y.times(x.dot(y))).unit()
+    let z = x.cross(y)
+    Mat4 { m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+// ---- a pose of somebody
+/// What a bone is called without whose it is: `Arm.L` of `Mika Arm.L`.
+priv fn plain_bone(whose: str, name: str) -> str {
+    if part_named(name) is .Some(p) { return p.clone() }
+    let out = name.clone()
+    if out.len() > whose.len() + 1 && out.starts_with("$whose ") { out = out[whose.len() + 1..].clone() }
+    let n = out.len()
+    if n > 4 && out.byte(n - 4) == 46 && out.byte(n - 1) >= 48 && out.byte(n - 1) <= 57 && out.byte(n - 2) >= 48 && out.byte(n - 2) <= 57 && out.byte(n - 3) >= 48 && out.byte(n - 3) <= 57 { out = out[..n - 4].clone() }
+    out
+}
+/// All bones of somebody from the top one on, and what each is called.
+priv fn bones_called(s: Scene, folder: u32) -> Vec<(u64, str)> {
+    let top: Option<u64> = s.root_of(folder)
+    if top.is_none() { for i in s.in_folder(folder) { if top.is_none() && s.top_bone(i) is .Some(t) { top = .Some(t) } } }
+    let .Some(t) = top else { return [] }
+    let whose = s.name_of_folder(folder)
+    let had: Set<str> = Set.new()
+    let out: Vec<(u64, str)> = []
+    for i in s.bones(t) {
+        let name = plain_bone(whose, s.objects[i].name)
+        if had.insert(name.clone()) { out.push((i, name)) }
+    }
+    out
+}
+/// What a bone of somebody is called in poses, or `None` if it is none of theirs or the top one.
+pub fn Scene.bone_called(s: Scene, folder: u32, i: u64) -> Option<str> {
+    let all = bones_called(s, folder)
+    for k in 1..all.len() { if all[k].0 == i { return .Some(all[k].1.clone()) } }
+    .None
+}
+/// How somebody stands at the frame that is shown.
+pub fn Scene.pose_of(s: Scene, folder: u32) -> Result<bee_files.Pose, str> {
+    let name = s.name_of_folder(folder)
+    let all = bones_called(s, folder)
+    if all.len() < 2 { return .Err("$name has no bones yet: Put bones in gives them") }
+    let out = bee_files.Pose {}
+    let now: Map<u64, Mat4> = Map.new()
+    let hip = Vec3.zero()
+    for k in 0..all.len() {
+        let i = all[k].0
+        let o: view Object = s.objects[i]
+        let .Some(b) = o.bone() else { continue }
+        if k == 0 {
+            now.insert(i, b.rest ?? Mat4.identity())
+            continue
+        }
+        let m = bone_step(o, o.own(), now.lookup(hangs_on(o)) ?? Mat4.identity())
+        now.insert(i, m)
+        let .Some(rest) = b.rest else { continue }
+        if all[k].1 == "Hip" { hip = start_of(m).minus(start_of(rest)) }
+        let way = column(rest, 1).unit()
+        out.bones.push(bee_files.Bent { name: all[k].1.clone(), turn: four_of(only_turn(m).times(mirrored(only_turn(rest)))), way: [way.x, way.y, way.z] })
+    }
+    if out.bones.is_empty() { return .Err("bind the shape of $name to its bones first") }
+    if s.build_of(folder) is .Ok(b) {
+        let l = hip.times(1.0 / b.leg())
+        out.lift = [l.x, l.y, l.z]
+        let t = b.limbs_as(out, false)
+        out.soles = [b.sole_high(t, side) / b.leg() for side in 0..b.paws()]
+    }
+    if s.face_in(folder) is .Some(i) && s.objects[i].dials() is .Some(d) { out.dials = d.to_vec() }
+    .Ok(move out)
+}
+/// As in a mirror: what the left did the right does.
+pub fn mirrored_pose(p: bee_files.Pose) -> bee_files.Pose {
+    let out = bee_files.Pose { lift: [-p.lift[0], p.lift[1], p.lift[2]], bones: [bee_files.Bent { name: other_side(b.name) ?? b.name.clone(), turn: [b.turn[0], -b.turn[1], -b.turn[2], b.turn[3]], way: [-b.way[0], b.way[1], b.way[2]] } for b in p.bones], ..p.clone() }
+    for k in 0..p.soles.len() { out.soles[k] = p.soles[std.num.min(if k % 2 == 0 { k + 1 } else { k - 1 }, p.soles.len() - 1)] }
+    if p.dials.len() == DIALS {
+        // Lids and brows change sides, and the eyes look the other way.
+        for e in [(5u64, 6u64), (7, 8)] {
+            out.dials[e.0] = p.dials[e.1]
+            out.dials[e.1] = p.dials[e.0]
+        }
+        out.dials[10] = -p.dials[10]
+    }
+    out
+}
+
+// ---- and somebody in that pose
+/// How each of the standard bones is turned away from its rest, and where it begins, as seen from Root.
+struct Limbs { turns: Vec<Mat4>, at: Vec<Vec3>, lift: Vec3 }
+/// It goes along somewhere, so what counts is where to: arms and legs, but not feet, which stand flat.
+priv fn Build.points(b: Build, n: u64) -> bool {
+    if n < ARM_L { return false }
+    let k = (n - ARM_L) % OTHER_SIDE
+    if b.body == .Beast { k != 2 && k != 5 } else { k != 5 }
+}
+fn Build.place_limbs(b: Build, mut t: Limbs) {
+    for n in 1..17u64 {
+        let up = b.limbs[n].up
+        t.at[n] = if n == HIP { b.joint(HIP).plus(t.lift) } else { t.at[up].plus(t.turns[up].direction(b.joint(n).minus(b.joint(up)))) }
+    }
+}
+/// How high the lowest part of a sole is.
+fn Build.sole_high(b: Build, t: Limbs, side: u64) -> f32 {
+    let n = foot_bone(side)
+    let a = b.joint(n).z
+    t.at[n].z + t.turns[n].direction(at3(0.0, -1.5 * a, -a)).z.min(t.turns[n].direction(at3(0.0, 0.5 * a, -a)).z)
+}
+/// `stands`: the feet are as high as in the pose, in lengths of a leg.
+fn Build.limbs_as(b: Build, p: bee_files.Pose, stands: bool) -> Limbs {
+    let t = Limbs { turns: Vec.filled(17, Mat4.identity()), at: Vec.filled(17, Vec3.zero()), lift: Vec3.of(p.lift).times(b.leg()) }
+    let names = bones_of(b.body)
+    for n in 1..17u64 {
+        let .Some(k) = p.bones.find_index({ o => o.name == names[n] }) else {
+            t.turns[n] = t.turns[b.limbs[n].up]
+            continue
+        }
+        t.turns[n] = turn_as(p.bones[k].turn)
+        if b.points(n) { t.turns[n] = t.turns[n].times(arc_of(column(b.limbs[n].rest, 1), Vec3.of(p.bones[k].way))) }
+    }
+    b.place_limbs(mut t)
+    if !stands || p.soles.len() != b.paws() { return t }
+    let leg = b.leg()
+    // The foot that is lowest says how high all of it is.
+    let low: u64 = 0
+    for side in 1..b.paws() { if p.soles[side] < p.soles[low] { low = side } }
+    let off = p.soles[low] * leg - b.sole_high(t, low)
+    if off.abs() > 1.0e-4 * leg {
+        t.lift.z += off
+        b.place_limbs(mut t)
+    }
+    for _ in 0..3 {
+        let hangs: f32 = 0.0
+        for side in 0..b.paws() {
+            let want = p.soles[side] * leg
+            b.leg_to(mut t, side, want)
+            // A leg that is too short for it: the hips go down.
+            if p.soles[side] < 0.05 { hangs = hangs.max(b.sole_high(t, side) - want) }
+        }
+        if hangs < 1.0e-3 * leg { break }
+        t.lift.z -= hangs
+        b.place_limbs(mut t)
+    }
+    t
+}
+/// A leg bends or stretches so that its sole is so high; the foot stays over the same place and is turned as it was.
+priv fn Build.leg_to(b: Build, mut t: Limbs, side: u64, high: f32) {
+    let foot = foot_bone(side)
+    let (thigh, shin) = (foot - 2, foot - 1)
+    let off = high - b.sole_high(t, side)
+    if off.abs() < 1.0e-4 * b.leg() { return }
+    let (from, knee, was) = (t.at[thigh], t.at[shin], t.at[foot])
+    let to = was.plus(at3(0.0, 0.0, off))
+    let bends = knee.minus(from.plus(was).times(0.5))
+    // A straight one bends to the front, as knees do; the elbow of a front leg to the back.
+    if bends.length() < 0.02 * b.leg() { bends = t.turns[thigh].direction(at3(0.0, if side < 2 { -1.0 } else { 1.0 }, 0.0)) }
+    let (p, q) = bend_to(from, to, bone_gap(b.limbs, thigh, shin), bone_gap(b.limbs, shin, foot), bends)
+    t.turns[thigh] = arc_of(knee.minus(from), p).times(t.turns[thigh])
+    t.turns[shin] = arc_of(was.minus(knee), q).times(t.turns[shin])
+    b.place_limbs(mut t)
+}
+/// What each bone that the pose knows is like then: its number, and its own place and turn. `only`: of these alone, if there are any.
+pub fn Scene.posed_as(s: Scene, folder: u32, p: bee_files.Pose, only: [str]) -> Vec<(u64, Stand)> {
+    let all = bones_called(s, folder)
+    let out: Vec<(u64, Stand)> = []
+    let now: Map<u64, Mat4> = Map.new()
+    let fits: Map<u64, Mat4> = Map.new()
+    // The standard ones are worked out together, as the feet say how high the hips are.
+    let own: Map<u64, Stand> = Map.new()
+    let arcs: Map<u64, Mat4> = Map.new()
+    if s.build_of(folder) is .Ok(b) {
+        let t = b.limbs_as(p, true)
+        let last = [s.objects[l.i].own() for l in b.limbs]
+        let new = b.own_turns(last[0], t.turns, t.lift, last)
+        let names = bones_of(b.body)
+        for n in 1..17u64 { if p.bones.find_index({ o => o.name == names[n] }) is .Some(k) {
+            own.insert(b.limbs[n].i, Stand { at: if n == HIP { new[n].at } else { last[n].at }, turn: new[n].turn, scale: last[n].scale })
+            if b.points(n) { arcs.insert(b.limbs[n].i, arc_of(column(b.limbs[n].rest, 1), Vec3.of(p.bones[k].way))) }
+        } }
+    }
+    for k in 0..all.len() {
+        let i = all[k].0
+        let o: view Object = s.objects[i]
+        let .Some(b) = o.bone() else { continue }
+        if k == 0 {
+            now.insert(i, b.rest ?? Mat4.identity())
+            continue
+        }
+        let up = hangs_on(o)
+        let base = now.lookup(up) ?? Mat4.identity()
+        if o.hung is .Some(h) { base = base.times(h.fix) }
+        let fit = arcs.lookup(i) ?? (if part_named(o.name).is_some() { Mat4.identity() } else { fits.lookup(up) ?? Mat4.identity() })
+        fits.insert(i, fit)
+        let to: Option<Stand> = own.lookup(i)
+        if to.is_none() && b.rest is .Some(rest) && p.bones.find_index({ q => q.name == all[k].1 }) is .Some(n) {
+            let turn = turn_as(p.bones[n].turn).times(fit).times(only_turn(rest))
+            to = .Some(Stand { turn: mirrored(only_turn(base)).times(turn).euler(o.turn), ..o.own() })
+        }
+        now.insert(i, base.times((to ?? o.own()).place()))
+        if to is .Some(w) {
+            if only.is_empty() || only.any({ n => n == all[k].1 }) { out.push((i, w)) }
+        }
+    }
+    out
+}
+/// Somebody stands so at the frame that is shown, as a part of the open transaction. `keyed`: with keys there. Gives how many bones that is.
+pub fn Scene.take_pose(mut s: Scene, folder: u32, p: bee_files.Pose, only: [str], keyed: bool) -> u64 {
+    let all = s.posed_as(folder, p, only)
+    for w in all { s.put_own(w.0, w.1) }
+    if keyed {
+        let f = s.now.to_f32()
+        let ids = [w.0 for w in all]
+        let hip: Option<u64> = .None
+        for b in s.skeleton_in(folder) { if b.0 == "Hip" { hip = .Some(b.1) } }
+        s.edit_keys(ids, { (i: u64, mut m: Motion) -> () => for w in all { if w.0 == i {
+            for k in 0..3u32 { m.put(3 + k, f, w.1.turn.get(k.to_u64()), .None) }
+            if hip == .Some(i) { for k in 0..3u32 { m.put(k, f, w.1.at.get(k.to_u64()), .None) } }
+        } } })
+    }
+    all.len()
+}
+/// What somebody does with all of the body at a frame: then the bones have their keys from that.
+pub fn Scene.acts_then(s: Scene, folder: u32, f: i32) -> Option<u32> {
+    for a in s.acts_of(folder) { if !is_face(a.kind) && a.start <= f && act_end(a) + a.blend >= f { return .Some(a.kind) } }
+    .None
+}
+
+// ---- standing so as an action
+/// How somebody who stands there is in a pose, and the own places of their bones in it.
+fn Build.in_pose(b: Build, p: bee_files.Pose, at: Stance, ground: Ground) -> (Figure, Vec<Stand>) {
+    let t = b.limbs_as(p, true)
+    let f = b.stands(at.at, at.yaw)
+    f.lift = t.lift
+    f.hip = zxy_of(t.turns[HIP])
+    let chest = t.turns[CHEST]
+    f.chest = zxy_of(mirrored(t.turns[HIP]).times(chest))
+    f.head = zxy_of(mirrored(chest).times(t.turns[HEAD_BONE]))
+    f.free = 1.0
+    for side in 0..2u64 {
+        for k in 0..3u64 {
+            let n = ARM_L + side * OTHER_SIDE + k
+            f.arms[side][k] = unturn(chest, t.turns[n].direction(column(b.limbs[n].rest, 1))).unit()
+        }
+        let l = THIGH_L + side * OTHER_SIDE
+        let bends = t.at[l + 1].minus(t.at[l].plus(t.at[l + 2]).times(0.5))
+        f.knees[side] = if bends.length() > 0.02 * b.leg() { bends.unit() } else { t.turns[l].direction(at3(0.0, -1.0, 0.0)) }
+    }
+    for side in 0..b.paws() {
+        let n = foot_bone(side)
+        f.feet[side] = at.at.plus(about_z(t.at[n].times(b.k), at.yaw))
+        let sole = zxy_of(t.turns[n])
+        f.toes[side] = sole.x
+        f.rolls[side] = sole.y
+        f.aims[side] = at.yaw + sole.z
+    }
+    b.plants(ground, mut f, 1.0)
+    let own = [l.own for l in b.limbs]
+    (f, b.own_turns(own[0], t.turns, t.lift, own))
+}
+/// A figure only knows where arms go: how they, the neck and the head are turned about that is as in the pose, as far as nothing else has them do something.
+fn Part.as_posed(p: Part, t: f32, mut own: Vec<Stand>) {
+    let turns: Vec<Mat4> = []
+    let w: f32 = 0.0
+    for k in 0..p.moves.len() {
+        let m: view Move = p.moves[k]
+        if m.act.start.to_f32() > t || act_end(m.act) + m.act.blend < t.floor().to_i32() { continue }
+        let here = comes(m.act, t) * remains(m.act, t)
+        if m.held.is_empty() {
+            w *= 1.0 - here
+            continue
+        }
+        let all = w + (1.0 - w) * here
+        if all <= 0.0 { continue }
+        let new: Vec<Mat4> = [Mat4.placed(Vec3.zero(), o.turn, at3(1.0, 1.0, 1.0)) for o in m.held]
+        if turns.is_empty() { turns = new } else { for n in 0..turns.len() { turns[n] = turns[n].times(part_turn(mirrored(turns[n]).times(new[n]), here / all)) } }
+        w = all
+    }
+    if w <= 0.0 || turns.is_empty() { return }
+    let (arms, head) = (w, w)
+    for a in p.signs {
+        let here = comes(a, t) * remains(a, t)
+        if a.start.to_f32() > t || act_end(a) + a.blend < t.floor().to_i32() { continue }
+        if a.kind != REACH && a.kind != HOLD { head *= 1.0 - here }
+        if a.kind != NOD && a.kind != SHAKE && a.kind != LOOK && a.kind != GLANCE { arms *= 1.0 - here }
+    }
+    for n in NECK..THIGH_L + OTHER_SIDE {
+        let much = if n <= HEAD_BONE { head } else if p.b.body == .Beast || (n >= THIGH_L && n < ARM_L + OTHER_SIDE) { 0.0 } else { arms }
+        if much <= 0.0 { continue }
+        let was = Mat4.placed(Vec3.zero(), own[n].turn, at3(1.0, 1.0, 1.0))
+        own[n].turn = was.times(part_turn(mirrored(was).times(turns[n]), much)).euler(own[n].turn)
+    }
+}

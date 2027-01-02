@@ -13,6 +13,17 @@ Shorter ways to a command, and back.
 - Edit, Undo history… (Ctrl+Alt+Z) lists all steps. A click goes back to one, or forward again. What the assistant did for one request is together there, and one click takes all of it back. New commands: `edit.history`, `edit.change`, and `steps` for `edit.undo` and `edit.redo`.
 - New talk, which begins another conversation with the AI assistant, is always at the top of its panel. Before, it was only there when the panel was wide. Earlier talks are kept until BeeModel is closed, and you can go on with them.
 
+## [0.59.0] - 2027-01-02
+
+Poses that go from one character to another, and the faces of characters from GLB files. `./run.sh poses` opens both.
+
+- Copy pose takes how a character stands, and Paste pose puts it on another one, large or small, with the feet on the ground and keys at the frame that is shown. Paste mirrored exchanges left and right. Select some bones for those alone.
+- The library has a shelf of poses with pictures: 14 ready ones, as Hero, Thinking or Kneeling, and room for your own. Stride and Passing with their mirror images are a walk.
+- A pose can be held as an action, Pose, and blends with the actions beside it.
+- GLB and VRM files bring the face shapes of their characters along, with what moves them. Each has a slider with keys in Properties, Object, Shapes. Names of ARKit, VRM, VRoid, MMD and BeeModel itself are known, so moods, blinking and Say work at once; for other names you choose what each shape means.
+- A character that goes out as GLB and comes back makes the same faces. Most moods are within a few millimetres of before; the eyelids of a laugh are about a centimetre off on Mika, as such a file can only add shapes up.
+- Commands: `pose.copy`, `pose.paste`, `pose.save`, `pose.forget`, `pose.list`, `shape.set`, `shape.list`, and `action.add act=Pose pose=Hero`.
+
 ## [0.58.0] - 2027-01-02
 
 Words that stand in the scene as solid letters: a title whose letters fall and bounce, the name on a shop, a number on a door. `./run.sh letters` shows them.

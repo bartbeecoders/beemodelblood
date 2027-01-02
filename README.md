@@ -434,6 +434,20 @@ made anew whenever an action changes; so keys that you put within an action are 
 In a script of the window, and for the assistant, that is `run action.add who=Mika act=Walk to=Bench`, with `start`, `end` or `seconds`, `at=x,y,z` in place of `to`, `facing`, `side`, `much` and `blend`; `run action.set who=Mika id=2 …`,
 `run action.remove`, `run action.home who=Mika at=0,1,0` for where the first one begins, `run action.keys` and `run action.list`. `./run.sh acting` tests all this.
 
+### Poses
+
+`./run.sh poses` opens three who show poses and face shapes: Mika walks by two poses and their mirror images, Nib stands like a hero, and a head from a GLB file says what it thinks of that. Space plays it.
+
+Copy pose takes how a character stands at the frame that is shown, with its face, and Paste pose puts that on another one, or on the same one at another frame, with keys there. Whoever it is, arms and legs go where those of the other go, and the
+feet stand on the ground. Paste mirrored exchanges left and right. Select some of the bones for those alone. The buttons are in Properties, Object of a character or its bones, and the same is in the menu Animation.
+
+The library has a shelf Poses, with a picture of each: 14 that come with BeeModel, as Hero, Thinking, Cheering or Kneeling, and your own. Keep how Mika stands puts one there, for every film. Two of them are for a walk of your own: Stride at the first
+frame, Passing six frames later, then both mirrored, then Stride again, and that repeated.
+
+A pose can also be an action: Pose, in the Actions, holds it as long as its block lasts and blends with the blocks beside it. Its name, and whether it is mirrored, is in Properties.
+
+In a script that is `run pose.copy who=Mika`, `run pose.paste who=Nib mirror=true`, `run pose.paste who=Nib name=Hero`, `run pose.save who=Mika name=Goal`, `run pose.list`, and `run action.add who=Nib act=Pose pose=Hero start=20 end=50`. `./run.sh posing` tests all this.
+
 ### Hands, feet and eyes
 
 `./run.sh hands` opens a little story: Mika goes up some steps, takes a cup and drinks, Otto gets it from Mika's hand and puts it back on the table, and Miso comes over a hill. Space plays it.
@@ -540,6 +554,10 @@ recording more exactly; its TSV or JSON file can be chosen in the same place: `r
 
 What holds a face together is its Expression, an object on the head with twelve values. Select it, or a part of the face, for the sliders in Properties, or say `run face.set who=Mika mood=Happy` or `open=0.5 smile=1`, and `key=true` for a
 key at this frame. While an action has the face, the sliders say how it looks between the actions. `run face.give` puts a face on a character without a moving one, or with `on=Ball` on anything. `./run.sh talking` tests all this.
+
+A character from a GLB or VRM file brings its own face shapes, as jawOpen or Fcl_MTH_A. Those that BeeModel knows by name, its own and those of ARKit, VRM, VRoid and MMD, and those of which a VRM file says what they are for, follow an Expression, so moods, blinking and
+Say work at once. Select the mesh: Properties, Object, Shapes has a slider for each, which can have keys. What they mean has a list beside each one, for names that say nothing: choose there which is the open mouth and which the shut eye. In a script that
+is `run shape.list on=Ada`, and `run shape.set on=Ada name="Key 7" means=Open strength=0.8` or `much=0.5 key=true`. The shapes stay with the mesh when it is changed, and go out with it as GLB again.
 
 ### Voices and sound
 
@@ -877,7 +895,7 @@ and listed: points, dimensions and text, hatches, pages for printing, history an
 GLB and glTF files (.glb, .gltf) bring a whole scene too: meshes, materials, pictures, lights, cameras, and what moves, with a key for each
 frame. Data beside a .gltf comes along if it is in the same folder. `./run.sh toys` opens a sample from Blender. Bones come along with what they bend,
 what hangs on them and how they move; Put bones in what is selected then gives somebody on two legs the standard ones. Several movements come one after another in time, and a message says which
-frames each one has. Not yet: shape keys, normals set by hand, and packed meshes (Draco, meshopt).
+frames each one has. Shapes of a mesh, as those of a face, come along with their names and how they move; [Faces](#faces) says what becomes of them. Not yet: normals set by hand, and packed meshes (Draco, meshopt).
 
 3MF files (.3mf) bring their parts in the size that the file says, with names and colours. What was painted on faces in a slicer isn't taken over.
 
