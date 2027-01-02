@@ -20,7 +20,11 @@ version="$(ask --version | head -n 1)"
 set_up="run render.set width=${size%x*} height=${size#*x} noise=0"
 seconds() { local s; s="$(grep -o 'samples, [0-9.]* s' <<<"$1" | tail -n 1 | grep -o '[0-9.]* s$' || true)"; echo "${s:--}"; }
 echo "$version: pictures of $size with $samples samples, drafts with 16"
-ready() { grep -o 'first frame: cpu [0-9.]*' <<<"$(ask "${scenes[0]}" --do "bench 1")" | grep -o '[0-9.]*$' || echo "-"; }
+# What BeeModel said last where something couldn't be measured: shown below the table.
+why() { printf '%s: %s\n' "$1" "$(grep -v '^ *$' <<<"$2" | tail -n 1 | cut -c1-200)" >>"$home/why"; }
+ready() { local said ms; said="$(ask "${scenes[0]}" --do "bench 1")"; ms="$(grep -o 'first frame: cpu [0-9.]*' <<<"$said" | grep -o '[0-9.]*$' || true)"; [ -n "$ms" ] || why "ready" "$said"; echo "${ms:--}"; }
+# Other programs that fill the card's memory, as an AI model does, make its pictures slow or impossible.
+if command -v nvidia-smi >/dev/null; then free="$(nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader 2>/dev/null | head -n 1 || true)"; [ -z "$free" ] || echo "Memory of the graphics card that is free, and all of it: $free"; fi
 new="$(ready)"; old="$(ready)"
 echo "The graphics card is ready after $new ms the first time, after $old ms from then on"
 steps=""; for k in $(seq 2 49); do steps="$steps; run time.go to=$k"; done
@@ -35,12 +39,14 @@ for s in "${scenes[@]}"; do
     view="$(ask "$s" --do "bench 60")"
     frame="$(grep -o 'gpu [0-9.]* ms' <<<"$view" | cut -d' ' -f2- || true)"
     [ -n "$card" ] || card="$(grep -o 'shapes, .*' <<<"$view" | cut -d' ' -f2- || true)"
-    draft="$(seconds "$(ask "$s" --do "$set_up samples=16; run render.start quality=Draft; run render.told")")"
+    said="$(ask "$s" --do "$set_up samples=16; run render.start quality=Draft; run render.told")"; draft="$(seconds "$said")"
+    [ "$draft" != - ] || why "$s, draft" "$said"
     said="$(ask "$s" --do "$set_up samples=$samples; run render.start quality=Final device=GPU; run render.told; run render.start quality=Final device=GPU; run render.told")"
     by_card="-"; next="-"
-    if [ "$(grep -c 'on the graphics card' <<<"$said")" = 2 ]; then by_card="$(seconds "$(grep 'on the graphics card' <<<"$said" | head -n 1)")"; next="$(seconds "$said")"; fi
+    if [ "$(grep -c 'on the graphics card' <<<"$said")" = 2 ]; then by_card="$(seconds "$(grep 'on the graphics card' <<<"$said" | head -n 1)")"; next="$(seconds "$said")"; else why "$s, by card" "$said"; fi
     by_hand="$(seconds "$(ask "$s" --do "$set_up samples=$samples; run render.start quality=Final device=CPU; run render.told")")"
     if [ "$by_card" != - ] && command -v ffmpeg >/dev/null; then frames="$(film "$s")"; else frames="-"; fi
     printf '%-11s %6d ms %12s %6s ms %9s %9s %9s %12s %11s\n' "$s" "$opens" "${frame:--}" "$((plays / 100)).$(printf %02d $((plays % 100)))" "$draft" "$by_card" "$next" "$by_hand" "$frames"
 done
 echo "The graphics card: ${card:-none was found}. '-': that couldn't be measured."
+if [ -s "$home/why" ]; then echo "What BeeModel said there:"; sed 's/^/  /' "$home/why"; fi
