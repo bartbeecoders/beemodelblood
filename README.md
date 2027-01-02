@@ -703,11 +703,12 @@ Not yet: wind doesn't move fur, files for other programs leave the strands out, 
 
 `./run.sh draft` opens that drawn film with its pictures set to Draft: F12 makes one in about a second, and Render, Film… the whole film.
 
-Made as, in Properties, Render, Quality, is Draft or Final. Final follows every ray of light, as ever. A Draft is drawn without following any, by the processor and on every computer alike. A cartoon looks nearly the same in both, with its
+Made as, in Properties, Render, Quality, is Draft or Final. Final follows every ray of light, as ever. A Draft is there sooner.
+A graphics card that is fast at following rays makes it with at most 16 samples and 4 bounces, and it looks nearly like Final. Without one, or with Made by at The processor (`device=CPU`), the processor draws it without following any rays. A cartoon looks nearly the same in both, with its
 steps, shadows and lines of ink, and is there about ten times sooner; motion blur and a camera's lens are in it too. What isn't a cartoon gets simpler light: shadows have hard edges, nothing is lit by what is beside it, mirrors show only the sky, and glass is
 a thin pane. It is good enough to see how a film goes.
 
-The page for a film asks for it as well, for that film alone. The shots of a draft are kept in a folder of their own, `NAME.draft.parts`, so a final film doesn't have to be made again after a draft, nor the other way round. In a script that is
+The page for a film asks for it as well, for that film alone. All frames of a film are made in one of the two ways, also by other computers that help. The shots of a draft are kept in a folder of their own, `NAME.draft.parts`, so a final film doesn't have to be made again after a draft, nor the other way round. In a script that is
 `run render.set quality=Draft`, and `quality=Draft` or `Final` with `render.start`, `render.film` and `render.package` is for that one alone. `./run.sh drafting` tests all this.
 
 ### In the background
