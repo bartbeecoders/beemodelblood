@@ -1,0 +1,332 @@
+/// Short ways to a command: the round menu under the right button, and a field that finds any of them by what one types.
+namespace beemodel
+
+const FIND_KEY: str = "F3"
+const STEPS_KEY: str = "ctrl+alt+Z"
+const LAST_KEY: str = "F9"
+const HANDY_COMMANDS: [bee_commands.Command; 4] = [
+    bee_commands.Command { id: "app.find", label: "Find a command", args: "text:text", about: "a field that finds any command by a part of its name" },
+    bee_commands.Command { id: "app.right_menu", label: "Menu under the right button", args: "kind:Round|List!", about: "round, with eight things around the pointer, or a list of all of them" },
+    bee_commands.Command { id: "app.history", label: "Undo history", args: "", about: "shows all steps in a list, to go back to one or forward again" },
+    bee_commands.Command { id: "app.last", label: "Numbers of the last step", args: "", about: "types in the first number of what was done last" },
+]
+const FIND_TEST: str = "app.find_test"
+/// So many commands are remembered that were found, and so many are shown.
+const MOST_PAST: u64 = 8
+const MOST_FOUND: u64 = 12
+
+/// What the field can find: a line of a menu, or a command that no menu has, with what it is given already.
+enum What { Line(bee_ui.Found), Order(str) }
+struct Goal { label: str, where: str, hint: str, about: str, on: bool, what: What }
+/// A command that still needs something: what it has, and what is asked next. `free`: it takes any of these.
+struct Need { label: str, order: str, left: Vec<bee_commands.Takes>, free: str = "" }
+
+struct Handy {
+    /// What the right button opens.
+    round: bool = true
+    /// The field is to open, with this in it.
+    opens: Option<str> = .None
+    goals: Vec<Goal> = []
+    seek: str = ""
+    fresh: bool = false
+    ask: Option<Need> = .None
+    /// The lines that were found lately, the last one first.
+    past: Vec<str> = []
+    /// A command runs because it was found by its name: there is no pointer that it could follow.
+    by_name: bool = false
+    /// The panel of the last step: see `again.blood`.
+    last: LastStep = LastStep {}
+}
+fn Handy.write(h: Handy) -> str {
+    let out = "menus ${if h.round { "Round" } else { "List" }}\n"
+    for p in h.past { out.push("found $p\n") }
+    out
+}
+fn Handy.read(mut h: Handy, line: str) -> bool {
+    if line.starts_with("menus ") {
+        h.round = line != "menus List"
+        return true
+    }
+    if !line.starts_with("found ") { return false }
+    if h.past.len() < MOST_PAST { h.past.push(line[6..].clone()) }
+    true
+}
+/// One of `HANDY_COMMANDS`; `None` if it is none.
+fn handy_order(mut m: Model, order: str) -> Option<Result<str, str>> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = HANDY_COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let g = match HANDY_COMMANDS[k].read(rest) { .Ok(g) => g.clone(), .Err(why) => return .Some(.Err(why.clone())) }
+    match id {
+        "app.find" => m.handy.opens = .Some(g.text("text") ?? "")
+        "app.right_menu" => m.handy.round = g.text("kind") == .Some("Round")
+        "app.history" => show_steps(mut m)
+        _ => {
+            if m.doc.ed.last_step().is_none() { return .Some(.Err("there is no last step whose numbers can be changed")) }
+            m.handy.last.folded = false
+            m.handy.last.focus = true
+        }
+    }
+    .Some(.Ok(""))
+}
+
+// ---- under the right button
+const ROUND_MENU: str = "round"
+/// What is in which direction, from the top as a clock goes: its name, its picture and what it does.
+const ROUND_OBJECT: [(str, bee_ui.Icon, str); 8] = [
+    ("Move", .Move, "transform.move"), ("Duplicate", .Duplicate, "object.duplicate_move"), ("Rotate", .Rotate, "transform.rotate"), ("Hide", .EyeOff, "object.hide"),
+    ("More…", .More, ""), ("Delete", .Trash, "object.delete"), ("Scale", .Scale, "transform.scale"), ("Edit mode", .Edit, "mesh.edit"),
+]
+const ROUND_MESH: [(str, bee_ui.Icon, str); 8] = [
+    ("Extrude", .Extrude, "mesh.extrude_move"), ("Bevel", .Bevel, "mesh.bevel_move"), ("Inset", .Inset, "mesh.inset_move"), ("Knife", .Knife, "mesh.knife"),
+    ("More…", .More, ""), ("Delete", .Trash, "mesh.delete"), ("Loop cut", .Loopcut, "mesh.loop_cut_move"), ("Leave edit mode", .Edit, "mesh.edit"),
+]
+const ROUND_NOTHING: [(str, bee_ui.Icon, str); 8] = [
+    ("Add…", .Plus, "add"), ("", .Dot, ""), ("Select all", .Select, "select.all"), ("", .Dot, ""),
+    ("More…", .More, ""), ("", .Dot, ""), ("Show hidden", .Eye, "object.show_all"), ("", .Dot, ""),
+]
+priv fn open_right(mut m: Model, mut u: bee_ui.Ui) { if m.handy.round && !m.doc.ed.bends() && !m.doc.ed.drafts() { u.open_round(ROUND_MENU) } else { u.open_popup(OBJECT) } }
+fn round_menu(mut m: Model, mut u: bee_ui.Ui) {
+    let edits = m.doc.ed.is_editing()
+    let all = if edits { ROUND_MESH } else if m.doc.ed.scene.selected().is_empty() { ROUND_NOTHING } else { ROUND_OBJECT }
+    let places: Vec<bee_ui.Place> = []
+    for a in all {
+        // Without a tip: it would lie over the others.
+        places.push(bee_ui.Place { label: a.0.clone(), icon: a.1, hint: if a.2 == "add" { "Shift+A" } else if a.2 == "mesh.delete" { "X" } else { bee_ops.hint(a.2) }, about: "" })
+    }
+    let .Some(k) = u.round(ROUND_MENU, places) else { return }
+    match all[k].2 {
+        "" => u.open_popup(OBJECT)
+        "add" => u.open_popup(ADDING)
+        "mesh.delete" => { let _ = m.run(u, "mesh.delete what=${bee_ops.level_name(m.doc.ed.level())}") }
+        o => { let _ = m.run(u, o) }
+    }
+}
+
+// ---- found by its name
+const FIND: str = "find"
+const RENAMES: str = "object.set rename"
+/// All that can be done now, and what can't.
+priv fn goals(mut m: Model, mut u: bee_ui.Ui) -> Vec<Goal> {
+    u.start_gather(.None)
+    find_menus(mut m, mut u)
+    let lines = u.end_gather()
+    let out: Vec<Goal> = []
+    let had: Set<str> = Set.new()
+    for f in lines {
+        let _ = had.insert(std.text.lower(f.label))
+        out.push(Goal { label: f.label.clone(), where: std.text.join(f.path, " › "), hint: f.hint.clone(), about: f.about.clone(), on: f.on, what: .Line(f.clone()) })
+    }
+    let edits = m.doc.ed.is_editing()
+    // `object.set` does much; this is what is looked for most.
+    if active_of(m).is_some() { out.push(Goal { label: "Rename", where: "", hint: "", about: "Gives the object that was clicked last another name", on: true, what: .Order(RENAMES) }) }
+    for l in [bee_ops.COMMANDS.to_vec(), HANDY_COMMANDS.to_vec(), AREA_COMMANDS.to_vec(), TALK_COMMANDS.to_vec(), RENDER_COMMANDS.to_vec()] { for c in l {
+        if is_not_found(c) { continue }
+        let on = if c.id.starts_with("mesh.") { edits } else { !edits || c.id.starts_with("view.") || c.id.starts_with("app.") || c.id.starts_with("edit.") || c.id.starts_with("material.") || c.id.starts_with("uv.") || c.id.starts_with("assistant.") }
+        let about = if c.about.is_empty() { c.id.clone() } else { c.about.clone() }
+        let first: Option<bee_commands.Takes> = .None
+        for t in c.takes() { if t.needed && first.is_none() { first = .Some(t.clone()) } }
+        let choices: Vec<str> = if first is .Some(t) && t.kind.contains("|") { [w.clone() for w in t.kind.split("|")] } else { [] }
+        if choices.is_empty() || choices.len() > 20 {
+            if had.insert(std.text.lower(c.label)) { out.push(Goal { label: c.label.clone(), where: "", hint: bee_ops.hint(c.id), about, on, what: .Order(c.id.clone()) }) }
+            continue
+        }
+        for w in choices {
+            let shown = w.replace("_", " ")
+            if had.contains(std.text.lower(shown)) && c.id.ends_with(".add") && c.id != "modifier.add" { continue }
+            out.push(Goal { label: "${c.label}: $shown", where: "", hint: "", about: about.clone(), on, what: .Order("${c.id} ${(first ?? bee_commands.Takes { name: "", kind: "", needed: true }).name}=${bee_commands.quoted(shown)}") })
+        }
+    } }
+    out
+}
+/// What is for a program and not for a person, or goes by numbers that nobody knows; and what follows the pointer, which menus have.
+priv fn is_not_found(c: bee_commands.Command) -> bool {
+    c.about.contains("for scripts") || c.about.contains("a script") || ["_move", ".list", ".stroke", "_here", ".areas", "_turn"].any({ e => c.id.ends_with(e) }) || ["node.", "edit.change", "edit.history", "weight.pick", "app.find", "cage.move", "sketch.rule", "sketch.size"].any({ e => c.id.starts_with(e) })
+}
+/// Every menu that a command can be in now.
+priv fn find_menus(mut m: Model, mut u: bee_ui.Ui) {
+    menus(mut m, mut u)
+    if m.doc.ed.is_editing() && !m.doc.ed.bends() {
+        u.gather_in("Merge")
+        merges(mut m, mut u)
+        u.gather_out()
+        u.gather_in("Delete")
+        deletes(mut m, mut u)
+        u.gather_out()
+    }
+}
+/// Their places in `goals`, the best first.
+priv fn ranked(h: Handy, all: [Goal], seek: str) -> Vec<u64> {
+    let found: Vec<(u64, u64, u64)> = []
+    let most: u64 = 0
+    for k in 0..all.len() {
+        let g: view Goal = all[k]
+        let fits = bee_commands.fits_typed(seek, g.label, "${g.where} ${g.about}")
+        if fits == 0 { continue }
+        let late = h.past.find_index({ p => p == name_kept(g) })
+        // Without a word only what was found lately, and what can be done at all.
+        if seek.trim().is_empty() && (late.is_none() || !g.on) { continue }
+        let recent: u64 = if late is .Some(i) { MOST_PAST - std.num.min(i, MOST_PAST) } else { 0 }
+        most = std.num.max(most, fits)
+        // What can't be done now comes later. What menus have is before what they don't.
+        found.push(((if g.on { 3_000u64 } else { 0u64 }) + fits * 100 + recent * 200 + (if g.where.is_empty() { 0u64 } else { 10u64 }), k, fits))
+    }
+    // If something is called so, what only speaks of it somewhere isn't what was meant.
+    found.retain({ f => f.2 * 2 >= most })
+    found.sort_by({ (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } })
+    [f.1 for f in found]
+}
+priv fn name_kept(g: Goal) -> str { match g.what { .Order(o) => o.clone(), .Line(_) => "${g.where} › ${g.label}" } }
+
+/// Call it at the end of each pass.
+fn finder(mut m: Model, mut u: bee_ui.Ui) {
+    if std.mem.take(mut m.handy.opens) is .Some(text) {
+        m.end_all()
+        m.handy.goals = goals(mut m, mut u)
+        m.handy.seek = text
+        m.handy.ask = .None
+        m.handy.fresh = true
+        u.open_dialog(FIND, 560.0)
+    }
+    if !u.popup(FIND) { return }
+    u.wide_menu(560.0)
+    if m.handy.ask is .Some(a) {
+        let asked = a.clone()
+        ask_on(mut m, mut u, asked)
+        return
+    }
+    let r = u.row(u.theme.row + 4.0)
+    if std.mem.replace(mut m.handy.fresh, false) { u.type_after("Find") }
+    if u.field_in(r, "Find", mut m.handy.seek, "What do you want to do? Type a part of its name", true) { u.first_item() }
+    let seek = m.handy.seek.clone()
+    let best = ranked(m.handy, m.handy.goals, seek)
+    let chosen: Option<u64> = .None
+    if best.is_empty() { u.group(if seek.trim().is_empty() { "For example: bevel, copy, sky, save" } else { "Nothing is called so" }) } else if seek.trim().is_empty() { u.group("Found lately") }
+    let n = std.num.min(best.len(), MOST_FOUND)
+    for i in 0..n {
+        let g: view Goal = m.handy.goals[best[i]]
+        // What is in no menu is told by what it is about, as "Set" of a material.
+        let from = if g.where.is_empty() { group_told(g.what) } else { g.where.clone() }
+        let hint = if g.hint.is_empty() { from } else { "$from    ${g.hint}" }
+        if u.item_if("${g.label}##find$i", hint, g.on, false) { chosen = .Some(best[i]) }
+    }
+    // What the one does that Enter would take.
+    if u.on_line() is .Some(i) && i < n {
+        let about = bee_ops.shorter(bee_ops.capital(m.handy.goals[best[i]].about), 240)
+        if !about.is_empty() { u.group("") }
+        u.explain(if m.handy.goals[best[i]].on { about } else { "That can't be done now. $about" })
+    }
+    u.end_menu()
+    if chosen is .Some(k) { take_goal(mut m, mut u, k) }
+}
+priv fn take_goal(mut m: Model, mut u: bee_ui.Ui, k: u64) {
+    let name = name_kept(m.handy.goals[k])
+    m.handy.past.retain({ p => p != name })
+    let past: Vec<str> = [name]
+    for p in m.handy.past { if past.len() < MOST_PAST { past.push(p.clone()) } }
+    m.handy.past = past
+    let label = m.handy.goals[k].label.clone()
+    let line: Option<bee_ui.Found> = .None
+    let order = ""
+    match m.handy.goals[k].what {
+        .Line(f) => line = .Some(f.clone())
+        .Order(o) => order = o.clone()
+    }
+    if line is .Some(f) {
+        m.handy.by_name = true
+        u.start_gather(.Some(f))
+        find_menus(mut m, mut u)
+        let _ = u.end_gather()
+        m.handy.by_name = false
+        return
+    }
+    let (id, rest) = bee_commands.parted(order)
+    let left: Vec<bee_commands.Takes> = []
+    let free = ""
+    if order == RENAMES {
+        let name = if active_of(m) is .Some(i) { m.doc.ed.scene.objects[i].name.clone() } else { "" }
+        ask_or_do(mut m, mut u, Need { label, order: "object.set name=${bee_commands.quoted(name)}", left: [bee_commands.Takes { name: "rename", kind: "text", needed: true }], free })
+        return
+    }
+    for l in [bee_ops.COMMANDS.to_vec(), HANDY_COMMANDS.to_vec(), AREA_COMMANDS.to_vec(), TALK_COMMANDS.to_vec(), RENDER_COMMANDS.to_vec()] { for c in l { if c.id == id {
+        for t in c.takes() { if t.needed && !rest.starts_with("${t.name}=") { left.push(t.clone()) } }
+        if left.is_empty() && (id.ends_with(".set") || id == "mesh.extrude") && rest.is_empty() { free = std.text.join([t.name.clone() for t in c.takes()], ", ") }
+    } } }
+    ask_or_do(mut m, mut u, Need { label, order, left, free })
+}
+/// Runs it, or asks for what it still needs.
+priv fn ask_or_do(mut m: Model, mut u: bee_ui.Ui, move a: Need) {
+    if a.left.is_empty() && a.free.is_empty() {
+        m.handy.ask = .None
+        m.handy.by_name = true
+        let _ = m.run(u, a.order)
+        m.handy.by_name = false
+        return
+    }
+    m.handy.ask = .Some(a)
+    m.handy.seek = ""
+    m.handy.fresh = true
+    u.open_dialog(FIND, 560.0)
+}
+/// The same field, for what a command needs.
+priv fn ask_on(mut m: Model, mut u: bee_ui.Ui, move a: Need) {
+    let t = if a.left.is_empty() { bee_commands.Takes { name: "", kind: "free", needed: true } } else { a.left[0].clone() }
+    let name = bee_ops.arg_shown(t.name)
+    u.group("${a.label}${if t.name.is_empty() { "" } else { ": ${name.lower()}" }}")
+    let r = u.row(u.theme.row + 4.0)
+    if std.mem.replace(mut m.handy.fresh, false) { u.type_into("Find") }
+    let hint = match t.kind { "number" => "A number", "vector" => "Three numbers, as in 0,0,1", "flag" => "Yes or no", "text" => if t.name == "rename" { "Its new name" } else { "Its $name" }, "free" => "As in name=value: ${a.free}", _ => "Which one?" }
+    if u.field_in(r, "Find", mut m.handy.seek, hint, true) { u.first_item() }
+    let seek = m.handy.seek.trim().clone()
+    let value: Option<str> = .None
+    if t.kind == "free" {
+        if u.item_if("Do it", seek, !seek.is_empty(), false) { value = .Some(seek.clone()) }
+    } else if t.kind == "flag" || t.kind.contains("|") {
+        let all: Vec<(str, str)> = if t.kind == "flag" { [("Yes", "true"), ("No", "false")] } else { [(w.replace("_", " "), w.replace("_", " ")) for w in t.kind.split("|")] }
+        for w in all { if (seek.is_empty() || bee_commands.fits_typed(seek, w.0, "") > 0) && u.item("${w.0}##ask", "") { value = .Some("${t.name}=${bee_commands.quoted(w.1)}") } }
+    } else {
+        let one = bee_commands.Command { id: a.label.clone(), label: "", args: "${t.name}:${t.kind}", about: "" }
+        let given = "${t.name}=${bee_commands.quoted(seek)}"
+        let fits = !seek.is_empty() && one.read(given).is_ok()
+        if u.item_if(if a.left.len() > 1 { "Next" } else { "Do it" }, if seek.is_empty() { "" } else { "$name $seek" }, fits, false) { value = .Some(given) }
+    }
+    u.end_menu()
+    let .Some(v) = value else { return }
+    let left = a.left.clone()
+    if !left.is_empty() { let _ = left.try_remove(0) }
+    ask_or_do(mut m, mut u, Need { label: a.label.clone(), order: "${a.order} $v", left, free: "" })
+}
+/// What would follow the pointer is done at once with a usual number, which the panel of the last step can change then.
+fn by_name(m: Model, order: str) -> str {
+    if !m.handy.by_name || m.doc.ed.bends() { return order.clone() }
+    let ids: Vec<u64> = if m.doc.ed.scene.editing is .Some(i) { [i] } else { return order.clone() }
+    // A tenth of how large it is, in round numbers.
+    let far = m.doc.ed.scene.ball(.Some(ids)).1 * 0.1
+    let unit: f32 = 0.0001
+    while unit * 10.0 <= far && unit < 1000.0 { unit *= 10.0 }
+    let wide = bee_ops.in_short((far / unit).round().max(1.0) * unit)
+    match order {
+        "mesh.bevel_move" => "mesh.bevel width=$wide"
+        "mesh.inset_move" => "mesh.inset thickness=$wide"
+        "mesh.extrude_move" => "mesh.extrude along=$wide"
+        _ => order.clone()
+    }
+}
+/// For scripts: every line of the menus is among the first that its own name finds.
+fn find_test(mut m: Model, mut u: bee_ui.Ui) -> Result<str, str> {
+    let all = goals(mut m, mut u)
+    let none = Handy {}
+    let wrong: Vec<str> = []
+    let n: u64 = 0
+    for k in 0..all.len() {
+        if all[k].where.is_empty() { continue }
+        n += 1
+        let best = ranked(none, all, all[k].label)
+        let at = best.find_index({ b => b == k }) ?? 9999
+        if at >= MOST_FOUND { wrong.push(name_kept(all[k])) }
+    }
+    if wrong.is_empty() { .Ok("All $n lines of the menus are found") } else { .Err("${wrong.len()} of $n lines aren't found by their names: ${std.text.join(wrong, "; ")}") }
+}
+priv fn group_told(w: What) -> str {
+    if w is .Order(o) { for g in o.split(".") { return bee_ops.capital(g) } }
+    ""
+}

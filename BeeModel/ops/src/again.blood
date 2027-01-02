@@ -1,0 +1,228 @@
+/// The last step, done again with other numbers: what its commands were, what they can take, and how it was before.
+namespace bee_ops
+
+/// What people call an argument: the first letter is a capital.
+pub fn arg_shown(name: str) -> str {
+    match name {
+        "at" => "Place"
+        "by" => "By"
+        "degrees" => "Angle"
+        "along" => "How far"
+        _ => capital(name.replace("_", " "))
+    }
+}
+/// With a capital at its beginning.
+pub fn capital(text: str) -> str {
+    if text.is_empty() || text.byte(0) > 127 { return text.clone() }
+    "${std.text.upper(text[..1])}${text[1..]}"
+}
+/// An argument as a panel shows it. `given`: it was said; else it is what the command takes by itself.
+pub struct Said { pub name: str, pub kind: str, pub value: bee_commands.Value, pub given: bool }
+/// One command of a step. `at`: its place among them, from 0.
+pub struct Doing { pub at: u64 = 0, pub id: str, pub label: str, pub on: Option<Vec<str>> = .None, pub args: Vec<Said> }
+/// A step that can be done again. `eye`: how it was seen then, and `frame`: which one was shown. `by`: who did it, as in `Step`.
+pub struct Again {
+    pub name: str
+    pub parts: Vec<Doing>
+    priv now: u64
+    priv frame: i32
+    priv eye: Eye
+    priv by: u64 = 0
+    /// Of an AI: what was selected when it asked.
+    priv selected: Vec<u64> = []
+    priv active: Option<u64> = .None
+}
+
+/// The user's commands that are worth doing again with other numbers.
+const AGAIN: [str; 20] = ["object.", "modifier.add", "mesh.", "physics.", "field.add", "particles.add", "liquid.add", "joint.add", "light.", "fur.add", "cage.", "tree.add", "building.add", "terrain.add", "prop.add", "sketch.body", "bone.along", "path.", "uv.project", "sculpt.remesh"]
+/// What a panel gives with every change has its numbers there; the others are about another frame, or only look.
+const NOT_AGAIN: [str; 9] = [".set", ".list", "_move", ".here", ".keep", ".bake", ".room", "mesh.level", "path.remove"]
+/// What is made outside of the scene, by another program.
+const NOT_OF_AI: [str; 7] = ["voice.", "sound.", "music.", "language.", "action.", "shot.speak", "film.script"]
+
+priv fn is_again(id: str) -> bool { AGAIN.any({ a => id.starts_with(a) }) && !NOT_AGAIN.any({ a => id.ends_with(a) }) && !id.starts_with("mesh.select") }
+
+/// As an argument is written in a command.
+pub fn as_given(v: bee_commands.Value) -> str {
+    match v {
+        .Number(n) => "$n"
+        .Flag(b) => "$b"
+        .Text(t) => bee_commands.quoted(t)
+        .Vector(a) => "${a[0]},${a[1]},${a[2]}"
+    }
+}
+fn Doing.order(p: Doing) -> str {
+    let out = p.id.clone()
+    for a in p.args { if a.given { out.push(" ${a.name}=${as_given(a.value)}") } }
+    out
+}
+/// What a command was given, and what it takes by itself where that is known: of `i`, which it made or changed.
+priv fn command_of(s: bee_scene.Scene, order: str, on: Option<Vec<str>>, i: Option<u64>) -> Option<Doing> {
+    let (id, rest) = bee_commands.parted(order)
+    let .Some(k) = COMMANDS.find_index({ c => c.id == id }) else { return .None }
+    let .Ok(g) = COMMANDS[k].read(rest) else { return .None }
+    let args: Vec<Said> = []
+    for a in COMMANDS[k].takes() {
+        if g.value(a.name) is .Some(v) { args.push(Said { name: a.name.clone(), kind: a.kind.clone(), value: v.clone(), given: true }) }
+        else if usual(s, id, g, a.name, i) is .Some(v) { args.push(Said { name: a.name.clone(), kind: a.kind.clone(), value: v.clone(), given: false }) }
+    }
+    .Some(Doing { id, label: COMMANDS[k].label.clone(), on: on.clone(), args })
+}
+/// What an argument is when nobody says it.
+priv fn usual(s: bee_scene.Scene, id: str, g: bee_commands.Given, name: str, i: Option<u64>) -> Option<bee_commands.Value> {
+    match "$id $name" {
+        "mesh.bevel segments" | "mesh.loop_cut cuts" => return .Some(.Number(1.0))
+        "mesh.inset depth" | "mesh.loop_cut slide" | "object.boolean round" => return .Some(.Number(0.0))
+        "mesh.extrude along" => return if g.vector("by").is_none() { .Some(.Number(0.0)) } else { .None }
+        "mesh.inset each" | "mesh.extrude each" => return .Some(.Flag(false))
+        "object.duplicate by" | "mesh.duplicate by" => return .Some(.Vector([0.0; 3]))
+        _ => {}
+    }
+    let .Some(i) = i else { return .None }
+    if !s.is_there(i) { return .None }
+    let o = s.objects[i]
+    if id == "modifier.add" {
+        if o.modifiers.is_empty() { return .None }
+        let m = o.modifiers[o.modifiers.len() - 1]
+        for v in STACK_VALUES { if v.1 == m.kind && v.0 == name {
+            let kind = kind_taken(id, name)
+            return if kind == "vector" { .Some(.Vector([m.values[v.2], m.values[v.2 + 1], m.values[v.2 + 2]])) } else if kind == "flag" { .Some(.Flag(m.values[v.2] != 0.0)) } else { .Some(.Number(m.values[v.2])) }
+        } }
+        if name == "how" && m.kind == bee_scene.BOOLEAN { return .Some(.Text(WAYS_TO_CUT[std.num.min(m.values[0].to_u64(), 2)])) }
+        return .None
+    }
+    if !id.ends_with(".add") { return .None }
+    match name {
+        "at" => if g.text("on").is_none() && g.text("beside").is_none() { .Some(.Vector([o.at.x, o.at.y, o.at.z])) } else { .None }
+        "turn" if id == "object.add" => .Some(.Vector([o.turn.x, o.turn.y, o.turn.z]))
+        "size" if id == "object.add" && o.what == .Mesh => {
+            let long = s.long(i)
+            .Some(.Vector([long.x * o.scale.x, long.y * o.scale.y, long.z * o.scale.z]))
+        }
+        "facing" => .Some(.Number(0.0))
+        "smooth" if id == "object.add" && o.what == .Mesh => .Some(.Flag(o.smooth))
+        "power" => if o.light() is .Some(l) { .Some(.Number(l.power)) } else { .None }
+        _ => .None
+    }
+}
+priv fn kind_taken(id: str, name: str) -> str {
+    for c in COMMANDS { if c.id == id { for a in c.takes() { if a.name == name { return a.kind.clone() } } } }
+    ""
+}
+
+/// The user's command made one step of what was there `before` it.
+priv fn remember(mut e: Editor, order: str, before: u64, eye: Eye) {
+    let id = bee_commands.parted(order).0
+    if !is_again(id) || e.history.before() != .Some(before) || e.transform.is_some() { return }
+    let .Some(p) = command_of(e.scene, order, .None, e.scene.active) else { return }
+    if p.args.is_empty() { return }
+    e.fresh = .Some(Again { name: p.label.clone(), parts: [p], now: e.history.now(), frame: e.scene.frame(), eye })
+}
+/// What followed the pointer, as the command that does the same.
+priv fn remember_move(mut e: Editor, order: Option<str>, eye: Eye) {
+    let .Some(o) = order else { return }
+    let .Some(p) = command_of(e.scene, o, .None, e.scene.active) else { return }
+    e.fresh = .Some(Again { name: p.label.clone(), parts: [p], now: e.history.now(), frame: e.scene.frame(), eye })
+}
+/// An AI's step: what it ordered, `joined` to what it ordered for the same step before.
+priv fn remember_orders(mut e: Editor, step: str, orders: [bee_mcp.Order], selected: [u64], active: Option<u64>, eye: Eye, joined: bool) {
+    let was = std.mem.take(mut e.fresh)
+    let parts: Vec<Doing> = []
+    let first = (selected.to_vec(), active, eye)
+    if joined {
+        // Without all that it consists of it can't be done again.
+        let .Some(w) = move was else { return }
+        let Again { parts: had, selected: s, active: a, eye: seen, by, .. } = move w
+        if by == 0 { return }
+        parts = had
+        first = (s, a, seen)
+    }
+    for o in orders {
+        if NOT_OF_AI.any({ a => o.text.starts_with(a) }) { return }
+        let named: Option<u64> = if o.on is .Some(l) && !l.is_empty() { e.scene.named(l[l.len() - 1]) } else { .None }
+        let id = bee_commands.parted(o.text).0
+        // What was made is called as it was asked, if the name was free.
+        if id.ends_with(".add") && id != "modifier.add" { for k in e.agent.last { if e.scene.is_there(k) && o.text.contains(e.scene.objects[k].name) { named = .Some(k) } } }
+        let .Some(p) = command_of(e.scene, o.text, o.on.clone(), named) else { return }
+        p.at = parts.len()
+        parts.push(p)
+    }
+    if !parts.any({ p => !p.args.is_empty() }) { return }
+    e.fresh = .Some(Again { name: step.clone(), parts, now: e.history.now(), frame: e.scene.frame(), eye: first.2, by: e.agent.request, selected: first.0, active: first.1 })
+}
+/// The last step, as long as nothing was done since and it can be done again.
+pub fn Editor.last_step(e: Editor) -> Option<view Again> {
+    if e.fresh is .Some(a) && a.now == e.history.now() && a.frame == e.scene.frame() && !e.scene.plays && !e.scene.is_open() && !is_held(e) { .Some(a) } else { .None }
+}
+/// The step is taken back and done again with this for one argument of its `part`, as one step. If that can't be, the old one is back.
+pub fn Editor.change_last(mut e: Editor, part: u64, name: str, value: bee_commands.Value) -> Result<str, str> {
+    if is_held(e) { return .Err("finish or cancel the move first") }
+    e.end_open("Edit")
+    if e.last_step().is_none() { return .Err("there is no last step whose numbers can be changed") }
+    let .Some(a) = std.mem.take(mut e.fresh) else { return .Err("there is no last step") }
+    let had = a.clone()
+    if part >= a.parts.len() {
+        e.fresh = .Some(had)
+        return .Err("the last step has ${a.parts.len()} part${if a.parts.len() == 1 { "" } else { "s" }}")
+    }
+    let found = false
+    for k in 0..a.parts[part].args.len() { if a.parts[part].args[k].name == name {
+        a.parts[part].args[k].value = value.clone()
+        a.parts[part].args[k].given = true
+        found = true
+    } }
+    if !found { a.parts[part].args.push(Said { name: name.clone(), kind: kind_taken(a.parts[part].id, name), value: value.clone(), given: true }) }
+    let _ = e.history.undo(mut e.scene)
+    let r = if a.by == 0 { once_more(mut e, a) } else { once_more_by_ai(mut e, a) }
+    if r.is_err() {
+        // Nothing was pushed, so what was undone is still there.
+        let _ = e.history.redo(mut e.scene)
+        e.fresh = .Some(had)
+        if r is .Err(why) { e.say(why, true) }
+    }
+    r
+}
+priv fn once_more(mut e: Editor, a: Again) -> Result<str, str> {
+    let seen = e.eye_now()
+    let before = e.history.now()
+    e.see_as(a.eye)
+    let r = e.run(a.parts[0].order())
+    e.see_as(seen)
+    if r is .Err(why) { return .Err(why.clone()) }
+    if e.history.before() != .Some(before) { return .Err("that would change nothing") }
+    r
+}
+/// From then on the user had a hand in it: what it changed isn't the AI's own any more.
+priv fn once_more_by_ai(mut e: Editor, a: Again) -> Result<str, str> {
+    let orders: Vec<bee_mcp.Order> = [bee_mcp.Order { on: p.on.clone(), text: p.order() } for p in a.parts]
+    match move attempt(e, orders, a.selected, a.active, a.eye, 0) {
+        .Err(why) => .Err(why)
+        .Ok(t) => {
+            let Tried { scene, history, .. } = move t
+            let one = history.as_one(scene, a.name)
+            if one.is_none() { return .Err("that would change nothing") }
+            e.scene = scene
+            e.history.push(move one)
+            e.history.sign(a.by)
+            e.history.sweep(mut e.scene)
+            let again = a.clone()
+            again.now = e.history.now()
+            e.fresh = .Some(again)
+            .Ok("${a.name}, with other numbers")
+        }
+    }
+}
+/// `edit.change`: the value as it is written in a command.
+priv fn change_told(mut e: Editor, g: bee_commands.Given) -> Result<str, str> {
+    let name = g.text("name") ?? ""
+    let text = g.text("value") ?? ""
+    let part = (g.number("part") ?? 1.0).max(1.0).to_u64() - 1
+    let id = if e.last_step() is .Some(a) && part < a.parts.len() { a.parts[part].id.clone() } else { return .Err("there is no last step whose numbers can be changed") }
+    let .Some(k) = COMMANDS.find_index({ c => c.id == id }) else { return .Err("no command \"$id\"") }
+    // Only this one is read: the others have to be there only for the whole.
+    let alone = bee_commands.Command { id: id.clone(), label: "", args: "$name:${kind_taken(id, name)}", about: "" }
+    if kind_taken(id, name).is_empty() { return .Err("$id has no \"$name\": it takes ${std.text.join([a.name.clone() for a in COMMANDS[k].takes()], ", ")}") }
+    let v = match alone.read("$name=${bee_commands.quoted(text)}") { .Ok(h) => h.value(name), .Err(why) => return .Err(why.clone()) }
+    let .Some(v) = v else { return .Err("no value") }
+    e.change_last(part, name, v)
+}

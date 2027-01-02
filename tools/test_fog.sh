@@ -22,7 +22,7 @@ P
 psnr() { ffmpeg -hide_banner -i "$1" -i "$2" -lavfi psnr -f null - 2>&1 | grep -o 'average:[a-z0-9.]*' | cut -d: -f2; }
 
 # The panels: fog from the menu, how thick it is, a shot without, and a file that keeps both.
-said="$(do_it --size 1280x1400 --do 'wait 1; click Add; wait 1; click Fog; wait 1; click How thick; wait 1; click Thick fog; wait 1; dump; run app.tab name=Render; wait 1; dump; run render.told')"
+said="$(do_it --size 1280x1400 --do 'wait 1; click Add; wait 1; click Sky and weather; click Fog; wait 1; click How thick; wait 1; click Thick fog; wait 1; dump; run app.tab name=Render; wait 1; dump; run render.told')"
 has 'menu "How thick" Thick fog'; has 'number "Amount" 0.150'; has 'checkbox "Fog over the scene" true'
 said="$(do_it fog --size 1280x1100 --do 'wait 1; run shot.go name="Mist rises"; wait 1; reveal Fog; click Fog; wait 1; click None; wait 1; dump; key ctrl+s; type ~/mist; key Enter; wait 1')"
 has 'menu "Fog" None'

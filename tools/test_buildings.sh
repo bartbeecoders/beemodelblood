@@ -26,7 +26,7 @@ said="$(do_it flats.bee --do 'run building.list')"; has 'name="Block of flats" s
 [ "$(stat -c %s flats.bee)" -lt 200000 ] || fail "a building is kept as its numbers alone, and the file has $(stat -c %s flats.bee) bytes"
 
 # The menu.
-said="$(do_it --size 1280x1100 --do 'wait 1; click Add; wait 1; click Building…; wait 1; dump; click Canal house; wait 1; run building.list')"
+said="$(do_it --size 1280x1100 --do 'wait 1; click Add; wait 1; click Building; wait 1; dump; click Canal house; wait 1; run building.list')"
 has 'style=Gable floors=4'
 
 # The processor and the graphics card show the same rooms, and at night some are lit.

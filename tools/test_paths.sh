@@ -33,7 +33,7 @@ said="$(do_it path --size 1300x874 --do 'wait 1; click Change points; wait 1; ke
 has 'checkbox "Closed" true'
 echo "ok: keys add points, delete them and close the path"
 
-said="$(do_it --size 1280x1100 --do 'key shift+a; wait 1; click Round path; wait 1; key Tab; run prop.add like=Car at=3,0,0; run select.object name=Car; run select.object name="Round path" extend=true; wait 1; click Object; wait 1; click Go along a path; wait 1; run select.object name=Car; run object.wheels; wait 1; dump; click Faces; wait 1; click As it is turned; wait 1; run scene.list; click Path; wait 1; click None; wait 1; run scene.list; run edit.undo; run scene.list')"
+said="$(do_it --size 1280x1100 --do 'key shift+a; wait 1; click Path; click Round path; wait 1; key Tab; run prop.add like=Car at=3,0,0; run select.object name=Car; run select.object name="Round path" extend=true; wait 1; click Object; wait 1; click Bend and combine; click Go along a path; wait 1; run select.object name=Car; run object.wheels; wait 1; dump; click Faces; wait 1; click As it is turned; wait 1; run scene.list; click Path; wait 1; click None; wait 1; run scene.list; run edit.undo; run scene.list')"
 has '4 wheels turn'; has 'menu "Path" Round path'
 [[ "$(grep -c '^"Car" .*follows(.*face=Keep' <<<"$said")" == 2 && "$(grep -c '^"Car" at' <<<"$said")" == 3 ]] || fail "the menus don't work: $said"
 echo "ok: the menus add a path, and have something go along it"

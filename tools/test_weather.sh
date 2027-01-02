@@ -22,7 +22,7 @@ P
 psnr() { ffmpeg -hide_banner -i "$1" -i "$2" -lavfi psnr -f null - 2>&1 | grep -o 'average:[a-z0-9.]*' | cut -d: -f2; }
 
 # The panels: weather from the menu, another kind, a shot with its own, and a file that keeps both.
-said="$(do_it --size 1280x1400 --do 'wait 1; click Add; wait 1; click Weather; wait 1; click What falls; wait 1; click Storm; wait 1; dump; run app.tab name=Render; wait 1; dump')"
+said="$(do_it --size 1280x1400 --do 'wait 1; click Add; wait 1; click Sky and weather; click Weather; wait 1; click What falls; wait 1; click Storm; wait 1; dump; run app.tab name=Render; wait 1; dump')"
 has 'menu "What falls" Storm'; has 'Wet ground'; has 'checkbox "Weather over the scene" true'
 said="$(do_it weather --size 1280x1100 --do 'wait 1; run shot.go name=Rain; wait 1; reveal Weather; click Weather; wait 1; click None; wait 1; dump; key ctrl+s; type ~/rain; key Enter; wait 1')"
 has 'menu "Weather" None'

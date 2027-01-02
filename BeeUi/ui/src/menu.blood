@@ -71,16 +71,18 @@ pub fn Ui.named_chooser(mut u: Ui, label: str, value: str) -> bool {
 pub fn Ui.chooser_in(mut u: Ui, r: Rect, label: str, value: str) -> bool { opener(mut u, r, label, value, .Chooser) }
 
 priv fn opener(mut u: Ui, r: Rect, label: str, text: str, face: Face) -> bool {
+    // To be read, a menu needn't be open.
+    if u.gather.is_some() { return face == .Flat && gather_menu(mut u, label) }
     let id = id_of(u, label)
     touch(mut u, id, r)
     let over = is_over(u, r)
     let mine = is_menu(u, id)
     // Under an item of an open menu it isn't what is pressed.
-    let under = u.has_menu() && u.opened.rect.has(pointer_x(u), pointer_y(u))
+    let under = u.has_menu() && in_menus(u, pointer_x(u), pointer_y(u))
     // A menu of a button gives way to its neighbour's when the pointer gets there; one at a point doesn't.
     let gives_way = u.has_menu() && !mine && u.opened.from.w > 0.0 && !under
     if over && !under && u.input.pressed[0] {
-        if mine { u.opened = Menu {} } else { open_menu(mut u, id, r) }
+        if mine { shut(mut u) } else { open_menu(mut u, id, r) }
     } else if over && gives_way { open_menu(mut u, id, r) }
     let t = u.theme
     let lit = is_menu(u, id)
@@ -139,20 +141,43 @@ pub fn Ui.window_width(u: Ui) -> f32 { u.draw.screen().w }
 pub fn Ui.has_menu(u: Ui) -> bool { u.opened.id != 0 }
 
 priv fn is_menu(u: Ui, id: u64) -> bool { u.has_menu() && u.opened.id == id }
-priv fn close_menu(mut u: Ui) {
+/// With all that opened from it.
+priv fn shut(mut u: Ui) {
     u.opened = Menu {}
+    u.subs.clear()
+    u.key_depth = 0
+}
+priv fn close_menu(mut u: Ui) {
+    shut(mut u)
     u.again = true
 }
 priv fn open_menu(mut u: Ui, id: u64, from: Rect) {
+    shut(mut u)
     u.opened = Menu { id, from: out_of_lens(u, from), start_x: pointer_x(u), start_y: pointer_y(u) }
     u.held = 0
     u.again = true
 }
 priv fn begin_menu(mut u: Ui) {
     let key = u.input.key
-    if key == ESCAPE { u.opened = Menu {} }
+    if key == ESCAPE { shut(mut u) }
     if !u.has_menu() { return }
+    if key == LEFT && u.key_depth > 0 && !u.types() {
+        u.key_depth -= 1
+        u.subs.truncate(u.key_depth)
+    }
+    // Who walks on in a menu is done with what opened from it.
+    if key == DOWN || key == UP { u.subs.truncate(u.key_depth) }
     let m = u.opened
+    menu_passes(u, mut m, u.key_depth == 0)
+    u.opened = m
+    for i in 0..u.subs.len() {
+        let s = u.subs[i]
+        menu_passes(u, mut s, u.key_depth == i + 1)
+        u.subs[i] = s
+    }
+}
+/// What the pointer and the arrow keys did since the last pass. `keys`: those are for this one.
+priv fn menu_passes(u: Ui, mut m: Menu, keys: bool) {
     let x = u.input.x
     let y = u.input.y
     m.shown = false
@@ -161,13 +186,13 @@ priv fn begin_menu(mut u: Ui) {
     m.x = x
     m.y = y
     let n = m.count
-    if n > 0 && key == DOWN { m.at = if m.at is .Some(i) { .Some((i + 1) % n) } else { .Some(0) } }
-    if n > 0 && key == UP { m.at = if m.at is .Some(i) && i > 0 { .Some(i - 1) } else { .Some(n - 1) } }
-    u.opened = m
+    if !keys || n == 0 { return }
+    if u.input.key == DOWN { m.at = if m.at is .Some(i) { .Some((i + 1) % n) } else { .Some(0) } }
+    if u.input.key == UP { m.at = if m.at is .Some(i) && i > 0 { .Some(i - 1) } else { .Some(n - 1) } }
 }
 priv fn start_menu(mut u: Ui, id: u64) -> bool {
-    // Menus don't open in menus yet.
-    if u.in_menu || !is_menu(u, id) { return false }
+    // In a menu only `sub` opens another.
+    if u.in_menu || u.gather.is_some() || !is_menu(u, id) { return false }
     lift_menu(mut u)
     let s = u.draw.screen()
     let m = u.opened
@@ -184,33 +209,53 @@ priv fn start_menu(mut u: Ui, id: u64) -> bool {
     u.in_menu = true
     u.last_field = 0
     u.first_field = 0
+    draw_menu(mut u, id, rect, m.scroll)
+    true
+}
+/// Its ground, with a column for its lines.
+priv fn draw_menu(mut u: Ui, id: u64, rect: Rect, scroll: f32) {
     draw_over(mut u.draw)
     u.draw.shadow(Rect.new(rect.x, rect.y + 3.0, rect.w, rect.h), 6.0, 10.0, Color.hex(0).fade(0.5))
     u.draw.rect(rect, 5.0, u.theme.outline)
     u.draw.rect(rect.inset(1.0), 4.0, u.theme.menu)
     u.draw.push_clip(rect)
     let r = rect.inset(5.0)
-    add_column(mut u, id, Rect.new(r.x, r.y - m.scroll, r.w, r.h))
-    true
+    add_column(mut u, id, Rect.new(r.x, r.y - scroll, r.w, r.h))
 }
 /// The menu that is open is at least so wide.
-pub fn Ui.wide_menu(mut u: Ui, w: f32) { u.opened.w = u.opened.w.max(w).min(u.draw.screen().w) }
+pub fn Ui.wide_menu(mut u: Ui, w: f32) {
+    if u.gather.is_some() { return }
+    u.opened.w = u.opened.w.max(w).min(u.draw.screen().w)
+}
 /// The next line has this picture before it.
 pub fn Ui.picture(mut u: Ui, icon: Icon) { u.next_picture = .Some(icon) }
 /// A line of the menu, with its key on the right. `true` if it is chosen, which closes the menu.
 pub fn Ui.item(mut u: Ui, label: str, hint: str) -> bool { u.item_if(label, hint, true, false) }
 /// One that can be out of use, or have a mark before it.
 pub fn Ui.item_if(mut u: Ui, label: str, hint: str, on: bool, marked: bool) -> bool {
+    if u.gather.is_some() { return gather_line(mut u, label, hint, on) }
+    let (its, lit) = menu_line(mut u, label, hint, on, marked, false)
+    // What opened from another line goes, unless the pointer only crosses this one on its way there.
+    if its.hot && lit { leave_sub(mut u, 0) }
+    let chosen = on && (its.hot && u.opened.ready && u.input.released[0] || lit && has_keys(u) && u.input.key == ENTER)
+    if chosen { close_menu(mut u) }
+    chosen
+}
+/// A line as it is drawn, and whether the pointer or the keys are on it. `opens`: with an arrow in place of a key.
+priv fn menu_line(mut u: Ui, label: str, hint: str, on: bool, marked: bool, opens: bool) -> (Touch, bool) {
     let r = u.row(u.theme.row)
     let its = touch(mut u, id_of(u, label), r)
     let hint_wide = u.text_width(hint)
-    u.wide_menu((u.text_width(shown(label)) + hint_wide + if hint.is_empty() { 52.0 } else { 76.0 }).min(WIDEST))
+    u.wide_menu((u.text_width(shown(label)) + hint_wide + if hint.is_empty() && !opens { 52.0 } else { 76.0 }).min(WIDEST))
     let m = u.opened
     let i = m.count
     m.count += 1
-    if its.hot && (m.moved || m.at.is_none()) { m.at = .Some(i) }
+    if its.hot && (m.moved || m.at.is_none()) {
+        m.at = .Some(i)
+        u.key_depth = u.above.len()
+    }
     let lit = u.has_menu() && m.at == .Some(i)
-    if lit && (u.input.key == UP || u.input.key == DOWN) {
+    if lit && has_keys(u) && (u.input.key == UP || u.input.key == DOWN) {
         // The keys go to it, wherever it is.
         let by = if r.y < m.rect.y + 5.0 { r.y - m.rect.y - 5.0 } else { (r.y + r.h + 5.0 - m.rect.y - m.rect.h).max(0.0) }
         if by != 0.0 {
@@ -220,7 +265,7 @@ pub fn Ui.item_if(mut u: Ui, label: str, hint: str, on: bool, marked: bool) -> b
     }
     u.opened = m
     let t = u.theme
-    note(mut u, "item", label, if on { hint } else { "off" }, r)
+    note(mut u, if opens { "submenu" } else { "item" }, label, if on { hint } else { "off" }, r)
     if lit && on { u.draw.rect(r, t.radius, t.accent) }
     if u.next_picture is .Some(p) {
         u.next_picture = .None
@@ -228,13 +273,21 @@ pub fn Ui.item_if(mut u: Ui, label: str, hint: str, on: bool, marked: bool) -> b
     } else if marked { u.draw.rect(Rect.new(r.x + 6.0, r.y + r.h * 0.5 - 2.5, 5.0, 5.0), 2.5, t.text) }
     let room = r.w - 34.0 - if hint.is_empty() { 0.0 } else { hint_wide + 12.0 }
     u.text_fit(Rect.new(r.x + 26.0, r.y, room.max(0.0), r.h), shown(label), if on && lit { t.bright } else if on { t.text } else { t.dim.fade(0.6) })
-    u.text_right(Rect.new(r.x, r.y, r.w - 8.0, r.h), hint, if lit && on { t.bright.fade(0.8) } else { t.dim })
-    let chosen = on && (its.hot && m.ready && u.input.released[0] || lit && u.input.key == ENTER)
-    if chosen { close_menu(mut u) }
-    chosen
+    if opens {
+        let x = r.x + r.w - 12.0
+        let y = r.y + r.h * 0.5
+        let c = if lit && on { t.bright } else { t.dim }
+        u.draw.line(x - 2.0, y - 3.5, x + 1.5, y, 1.5, c)
+        u.draw.line(x + 1.5, y, x - 2.0, y + 3.5, 1.5, c)
+    } else { u.text_right(Rect.new(r.x, r.y, r.w - 8.0, r.h), hint, if lit && on { t.bright.fade(0.8) } else { t.dim }) }
+    (its, lit)
 }
 /// A line between items, or a heading over them.
 pub fn Ui.group(mut u: Ui, label: str) {
+    if u.gather.is_some() {
+        gather_heading(mut u, label)
+        return
+    }
     let r = u.row(if label.is_empty() { 5.0 } else { u.theme.row })
     u.wide_menu((u.text_width(label) + 26.0).min(WIDEST))
     if label.is_empty() { u.draw.rect(Rect.new(r.x, r.y + 2.0, r.w, 1.0), 0.0, u.theme.header) }
@@ -303,12 +356,16 @@ pub fn Ui.end_tabs(mut u: Ui, high: f32) -> bool {
     u.button_in(Rect.new(r.x + (r.w - 92.0).max(0.0), r.y + 8.0, r.w.min(88.0), t.row), "Close")
 }
 pub fn Ui.end_menu(mut u: Ui) {
+    if u.gather.is_some() {
+        gather_up(mut u)
+        return
+    }
     if !u.in_menu { return }
     fields_round(mut u)
     if u.columns.try_pop() is .Some(c) && u.has_menu() {
         let m = u.opened
         let h = c.y - c.rect.y + 7.0
-        let by = if u.input.scroll.is_nan() { 0.0 } else { u.input.scroll * 3.0 }
+        let by = if u.input.scroll.is_nan() || is_under_sub(u) { 0.0 } else { u.input.scroll * 3.0 }
         let to = (m.scroll + by).min(m.h - m.rect.h).max(0.0)
         if h != m.h || m.w != m.rect.w || to != m.scroll { u.again = true }
         m.h = h
@@ -332,7 +389,15 @@ priv fn finish_menu(mut u: Ui) {
     let x = u.input.x
     let y = u.input.y
     let pressed = u.input.pressed[0] || u.input.pressed[1] || u.input.pressed[2]
-    if !m.shown || pressed && !m.rect.has(x, y) && !m.from.has(x, y) { close_menu(mut u) }
+    // One whose line isn't there any more goes too.
+    for i in 0..u.subs.len() { if !u.subs[i].shown {
+        u.subs.truncate(i)
+        u.key_depth = std.num.min(u.key_depth, i)
+        u.again = true
+        break
+    } }
+    for i in 0..u.subs.len() { u.subs[i].young = false }
+    if !m.shown || pressed && !in_menus(u, x, y) && !m.from.has(x, y) { close_menu(mut u) }
 }
 
 /// How long the pointer rests on something before its tip is shown, in seconds.
@@ -340,6 +405,12 @@ const TIP_AFTER: f64 = 0.6
 
 /// What the last widget is for: shown when the pointer has rested on it for a while.
 pub fn Ui.tip(mut u: Ui, text: str) {
+    if u.gather.is_some() {
+        gather_tip(mut u, text)
+        return
+    }
+    // What opened from a menu lies where its tips would be.
+    if u.in_menu && u.subs.len() > u.above.len() { return }
     let id = u.last_id
     if id == 0 || u.hovered != id || u.held != 0 || u.has_menu() && !u.in_menu || text.is_empty() || u.hush == id { return }
     u.hush = 0
@@ -368,7 +439,7 @@ priv fn show_tip(mut u: Ui) {
         y = r.y - 2.0
     }
     let b = Rect.new(x.min(s.x + s.w - w).max(s.x), y, w, 24.0)
-    draw_over(mut u.draw)
+    draw_highest(mut u.draw)
     u.draw.rect(b, 5.0, t.outline)
     u.draw.rect(b.inset(1.0), 4.0, t.menu)
     u.text_fit(Rect.new(b.x + 8.0, b.y, b.w - 16.0, b.h), text, t.text)

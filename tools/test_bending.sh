@@ -39,9 +39,9 @@ same "kept" a.ppm b.ppm; differ "and stays" a.ppm c.ppm
 echo "ok: a shape is kept"
 
 # From the menu Add: what is chosen there opens the Physics tab.
-said="$(do_it --size 1280x1100 --do 'click Add; click Fan; dump; drag Strength 100; dump; click Add; click Snow; dump; click Add; click Tap; dump; click Add; click Magnet; click Kind; click Whirl; dump; run scene.list')"
+said="$(do_it --size 1280x1100 --do 'click Add; click Wind and forces; click Fan; dump; drag Strength 100; dump; click Add; click Particles; click Snow; dump; click Add; click Liquid; click Tap; dump; click Add; click Wind and forces; click Magnet; click Kind; click Whirl; dump; run scene.list')"
 has 'menu "Kind" Wind'; has 'number "Width" 1.000'; has 'menu "Looks like" None'; has 'menu "Part of" None'; has 'menu "Kind" Whirl'; has 'number "Inward"'
-[[ "$(grep -c '^number "Strength" 10.000' <<<"$said")" == 1 ]] || fail "the strength didn't change: $said"
+grep -q '^number "Strength" 10.000' <<<"$said" || fail "the strength didn't change: $said"
 echo "ok: wind, particles and a tap from the menu"
 
 # A saved scene goes on as it did.

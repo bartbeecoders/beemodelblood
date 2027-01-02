@@ -23,7 +23,7 @@ P
 }
 
 # The menu, the panel, undo, and a file that keeps the numbers.
-said="$(do_it --size 1280x1100 --do 'wait 1; click Add; wait 1; click Landscape…; wait 1; click Dunes; wait 1; dump; click Another one; wait 1; click Colours; wait 1; click Winter; wait 1; dump; run scene.list; key ctrl+z; wait 1; run scene.list; key ctrl+s; type ~/dunes; key Enter; wait 1')"
+said="$(do_it --size 1280x1100 --do 'wait 1; click Add; wait 1; click Landscape; wait 1; click Dunes; wait 1; dump; click Another one; wait 1; click Colours; wait 1; click Winter; wait 1; dump; run scene.list; key ctrl+z; wait 1; run scene.list; key ctrl+s; type ~/dunes; key Enter; wait 1')"
 has 'menu "Sort" Dunes'; has 'number "Lake"'; has 'number "Seed" 1 '; has 'number "Seed" 2 '; has 'menu "Colours" Winter'
 has 'seed=2 apart=0 flat=8 rough=0.3 cells=200 look=Winter'; has 'seed=2 apart=0 flat=8 rough=0.3 cells=200 look=Desert'
 said="$(do_it dunes.bee --do 'run select.object name=Dunes; run terrain.set lake=10; run scene.list')"

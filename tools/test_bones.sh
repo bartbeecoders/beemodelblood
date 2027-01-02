@@ -26,7 +26,7 @@ same() { [[ "$(apart "$2" "$3")" == 0.0000 ]] || fail "$1: the pictures differ b
 differ() { [[ "$(apart "$2" "$3")" != 0.0000 ]] || fail "$1: the pictures are the same"; }
 
 # From the menu Add, E at its end, the length, and undo.
-said="$(do_it --do "run select.none; click Add; click Bone; dump; move 600 300; key E; move 700 200; press left; release left; run scene.list; key ctrl+z; run scene.list; click Length; type 2.5; key Enter; run scene.list; click Object; dump")"
+said="$(do_it --do "run select.none; click Add; click Bone; dump; move 600 300; key E; move 700 200; press left; release left; run scene.list; key ctrl+z; run scene.list; click Length; type 2.5; key Enter; run scene.list; click Object; click Bones; dump")"
 has 'number "Length" 1.000'; has 'button "Bind to bones"'; has 'item "Bones back to rest"'; has 'bone length=2.5'
 [[ "$(grep -c '"Bone.001" at=' <<<"$said")" == 1 ]] || fail "E is not one step to undo: $said"
 echo "ok: bones are made, grown and measured"
