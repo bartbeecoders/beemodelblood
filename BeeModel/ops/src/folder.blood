@@ -39,6 +39,12 @@ priv fn set_folder(mut s: bee_scene.Scene, id: u32, name: Option<str>, color: Op
 priv fn folder_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> Result<str, str> {
     let name = g.text("name") ?? ""
     if id == "folder.tidy" { return tidy(mut s) }
+    if id == "folder.order" { return order_list(mut s, name, g.text("before"), g.text("after")) }
+    if id == "folder.sort" {
+        let of: Option<u32> = .None
+        if !name.trim().is_empty() { of = .Some(match known_folder(s, name) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) }) }
+        return sort_list(mut s, of)
+    }
     if id == "folder.new" {
         let inside = 0u32
         if g.text("inside") is .Some(n) && !n.trim().is_empty() { inside = match known_folder(s, n) { .Ok(k) => k, .Err(why) => return .Err(why.clone()) } }
@@ -62,6 +68,7 @@ priv fn folder_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> 
             set_folder(mut s, one, g.text("rename"), colored(g), inside)
         }
         "folder.remove" => {
+            if g.flag("contents") == .Some(true) { return remove_all(mut s, one) }
             s.remove_folder(one)
             .Ok("The folder is gone; what was in it stays")
         }
@@ -76,6 +83,133 @@ priv fn folder_order(mut s: bee_scene.Scene, id: str, g: bee_commands.Given) -> 
             .Ok("")
         }
     }
+}
+/// A folder goes, with the folders and the objects that are in it.
+priv fn remove_all(mut s: bee_scene.Scene, id: u32) -> Result<str, str> {
+    let ids = s.in_folder(id)
+    if !ids.is_empty() { s.remove(s.with_shards(ids)) }
+    for f in [f.id for f in s.folders if bee_scene.folder_within(s.folders, f.id, id)] { s.remove_folder(f) }
+    .Ok("Deleted the folder with ${many(ids.len())}")
+}
+
+// ---- the order of the list
+/// An object of that name, or the parts of a group.
+priv fn listed_as(s: bee_scene.Scene, name: str) -> Vec<u64> {
+    if s.named(name) is .Some(i) { return [i].to_vec() }
+    s.as_listed([i for i in 0..s.objects.len() if s.is_there(i) && !name.is_empty() && s.objects[i].group == name])
+}
+priv fn order_list(mut s: bee_scene.Scene, name: str, before: Option<str>, after: Option<str>) -> Result<str, str> {
+    if before.is_some() == after.is_some() { return .Err("say before= or after=, and which one") }
+    let by = before ?? (after ?? "")
+    let ids = listed_as(s, name.trim())
+    let to = listed_as(s, by.trim())
+    if ids.is_empty() || to.is_empty() {
+        // Then it is about folders.
+        if s.folder_named(name.trim()) is .Some(f) && s.folder_named(by.trim()) is .Some(t) { return if s.folder_beside(f, t, after.is_some()) { .Ok("") } else { .Err("a folder can't be beside itself, or in itself") } }
+        return .Err("no two objects, groups or folders \"${name.trim()}\" and \"${by.trim()}\"")
+    }
+    put_beside(mut s, ids, to[0], after.is_some())
+}
+/// Objects go before or after another one in the list: into its folder, and under its parent if it is shown under that.
+priv fn put_beside(mut s: bee_scene.Scene, ids: [u64], by: u64, after: bool) -> Result<str, str> {
+    if ids.any({ i => i == by }) { return .Err("it can't be beside itself") }
+    let over = s.above(by)
+    let tops = s.tops(ids)
+    if tops.any({ i => over.contains(i) }) { return .Err("it can't be under itself") }
+    s.nest_in_folder(tops, s.folder_of(by))
+    let alike = !tops.any({ i => s.objects[i].group != s.objects[by].group })
+    let parent: Option<u64> = if s.objects[by].hung is .Some(h) && alike && goes_under(s, by, h.to) { .Some(h.to) } else { .None }
+    for i in tops {
+        let had: Option<u64> = if s.objects[i].hung is .Some(h) { .Some(h.to) } else { .None }
+        if parent is .Some(p) {
+            if had != .Some(p) && s.hang(i, p) is .Err(why) { return .Err(why.clone()) }
+        } else if had is .Some(p) && goes_under(s, i, p) { s.let_go([i]) }
+    }
+    s.list_beside(tops, by, after)
+    .Ok("")
+}
+/// Whether the list shows one that hangs on `p` under that: they are in one folder and one group.
+priv fn goes_under(s: bee_scene.Scene, i: u64, p: u64) -> bool { s.is_there(p) && s.folder_of(p) == s.folder_of(i) && s.objects[p].group == s.objects[i].group }
+/// As people sort: no matter how large the letters are, and 2 comes before 10.
+priv fn by_name(one: str, other: str) -> Ordering {
+    let a = std.text.lower(one)
+    let b = std.text.lower(other)
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        if is_digit(a.byte(i)) && is_digit(b.byte(k)) {
+            while i < a.len() && a.byte(i) == 48 { i += 1 }
+            while k < b.len() && b.byte(k) == 48 { k += 1 }
+            let n = digits_from(a, i)
+            let m = digits_from(b, k)
+            if n != m { return n.cmp(m) }
+            for d in 0..n { if a.byte(i + d) != b.byte(k + d) { return a.byte(i + d).cmp(b.byte(k + d)) } }
+            i += n
+            k += m
+            continue
+        }
+        if a.byte(i) != b.byte(k) { return a.byte(i).cmp(b.byte(k)) }
+        i += 1
+        k += 1
+    }
+    (a.len() - i).cmp(b.len() - k)
+}
+priv fn digits_from(t: str, from: u64) -> u64 {
+    let n = from
+    while n < t.len() && is_digit(t.byte(n)) { n += 1 }
+    n - from
+}
+priv fn sort_list(mut s: bee_scene.Scene, of: Option<u32>) -> Result<str, str> {
+    let ids = if of is .Some(f) { s.in_folder(f) } else { [i for i in 0..s.objects.len() if s.is_there(i)] }
+    // A group stands in the list by its own name.
+    let all: Vec<(str, str, u64)> = [(if s.objects[i].group.is_empty() { s.objects[i].name.clone() } else { s.objects[i].group.clone() }, s.objects[i].name.clone(), i) for i in ids]
+    all.sort_by({ (a: (str, str, u64), b: (str, str, u64)) -> Ordering => {
+        let first = by_name(a.0, b.0)
+        if first != .Equal { first } else { by_name(a.1, b.1) }
+    } })
+    s.list_in_order([a.2 for a in all])
+    let mine: Vec<bee_files.Folder> = [f.clone() for f in s.folders if of is .None || (f.id != (of ?? 0) && bee_scene.folder_within(s.folders, f.id, of ?? 0))]
+    let sorted = mine.clone()
+    sorted.sort_by({ (a: bee_files.Folder, b: bee_files.Folder) -> Ordering => by_name(a.name, b.name) })
+    if sorted != mine {
+        s.touch_folders()
+        let n: u64 = 0
+        for k in 0..s.folders.len() {
+            if n < mine.len() && s.folders[k].id == mine[n].id {
+                s.folders[k] = sorted[n].clone()
+                n += 1
+            }
+        }
+    }
+    .Ok("Sorted by name")
+}
+/// Another name for each of these: with a number if there are several, or with only a part of it replaced.
+priv fn rename_all(mut s: bee_scene.Scene, ids: [u64], to: str, find: str) -> Result<str, str> {
+    if find.is_empty() && !is_name(to) { return .Err(NO_NAME) }
+    let all = s.as_listed(ids)
+    let new = new_names(s, all, to, find)
+    let names = bee_scene.Names.of(s)
+    for i in all { names.free(s.objects[i].name) }
+    let n: u64 = 0
+    for k in 0..all.len() {
+        if !is_name(new[k]) { return .Err(NO_NAME) }
+        let name = names.take(new[k].trim())
+        if name == s.objects[all[k]].name { continue }
+        s.touch(all[k])
+        s.objects[all[k]].name = name
+        n += 1
+    }
+    if n == 0 { return .Err(if find.is_empty() { "that is its name already" } else { "no name has \"$find\" in it" }) }
+    .Ok("${many(n)} renamed")
+}
+/// What `rename_all` would call these, which are in the order of the list.
+pub fn new_names(s: bee_scene.Scene, all: [u64], to: str, find: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..all.len() {
+        let had = s.objects[all[k]].name.clone()
+        out.push(if !find.is_empty() { had.replace(find, to) } else if all.len() == 1 { to.clone() } else { "${to.trim()} ${k + 1}" })
+    }
+    out
 }
 
 /// Its name without a number at its end: what "Leg.001" and "Leg 2" have in common.
@@ -233,6 +367,18 @@ pub fn Editor.drop_on(mut e: Editor, ids: [u64], to: Option<u64>) {
     // The list shows them under it then.
     if r.is_ok() { e.scene.nest_in_folder(tops, e.scene.folder_of(p)) }
     let _ = e.step("Parent", move r)
+}
+/// Objects are dropped between two rows: before or after this one.
+pub fn Editor.drop_beside(mut e: Editor, ids: [u64], by: u64, after: bool) {
+    e.end_open("Edit")
+    let r = put_beside(mut e.scene, ids, by, after)
+    let _ = e.step("Order", move r)
+}
+/// A folder is dropped between two others.
+pub fn Editor.folder_beside(mut e: Editor, id: u32, by: u32, after: bool) {
+    e.end_open("Edit")
+    let good = e.scene.folder_beside(id, by, after)
+    let _ = e.step("Order", if good { .Ok("") } else { .Err("a folder can't be in itself") })
 }
 /// Other values for a folder, named by its number: two may have one name.
 pub fn Editor.set_folder(mut e: Editor, id: u32, name: Option<str>, color: Option<u32>, inside: Option<u32>) {

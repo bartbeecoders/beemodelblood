@@ -124,6 +124,47 @@ said="$(do_it sorted.bee --do "move $cone; $two; key ctrl+a; type Tip; key Enter
 [[ "$(tail -1 <<<"$said")" != "* "* ]] || fail "undone, it is as it was: $said"
 echo "ok: names are typed in the list"
 
+# Near the edge of a row it goes before or after that; held over a shut folder that opens; and a list is sorted by name.
+order() { grep '^choice ' <<<"$said" | sed 's/^choice "\([^"]*\)".*/\1/' | tr '\n' ' '; }
+edge() { local x y; read -r x y <<<"$(row "$1")"; echo "$((x + 60)) $((y + $2))"; }
+empty="1030 230"
+said="$(do_it --do dump)"; [[ "$(order)" == "Cube Sphere Torus Cylinder Cone Drill " ]] || fail "how the list begins: $said"
+cone="$(mid Cone)"; before="$(edge Sphere 2)"; after="$(edge Cylinder 18)"
+said="$(do_it --do "$(drop "$cone" "$before"); dump; key ctrl+s; type ~/order; key Enter")"; [[ "$(order)" == "Cube Cone Sphere Torus Cylinder Drill " ]] || fail "dropped before another: $said"
+said="$(do_it order.bee --do dump)"; [[ "$(order)" == "Cube Cone Sphere Torus Cylinder Drill " ]] || fail "the order isn't in the file: $said"
+said="$(do_it --do "$(drop "$(mid Cube)" "$after"); wait 1; click Cone; dump; run scene.list")"; [[ "$(order)" == "Sphere Torus Cylinder Cube Cone Drill " || "$(order)" == "Cone Sphere Torus Cylinder Cube Drill " ]] || fail "dropped after another: $said"
+[[ "$(line Cube 1)" != *parent=* ]] || fail "what goes beside another hangs on it: $said"
+said="$(do_it --do "$(drop "$cone" "$before"); wait 1; move $empty; press right; release right; click Sort by name; dump")"; [[ "$(order)" == "Cone Cube Cylinder Drill Sphere Torus " ]] || fail "sorted by name: $said"
+said="$(do_it --do "$(drop "$cone" "$before"); wait 1; key ctrl+z; dump")"; [[ "$(order)" == "Cube Sphere Torus Cylinder Cone Drill " ]] || fail "the order, undone: $said"
+said="$(do_it sorted.bee --do "click Open Shapes; wait 1; dump")"; shapes="$(mid Shapes)"
+said="$(do_it sorted.bee --do "click Open Shapes; wait 1; move $(mid Sphere); press left; move 1040 90; move $shapes; wait 0.3; dump; key Escape; release left")"; [[ "$(order)" != *Torus* ]] || fail "a folder opens at once: $said"
+said="$(do_it sorted.bee --do "click Open Shapes; wait 1; dump")"
+said="$(do_it sorted.bee --do "click Open Shapes; wait 1; move $(mid Sphere); press left; move 1040 90; move $shapes; wait 1; dump; release left; run scene.list")"; [[ "$(order)" == *Torus* && "$(line Sphere 1)" == *'folder="Shapes"'* ]] || fail "a shut folder opens under what is dragged: $said"
+echo "ok: an order of one's own, by dragging, and by name"
+
+# F2 types a name in the list, Tab goes on to the next one; several get one with numbers; and the menu deletes a folder with all in it.
+said="$(do_it --do "click Torus; key F2; key ctrl+a; type Ring; key Tab; key ctrl+a; type Pipe; key shift+Tab; key ctrl+a; type Hoop; key Enter; dump")"; [[ "$(order)" == "Cube Sphere Hoop Pipe Cone Drill " ]] || fail "F2 and Tab: $said"
+said="$(do_it --do "click Cube; run select.object name=Cone extend=true; key F2; type Thing; key Enter; dump; key F2; type Box; click Replace only; type Thing; key Enter; dump; key ctrl+z; key ctrl+z; dump")"
+[[ "$(order)" == "Thing 1 Sphere Torus Cylinder Thing 2 Drill Box 1 Sphere Torus Cylinder Box 2 Drill Cube Sphere Torus Cylinder Cone Drill " ]] || fail "several names at once: $said"
+said="$(do_it sorted.bee --do "click Shapes; key F2; key ctrl+a; type Things; key Enter; move $shapes; press right; release right; dump; click Delete with all in it; run scene.list")"; has '"Things"'
+[[ -z "$(line Cube 1)" && -z "$(line Torus 1)" && -n "$(line Sphere 1)" ]] || fail "a folder, deleted with all in it: $said"
+echo "ok: F2, several names at once, and a folder deleted with all in it"
+
+# A picture of what the pointer rests on, until it goes away or one doesn't want them.
+said="$(do_it --do "move 500 700; wait 1; shot none.ppm; move 1030 110; wait 0.1; bench 1; shot soon.ppm; wait 1; bench 2; shot torus.ppm; move 1030 150; wait 1; bench 2; shot cone.ppm; move 500 700; wait 1; bench 1; shot gone.ppm; move $empty; press right; release right; click Preview pictures; move 1030 110; wait 1; bench 2; shot off.ppm")"
+python3 -I - none soon torus cone gone off <<'P' || fail "the pictures of what the pointer rests on: $said"
+import sys
+# Right of the middle and above, beside the list: nothing else changes there.
+def card(n):
+    d = open(n + '.ppm', 'rb').read()[-1280 * 800 * 3:]
+    return b''.join(d[(y * 1280 + 720) * 3:(y * 1280 + 950) * 3] for y in range(90, 230))
+none, soon, torus, cone, gone, off = map(card, sys.argv[1:])
+def most(d, c): return sum(1 for i in range(0, len(d), 3) if d[i + c] > 90 and d[i + c] > d[i + 2 - c] + 60)
+assert none == soon == gone == off and torus != none and cone != torus, [a == none for a in (soon, torus, cone, gone, off)]
+assert most(torus, 2) > 1000 and most(cone, 0) > 1000, (most(torus, 2), most(cone, 0))
+P
+echo "ok: a picture of what the pointer rests on"
+
 # The filter shows less, and Ctrl+A with the pointer there takes those alone; Shift takes a row of them.
 said="$(do_it --do "click Find; type c; key Enter; dump; move 1060 200; key A; run scene.list; click ×; dump; run select.none; click Sphere; move 1030 149; press shift+left; release shift+left; run scene.list")"
 [[ "$(grep -c '^choice "Torus"' <<<"$said")" == 1 ]] || fail "the filter: $said"

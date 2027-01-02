@@ -1,0 +1,188 @@
+/// The preview: a picture of the object, the group or the folder that the pointer rests on in an Outliner, and what there is to know of it.
+namespace beemodel
+
+/// So long the pointer rests until the first one is there, and until the next one is while one is shown, in seconds.
+const PEEKS_AFTER: f64 = 0.45
+const PEEKS_NEXT: f64 = 0.08
+/// How large the picture is in points; it is made with twice as many pixels.
+const PEEK_WIDE: f32 = 232.0
+const PEEK_HIGH: f32 = 174.0
+/// Which of the images of the UI it is.
+priv const PEEK_IMAGE: u32 = 5
+priv const PEEK_BACK: [f32; 3] = [0.17, 0.19, 0.22]
+
+/// What it was made of.
+@derive(Eq)
+struct Peeked { of: Called, nth: u64, state: u64 }
+struct Peek {
+    on: bool = true
+    /// What the pointer is on in this pass, and the place of that row.
+    at: Option<(Called, bee_ui.Rect)> = .None
+    /// What it has been on, and since when.
+    over: Option<Called> = .None
+    since: f64 = 0.0
+    up: bool = false
+    /// To be made; and the last one: whether there is a picture of it, and what is written below.
+    wants: Option<Peeked> = .None
+    made: Option<Peeked> = .None
+    pictured: bool = false
+    told: Vec<str> = []
+}
+fn Peek.waits(p: Peek) -> bool { p.wants.is_some() }
+fn Peek.write(p: Peek) -> str { if p.on { "" } else { "preview off\n" } }
+fn Peek.read(mut p: Peek, line: str) -> bool {
+    if line != "preview off" { return false }
+    p.on = false
+    true
+}
+
+/// Once all areas are shown: what the pointer rests on gets its card, beside the list.
+fn show_peek(mut m: Model, mut u: bee_ui.Ui) {
+    let at = std.mem.take(mut m.peek.at)
+    let quiet = !m.peek.on || m.list.load.is_some() || u.holds() || u.has_menu() || u.types() || u.input.pressed[0] || m.render.open || m.doc.ed.scene.plays || m.doc.ed.scene.is_open()
+    if at is .None || quiet {
+        m.peek.over = .None
+        m.peek.up = false
+        return
+    }
+    let .Some(now) = at else { return }
+    let (of, row) = now
+    if m.peek.over != .Some(of.clone()) {
+        m.peek.over = .Some(of.clone())
+        m.peek.since = u.now
+    }
+    let left = (if m.peek.up { PEEKS_NEXT } else { PEEKS_AFTER }) - (u.now - m.peek.since)
+    let want = Peeked { of: of.clone(), nth: m.doc.nth, state: m.doc.ed.history.state() }
+    if m.peek.made != .Some(want.clone()) {
+        if left > 0.0 {
+            u.wake_in((left + 0.01).to_f32())
+            // The one before stays until then.
+            if !m.peek.up { return }
+        } else {
+            m.peek.wants = .Some(want)
+            u.again = true
+            if !m.peek.up { return }
+        }
+    } else if left > 0.0 && !m.peek.up {
+        u.wake_in((left + 0.01).to_f32())
+        return
+    }
+    m.peek.up = true
+    let wide = PEEK_WIDE + 12.0
+    let high = (if m.peek.pictured { PEEK_HIGH + 6.0 } else { 0.0 }) + m.peek.told.len().to_f32() * 17.0 + 12.0
+    let all = m.desk.all
+    // At the left of the list, and at its right if there is no room.
+    let list = row
+    for a in m.desk.shown { if a.kind == OUTLINER && a.rect.has(u.input.x, u.input.y) { list = a.rect } }
+    let x = if list.x - wide - 8.0 >= all.x { list.x - wide - 8.0 } else { list.x + list.w + 8.0 }
+    if x + wide > all.x + all.w + 1.0 { return }
+    let y = (row.y - 30.0).min(all.y + all.h - high - 6.0).max(all.y + 4.0)
+    let r = bee_ui.Rect.new(x.round(), y.round(), wide, high.round())
+    u.start_over()
+    u.draw.rect(r, 6.0, u.theme.outline)
+    u.draw.rect(r.inset(1.0), 5.0, u.theme.menu)
+    let below = r.y + 6.0
+    if m.peek.pictured {
+        u.draw.image(PEEK_IMAGE, bee_ui.Rect.new(r.x + 6.0, r.y + 6.0, PEEK_WIDE, PEEK_HIGH))
+        below += PEEK_HIGH + 6.0
+    }
+    for k in 0..m.peek.told.len() { u.text_fit(bee_ui.Rect.new(r.x + 9.0, below + k.to_f32() * 17.0, r.w - 18.0, 17.0), m.peek.told[k], if k == 0 { u.theme.bright } else { u.theme.dim }) }
+    u.end_over()
+}
+/// The objects that it is about.
+priv fn peeked_ids(s: bee_scene.Scene, of: Called) -> Vec<u64> {
+    match of {
+        // With what hangs on it, as it would be moved.
+        .Object(i) => if s.is_there(i) { s.with_shards(s.with_children([i])) } else { [] }
+        .Folder(f) => s.in_folder(f)
+        .Group(g) => [i for i in 0..s.objects.len() if s.is_there(i) && s.objects[i].group == g]
+    }
+}
+/// What there is to see of it. Of a bone that would be loose parts: the skin that it bends doesn't hang on it.
+priv fn shapes_of(s: bee_scene.Scene, of: Called, ids: [u64]) -> Vec<u64> {
+    if of is .Object(i) && s.objects[i].is_bone() { return [] }
+    [i for i in ids if s.objects[i].what == .Mesh]
+}
+/// Makes the one that is wanted. Afterwards the views have to be shown again.
+fn take_peek(mut m: Model) needs { bee_view.Shim, bee_window.Shim } {
+    let .Some(want) = std.mem.take(mut m.peek.wants) else { return }
+    let ids = peeked_ids(m.doc.ed.scene, want.of)
+    m.peek.told = facts_of(m.doc.ed.scene, want.of, ids)
+    m.peek.pictured = false
+    if !m.blind && !m.doc.ed.scene.is_open() && m.ai.seen.is_none() {
+        let wide = (PEEK_WIDE * 2.0).to_u32()
+        let high = (PEEK_HIGH * 2.0).to_u32()
+        if peek_of(m, want.of, ids) is .Some(p) {
+            let (s, c) = move p
+            // What the rest of the scene is made of stays on the graphics card.
+            m.view.keeps = true
+            let rgb = m.view.picture(s, c, wide, high, PEEK_BACK)
+            m.view.keeps = false
+            if rgb is .Some(d) { m.peek.pictured = bee_window.image(PEEK_IMAGE, d, wide, high) == .Yes }
+        }
+    }
+    m.peek.made = .Some(want)
+    m.peek.up = true
+}
+/// What is in the picture, and from where it is seen: of a camera what it sees itself.
+priv fn peek_of(m: Model, of: Called, ids: [u64]) -> Option<(bee_scene.Scene, bee_scene.Camera)> {
+    let s: view bee_scene.Scene = m.doc.ed.scene
+    if of is .Object(i) && s.objects[i].lens().is_some() {
+        let .Some(c) = s.through(i, 5.0, 1.0) else { return .None }
+        let veil = s.veil()
+        return .Some((s.only_these([k for k in 0..s.objects.len() if s.objects[k].shows(veil) && s.objects[k].lens().is_none()]), c))
+    }
+    let shapes = shapes_of(s, of, ids)
+    let .Some((low, high)) = s.extent(shapes) else { return .None }
+    let c = bee_scene.Camera.new()
+    c.fov = 24.0
+    c.yaw = -62.0
+    c.pitch = 18.0
+    let mid = low.plus(high).times(0.5)
+    c.frame(mid, (high.minus(low).length() * 0.39).max(0.0005), 1.0)
+    .Some((s.only_these(shapes), c))
+}
+/// A number as people write it: 12,345.
+priv fn grouped(n: u64) -> str {
+    let t = "$n"
+    let out = ""
+    for i in 0..t.len() {
+        if i > 0 && (t.len() - i) % 3 == 0 { out.push(",") }
+        out.push(t[i..i + 1])
+    }
+    out
+}
+priv fn so_many(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "${grouped(n)} ${one}s" } }
+priv fn facts_of(s: bee_scene.Scene, of: Called, ids: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    let shapes = shapes_of(s, of, ids)
+    let faces: u64 = 0
+    for i in shapes { if s.objects[i].shown < s.meshes.len() { faces += s.meshes[s.objects[i].shown].count() } }
+    match of {
+        .Object(i) => {
+            let o = s.objects[i]
+            out.push(o.name.clone())
+            let kind = if o.light() is .Some(l) { "${match l.lamp { .Point => "Light", .Sun => "Sun", .Spot => "Spot", .Area => "Area light" }}, ${bee_ops.in_short(l.power)} ${if l.lamp == .Sun { "W/m²" } else { "W" }}" } else if o.lens() is .Some(l) { "Camera, ${bee_ops.in_short(l.length)} mm" } else if o.sky().is_some() { "Sky" } else if o.weather().is_some() { "Weather" } else if o.fog().is_some() { "Fog" } else if o.is_bone() { "Bone" } else if !o.joint.is_empty() { "Joint" } else if o.what == .Mesh { so_many(faces, "face") } else { "Empty" }
+            if ids.len() > 1 { kind = "$kind, with ${so_many(ids.len() - 1, "object")} on it" }
+            out.push(kind)
+        }
+        .Folder(f) => {
+            out.push(s.name_of_folder(f))
+            out.push("${so_many(ids.len(), "object")}, ${so_many(faces, "face")}")
+        }
+        .Group(g) => {
+            out.push(g.clone())
+            out.push("Group of ${so_many(ids.len(), "part")}, ${so_many(faces, "face")}")
+        }
+    }
+    if s.extent(shapes) is .Some(e) {
+        let d = e.1.minus(e.0)
+        out.push("${bee_ops.in_short((d.x * 1000.0).round() / 1000.0)} × ${bee_ops.in_short((d.y * 1000.0).round() / 1000.0)} × ${bee_ops.in_short((d.z * 1000.0).round() / 1000.0)} m")
+    }
+    let made: Vec<str> = []
+    for i in shapes { for n in s.objects[i].called { if !n.is_empty() && !made.contains(n) && made.len() < 9 { made.push(n.clone()) } } }
+    if !made.is_empty() { out.push("Of ${std.text.join(made, ", ")}") }
+    if of is .Object(i) && s.objects[i].modifiers.len() > 0 { out.push(so_many(s.objects[i].modifiers.len(), "modifier")) }
+    if of is .Object(i) && !s.objects[i].visible { out.push("Hidden") }
+    out
+}

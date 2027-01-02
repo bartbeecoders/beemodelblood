@@ -67,15 +67,17 @@ Painting put the brush in your hand. A click on a tab goes there, and so do Ctrl
 button on a tab gives it another name, puts it back as it came, or removes it. `BeeModel/app/src/pages.blood` has them all.
 
 The Outliner lists every object, in folders with colours, with children under their parents, and at the right whether it can be clicked, is in pictures and is shown.
-Two clicks rename, and Shift takes a row of them. Drag objects onto a folder to put them in it, onto an object to hang them on that, and below all rows to take them out.
-Below the list are a filter; Tidy, which sorts what is in no folder; and +, a new folder for what is selected. M in a view moves what is selected to a folder. All of
-that can be undone and is in the file, as beemodelrt has it.
+Two clicks or F2 rename, Tab goes on to the next name, and F2 with several selected gives them one name with numbers or replaces a part of their names. Shift takes a row of them.
+Drag objects onto a folder to put them in it, onto an object to hang them on that, between two rows to put them there, and below all rows to take them out; folders can be dragged as well. A shut
+folder opens while something is held over it. Rest the pointer on a row, and a card shows a picture of the object or folder, its size and its materials; of a camera, what it sees.
+Below the list are a filter; Tidy, which sorts what is in no folder; and a button for a new folder with what is selected. The right button on the empty part of the list has Sort by name,
+Open all, Shut all and Preview pictures. M in a view moves what is selected to a folder. All of that can be undone and is in the file.
 
 Properties has a tab each for the object, its modifiers, physics and materials, and for pictures, the film and the view.
 
 Edit, Settings… is a dialog with what holds for the whole program and is kept: Look (theme, accent, size), Sound (volume, which program speaks, the permission for music), Pictures (the graphics card or the processor) and Assistant. `run app.settings page=Sound` opens it at a page. At the bottom right of the window are the version and the frame rate: how many frames a second the window drew just now. It only draws while something moves or changes, so a dash stands there while all is still.
 
-In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run app.page name=Film`, `run app.layout kind=Four`, `run app.tab name=Physics`. A tab is `click Page Film` there. `./run.sh areas` tests all this.
+In scripts: `run folder.new name=Wheels`, `run folder.put name=Wheels`, `run folder.sort`, `run folder.order name=Wheels before=Body`, `run object.rename to=Leg`, `run app.page name=Film`, `run app.layout kind=Four`, `run app.tab name=Physics`. A tab is `click Page Film` there. `./run.sh areas` tests all this.
 
 ## Selecting, moving and undo
 
