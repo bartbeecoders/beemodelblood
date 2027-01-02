@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.58.0] - 2027-01-02
+## [0.61.0] - 2027-01-02
 
 Shorter ways to a command, and back.
 
@@ -12,6 +12,18 @@ Shorter ways to a command, and back.
 - The numbers of what you did last are in a small panel at the bottom left of the view. A change does it again with that, and it stays one step to undo. F9 types in the first number. It works for the last step of the AI assistant too.
 - Edit, Undo history… (Ctrl+Alt+Z) lists all steps. A click goes back to one, or forward again. What the assistant did for one request is together there, and one click takes all of it back. New commands: `edit.history`, `edit.change`, and `steps` for `edit.undo` and `edit.redo`.
 - New talk, which begins another conversation with the AI assistant, is always at the top of its panel. Before, it was only there when the panel was wide. Earlier talks are kept until BeeModel is closed, and you can go on with them.
+
+## [0.58.0] - 2027-01-02
+
+Words that stand in the scene as solid letters: a title whose letters fall and bounce, the name on a shop, a number on a door. `./run.sh letters` shows them.
+
+- Add, Text puts a word in the scene. It stays a text: Properties, Object, Text changes its words, its font, how high and how thick its letters are, how far their edges are rounded, and the space between letters and between lines.
+- The font is one of BeeModel's own, any other one on your computer, or a TrueType or OpenType file. It is kept in the file, so that the words can be changed elsewhere too, unless the maker of the font forbids that. A letter that the font lacks comes from another one.
+- Materials, the look of a cartoon and modifiers work on letters as on any other shape. Modifiers go on when the words change. Every letter is a closed shape, with its holes and accents, also for a 3D printer.
+- Letters apart makes an object of each letter, for physics and for keys. Let them fall also has them fall one after the other when it plays.
+- The words can be others in each language of the film. They are among what there is to translate, and change with the language that is shown.
+- Scripts and AIs have `object.add kind=Text words="The End" thick=0.1`, `letters.set`, `letters.apart`, `letters.fonts` and `file.font`.
+- Not yet: right-to-left writing and letters that change their form beside others, as in Arabic and Hindi, and the in-between weights of fonts that have those.
 
 ## [0.57.0] - 2027-01-02
 
