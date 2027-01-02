@@ -32,6 +32,7 @@
 #   ./run.sh trees              every kind of tree, round and with single leaves, ivy on a wall, plants in pots, and a wood of a hundred trees in the wind: Space plays it
 #   ./run.sh game               Mika as a file for games, build/mika.glb, with bones, 26 movements and a face: it opens in Godot and in Blender, and here it plays them one after another
 #   ./run.sh print              a coaster with a bee for a 3D printer, in two colours: it is in build/coaster.3mf for your slicer, and File, Export… makes it again at another size
+#   ./run.sh toblender [SAMPLE]  hands a sample, the cartoon unless you name another, to the Blender of this computer: it is in build/SAMPLE.blend, and opens there. Space plays it
 #   ./run.sh page               web pages of three things, in build/pages, and opens one in your browser: turn it, play it, tap a part. They need no network, and can be sent to anybody
 #   ./run.sh fur                a dog and a cat with fur on a lawn, and a plush bear on a carpet: play it, and F12 makes a picture with all strands
 #   ./run.sh blur               a little film of fast things, sharp and with motion blur: Render, Film… makes it, and F12 a picture of a moment
@@ -138,6 +139,7 @@
 #   ./run.sh weaving [quick]    test the node editor in BeeModel, and compare nets of nodes with beemodelrt's (tools/test_nodes.sh)
 #   ./run.sh importing          test importing Blender, Rhino, OBJ, STL, STEP and 3MF files in BeeModel, without a window (tools/test_importing.sh)
 #   ./run.sh exporting          test exporting GLB, OBJ, STL, STEP, 3MF and USDZ files from BeeModel, without a window (tools/test_exporting.sh)
+#   ./run.sh blendout           test the Blender files that BeeModel exports, without a window, in Blender if it is there (tools/test_blend_out.sh)
 #   ./run.sh paging             test the web pages that BeeModel exports, without a window, in a browser too if node and Playwright are there (tools/test_page.sh)
 #   ./run.sh ai [PART...]       test the assistant, and other AI programs at the controls, without a window (tools/test_ai.sh)
 #   ./run.sh tokens [JOB...]    how much an AI reads and writes for ten fixed jobs, without an AI (tools/tokens.py)
@@ -215,6 +217,13 @@ case "$what" in
         build/beemodel print --do "run file.export path=build/coaster.3mf replace=true" >/dev/null
         echo "run.sh: $PWD/build/coaster.3mf is for PrusaSlicer, OrcaSlicer or Bambu Studio."
         exec build/beemodel print "$@" ;;
+    toblender)
+        build_model; sample="${1:-cartoon}"; file="$PWD/build/$sample.blend"; rm -f "$file"
+        build/beemodel "$sample" --do "run file.export path=\"$file\"" >/dev/null || exit 1
+        if [[ ! -s "$file" ]]; then echo "run.sh: there is no $file. Blender makes it: install that from blender.org, or say where it is with BEE_BLENDER=/path/to/blender" >&2; exit 1; fi
+        echo "run.sh: $file is for Blender"
+        blender="${BEE_BLENDER:-$(command -v blender || true)}"
+        if [[ -n "$blender" ]]; then exec "$blender" "$file"; fi ;;
     page)
         build_model; mkdir -p build/pages
         build/beemodel --do "run select.all; run object.delete; run character.add like=Mika; run file.export path=build/pages/mika.html clips=all save=true replace=true" >/dev/null & jobs=($!)
@@ -277,6 +286,7 @@ case "$what" in
     weaving) build_model; tools/test_nodes.sh "$@" ;;
     importing) build_model; tools/test_importing.sh ;;
     exporting) build_model; tools/test_exporting.sh ;;
+    blendout) build_model; tools/test_blend_out.sh ;;
     paging) build_model; tools/test_page.sh ;;
     ai) build_model; tools/test_ai.sh "$@" ;;
     tokens) build_model; python3 -I tools/tokens.py build/beemodel "$@" ;;

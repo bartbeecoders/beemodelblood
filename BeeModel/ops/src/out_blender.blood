@@ -1,0 +1,1123 @@
+/// The scene for Blender itself: a table, raw numbers and pictures, and `MAKER`, which makes a .blend of them there. A .blend isn't written here: only Blender
+/// knows for sure how each of its versions wants it. What moves by keys keeps those; what bones, physics, paths and actions do is there frame by frame.
+namespace bee_ops
+
+/// `pictures`: files for Blender to find beside the table, sounds too. `notes`: what isn't the same there.
+pub struct ForBlender { pub table: str, pub numbers: Vec<u8>, pub files: Vec<(str, Vec<u8>)>, pub objects: u64, pub moving: u64, pub shots: u64, pub notes: Vec<str> }
+
+/// More copies of something than that would take Blender minutes.
+priv const COPIES_MOST: u64 = 20_000
+/// So many points of what bends as it likes are kept, over all frames: then only every second frame is, and so on.
+priv const POINTS_MOST: u64 = 12_000_000
+/// Skies that have a picture of their own.
+priv const SKIES_MOST: u64 = 12
+/// By these it is known what something is for when it comes back: our own numbers, as Blender's pass index.
+priv const IS_SKELETON: u64 = 2948
+priv const IS_EMPTY: u64 = 2949
+
+/// What becomes of something there. `Frozen`: what modifiers that Blender hasn't make of it, and of each frame if that changes.
+@derive(Copy, Eq)
+enum Becomes { Place, Lamp, Skeleton, Plain, Bent, Face, Frozen }
+/// So many numbers at each frame. As long as they stay the same they are there once.
+struct Line { wide: u64, n: u64 = 0, still: bool = true, all: Vec<f32> = [] }
+priv fn Line.add(mut l: Line, v: [f32]) {
+    l.n += 1
+    if l.n > 1 && l.still {
+        let same = true
+        for k in 0..l.wide { if (v[k] - l.all[k]).abs() > 1.0e-6 * (1.0 + l.all[k].abs()) { same = false } }
+        if same { return }
+        let first = l.all.clone()
+        for _ in 2..l.n { l.all.append_copy(first) }
+        l.still = false
+    }
+    for x in v { l.all.push(x) }
+}
+priv fn Line.at(l: Line, n: u64, k: u64) -> f32 { l.all[if l.still { k } else { n * l.wide + k }] }
+priv fn Line.row(l: Line, n: u64) -> Vec<f32> { [l.at(n, k) for k in 0..l.wide] }
+/// How it is at the frames that it was different at.
+struct Bends { frames: Vec<i32> = [], points: Vec<Vec<bee_scene.Vec3>> = [], last: i32 = 0, step: i32 = 1, other: bool = false }
+/// One thing there. `up`: what it hangs on, by its place among these, and which bone of that. `own`: its place, turn and size at each frame, beside what it
+/// hangs on; `true_to`: that is what its own keys say. `seen`, `lens`, `power`, `glows`, `values`: the rest of it at each frame.
+struct Ware {
+    of: u64
+    becomes: Becomes
+    up: Option<(u64, Option<u64>)> = .None
+    fix: bee_scene.Mat4
+    true_to: bool = true
+    slanted: bool = false
+    own: Line = Line { wide: 9 }
+    turn: bee_scene.Vec3
+    seen: Vec<bool> = []
+    lens: Line = Line { wide: 7 }
+    lens_apart: bool = false
+    power: Line = Line { wide: 1 }
+    lit_apart: bool = false
+    glows: Line = Line { wide: 1 }
+    props: Vec<u32> = []
+    values: Vec<Line> = []
+    face: Option<u64> = .None
+    dials: Vec<[f32; 12]> = []
+    // Its mesh came with shapes of its own, and how much of each there is at every frame.
+    formed: bool = false
+    slides: Vec<Vec<f32>> = []
+    kept: Bends = Bends {}
+    toon: bool = false
+}
+/// A bone of a skeleton there. `up`: by its place among the bones of that. `rest`: as Blender has it, with nothing but a place and a turn; `more`: what ours has besides.
+struct Limb { of: u64, up: Option<u64>, name: str, long: f32, rest: bee_scene.Mat4, more: bee_scene.Mat4, less: bee_scene.Mat4, poses: Line = Line { wide: 10 }, last: [f64; 4] = [0.0, 0.0, 0.0, 1.0] }
+struct Bones { top: u64, limbs: Vec<Limb> }
+struct Frame { at: i32, shot: u32 }
+
+priv struct Crate {
+    bin: Vec<u8> = []
+    meshes: Listed = Listed {}
+    known: Map<str, u64> = Map.new()
+    stuffs: Listed = Listed {}
+    stuffs_known: Map<str, u64> = Map.new()
+    pictures: Listed = Listed {}
+    pictures_known: Map<u64, u64> = Map.new()
+    files: Vec<(str, Vec<u8>)> = []
+    notes: Vec<str> = []
+}
+priv fn Crate.note(mut c: Crate, what: str) { if !c.notes.any({ n => n == what }) { c.notes.push(what.clone()) } }
+priv fn Crate.floats(mut c: Crate, all: [f32]) -> u64 {
+    let at = c.bin.len()
+    for v in all { c.bin.push_u32_le((if v.is_finite() { v } else { 0.0 }).to_bits()) }
+    at
+}
+/// A whole line of them, as many as there are frames.
+priv fn Crate.line(mut c: Crate, l: Line) -> u64 {
+    let at = c.floats(l.all)
+    if l.still { for _ in 1..l.n { let _ = c.floats(l.all) } }
+    at
+}
+priv fn Crate.points(mut c: Crate, all: [bee_scene.Vec3]) -> u64 {
+    let at = c.bin.len()
+    for p in all { put_vec(mut c.bin, p) }
+    at
+}
+priv fn Crate.add_picture(mut c: Crate, name: str, end: str, move data: Vec<u8>) -> u64 {
+    let file = "p${c.pictures.n}.$end"
+    c.files.push((file.clone(), move data))
+    c.pictures.add("[${quoted(file)},${quoted(name)}]")
+}
+/// One of the scene's.
+priv fn Crate.picture(mut c: Crate, s: bee_scene.Scene, had: [bee_files.Picture], k: u64) -> u64 {
+    if c.pictures_known.lookup(k) is .Some(n) { return n }
+    let p: view bee_scene.Picture = s.pictures[k]
+    let data: Vec<u8> = []
+    let end = "png"
+    if p.is_light() {
+        if p.origin is .Some(o) && o.to_u64() < had.len() && is_bright_file(had[o.to_u64()].data) { data = had[o.to_u64()].data.clone() } else { data = light_file(p.image) }
+        end = if data[0] == 0x76 { "exr" } else { "hdr" }
+    } else {
+        data = p.file(had)
+        if image_kind(data) == "jpeg" { end = "jpg" }
+    }
+    let n = c.add_picture(p.name, end, move data)
+    c.pictures_known.insert(k, n)
+    n
+}
+priv fn is_bright_file(d: [u8]) -> bool { d.len() > 4 && ((d[0] == 0x76 && d[1] == 0x2f && d[2] == 0x31) || (d[0] == '#' && d[1] == '?')) }
+/// A picture whose numbers have an exponent, as an HDR file.
+priv fn light_file(i: bee_exchange.Image) -> Vec<u8> {
+    let out = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${i.h} +X ${i.w}\n")
+    out.reserve(i.dots.len())
+    for k in 0..i.dots.len() / 4 {
+        let d = k * 4
+        // That would say that the one before comes again.
+        out.push(if i.dots[d] == 1 && i.dots[d + 1] == 1 && i.dots[d + 2] == 1 { 2 } else { i.dots[d] })
+        out.push(i.dots[d + 1])
+        out.push(i.dots[d + 2])
+        out.push(i.dots[d + 3])
+    }
+    out
+}
+
+// ---- small things
+priv fn v3(v: bee_scene.Vec3) -> str { row([v.x, v.y, v.z]) }
+priv fn spelt(v: f32) -> str {
+    let out = ""
+    bee_exchange.spell(mut out, if v.is_finite() { v } else { 0.0 })
+    out
+}
+priv fn all16(m: bee_scene.Mat4) -> str { row(m.m) }
+priv fn linear(c: [f32; 3]) -> [f32; 3] { [light_of(c[0]), light_of(c[1]), light_of(c[2])] }
+priv fn split(m: bee_scene.Mat4) -> Parted {
+    let l: [f64; 16] = [0.0; 16]
+    for k in 0..16 { l[k] = m.m[k].to_f64() }
+    parted_of(l, 1.0)
+}
+/// The same turn, as near to the one before as whole turns let it be.
+priv fn near_to(v: bee_scene.Vec3, old: bee_scene.Vec3) -> bee_scene.Vec3 {
+    let out = v
+    let far: f32 = 0.0
+    for k in 0..3 {
+        out = out.with(k, v.get(k) - ((v.get(k) - old.get(k)) / 360.0).round() * 360.0)
+        far += (out.get(k) - old.get(k)).abs()
+    }
+    // There is another way to say the same.
+    let other = bee_scene.Vec3.new(v.x + 180.0, 180.0 - v.y, v.z + 180.0)
+    let off: f32 = 0.0
+    for k in 0..3 {
+        other = other.with(k, other.get(k) - ((other.get(k) - old.get(k)) / 360.0).round() * 360.0)
+        off += (other.get(k) - old.get(k)).abs()
+    }
+    if off < far - 1.0e-3 { other } else { out }
+}
+priv fn same_place(a: bee_scene.Mat4, b: bee_scene.Mat4) -> bool {
+    let far: f32 = 0.0
+    for k in 0..12 { far = far.max(b.m[k].abs()) }
+    for k in 0..12 { if (a.m[k] - b.m[k]).abs() > 2.0e-4 * far.max(1.0e-6) { return false } }
+    for k in 12..15 { if (a.m[k] - b.m[k]).abs() > 2.0e-5 * (1.0 + b.m[k].abs()) { return false } }
+    true
+}
+priv fn kind_of_lamp(o: bee_scene.Object) -> u32 { if o.lamp is .Some(l) { l.kind } else { 0xffff } }
+/// Kinds that Blender has too.
+priv fn is_native(kind: u64) -> bool { kind <= bee_scene.REMESH || kind == bee_scene.BY_ANGLE }
+/// What it does is no part of the mesh.
+priv fn leaves_mesh(kind: u64) -> bool { kind == bee_scene.SCATTER || kind == bee_scene.FUR || kind == bee_scene.PARTICLES }
+
+// ---- what goes there
+/// An Expression, a sky, fog and weather are nothing there by themselves.
+priv fn is_idea(o: bee_scene.Object) -> bool { let k = kind_of_lamp(o)
+    o.what != .Mesh && k >= 19 && k <= 22 }
+priv fn goes_along(s: bee_scene.Scene, selected: bool) -> Vec<bool> {
+    let want: Vec<bool> = [o.is_there() && !is_idea(o) && (!selected || o.selected) for o in s.objects]
+    // What something is cut with, what it hangs on, and the bones that bend it.
+    let again = true
+    while again {
+        again = false
+        for i in 0..want.len() {
+            if !want[i] { continue }
+            let more: Vec<u64> = []
+            let o: view bee_scene.Object = s.objects[i]
+            if o.hung is .Some(h) && s.is_there(h.to) { more.push(h.to) }
+            for m in o.modifiers { if (is_native(m.kind) || m.kind == bee_scene.SKELETON) && m.object is .Some(k) && s.is_there(k) { more.push(k) } }
+            if o.is_bone() && s.top_bone(i) is .Some(t) { for b in s.bones(t) { more.push(b) } }
+            for k in more { if !want[k] {
+                want[k] = true
+                again = true
+            } }
+        }
+    }
+    want
+}
+priv fn becomes_of(s: bee_scene.Scene, i: u64) -> Becomes {
+    let o: view bee_scene.Object = s.objects[i]
+    if o.what != .Mesh { return if o.light().is_some() || o.lens().is_some() { .Lamp } else { .Place } }
+    let bones = false
+    let others = false
+    for m in o.modifiers {
+        if !m.on || leaves_mesh(m.kind) { continue }
+        if m.kind == bee_scene.SKELETON { bones = true } else if !is_native(m.kind) { others = true }
+    }
+    if bones && s.unbent(i, .None).is_some() { return .Bent }
+    if s.is_formed(i) || s.face_of_part(i).is_some() { return .Face }
+    if bones || others { .Frozen } else { .Plain }
+}
+
+/// Which frames there are in the file, and of which shot each is; and whether they are those of the scene. Shots that don't follow each other there are put one after
+/// another, as the film shows them.
+priv fn frames_there(s: bee_scene.Scene, selected: bool) -> (Vec<Frame>, bool) {
+    let shots: view Vec<bee_files.Shot> = s.movie.shots
+    let any = !shots.is_empty() && !selected
+    if !any && !s.has_film() { return ([Frame { at: s.frame(), shot: 0 }], true) }
+    let apart = false
+    if any { for k in 1..shots.len() { if shots[k].start != bee_scene.shot_end(shots[k - 1]) { apart = true } } }
+    let out: Vec<Frame> = []
+    if apart {
+        for k in shots { for f in k.start..bee_scene.shot_end(k) { out.push(Frame { at: f, shot: k.id }) } }
+        return (out, false)
+    }
+    for f in s.film.first..=s.film.last {
+        let shot: u32 = 0
+        if any { for k in shots { if f >= k.start && f < bee_scene.shot_end(k) { shot = k.id } } }
+        out.push(Frame { at: f, shot })
+    }
+    (out, true)
+}
+
+priv fn short_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() { if out.len() < 48 { out.push_char(c) } }
+    if out.is_empty() { "Bone" } else { out }
+}
+/// The bones from one top one on, as Blender wants them.
+priv fn limbs_of(s: bee_scene.Scene, top: u64) -> Vec<Limb> {
+    let out: Vec<Limb> = []
+    let names: Set<str> = Set.new()
+    let rests: Vec<bee_scene.Mat4> = []
+    // Where they rest is said as seen from the one that was the top one then.
+    let first = bee_scene.Mat4.identity()
+    if s.objects[top].bone() is .Some(t) && t.rest is .Some(r) { first = r.inverse() ?? first }
+    for b in s.bones(top) {
+        let o: view bee_scene.Object = s.objects[b]
+        let .Some(bone) = o.bone() else { continue }
+        let up: Option<u64> = if b != top && o.hung is .Some(h) { out.find_index({ l => l.of == h.to }) } else { .None }
+        let rest = bee_scene.Mat4.identity()
+        // One of a skeleton that was hung on this one rests as seen from its own top one.
+        if b == top { rest = bee_scene.Mat4.identity() } else if bone.rest is .Some(r) && r != bee_scene.Mat4.identity() { rest = first.times(r) } else if up is .Some(u) && s.objects[out[u].of].place.to_other(o.place) is .Some(step) { rest = rests[u].times(step) }
+        let p = split(rest)
+        let firm = bee_scene.Mat4.placed(p.stand.at, p.stand.turn, bee_scene.Vec3.new(1.0, 1.0, 1.0))
+        let more = firm.to_other(rest) ?? bee_scene.Mat4.identity()
+        let less = more.inverse() ?? bee_scene.Mat4.identity()
+        // Blender has room for 63 letters.
+        let own = short_name(o.name)
+        let name = own.clone()
+        let n: u64 = 1
+        while !names.insert(name.clone()) {
+            name = "$own.$n"
+            n += 1
+        }
+        out.push(Limb { of: b, up, name, long: bone.long * more.direction(bee_scene.Vec3.axis(1)).length(), rest: firm, more, less })
+        rests.push(rest)
+    }
+    out
+}
+/// How each bone is turned from its rest now, as Blender counts it.
+priv fn pose_limbs(mut all: Vec<Limb>, s: bee_scene.Scene, top: u64) {
+    let back = s.objects[top].place.inverse() ?? bee_scene.Mat4.identity()
+    let poses: Vec<bee_scene.Mat4> = []
+    for n in 0..all.len() {
+        let pose = (if all[n].of == top { bee_scene.Mat4.identity() } else { back.times(s.objects[all[n].of].place) }).times(all[n].less)
+        let own = bee_scene.Mat4.identity()
+        if all[n].up is .Some(u) {
+            let step = all[u].rest.to_other(all[n].rest) ?? own
+            let now = poses[u].to_other(pose) ?? step
+            own = step.to_other(now) ?? own
+        } else { own = all[n].rest.to_other(pose) ?? own }
+        poses.push(pose)
+        let p = split(own).stand
+        let q = quaternion(p.turn)
+        let l = all[n].last
+        if l[0] * q[0] + l[1] * q[1] + l[2] * q[2] + l[3] * q[3] < 0.0 { q = [-q[0], -q[1], -q[2], -q[3]] }
+        all[n].last = q
+        all[n].poses.add([p.at.x, p.at.y, p.at.z, q[0].to_f32(), q[1].to_f32(), q[2].to_f32(), q[3].to_f32(), p.scale.x, p.scale.y, p.scale.z])
+    }
+}
+
+// ---- frame by frame
+/// What of it is a number that moves, beside its place: those of a lamp, and of the first material of a mesh.
+priv fn is_told(becomes: Becomes, prop: u32) -> bool { if becomes == .Lamp { (prop >= 9 && prop < 12) || (prop >= 16 && prop < 21) } else { becomes != .Place && becomes != .Skeleton && prop >= 9 && prop < 16 } }
+priv fn there_value(prop: u32, v: f32, grown: f32) -> f32 { match prop { 3 | 4 | 5 => v * 0.017453292, 9 | 10 | 11 => light_of(v.max(0.0).min(1.0)), 17 => v * grown, _ => v } }
+/// `f`: counted from 0.
+priv fn Bends.add(mut k: Bends, m: bee_scene.Mesh, f: i32, mut room: u64) {
+    if k.other { return }
+    let now = m.places()
+    let n = k.points.len()
+    if n > 0 {
+        if k.points[n - 1].len() != now.len() {
+            k.other = true
+            k.points = []
+            return
+        }
+        let same = true
+        // A few of them all over it tell: what moves by itself moves everywhere.
+        let step = std.num.max(now.len() / 2000, 1)
+        let p: u64 = 0
+        while p < now.len() {
+            if k.points[n - 1][p] != now[p] {
+                same = false
+                break
+            }
+            p += step
+        }
+        if same {
+            k.last = f
+            return
+        }
+        if k.step > 1 && f % k.step != 0 { return }
+        // It stood still until the frame before.
+        if k.last > k.frames[n - 1] && k.step == 1 {
+            let still = k.points[n - 1].clone()
+            k.frames.push(k.last)
+            k.points.push(move still)
+            room += now.len()
+        }
+    }
+    k.frames.push(f)
+    k.points.push(now.to_vec())
+    k.last = f
+    room += now.len()
+}
+/// Only every second one of what it has, from now on.
+priv fn Bends.thin(mut k: Bends) {
+    k.step *= 2
+    let frames = std.mem.replace(mut k.frames, [])
+    let points = std.mem.replace(mut k.points, [])
+    for i in 0..frames.len() { if i % 2 == 0 {
+        k.frames.push(frames[i])
+        k.points.push(points[i].clone())
+    } }
+}
+/// What is the same for all, frame by frame. `skies`: each that there is, and from which frame on; `cuts`: where each shot begins, and the end. `lamps`: how strong the strongest lamp is where the drawn things
+/// are, and what colour all of them have together.
+struct Whole { skies: Vec<bee_scene.Heaven> = [], states: Vec<u64> = [], sky_at: Vec<(i32, u64)> = [], cuts: Vec<i32> = [], beam: Line = Line { wide: 8 }, any_beam: bool = false, lamps: Line = Line { wide: 4 }, room: u64 = 0 }
+
+priv fn about_middle(m: bee_scene.Mesh) -> bee_scene.Vec3 {
+    let all = m.places()
+    let (out, n): (bee_scene.Vec3, f32) = (bee_scene.Vec3.zero(), 0.0)
+    let step = std.num.max(all.len() / 64, 1)
+    let k: u64 = 0
+    while k < all.len() {
+        out = out.plus(all[k])
+        n += 1.0
+        k += step
+    }
+    out.times(1.0 / n.max(1.0))
+}
+priv fn bright_of(c: [f32; 3]) -> f32 { c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722 }
+/// What light there is for what is drawn in steps.
+priv fn lamps_there(s: bee_scene.Scene, wares: [Ware], on: [Option<f32>], beam: Option<bee_scene.Beam>, veil: Set<u32>) -> [f32; 4] {
+    let found: Vec<[f32; 4]> = []
+    let lamps: Vec<u64> = [i for i in 0..s.objects.len() if s.objects[i].shows(veil) && s.objects[i].light().is_some()]
+    for w in wares {
+        if !w.toon || !s.objects[w.of].shows(veil) || found.len() >= 9 { continue }
+        let at = s.objects[w.of].place.point(about_middle(s.meshes[s.objects[w.of].shown]))
+        let out: [f32; 4] = [0.0; 4]
+        if beam is .Some(b) {
+            out = [0.0, b.power * b.color.x, b.power * b.color.y, b.power * b.color.z]
+            out[0] = bright_of([out[1], out[2], out[3]])
+        }
+        for i in lamps {
+            let .Some(l) = s.objects[i].light() else { continue }
+            let much = l.power * (if on.is_empty() { 1.0 } else { on[i] ?? 0.0 })
+            let d = at.minus(s.objects[i].place.point(bee_scene.Vec3.zero())).length().max(0.05)
+            if l.lamp == .Area { much = much / (3.1415927 * d * d) } else if l.lamp != .Sun { much = much / (4.0 * 3.1415927 * d * d) }
+            let c = linear(s.objects[i].looks[0].color)
+            out[0] = out[0].max(bright_of(c) * much)
+            for k in 0..3 { out[k + 1] += c[k] * much }
+        }
+        found.push(out)
+    }
+    if found.is_empty() { return [0.0; 4] }
+    found.sort_by({ (x: [f32; 4], y: [f32; 4]) -> Ordering => if x[0] > y[0] { .Greater } else if x[0] < y[0] { .Less } else { .Equal } })
+    found[found.len() / 2]
+}
+/// Returns how much each shines under the sky, if there is one.
+priv fn note_sky(s: bee_scene.Scene, wares: [Ware], mut all: Whole, f: i32, veil: Set<u32>) -> Vec<Option<f32>> {
+    let on: Vec<Option<f32>> = []
+    let beam: Option<bee_scene.Beam> = .None
+    if s.heaven() is .Some(h) {
+        on = s.shining(h)
+        let state = h.state()
+        let k = all.states.find_index({ q => q == state }) ?? all.states.len()
+        if k == all.states.len() {
+            all.states.push(state)
+            all.skies.push(h)
+        }
+        if all.sky_at.is_empty() || all.sky_at[all.sky_at.len() - 1].1 != k { all.sky_at.push((f, k)) }
+        beam = h.beam()
+    }
+    if beam is .Some(b) {
+        let t = bee_scene.turned_from(b.to).times(0.017453292)
+        all.any_beam = true
+        all.beam.add([t.x, t.y, t.z, b.power, b.size * 0.017453292, b.color.x, b.color.y, b.color.z])
+    } else { all.beam.add([0.0, 0.0, 0.0, 0.0, 0.01, 1.0, 1.0, 1.0]) }
+    all.lamps.add(lamps_there(s, wares, on, beam, veil))
+    on
+}
+/// Where it is beside what it hangs on, and whether its own numbers say just that.
+priv fn note_place(mut w: Ware, s: bee_scene.Scene, base: bee_scene.Mat4, remade: bool) {
+    let o: view bee_scene.Object = s.objects[w.of]
+    let own = o.own()
+    if remade || !o.follows.is_empty() || o.rolls.is_some() || !same_place(base.times(own.place()), o.place) {
+        w.true_to = false
+        let p = split(if w.up.is_some() { base.to_other(o.place) ?? own.place() } else { o.place })
+        if p.slant.is_some() { w.slanted = true }
+        own = p.stand
+    }
+    own.turn = near_to(own.turn, w.turn)
+    w.turn = own.turn
+    w.own.add([own.at.x, own.at.y, own.at.z, own.turn.x * 0.017453292, own.turn.y * 0.017453292, own.turn.z * 0.017453292, own.scale.x, own.scale.y, own.scale.z])
+}
+priv fn lamp_grown(o: bee_scene.Object) -> f32 {
+    let l = o.place.lengths()
+    if kind_of_lamp(o) == 0 || kind_of_lamp(o) == 2 { l.x.max(l.y).max(l.z) } else { 1.0 }
+}
+priv fn note_rest(mut w: Ware, s: bee_scene.Scene, on: [Option<f32>], remade: bool) {
+    let o: view bee_scene.Object = s.objects[w.of]
+    if remade { for t in o.motion.tracks {
+        if !is_told(w.becomes, t.prop) { continue }
+        let k = w.props.find_index({ q => q == t.prop }) ?? w.props.len()
+        if k == w.props.len() {
+            w.props.push(t.prop)
+            w.values.push(Line { wide: 1 })
+        }
+        w.values[k].add([there_value(t.prop, o.value(t.prop) ?? 0.0, lamp_grown(o))])
+    } }
+    if o.light() is .Some(l) {
+        let k = if on.is_empty() { 1.0f32 } else { on[w.of] ?? 0.0 }
+        if k != 1.0 { w.lit_apart = true }
+        w.power.add([l.power * k])
+    }
+    if o.lens() is .Some(raw) && s.optics(w.of) is .Some(l) {
+        w.lens.add([l.length, l.stop, l.focus, l.wide, l.shift[0], l.shift[1], l.near])
+        if raw.length != l.length || raw.focus != l.focus || raw.wide != l.wide || raw.shift != l.shift { w.lens_apart = true }
+    }
+    if o.what == .Mesh && !on.is_empty() { w.glows.add([on[w.of] ?? 1.0]) }
+    if w.formed { w.slides.push(s.forms_now(w.of)) } else if w.face is .Some(e) { w.dials.push(s.objects[e].dials() ?? [0.0; 12]) }
+}
+/// `f`: which frame that is there; `n`: the how manieth, from 0 on.
+priv fn note_frame(s: bee_scene.Scene, mut wares: Vec<Ware>, mut rigs: Vec<Bones>, mut all: Whole, f: i32, n: i32, remade: bool) {
+    let veil = s.veil()
+    let on = note_sky(s, wares, mut all, f, veil)
+    for k in 0..wares.len() {
+        let o: view bee_scene.Object = s.objects[wares[k].of]
+        let base = bee_scene.Mat4.identity()
+        if wares[k].up is .Some(u) { base = s.objects[u.1 ?? wares[u.0].of].place.times(wares[k].fix) }
+        note_place(mut wares[k], s, base, remade)
+        note_rest(mut wares[k], s, on, remade)
+        wares[k].seen.push(o.shows(veil))
+        if wares[k].becomes == .Frozen { wares[k].kept.add(s.meshes[o.shown], n, mut all.room) }
+    }
+    if all.room > POINTS_MOST {
+        all.room = 0
+        for k in 0..wares.len() {
+            if wares[k].kept.frames.len() > 2 { wares[k].kept.thin() }
+            for p in wares[k].kept.points { all.room += p.len() }
+        }
+    }
+    for r in 0..rigs.len() {
+        let limbs = std.mem.replace(mut rigs[r].limbs, [])
+        pose_limbs(mut limbs, s, rigs[r].top)
+        rigs[r].limbs = move limbs
+    }
+}
+
+// ---- materials
+/// The nodes of a material: of each its kind and way, where it is drawn, and what goes into it.
+priv fn Crate.nodes(mut c: Crate, s: bee_scene.Scene, had: [bee_files.Picture], n: bee_scene.NodeNet) -> str {
+    let out = Listed {}
+    for k in n.nodes {
+        let ins = Listed {}
+        for i in k.ins { let _ = ins.add("[${row(i.value)},${if i.from is .Some(f) { "${f.0},${f.1}" } else { "null,0" }}]") }
+        let stops = Listed {}
+        for p in k.stops { let _ = stops.add("[${spelt(p.0)},${row(p.1)}]") }
+        if k.kind == .Rooms { c.note("The rooms behind windows are one colour and one light there") }
+        if k.kind == .Wear { c.note("Worn edges and dirt in corners come from another measure there (Pointiness), so they look a little different, and only in Cycles") }
+        if (k.kind == .Brick && k.ins.slice(10, k.ins.len()).any({ i => i.from.is_some() })) || (k.kind == .Magic && k.ins[3].from.is_some()) { c.note("The offset and squash of bricks and the depth of magic can't come from other nodes there") }
+        let picture = if k.picture is .Some(p) { "${c.picture(s, had, p)}" } else { "null" }
+        let _ = out.add("{\"id\":${k.id},\"kind\":${quoted(k.kind.id())},\"way\":${quoted(if k.kind.ways() > k.way.to_u64() { k.kind.way_name(k.way.to_u64()) } else { "" })},\"at\":${row([k.at.0, k.at.1])},\"ins\":[${ins.text}],\"stops\":[${stops.text}],\"picture\":$picture}")
+    }
+    "[${out.text}]"
+}
+/// Something in it goes by the map.
+priv fn goes_by_map(n: bee_scene.NodeNet) -> bool {
+    for k in n.nodes {
+        if k.kind == .Relief || (k.kind == .Picture && k.way < 2 && k.ins[0].from.is_none()) { return true }
+        for i in k.ins { if i.from is .Some(f) && f.1 == 2 && n.index(f.0) is .Some(o) && n.nodes[o].kind == .Place { return true } }
+    }
+    false
+}
+/// The keys of some of its numbers, as `there` has them.
+priv fn curves_told(m: bee_scene.Motion, which: u32 -> bool, grown: f32) -> str {
+    let out = Listed {}
+    for t in m.tracks {
+        if !which(t.prop) { continue }
+        let l = Listed {}
+        for k in t.keys {
+            let _ = l.add("[${row([k.at, there_value(t.prop, k.value, grown), k.at + k.left[0], there_value(t.prop, k.value + k.left[1], grown), k.at + k.right[0], there_value(t.prop, k.value + k.right[1], grown)])},${k.between.place()},${bee_scene.HANDS.find_index({ h => h == k.hand.name() }) ?? 0}]")
+        }
+        let _ = out.add("[${t.prop},${t.before.place()},${t.after.place()},[${l.text}]]")
+    }
+    "[${out.text}]"
+}
+/// `of`: what it is on, whose first slot may have keys; `k`: which slot.
+priv fn Crate.stuff(mut c: Crate, s: bee_scene.Scene, had: [bee_files.Picture], w: Ware, k: u64, now: u64, remade: bool) -> u64 {
+    let o: view bee_scene.Object = s.objects[w.of]
+    let l = o.looks[std.num.min(k, o.looks.len() - 1)]
+    let name = o.material(k)
+    // What of it lights up under a sky: see `Scene.shining`.
+    let much: f32 = 1.0
+    let runs = Listed {}
+    let moves = "[]"
+    if k == 0 && !remade { moves = curves_told(o.motion, { (p: u32) -> bool => p >= 9 && p < 16 }, 1.0) }
+    if l.strength > 0.0 && w.glows.n > 0 {
+        much = w.glows.at(now, 0)
+        if !w.glows.still { let _ = runs.add("[14,${c.floats([v * l.strength for v in w.glows.all])}]") }
+    }
+    if k == 0 { for v in 0..w.props.len() { if w.props[v] >= 9 && w.props[v] < 16 && !w.values[v].still && !(w.props[v] == 14 && runs.n > 0) { let _ = runs.add("[${w.props[v]},${c.line(w.values[v])}]") } } }
+    let nodes = if l.net is .Some(n) { c.nodes(s, had, s.nets[n]) } else { "null" }
+    if l.odd_net.is_some() || l.odd.is_some() { c.note("Materials with something in them that this version of BeeModel doesn't know have only what it knows there") }
+    let f = l.finish
+    if f.smudges > 0.0 || f.dirt > 0.0 || f.differs > 0.0 { c.note("Smudges, dirt and how copies of a material differ aren't seen there, but come back with the file") }
+    if f.edges > 0.0 { c.note("Edges that only look round are so in Cycles, and not in EEVEE") }
+    let picture = if l.cover is .Some(v) { "${c.picture(s, had, v.picture)}" } else { "null" }
+    let holes = if l.cover is .Some(v) { s.pictures[v.picture].holes } else { false }
+    let deep = linear(f.deep_color)
+    let text = "\"nodes\":$nodes,\"color\":${row(linear(l.color))},\"metallic\":${spelt(l.metallic)},\"roughness\":${spelt(l.roughness)},\"glow\":${row(linear(l.glow))},\"values\":${row([l.strength * much, l.glass, l.ior, l.coat, l.coat_roughness, l.alpha])},\"toon\":${row([l.toon.steps.to_f32(), l.toon.dark, l.toon.ink, light_of(l.toon.ink_color[0]), light_of(l.toon.ink_color[1]), light_of(l.toon.ink_color[2])])},\"finish\":${row([f.deep, f.deep_far, deep[0], deep[1], deep[2], f.edges, f.smudges, f.dirt, f.differs])},\"picture\":$picture,\"holes\":$holes,\"moves\":$moves,\"runs\":[${runs.text}]"
+    let key = "$name|${if name.is_empty() { "$k" } else { "" }}|$text"
+    if c.stuffs_known.lookup(key) is .Some(n) { return n }
+    let n = c.stuffs.add("{\"name\":${quoted(if name.is_empty() { "Color ${c.stuffs.n + 1}" } else { name })},$text}")
+    c.stuffs_known.insert(key, n)
+    n
+}
+
+// ---- meshes
+priv fn Crate.mesh(mut c: Crate, name: str, m: bee_scene.Mesh, smooth: bool, map: Option<Vec<[f32; 2]>>) -> u64 {
+    let s = m.to_shape()
+    let at = c.bin.len()
+    for p in s.points { for v in p { c.bin.push_u32_le((if v.is_finite() { v } else { 0.0 }).to_bits()) } }
+    if s.starts.is_empty() { c.bin.push_u32_le(0) }
+    for v in s.starts { c.bin.push_u32_le(v) }
+    for v in s.corners { c.bin.push_u32_le(v) }
+    if map is .Some(l) { for u in l { for v in u { c.bin.push_u32_le(v.to_bits()) } } }
+    let slots = s.slots.any({ k => k > 0 })
+    if slots { for k in s.slots { c.bin.push_u32_le(k.to_u32()) } }
+    for e in s.seams { for p in e { c.bin.push_u32_le(p) } }
+    for k in s.marks { for p in k.ends { c.bin.push_u32_le(p) } }
+    for k in s.marks {
+        c.bin.push_u32_le((if k.how == 1 { 1.0f32 } else { 0.0 }).to_bits())
+        c.bin.push_u32_le(k.crease.to_bits())
+    }
+    let flat = smooth && !s.flat.is_empty()
+    if flat { for f in 0..m.count() { c.bin.push_u32_le(if m.is_flat(f) { 1 } else { 0 }) } }
+    // All of them: what a shape says by itself is a little different there.
+    let looks = smooth && m.is_leaning()
+    if looks { let _ = c.points(m.looks(true)) }
+    c.meshes.add("{\"looks\":$looks,\"marks\":${s.marks.len()},\"flat\":$flat,\"seams\":${s.seams.len()},\"name\":${quoted(name)},\"at\":$at,\"points\":${s.points.len()},\"faces\":${m.count()},\"corners\":${s.corners.len()},\"map\":${map.is_some()},\"slots\":$slots,\"smooth\":$smooth}")
+}
+/// The mesh of something with its pictures as they lie on it; the same for all that have the same. `own`: another one isn't it, though it may look so.
+priv fn Crate.shape(mut c: Crate, s: bee_scene.Scene, i: u64, m: bee_scene.Mesh, key: str, changes: bool) -> u64 {
+    let o: view bee_scene.Object = s.objects[i]
+    let long = o.place.lengths()
+    let laid = false
+    let key = "$key ${o.smooth}"
+    let covers: Vec<Option<bee_scene.Cover>> = []
+    for l in o.looks {
+        let one: Option<bee_scene.Cover> = .None
+        if l.cover is .Some(v) {
+            let w = v.on(m)
+            if w.wrap != .Map {
+                laid = true
+                one = .Some(w)
+                let p = s.pictures[w.picture].image
+                key.push(" ${w.picture} ${match w.wrap { .Map => 0u32, .Box => 1, .Ball => 2, _ => 3 }} ${w.size.to_bits()} ${w.turn.to_bits()} ${long.x.to_bits()} ${long.y.to_bits()} ${long.z.to_bits()}")
+                if changes { c.note("Pictures that wrap by themselves lie on the shape as it is before its modifiers there") }
+                if l.net is .Some(k) && goes_by_map(s.nets[k]) { c.note("Where a picture wraps by itself, nodes that go by the map (UV) follow it there") }
+            }
+        }
+        covers.push(one)
+        key.push(";")
+    }
+    if c.known.lookup(key) is .Some(k) { return k }
+    let map: Option<Vec<[f32; 2]>> = if m.is_mapped() { .Some(m.map_places()) } else { .None }
+    if laid {
+        // Every slot's picture as it lies, on that slot's own faces.
+        let all: Vec<[f32; 2]> = if m.is_mapped() { m.map_places() } else { Vec.filled(m.corner_count(), [0.0, 0.0]) }
+        let f = m.to_shape()
+        for k in 0..covers.len() {
+            let .Some(w) = covers[k] else { continue }
+            let l = lying(m, long, w, s.pictures[w.picture])
+            for g in 0..m.count() {
+                let slot = if f.slots.is_empty() { 0u64 } else { std.num.min(f.slots[g].to_u64(), covers.len() - 1) }
+                if slot == k { for a in f.starts[g].to_u64()..f.starts[g + 1].to_u64() { all[a] = l[a] } }
+            }
+        }
+        map = .Some(move all)
+    }
+    let n = c.mesh(o.name, m, o.smooth, map)
+    c.known.insert(key, n)
+    n
+}
+priv fn slots_most(m: bee_scene.Mesh, o: bee_scene.Object) -> u64 {
+    let used = m.slots_used()
+    std.num.max(o.looks.len(), if used.is_empty() { 1 } else { used[used.len() - 1].to_u64() + 1 })
+}
+priv fn modifier_told(mut c: Crate, s: bee_scene.Scene, m: bee_scene.Modifier, slots: Map<u64, u64>) -> str {
+    let name = m.name()
+    if m.on {
+        if m.kind == bee_scene.DECIMATE || m.kind == bee_scene.REMESH { c.note("$name works out a little differently there") }
+        if m.kind == bee_scene.BOOLEAN && m.values[1] > 0.0 { c.note("The edges that a cut rounds are sharp there") }
+    }
+    let with = if m.object is .Some(k) && slots.lookup(k) is .Some(n) { "$n" } else { "null" }
+    "{\"kind\":${quoted(name)},\"on\":${m.on},\"with\":$with,\"values\":${row(m.values)}}"
+}
+
+// ---- what each thing is there
+/// How it is when it is put there. `first`: the number of the first frame; `n`: how many there are; `now`: which of them, from 0 on, is shown.
+@derive(Copy)
+struct Times { first: i32, n: u64, now: u64, remade: bool }
+struct Put { mesh: u64, changes: str = "[]", more: str = "", moves: bool = false }
+
+priv fn changes_told(mut c: Crate, s: bee_scene.Scene, mods: [bee_scene.Modifier], slots: Map<u64, u64>, before: str) -> str {
+    let out = Listed {}
+    if !before.is_empty() { let _ = out.add(before) }
+    for m in mods {
+        if m.kind == bee_scene.FUR && m.on { c.note("Fur and hair of strands aren't there") }
+        if m.kind == bee_scene.PARTICLES && m.on { c.note("Particles aren't there") }
+        if !leaves_mesh(m.kind) { let _ = out.add(modifier_told(mut c, s, m, slots)) }
+    }
+    "[${out.text}]"
+}
+/// With its points moved from another space to this one.
+priv fn in_space(m: bee_scene.Mesh, to: bee_scene.Mat4) -> bee_scene.Mesh {
+    let points: Vec<bee_scene.Vec3> = [to.point(p) for p in m.places()]
+    m.moved_along(points, to)
+}
+/// The ways that a face can go, each a shape with a name; and how much of each there is at every frame.
+priv fn Crate.shapes_told(mut c: Crate, w: Ware, f: Figure, to: bee_scene.Mat4) -> str {
+    if f.shapes.is_empty() { return "" }
+    let out = Listed {}
+    for h in f.shapes {
+        let at = c.points(in_space(h.mesh, to).places())
+        let _ = out.add("[${quoted(h.name)},$at,${spelt(h.now)}]")
+    }
+    let all = Line { wide: f.shapes.len() }
+    for d in w.dials { all.add([h.much(d) for h in f.shapes]) }
+    for d in w.slides { all.add([if h.slider is .Some(k) && k < d.len() { d[k] } else { 0.0 } for h in f.shapes]) }
+    let more = ",\"shapes\":[${out.text}]"
+    if !all.still { more.push(",\"weights\":${c.line(all)}") }
+    more
+}
+priv fn put_bent(mut c: Crate, s: bee_scene.Scene, w: Ware, slots: Map<u64, u64>, rigs: [Bones]) -> Option<Put> {
+    let i = w.of
+    let o: view bee_scene.Object = s.objects[i]
+    let at = o.modifiers.find_index({ m => m.on && m.kind == bee_scene.SKELETON }) ?? 0
+    let after = o.modifiers.slice(at + 1, o.modifiers.len())
+    let apart = w.face.is_none() && !w.formed && !after.any({ m => m.on && !is_native(m.kind) && !leaves_mesh(m.kind) })
+    let .Some(u) = (if apart { s.unbent_early(i) } else { s.unbent(i, .Some([0.0; 12])) }) else { return .None }
+    let to = s.objects[i].place.to_other(s.objects[u.top].place) ?? bee_scene.Mat4.identity()
+    let more = ""
+    let mesh = u.mesh.clone()
+    if (w.formed || w.face.is_some()) && figure_of(s, Spot { of: i, face: w.face, formed: w.formed, skin: .Some(Binding { top: u.top, who: u.who.clone(), rests: u.rests.clone(), soft: u.soft, mesh: u.mesh.clone() }) }) is .Some(f) {
+        mesh = f.mesh.clone()
+        more = c.shapes_told(w, f, to)
+    }
+    mesh = in_space(mesh, to)
+    let pulls = mesh.pulled()
+    let .Some(bones) = rigs.find_index({ r => r.top == u.top }) else { return .None }
+    let names = Listed {}
+    for b in u.who { let _ = names.add(quoted(if rigs[bones].limbs.find_index({ l => l.of == b }) is .Some(k) { rigs[bones].limbs[k].name.clone() } else { "" })) }
+    let n = c.shape(s, i, mesh, "b$i", false)
+    let start = c.bin.len()
+    for p in pulls { for k in 0..4 { c.bin.push_u32_le(p[k].bone) } }
+    for p in pulls { for k in 0..4 { c.bin.push_u32_le(p[k].share.to_bits()) } }
+    more.push(",\"skin\":{\"at\":$start,\"who\":[${names.text}]}")
+    let arm = "{\"kind\":\"Skeleton\",\"on\":true,\"with\":${slots.lookup(u.top) ?? 0},\"values\":[${if u.soft { 1u32 } else { 0u32 }}]}"
+    .Some(Put { mesh: n, changes: changes_told(mut c, s, if apart { after } else { [m for m in after if leaves_mesh(m.kind)] }, slots, arm), more })
+}
+priv fn put_mesh(mut c: Crate, s: bee_scene.Scene, w: Ware, slots: Map<u64, u64>, rigs: [Bones], t: Times) -> Put {
+    let i = w.of
+    let o: view bee_scene.Object = s.objects[i]
+    let gone: Vec<bee_scene.Modifier> = [m for m in o.modifiers if leaves_mesh(m.kind)]
+    if w.becomes == .Bent && put_bent(mut c, s, w, slots, rigs) is .Some(p) { return p }
+    if w.becomes == .Face && figure_of(s, Spot { of: i, face: w.face, formed: w.formed }) is .Some(f) {
+        let more = c.shapes_told(w, f, bee_scene.Mat4.identity())
+        return Put { mesh: c.shape(s, i, f.mesh, "f$i", false), changes: changes_told(mut c, s, gone, slots, ""), more }
+    }
+    if w.becomes == .Plain {
+        let busy = o.modifiers.any({ m => m.on && !leaves_mesh(m.kind) })
+        return Put { mesh: c.shape(s, i, s.meshes[o.mesh], "m${o.mesh}", busy), changes: changes_told(mut c, s, o.modifiers, slots, "") }
+    }
+    for m in o.modifiers { if m.on && m.is_liquid() { c.note("Liquids stay there as their surface is now") } }
+    if w.kept.other { c.note("${o.name} changes its shape in a way that isn't there: it stays as it is at the frame that is shown") }
+    let changes = w.kept.frames.len() > 1 && !w.kept.other
+    let last: u64 = 0
+    for k in 0..o.modifiers.len() { if o.modifiers[k].on && !is_native(o.modifiers[k].kind) && !leaves_mesh(o.modifiers[k].kind) { last = k + 1 } }
+    let after = o.modifiers.slice(last, o.modifiers.len())
+    let physics = o.modifiers.any({ m => m.on && (m.is_bending() || m.is_liquid()) })
+    if changes || physics || w.kept.other || !after.any({ m => m.on && !leaves_mesh(m.kind) }) {
+        let m: view bee_scene.Mesh = s.meshes[o.shown]
+        let n = c.shape(s, i, m, if changes { "z$i" } else { "s${o.shown}" }, false)
+        let more = ""
+        if changes {
+            let list = Listed {}
+            let at = c.bin.len()
+            for k in 0..w.kept.frames.len() {
+                let _ = c.points(w.kept.points[k])
+                let _ = list.add("${w.kept.frames[k] + t.first}")
+            }
+            more = ",\"frames\":{\"at\":$at,\"list\":[${list.text}]}"
+            if w.kept.step > 1 { c.note("So much bends by itself that only every ${w.kept.step}th frame of it is there, and Blender goes straight from one to the next") }
+        }
+        return Put { mesh: n, changes: changes_told(mut c, s, gone, slots, ""), more, moves: changes }
+    }
+    Put { mesh: c.shape(s, i, s.made_by(i, last), "p$i", true), changes: changes_told(mut c, s, after, slots, "") }
+}
+priv fn light_told(o: bee_scene.Object, l: bee_scene.Light, power: f32) -> str {
+    let kind = match l.lamp { .Point => "POINT", .Sun => "SUN", .Spot => "SPOT", .Area => "AREA" }
+    ",\"light\":{\"kind\":\"$kind\",\"color\":${row(linear(o.looks[0].color))},\"power\":${spelt(power)},\"size\":${spelt(l.size * lamp_grown(o))},\"height\":${spelt(l.height)},\"cone\":${spelt(l.cone)},\"soft\":${spelt(l.soft)}}"
+}
+/// How it moves: its own keys, or each frame.
+priv fn moves_told(mut c: Crate, o: bee_scene.Object, w: Ware, t: Times) -> str {
+    let out = ""
+    if !t.remade {
+        let (led, lit, seen) = (w.true_to, w.lit_apart, w.lens_apart)
+        let lamp = w.becomes == .Lamp
+        let l = curves_told(o.motion, { (p: u32) -> bool => if p < 9 { led } else { lamp && is_told(.Lamp, p) && !(p == 16 && lit) && !(p >= 18 && seen) } }, lamp_grown(o))
+        if l != "[]" { out.push(",\"moves\":$l") }
+    }
+    if !w.true_to && !w.own.still { out.push(",\"bake\":${c.line(w.own)}") }
+    if w.becomes == .Lamp {
+        let runs = Listed {}
+        for k in 0..w.props.len() { if (w.props[k] < 12 || w.props[k] == 17) && !w.values[k].still { let _ = runs.add("[${w.props[k]},${c.line(w.values[k])}]") } }
+        if runs.n > 0 { out.push(",\"runs\":[${runs.text}]") }
+        if (w.lens_apart || t.remade) && w.lens.n > 0 && !w.lens.still { out.push(",\"optics\":${c.line(w.lens)}") }
+        if (w.lit_apart || t.remade) && w.power.n > 0 && !w.power.still { out.push(",\"shine\":${c.line(w.power)}") }
+    }
+    let seen = Listed {}
+    for k in 0..w.seen.len() { if k == 0 || w.seen[k] != w.seen[k - 1] { let _ = seen.add("[${k.to_i32() + t.first},${if w.seen[k] { 1u32 } else { 0u32 }}]") } }
+    if seen.n > 1 { out.push(",\"seen\":[${seen.text}]") }
+    out
+}
+priv fn stuffs_told(mut c: Crate, s: bee_scene.Scene, had: [bee_files.Picture], w: Ware, n: u64, t: Times) -> str {
+    let out = Listed {}
+    for k in 0..n { let _ = out.add("${c.stuff(s, had, w, k, t.now, t.remade)}") }
+    "[${out.text}]"
+}
+/// What of it has to do with what it hangs on.
+priv fn hang_told(w: Ware, wares: [Ware], rigs: [Bones]) -> str {
+    let .Some(u) = w.up else { return "" }
+    let .Some(b) = u.1 else { return ",\"parent\":${u.0},\"fix\":${all16(w.fix)}" }
+    for r in rigs { if r.top == wares[u.0].of && r.limbs.find_index({ l => l.of == b }) is .Some(k) {
+        // There it hangs on the end of a bone.
+        let back = bee_scene.Mat4.placed(bee_scene.Vec3.new(0.0, -r.limbs[k].long, 0.0), bee_scene.Vec3.zero(), bee_scene.Vec3.new(1.0, 1.0, 1.0))
+        return ",\"parent\":${u.0},\"bone\":${quoted(r.limbs[k].name)},\"fix\":${all16(back.times(r.limbs[k].more).times(w.fix))}"
+    } }
+    ""
+}
+priv fn rig_told(mut c: Crate, r: Bones) -> str {
+    let out = Listed {}
+    for l in r.limbs {
+        let up = if l.up is .Some(u) { "$u" } else { "null" }
+        let _ = out.add("{\"name\":${quoted(l.name)},\"long\":${spelt(l.long)},\"rest\":${all16(l.rest)},\"up\":$up,\"at\":${c.line(l.poses)}}")
+    }
+    ",\"rig\":[${out.text}]"
+}
+struct Told { text: str, moves: bool }
+priv fn ware_told(mut c: Crate, s: bee_scene.Scene, had: [bee_files.Picture], wares: [Ware], k: u64, slots: Map<u64, u64>, rigs: [Bones], cut: [bool], t: Times) -> Told {
+    let w: view Ware = wares[k]
+    let o: view bee_scene.Object = s.objects[w.of]
+    let at = w.own.row(t.now)
+    let own = bee_scene.Stand { at: bee_scene.Vec3.new(at[0], at[1], at[2]), turn: bee_scene.Vec3.new(at[3], at[4], at[5]).times(57.29578), scale: bee_scene.Vec3.new(at[6], at[7], at[8]) }
+    if w.true_to { own = o.own() }
+    if w.slanted { c.note("What is squashed aslant by what it hangs on is a little different there") }
+    let out = "{\"name\":${quoted(o.name)},\"group\":${quoted(o.group)},\"folder\":${o.folder},\"locked\":${o.locked},\"at\":${v3(own.at)},\"turn\":${v3(own.turn)}"
+    out.push(",\"unseen\":${o.unseen},\"shadowless\":${o.shadowless},\"kept_from\":${o.kept_from},\"hidden\":${!w.seen[t.now]},\"absent\":${o.absent},\"cutter\":${cut[w.of]},\"selected\":${o.selected}")
+    if w.becomes != .Lamp || kind_of_lamp(o) == 3 { out.push(",\"scale\":${v3(own.scale)}") }
+    out.push(hang_told(w, wares, rigs))
+    let moves = false
+    match w.becomes {
+        .Skeleton => {
+            out.push(",\"mark\":$IS_SKELETON")
+            for r in rigs { if r.top == w.of {
+                out.push(rig_told(mut c, r))
+                if r.limbs.any({ l => !l.poses.still }) { moves = true }
+            } }
+        }
+        .Place => {
+            let size: f32 = 0.25
+            if o.lamp is .Some(l) && l.kind == 17 && !l.values.is_empty() && l.values[0] > 0.0 { size = l.values[0] }
+            if o.is_path() || o.is_cage() || !o.joint.is_empty() { c.note("Paths, cages and joints are empties there: what goes by them has its movement frame by frame") }
+            out.push(",\"mark\":$IS_EMPTY,\"empty\":${spelt(size)}")
+        }
+        .Lamp => if o.light() is .Some(l) { out.push(light_told(o, l, w.power.at(t.now, 0))) } else { out.push(",\"lens\":${row(w.lens.row(t.now))}") }
+        _ => {
+            let p = put_mesh(mut c, s, w, slots, rigs, t)
+            moves = p.moves || p.more.contains("\"weights\"")
+            out.push(",\"mesh\":${p.mesh},\"stuffs\":${stuffs_told(mut c, s, had, w, slots_most(s.meshes[o.shown], o), t)},\"changes\":${p.changes}${p.more}")
+        }
+    }
+    let led = moves_told(mut c, o, w, t)
+    out.push(led)
+    out.push("}")
+    Told { text: out, moves: moves || !led.is_empty() }
+}
+
+// ---- what stands on others
+priv fn copies_told(mut c: Crate, s: bee_scene.Scene, had: [bee_files.Picture], slots: Map<u64, u64>, t: Times) -> str {
+    let out = Listed {}
+    let many: u64 = 0
+    for w in s.spreads() {
+        let .Some(on) = slots.lookup(w.0) else { continue }
+        let all = s.strewn(w.0, w.1)
+        let parts = s.copied(w.0, w.1)
+        if all.is_empty() || parts.is_empty() { continue }
+        let n = std.num.min(all.len(), (COPIES_MOST - std.num.min(many, COPIES_MOST)) / parts.len())
+        if n < all.len() { c.note("Of what is scattered only $COPIES_MOST things are there") }
+        if n == 0 { continue }
+        many += n * parts.len()
+        let l = Listed {}
+        for p in parts {
+            let o: view bee_scene.Object = s.objects[p.0]
+            let mesh = c.shape(s, p.0, s.meshes[o.shown], "s${o.shown}", false)
+            let like = Ware { of: p.0, becomes: .Plain, fix: bee_scene.Mat4.identity(), turn: bee_scene.Vec3.zero() }
+            let stuffs = stuffs_told(mut c, s, had, like, slots_most(s.meshes[o.shown], o), t)
+            let at = c.bin.len()
+            for k in 0..n { let _ = c.floats(all[k].times(p.1).m) }
+            let _ = l.add("{\"name\":${quoted(o.name)},\"mesh\":$mesh,\"stuffs\":$stuffs,\"at\":$at,\"count\":$n}")
+        }
+        let _ = out.add("{\"name\":${quoted("${s.objects[w.0].name} copies")},\"folder\":${s.objects[w.0].folder},\"on\":$on,\"parts\":[${l.text}]}")
+    }
+    "[${out.text}]"
+}
+
+// ---- the film and its light
+/// How bright a sky is from all sides together.
+priv fn mean_of(p: bee_scene.Picture) -> [f32; 3] {
+    let (w, h) = (p.image.w.to_u64(), p.image.h.to_u64())
+    let all = bee_scene.Vec3.zero()
+    let much: f32 = 0.0
+    let step = std.num.max(h / 64, 1)
+    let y: u64 = 0
+    while y < h {
+        let k = ((y.to_f32() + 0.5) / h.to_f32() * 3.1415927).sin()
+        let x: u64 = 0
+        while x < w {
+            all = all.plus(p.at(x, y).times(k))
+            much += k
+            x += step
+        }
+        y += step
+    }
+    let m = all.times(1.0 / much.max(1.0e-9))
+    [m.x, m.y, m.z]
+}
+struct Skies { pictures: str = "[]", at: str = "[]", slow: bool = false, means: Vec<(i32, [f32; 3])> = [], sky: [f32; 3], strength: f32, turn: f32 = 0.0 }
+/// Of skies that change all the time a few from each shot, and where each ends that stays for a while: Blender goes from one to the next.
+priv fn some_skies(all: Whole) -> Vec<(i32, u64)> {
+    let out: Vec<(i32, u64)> = []
+    let many = std.num.max(all.cuts.len(), 1) - 1
+    let changes = std.num.max(all.sky_at.len(), 1)
+    let now: u64 = 0
+    let at: u64 = 0
+    for c in 0..many {
+        let (from, to) = (all.cuts[c], all.cuts[c + 1])
+        let here: Vec<(i32, u64)> = []
+        while at < all.sky_at.len() && all.sky_at[at].0 < to {
+            now = all.sky_at[at].1
+            if here.is_empty() && all.sky_at[at].0 > from && at > 0 { here.push((from, all.sky_at[at - 1].1)) }
+            here.push(all.sky_at[at])
+            at += 1
+        }
+        if here.is_empty() { here.push((from, now)) }
+        let more = if many < SKIES_MOST { (SKIES_MOST - many) * (here.len() - 1) / changes } else { 0 }
+        let n = std.num.min(here.len(), more + 2)
+        for k in 0..n {
+            let q = if n < 2 { 0 } else { k * (here.len() - 1) / (n - 1) }
+            out.push(here[q])
+            let end = if q + 1 < here.len() { here[q + 1].0 - 1 } else { to - 1 }
+            if end > here[q].0 { out.push((end, here[q].1)) }
+        }
+    }
+    out
+}
+priv fn skies_told(mut c: Crate, s: bee_scene.Scene, had: [bee_files.Picture], all: Whole) -> Skies {
+    let u: view bee_scene.Setup = s.setup
+    let out = Skies { sky: linear(u.sky), strength: u.strength }
+    if all.sky_at.is_empty() {
+        let mean = out.sky
+        if u.around is .Some(p) {
+            out.pictures = "[${c.picture(s, had, p)}]"
+            out.at = "[[0,0]]"
+            out.turn = u.turn
+            mean = mean_of(s.pictures[p])
+        }
+        for k in 0..3 { mean[k] *= u.strength }
+        out.means.push((0, mean))
+        return out
+    }
+    out.strength = 1.0
+    out.slow = all.skies.len() > SKIES_MOST
+    let some = if out.slow { some_skies(all) } else { all.sky_at.clone() }
+    let pictures = Listed {}
+    let there: Vec<(u64, [f32; 3])> = []
+    let when = Listed {}
+    for q in some {
+        let k = there.find_index({ t => t.0 == q.1 }) ?? there.len()
+        if k == there.len() {
+            let p = all.skies[q.1].picture(all.skies.len() > 3)
+            there.push((q.1, mean_of(p)))
+            let _ = pictures.add("${c.add_picture(if k == 0 { "Sky" } else { "Sky ${k + 1}" }, "hdr", light_file(p.image))}")
+        }
+        out.means.push((q.0, there[k].1))
+        let _ = when.add("[${q.0},$k]")
+    }
+    out.pictures = "[${pictures.text}]"
+    out.at = "[${when.text}]"
+    out
+}
+/// For what is drawn in steps: how much is full light, how much of that the sky gives, and how bright and in what colour paper is then, at each frame.
+priv fn full_light(lamps: Line, skies: Skies, first: i32, exposure: f32) -> Line {
+    let out = Line { wide: 5 }
+    let at: u64 = 0
+    let most = 2.0f32.pow(-exposure)
+    for n in 0..lamps.n {
+        while at + 1 < skies.means.len() && skies.means[at + 1].0 <= first + n.to_i32() { at += 1 }
+        let sky = skies.means[at].1
+        if skies.slow && at + 1 < skies.means.len() {
+            let (a, b) = (skies.means[at].0, skies.means[at + 1].0)
+            let k = ((first + n.to_i32() - a).to_f32() / std.num.max(b - a, 1).to_f32()).max(0.0).min(1.0)
+            for c in 0..3 { sky[c] += (skies.means[at + 1].1[c] - sky[c]) * k }
+        }
+        let l = lamps.row(n)
+        let full = (bright_of(sky)).max(l[0] / 3.1415927).max(1.0e-6)
+        let all: [f32; 3] = [sky[0] + l[1] / 3.1415927, sky[1] + l[2] / 3.1415927, sky[2] + l[3] / 3.1415927]
+        let high = all[0].max(all[1]).max(all[2]).max(1.0e-6)
+        let k = high.min(most) / high
+        out.add([full, bright_of(sky), all[0] * k, all[1] * k, all[2] * k])
+    }
+    out
+}
+priv fn holds_told(mut s: bee_scene.Scene, frames: [Frame]) -> str {
+    let out = Listed {}
+    let from: u64 = 0
+    for k in 1..frames.len() + 1 {
+        if k < frames.len() && frames[k].shot == frames[from].shot { continue }
+        s.shot = frames[from].shot
+        let n = s.hold_now()
+        if n > 1 { let _ = out.add("[${frames[from].at},${frames[k - 1].at},$n,${from == 0 && k == frames.len()}]") }
+        from = k
+    }
+    "[${out.text}]"
+}
+/// What is heard, from the first frame that there is on.
+priv fn sound_told(mut c: Crate, mut s: bee_scene.Scene, selected: bool, start: i32, stop: () -> bool) -> str {
+    if selected { return "[]" }
+    let film = !s.movie.shots.is_empty()
+    s.listen()
+    if s.movie.knocks > 0.0 && s.has_falls() {
+        while !s.fall_ahead_by(s.film.last, 50_000_000, { mut w, seconds, led => bee_scene.step_alone(mut w, seconds, led) }) { if stop() { return "[]" } }
+    }
+    if (if film { s.pieces_in_film() } else { s.pieces_here() }).is_empty() { return "[]" }
+    let rate = s.film.rate.to_f64()
+    let from = if film { 0.0f64 } else { s.film.first.to_f64() / rate }
+    let long = (if film { s.film_frames().to_f64() } else { (s.film.last - s.film.first + 1).to_f64() }) / rate
+    c.files.push(("sound.wav", bee_scene.wav_of(s.mixed(film, from, from + long))))
+    "[[\"Sound of the film\",$start,\"sound.wav\"]]"
+}
+/// Nothing gives light, and nobody chose a sky: see `studio` in `bee_render`.
+priv fn is_unlit(s: bee_scene.Scene) -> bool {
+    let usual = bee_scene.Setup {}
+    if s.setup.around.is_some() || s.setup.sky != usual.sky || s.setup.strength != usual.strength { return false }
+    for i in s.visible() { if s.objects[i].light().is_some() || s.objects[i].what == .Mesh && s.objects[i].looks.any({ l => l.strength > 0.0 }) { return false } }
+    true
+}
+priv fn notes_of_film(mut c: Crate, s: bee_scene.Scene, selected: bool) {
+    if s.fog_at().is_some() || s.movie.shots.any({ k => k.fog > 0.0 }) { c.note("Fog isn't there") }
+    if s.weather_over().is_some() || s.movie.shots.any({ k => k.weather > 0.0 }) { c.note("Rain, snow and lightning aren't there, only the sky that belongs to them") }
+    if !selected && is_unlit(s) { c.note("The scene has no lights, so BeeModel lights it as in a studio. In Blender it has only the light of its background") }
+    if selected { return }
+    if s.movie.shots.any({ k => k.card.is_some() }) { c.note("Cards with text are shots of the scene there") }
+    if s.movie.shots.any({ k => !k.texts.is_empty() }) || s.movie.said > 0 { c.note("Titles, subtitles and balloons aren't there") }
+    if s.setup.touches.values().any({ v => v > 0.0 }) || s.movie.shots.any({ k => k.touches.is_some() }) { c.note("Glow, dark corners, grain and the like, which are put on a picture afterwards, aren't there") }
+    if s.has_falls() { c.note("What falls goes as here, frame by frame: Blender doesn't work it out itself") }
+}
+
+// ---- all of it
+priv fn wares_of(s: bee_scene.Scene, want: [bool], mut slots: Map<u64, u64>) -> Vec<Ware> {
+    let out: Vec<Ware> = []
+    for i in 0..want.len() {
+        if !want[i] { continue }
+        let o: view bee_scene.Object = s.objects[i]
+        if o.is_bone() && s.top_bone(i) != .Some(i) { continue }
+        let w = Ware { of: i, becomes: if o.is_bone() { .Skeleton } else { becomes_of(s, i) }, fix: bee_scene.Mat4.identity(), turn: o.turn }
+        if w.becomes == .Bent || w.becomes == .Face {
+            w.face = s.face_of_part(i)
+            w.formed = s.is_formed(i)
+        }
+        w.toon = o.what == .Mesh && o.looks[0].toon.steps >= 2
+        slots.insert(i, out.len())
+        out.push(move w)
+    }
+    for k in 0..out.len() {
+        let .Some(h) = s.objects[out[k].of].hung else { continue }
+        if !s.is_there(h.to) || !want[h.to] { continue }
+        out[k].fix = h.fix
+        if s.objects[h.to].is_bone() && s.top_bone(h.to) is .Some(t) { out[k].up = .Some((slots.lookup(t) ?? 0, .Some(h.to))) } else if slots.lookup(h.to) is .Some(u) { out[k].up = .Some((u, .None)) }
+    }
+    out
+}
+priv fn shots_told(s: bee_scene.Scene, slots: Map<u64, u64>, first: i32, remade: bool) -> (str, u64) {
+    let out = Listed {}
+    let at = first
+    for k in 0..s.movie.shots.len() {
+        let camera = if s.shot_eye(k) is .Some(e) && slots.lookup(e) is .Some(n) { "$n" } else { "null" }
+        let name = s.movie.shots[k].name.clone()
+        let _ = out.add("[${quoted(if name.is_empty() { "Shot ${k + 1}" } else { name })},${if remade { at } else { s.movie.shots[k].start }},$camera]")
+        at += s.movie.shots[k].length
+    }
+    ("[${out.text}]", out.n)
+}
+/// All of a scene for Blender, or what is selected of it. `had`: the pictures of its file. `stop`: whether it isn't wanted any more.
+pub fn for_blender(mut s: bee_scene.Scene, had: [bee_files.Picture], selected: bool, stop: () -> bool) -> Result<ForBlender, str> {
+    s.editing = .None
+    s.boneless = false
+    let c = Crate {}
+    let want = goes_along(s, selected)
+    let slots: Map<u64, u64> = Map.new()
+    let (here, shot) = (s.frame(), s.shot)
+    let (frames, same) = frames_there(s, selected)
+    let _ = s.show_frame(here, std.u64.MAX)
+    let wares = wares_of(s, want, mut slots)
+    if wares.is_empty() { return .Err(if selected { "nothing is selected" } else { "there is nothing to export" }) }
+    let rigs: Vec<Bones> = []
+    for w in wares { if w.becomes == .Skeleton { rigs.push(Bones { top: w.of, limbs: limbs_of(s, w.of) }) } }
+    let t = Times { first: if same { frames[0].at } else { 1 }, n: frames.len(), now: frames.find_index({ f => f.at == here && f.shot == shot }) ?? (frames.find_index({ f => f.at == here }) ?? 0), remade: !same }
+    let holds = if same && frames.len() > 1 { holds_told(mut s, frames) } else { "[]" }
+    let all = Whole {}
+    for n in 0..frames.len() {
+        if stop() { return .Err("it was stopped") }
+        s.shot = frames[n].shot
+        if n == 0 || frames[n].shot != frames[n - 1].shot { all.cuts.push(t.first + n.to_i32()) }
+        let _ = s.play_frame_by(frames[n].at, std.u64.MAX, { mut w, seconds, led => bee_scene.step_alone(mut w, seconds, led) })
+        note_frame(s, mut wares, mut rigs, mut all, t.first + n.to_i32(), n.to_i32(), t.remade)
+    }
+    all.cuts.push(t.first + frames.len().to_i32())
+    if frames.len() > 1 {
+        s.shot = frames[t.now].shot
+        let _ = s.play_frame_by(frames[t.now].at, std.u64.MAX, { mut w, seconds, led => bee_scene.step_alone(mut w, seconds, led) })
+    }
+    finish(mut c, mut s, had, wares, rigs, slots, all, t, holds, selected, stop)
+}
+priv fn setup_told(s: bee_scene.Scene, c: Crate, wares: [Ware], slots: Map<u64, u64>) -> str {
+    let u: view bee_scene.Setup = s.setup
+    let camera = if s.eye() is .Some(e) && slots.lookup(e) is .Some(n) { "$n" } else { "null" }
+    let (drawn, plain): (u64, u64) = (0, 0)
+    let ink: [f32; 4] = [0.0; 4]
+    for w in wares { if s.objects[w.of].what == .Mesh {
+        if w.toon { drawn += 1 } else { plain += 1 }
+        for l in s.objects[w.of].looks { if l.toon.ink > ink[0] { ink = [l.toon.ink, light_of(l.toon.ink_color[0]), light_of(l.toon.ink_color[1]), light_of(l.toon.ink_color[2])] } }
+    } }
+    let g = s.film.gravity
+    let curves = if u.tone.curves is .Some(v) && !v.off { row(v.values()) } else { "null" }
+    let look = if u.tone.look == 0 { "" } else { bee_scene.TONES[u.tone.look].clone() }
+    "\"camera\":$camera,\"rate\":${spelt(s.film.rate)},\"gravity\":${v3(g)},\"width\":${u.width},\"height\":${u.height},\"samples\":${u.samples},\"bounces\":${u.bounces},\"noise\":${spelt(u.noise)},\"denoise\":${u.denoise},\"exposure\":${spelt(u.tone.exposure)},\"film\":${quoted(u.tone.film.name())},\"look\":${quoted(look)},\"gamma\":${spelt(u.tone.gamma)},\"curves\":$curves,\"drawn\":${drawn > plain},\"ink\":${row(ink)},\"clear\":${u.clear},\"blur\":${spelt(s.movie.blur)}"
+}
+priv fn finish(mut c: Crate, mut s: bee_scene.Scene, had: [bee_files.Picture], wares: [Ware], rigs: [Bones], slots: Map<u64, u64>, all: Whole, t: Times, holds: str, selected: bool, stop: () -> bool) -> Result<ForBlender, str> {
+    let cut = s.cutters()
+    let objects = Listed {}
+    let moving: u64 = 0
+    for k in 0..wares.len() {
+        if stop() { return .Err("it was stopped") }
+        let w = ware_told(mut c, s, had, wares, k, slots, rigs, cut, t)
+        if w.moves { moving += 1 }
+        let _ = objects.add(w.text)
+    }
+    let copies = copies_told(mut c, s, had, slots, t)
+    let skies = skies_told(mut c, s, had, all)
+    let full = full_light(all.lamps, skies, t.first, s.setup.tone.exposure)
+    let any = wares.any({ w => s.objects[w.of].looks.any({ l => l.toon.steps >= 2 || l.toon.ink > 0.0 }) })
+    if any { c.note("Cartoon looks are drawn by EEVEE there, with its own shadows; in Cycles such things look as if they were lit, and lines of ink are only in pictures (Freestyle)") }
+    notes_of_film(mut c, s, selected)
+    if t.remade { c.note("The shots show other frames than those one after another, so there the film goes on from shot to shot, and everything has its movement frame by frame") }
+    let (shots, many): (str, u64) = if selected { ("[]", 0) } else { shots_told(s, slots, t.first, t.remade) }
+    let (start, end) = (s.film.first, s.film.last)
+    if t.remade {
+        start = 1
+        end = t.n.to_i32()
+    } else if many > 0 {
+        start = s.movie.shots[0].start
+        end = bee_scene.shot_end(s.movie.shots[s.movie.shots.len() - 1]) - 1
+    }
+    let sounds = sound_told(mut c, mut s, selected, start, stop)
+    let setup = "{\"first\":${t.first},\"count\":${t.n},\"now\":${t.first + t.now.to_i32()},\"start\":$start,\"end\":$end,\"sky\":${row(skies.sky)},\"strength\":${spelt(skies.strength)},\"skies\":${skies.pictures},\"sky_at\":${skies.at},\"slow\":${skies.slow},\"turn\":${spelt(skies.turn)},\"beam\":${if all.any_beam { "${c.line(all.beam)}" } else { "null" }},\"full\":${c.line(full)},\"holds\":$holds,${setup_told(s, c, wares, slots)}}"
+    let folders = Listed {}
+    for f in s.folders { let _ = folders.add("{\"id\":${f.id},\"inside\":${f.inside},\"color\":${f.color},\"name\":${quoted(f.name)}}") }
+    let table = "{\"setup\":$setup,\"folders\":[${folders.text}],\"pictures\":[${c.pictures.text}],\"stuffs\":[${c.stuffs.text}],\"meshes\":[${c.meshes.text}],\"objects\":[${objects.text}],\"copies\":$copies,\"shots\":$shots,\"sounds\":$sounds}"
+    let notes = std.mem.replace(mut c.notes, [])
+    .Ok(ForBlender { table, numbers: std.mem.replace(mut c.bin, []), files: std.mem.replace(mut c.files, []), objects: wares.len(), moving, shots: many, notes })
+}
