@@ -87,6 +87,12 @@ static void sized(int i) {
 // ---- events: a ring that drops the newest when it is full, but never a release or a close
 static _Atomic int wake_fd = -1; // other threads write to it
 // From any thread: `bee_wait` returns, now or the next time it is called.
+// BEE_TIMES=1 writes to stderr when each step of a film began, in milliseconds: what the next one waits for shows there.
+void bee_moment(int32_t what) {
+    static _Atomic int on = -1; if (on < 0) on = getenv("BEE_TIMES") != 0;
+    if (!on) return;
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); fprintf(stderr, "@%d %.3f\n", what, (double)t.tv_sec * 1e3 + (double)t.tv_nsec * 1e-6);
+}
 void bee_wake(void) { int fd = wake_fd; uint64_t one = 1; if (fd >= 0) while (write(fd, &one, 8) < 0 && errno == EINTR) {} }
 static _Atomic int was_told;
 static void told(int sig) { (void)sig; int e = errno; was_told = 1; bee_wake(); errno = e; }

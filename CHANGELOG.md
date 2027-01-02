@@ -14,6 +14,16 @@ Any area can be torn off into a window of its own, as for a second monitor.
 - New commands: `app.tear` and `app.untear`. `app.areas` lists the windows too.
 - Not yet: dragging from one window into another, as from the Library into a view. Where a window opens is up to the desktop, also the next time. While the main window shows a picture from F12 or the file browser, the others wait.
 
+## [0.68.0] - 2027-01-02
+
+Films by the graphics card are made sooner, with the same pictures.
+
+- The card begins the next frame while the processor still develops the last one, writes it, and prepares the one after. Until now each waited for the other.
+- With fur less is copied for each frame, and the strands are packed for the card in less time.
+- A picture is fetched from the card as soon as it is there, instead of a few frames later.
+- `BEE_TIMES=1` writes when each step of a film began, and `tools/film_times.py` says how long each takes.
+- `tools/test_film_card.sh` tries films by the card.
+
 ## [0.67.0] - 2027-01-02
 
 The Library has materials, and free models and materials from the net. `./run.sh library` opens six teapots with the library beside them.
