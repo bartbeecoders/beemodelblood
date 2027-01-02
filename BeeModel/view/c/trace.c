@@ -203,6 +203,7 @@ void bee_trace_state(uint32_t *out, size_t n) {
 
 // A picture of the second scene: from where, how large; or none. 1 fine; 0 there is no room.
 // `clean_`: its grain is to go out at the end; `noise`: how little grain a tile has that gets no more rays, or 0.
+void bee_moment(int32_t what);
 int32_t bee_trace_picture(const float *v, size_t n, uint32_t w, uint32_t h, uint32_t clean_, float noise) {
     // The GPU may still be at the last one: but what it does, it does in the order in which it was told.
     if (shot.room.b && keeps) { forget(); kept.room = shot.room; kept.back = back.b; kept.sheet = neat.sheet; kept.spare = neat.spare; kept.out = neat.out; kept.w = shot.w; kept.h = shot.h; kept.whole = neat.want; shot.room = (Room){}; back.b = (BeeBuf){}; memset(&neat, 0, sizeof neat); }
@@ -215,6 +216,7 @@ int32_t bee_trace_picture(const float *v, size_t n, uint32_t w, uint32_t h, uint
     if (again_) { shot.room = kept.room; back.b = kept.back; kept.room = (Room){}; kept.back = (BeeBuf){}; }
     else if (!room_new(&shot.room, half * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) { shot.room = (Room){}; return 0; }
     else if (!bee_buf_new(&back.b, half * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) { room_free(&shot.room); back.b = (BeeBuf){}; return 0; }
+    bee_moment(4);
     memcpy(shot.camera, v, sizeof shot.camera); shot.w = w; shot.h = h; shot.levels = 2;
     shot.level[0] = (Level){w, h, 1, 0}; shot.level[1] = (Level){w, h, 1, half};
     // Its grain goes out here too, if there is room for that: or the processor does it. A shader counts in 32 bits.
@@ -261,6 +263,7 @@ int32_t bee_trace_read(float *out, size_t n, uint64_t from, uint32_t *samples, s
     const size_t all = shot.room.b ? (size_t)shot.w * shot.h * (back.form == 1 ? 8 : back.form == 2 ? 4 : 16) : 0;
     if (!all || sn < 2 || from > all || n > all - from) return 0;
     if (!back.there || bee_frames() - back.frame <= FRAMES) return 0;
+    if (!from) bee_moment(5);
     memcpy(out, (const float *)back.b.p + from, n * 4); samples[0] = back.a; samples[1] = back.b_;
     if (from + n == all) back.there = false;
     return 1;
@@ -514,7 +517,7 @@ static void develop(VkCommandBuffer c, unsigned f, double *paths) {
         if (form) vkCmdCopyBuffer(c, neat.out.b, back.b.b, 1, &(VkBufferCopy){.size = (VkDeviceSize)j->w * j->h * (form == 1 ? 32 : 16)});
         else vkCmdCopyBuffer(c, j->room.b, back.b.b, 1, &(VkBufferCopy){.size = j->room.size});
         wait_for(c, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_HOST_BIT | CS_STAGE, VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        back.asked = false; back.there = true; back.frame = bee_frames(); back.a = done_a; back.b_ = done_b; back.form = form;
+        back.asked = false; back.there = true; back.frame = bee_frames(); bee_moment(9); back.a = done_a; back.b_ = done_b; back.form = form;
     }
 }
 // Its trees and all that shaders read of it. False: not in this frame.
