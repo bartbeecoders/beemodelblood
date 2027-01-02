@@ -52,7 +52,7 @@ rain="$(loud 0.5)"; snow="$(loud 3.5)"; storm="$(loud 6.5)"; room="$(loud 9.5)"
 echo "ok: rain is heard ($rain), a storm more ($storm), and less in the kitchen ($room)"
 
 # Lightning: from the panel and by a command, a flash in the view for a moment, and thunder after it, the same each time.
-said="$(do_it --size 1280x1500 --do 'wait 1; run render.weather kind=Storm; run render.lightning amount=0; run time.go to=30; run app.tab name=Render; wait 1; reveal "Loudness of it"; reveal "Strike at this frame"; click Strike at this frame; wait 1; dump; click Without the one at 30; wait 1; run render.lightning')"
+said="$(do_it --size 1280x1500 --do 'wait 1; run render.weather kind=Storm; run render.lightning amount=0; run time.go to=30; run app.tab name=Render; wait 1; reveal Strike at this frame; wait 1; click Strike at this frame; wait 1; dump; click Without the one at 30; wait 1; run render.lightning')"
 has 'slider "Lightning"'; has 'button "Without the one at 30"'; has 'No lightning strikes'
 said="$(do_it storm --size 900x700 --do 'wait 1; run shot.go name=Lightning; run time.go to=35; bench 2; shot before.ppm; run time.go to=36; bench 2; shot flash.ppm; run time.go to=70; bench 2; shot after.ppm')"
 all=(0.1 0.35 0.6 0.7)
