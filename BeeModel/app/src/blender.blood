@@ -1,0 +1,129 @@
+/// A .blend, made by the Blender of this computer: it runs in the background, without a window, and fits the version that it writes for. What it is to make is in a
+/// folder of its own that is gone afterwards.
+namespace beemodel
+
+/// No scene takes longer, in milliseconds.
+priv const BLENDER_TIME: u64 = 1_200_000
+priv const OWN_BLENDER: str = "Install it from blender.org, or start BeeModel with BEE_BLENDER=/path/to/blender if it is there already"
+
+/// Where Blender may be, the likeliest first: as BEE_BLENDER says, among the programs, or where the shops for programs put it.
+fn blender_places(said: Option<str>, programs: str, home: str) -> Vec<str> {
+    if said is .Some(p) { return [p.clone()] }
+    let out: Vec<str> = []
+    for d in programs.split(":") { if d.starts_with("/") { out.push("$d/blender") } }
+    if home.starts_with("/") { for p in [".local/bin/blender", ".local/share/flatpak/exports/bin/org.blender.Blender", ".local/share/Steam/steamapps/common/Blender/blender", ".steam/steam/steamapps/common/Blender/blender"] { out.push("$home/$p") } }
+    for p in ["/var/lib/flatpak/exports/bin/org.blender.Blender", "/snap/bin/blender"] { if !out.contains(p) { out.push(p.clone()) } }
+    out
+}
+/// What came of one of them. `began`: it understood what it was for, so another one wouldn't do better.
+priv struct Ran { began: bool = false, version: Option<str> = .None, wrong: str = "", missed: Vec<str> = [] }
+priv fn Ran.hear(mut r: Ran, line: str) {
+    if line.starts_with("BEE here") { r.began = true }
+    if line.starts_with("BEE missed ") { r.missed.push(line[11..].trim().clone()) }
+    if line.starts_with("BEE done ") { r.version = .Some(line[9..].trim().clone()) }
+    if line.starts_with("BEE wrong ") {
+        r.wrong = line[10..].trim().clone()
+        r.began = false
+    }
+}
+priv fn run_blender(program: str, folder: str, stop: () -> bool) -> Ran needs { std.sys.Clock, std.sys.Process } {
+    let r = Ran {}
+    let c = std.sys.command(program)
+    // Without the user's own settings and add-ons, which could change what comes out.
+    for a in ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "3", "--python", "$folder/make.py", "--", folder.clone()] { std.sys.arg(mut c, a) }
+    std.sys.in_dir(mut c, folder)
+    let child = match move try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) { .Ok(k) => k, .Err(_) => return Ran { wrong: "it can't start" } }
+    let came = std.bytes.Bytes.new()
+    let wrong = std.bytes.Bytes.new()
+    let begun = std.sys.Clock.now()
+    let whole = false
+    let late = false
+    while !whole {
+        match try child.read_stdout_within(mut came, 50_000_000) {
+            .Ok(n) => whole = n == 0
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { whole = true }
+        }
+        let _ = try child.read_stderr_within(mut wrong, 0)
+        if wrong.len() > 200_000 { wrong.consume(wrong.len() - 100_000) }
+        while came.view_range(0, came.len()).find_index({ b => b == 10 }) is .Some(i) {
+            r.hear(std.text.from_utf8_lossy(came.view_range(0, i)))
+            came.consume(i + 1)
+        }
+        if stop() { break }
+        if (std.sys.Clock.now() - begun) / 1_000_000 > BLENDER_TIME {
+            late = true
+            break
+        }
+    }
+    if whole { let _ = try child.wait_within(5_000_000_000) }
+    let _ = try child.read_stderr_within(mut wrong, 0)
+    child.abort()
+    if late { return Ran { began: true, wrong: "it took longer than 20 minutes" } }
+    if r.version.is_none() && r.wrong.is_empty() {
+        let last = ""
+        for l in std.text.from_utf8_lossy(wrong.view_range(0, wrong.len())).lines() { if !l.trim().is_empty() { last = l.trim().clone() } }
+        r.wrong = if last.is_empty() { "it ended without a word" } else { last }
+    }
+    r
+}
+/// What is written, how much is in it, and what isn't as it is here.
+fn write_blend(path: str, mut s: bee_scene.Scene, had: [bee_files.Picture], selected: bool, places: [str], work: str, stop: () -> bool) -> Result<(Vec<u8>, str, Vec<str>), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    // The scene isn't gone through for nothing.
+    let some: Vec<str> = []
+    for p in places { if bee_link.find_program(p, "") is .Some(q) && !some.contains(q) { some.push(q) } }
+    if some.is_empty() { return .Err("Blender makes this kind of file, and it isn't on this computer. $OWN_BLENDER") }
+    let b = match move bee_ops.for_blender(mut s, had, selected, stop) { .Ok(b) => b, .Err(why) => return .Err(why.clone()) }
+    let .Ok(d) = move try std.test.TempDir.new_in(if kind_of(work) == .Some(.Dir) { work } else { "/tmp" }, "beemodel-blender") else { return .Err("there is no room to work in") }
+    defer d.close_quiet()
+    let folder = d.path().clone()
+    for f in [("table.json", b.table), ("make.py", bee_ops.MAKER)] { if (try std.sys.Fs.write("$folder/${f.0}", std.bytes.of_str(f.1))) is .Err(_) { return .Err("there is no room to work in") } }
+    if (try std.sys.Fs.write("$folder/numbers.bin", b.numbers)) is .Err(_) { return .Err("there is no room to work in") }
+    for f in b.files { if (try std.sys.Fs.write("$folder/${f.0}", f.1)) is .Err(_) { return .Err("there is no room to work in") } }
+    let why = ""
+    for p in some {
+        let r = run_blender(p, folder, stop)
+        if stop() { return .Err("it was stopped") }
+        let .Some(version) = r.version else {
+            if r.began { return .Err("Blender couldn't make it: ${r.wrong}") }
+            why = r.wrong.clone()
+            continue
+        }
+        let .Ok(data) = move try std.sys.Fs.read("$folder/out.blend") else { return .Err("Blender left no file") }
+        let said = "Exported ${if b.objects == 1 { "1 object" } else { "${b.objects} objects" }} to ${name_of(path)}, made by Blender $version"
+        if b.moving > 0 { said.push(". ${b.moving} of them move${if b.moving == 1 { "s" } else { "" }} there") }
+        if b.shots > 0 { said.push(". ${if b.shots == 1 { "Its shot is a marker" } else { "Its ${b.shots} shots are markers" }} on the timeline, with ${if b.shots == 1 { "its camera" } else { "their cameras" }}") }
+        let notes: Vec<str> = [n.clone() for n in b.notes]
+        for m in r.missed { notes.push("This Blender doesn't know $m") }
+        return .Ok((move data, said, move notes))
+    }
+    .Err("Blender makes this kind of file, but $why. $OWN_BLENDER")
+}
+
+test "Blender is looked for where it is said to be, or where it usually is" {
+    assert blender_places(.Some("/opt/b/blender"), "/usr/bin", "/home/me") == ["/opt/b/blender"]
+    let all = blender_places(.None, "/usr/bin:bin:/opt/x", "/home/me")
+    assert all[0] == "/usr/bin/blender" && all[1] == "/opt/x/blender" && all.contains("/home/me/.local/share/flatpak/exports/bin/org.blender.Blender") && all.contains("/snap/bin/blender")
+    assert !all.any({ p => !p.starts_with("/") })
+}
+
+test "without Blender, or with one that can't, it is said what to do" {
+    provide { std.sys.Host } {
+        let s = bee_scene.Scene.sample()
+        for one in [("/nowhere/blender", "Blender makes this kind of file, and it isn't on this computer. Install it from blender.org"), ("/bin/false", "Blender makes this kind of file, but it ended without a word. Install it from blender.org")] {
+            match move write_blend("/tmp/x.blend", mut s, [], false, [one.0.clone()], "/tmp", { () -> bool => false }) {
+                .Ok(_) => assert false
+                .Err(why) => assert why.starts_with(one.1) && why.contains("BEE_BLENDER=")
+            }
+        }
+    }
+}
+
+test "what Blender says while it works is understood" {
+    let r = Ran {}
+    for l in ["Blender 5.3.1", "BEE here", "BEE missed the modifier X", "BEE done 5.3.1"] { r.hear(l) }
+    assert r.began && r.version == .Some("5.3.1") && r.missed == ["the modifier X"] && r.wrong == ""
+    // One that is too old is no reason not to try another.
+    let old = Ran {}
+    for l in ["BEE here", "BEE wrong it is Blender 3.6, and 4.1 is the oldest that can"] { old.hear(l) }
+    assert !old.began && old.version.is_none() && old.wrong.starts_with("it is Blender 3.6")
+}

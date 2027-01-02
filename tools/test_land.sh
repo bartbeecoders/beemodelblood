@@ -54,3 +54,19 @@ for f in a b; do
     fi
 done
 echo "ok: the island lies in the sea, by rays and in a draft"
+
+# A river and a road by clicks in the view, a wood from the panel, and all of it once more from a file, which has the same trees.
+said="$(do_it --size 1400x1100 --do 'wait 1; run terrain.add kind=Hills name=Valley size=200,160 height=24 seed=5 lake=18 flat=10 cells=160; run app.tab name=Object; wait 1; reveal Road…; wait 1; click River…; wait 1; move 420 400; wait 1; press left; release left; wait 1; run scene.list; run select.object name=Valley; wait 1; reveal Road…; wait 1; click Road…; wait 1; move 300 620; wait 1; press left; release left; wait 1; move 520 640; wait 1; press left; release left; wait 1; move 760 560; wait 1; press left; release left; wait 1; key Enter; wait 1; run terrain.forest amount=0.4 kinds=Spruce,Birch; run scene.list; key ctrl+s; type ~/wood; key Enter; wait 1')"
+has '"River"'; has '"Road"'; has 'trees'
+trees() { grep -o '[0-9]* trees' | head -1; }
+first="$(trees <<<"$said")"
+again="$(do_it wood.bee --do 'run terrain.forest on=Valley amount=0.4 kinds=Spruce,Birch' | trees)"
+[[ -n $first && $first == "$again" ]] || fail "another wood: $first, and then $again"
+echo "ok: a river and a road go where somebody clicks, and a wood is the same each time ($first)"
+
+# The sample: the car goes over the bridge, and the view shows the wood.
+said="$(do_it valley --size 900x700 --do 'wait 1; run shot.check all=true; run shot.go name="The bridge"; run time.go to=40; bench 2; shot one.ppm; run time.go to=118; bench 2; shot two.ppm')"
+! cmp -s one.ppm two.ppm || fail "nothing moves in the valley: $said"
+read -r r g b <<<"$(colour two.ppm 0.45 0.6 0.55 0.7)"
+((g > r || b > r)) || fail "neither water nor grass: $r $g $b"
+echo "ok: a car drives through the valley"

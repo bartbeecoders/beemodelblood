@@ -2,7 +2,7 @@
 
 What each version of BeeModel in Blood brought. The number is in `BeeModel/app/src/version.blood`; the website shows this file.
 
-## [0.63.0] - 2027-01-02
+## [0.64.0] - 2027-01-02
 
 A magnet: what you move snaps to other things. `./run.sh magnet` has a cup for a table, a lantern for a roof and a wall for another wall.
 
@@ -14,6 +14,34 @@ A magnet: what you move snaps to other things. `./run.sh magnet` has a cup for a
 - New commands: `transform.magnet` and `object.put`.
 - Not yet: turning something so that it snaps, and snapping to the middle of a face.
 
+## [0.63.0] - 2027-01-02
+
+Wind that is seen in grass and fur, woods with rivers and roads, and weather that leaves traces. `./run.sh meadow`, `./run.sh valley` and `./run.sh storm` show them.
+
+- Wind bends grass, flowers, fur and hair, as it does flags and trees: long and soft ones far, short and stiff ones little, and waves go over a meadow. It is on wherever there is a wind, in the 3D view, drafts and final pictures. Sway says how much, and 0 stops it. The copies of a meadow still share one mesh.
+- A landscape gets a wood of several kinds of trees: more in valleys, none on steep rock, in water or on roads. Far trees are shown in a simpler shape, so the view turns smoothly.
+- A river begins where you click, finds its way down, cuts its bed and ends in the lake. A road goes where you click: the ground under it is made even, and over a river it gets a bridge. What you shaped by hand stays. Both are paths, so cars and people go along them, and when you move their points the land follows.
+- A storm has lightning: a flash that lights the whole scene, a bolt, and thunder that comes later the farther it is, also muffled in a room. It comes by itself by a seed, the same each time, or at a frame that you choose. Flashes never follow each other faster than is safe to watch. Storms of older files stay without it until you turn Lightning up.
+- Drops run down windows in the rain, also seen from inside a room.
+- Feet leave prints in lying snow, worked out from what somebody does, and falling snow fills them again. Clothes and hair get darker in the rain and white in the snow by and by.
+- Cartoons get a drawn bolt, drawn drops and simple prints.
+- A place lower than all that is around it is no longer dry in the rain by mistake.
+- Scripts and AIs have `terrain.forest`, `terrain.river`, `terrain.road`, `render.lightning`, and `sway=` with `fur.set` and `object.scatter`.
+- Not yet: prints of tyres and of things that fall.
+
+## [0.62.0] - 2027-01-02
+
+A scene or a whole film as a Blender file. `./run.sh toblender` hands the cartoon to your Blender and opens it there; Space plays it.
+
+- File, Export… has the kind Blender. The Blender that is on your computer, 4.2 or newer, writes the file, so it fits that version. Without one BeeModel says what to do; `BEE_BLENDER=/path/to/blender` names one that it doesn't find by itself.
+- Meshes, materials with their nodes and pictures, lights, cameras, the sky with its times of day, folders, bones and keys go along, and so do the modifiers that Blender has too, which can still be changed there. What bones, actions, physics and paths do is there frame by frame, and faces are shape keys.
+- The shots of a film are markers on the timeline, each with its camera, and the sound of the film is in it.
+- The cartoon look is a group of nodes for EEVEE, and ink is drawn by Freestyle, in pictures only.
+- What Blender hasn't the same is listed afterwards: fur, fog, rain, liquids that move, the rooms behind windows, cards with text and a few more.
+- Such a file comes back into BeeModel with the same things, places and materials. Somebody in it is bones and meshes then, until `film.cast name=Mika` makes a character of them again.
+- Scripts have `file.export path=film.blend`, and an AI that may use files can write one too.
+- Not yet: face shapes that come back in from Blender files, and strands of hair and fur.
+
 ## [0.61.0] - 2027-01-02
 
 Shorter ways to a command, and back.
@@ -24,6 +52,7 @@ Shorter ways to a command, and back.
 - The numbers of what you did last are in a small panel at the bottom left of the view. A change does it again with that, and it stays one step to undo. F9 types in the first number. It works for the last step of the AI assistant too.
 - Edit, Undo history… (Ctrl+Alt+Z) lists all steps. A click goes back to one, or forward again. What the assistant did for one request is together there, and one click takes all of it back. New commands: `edit.history`, `edit.change`, and `steps` for `edit.undo` and `edit.redo`.
 - New talk, which begins another conversation with the AI assistant, is always at the top of its panel. Before, it was only there when the panel was wide. Earlier talks are kept until BeeModel is closed, and you can go on with them.
+
 
 ## [0.60.0] - 2027-01-02
 

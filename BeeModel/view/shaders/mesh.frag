@@ -65,9 +65,10 @@ vec3 material(vec3 m, vec3 view, bool behind) {
     }
     base = covered(base);
     const uint drawn_ = floatBitsToUint(objects[which].wear.y);
-    soak(drawn_ >> 13 & 3u, surface.w, (drawn_ & 7u) != 0u, at, m, base, metal, rough);
     const uint glow = floatBitsToUint(surface.z);
-    const vec3 shines = vec3(glow & 1023u, glow >> 10 & 1023u, glow >> 20 & 1023u) * 0.003 + inner, toon = toon_of(floatBitsToUint(objects[which].wear.y));
+    vec3 shines = vec3(glow & 1023u, glow >> 10 & 1023u, glow >> 20 & 1023u) * 0.003 + inner;
+    soak((glow >> 30 & 1u) != 0u ? 4u : drawn_ >> 13 & 3u, surface.w, (drawn_ & 7u) != 0u, at, behind ? -m : m, m, base, metal, rough, shines);
+    const vec3 toon = toon_of(floatBitsToUint(objects[which].wear.y));
     if (toon.x > 0.0) {
         // By the sun and the sky, as toon.blood has it, but without shadows.
         vec3 tint = vec3(1);
@@ -130,7 +131,10 @@ void main() {
         }
         const vec3 off = at - cam.eye.xyz;
         const float far = length(off);
-        o = vec4(hazed(material(m, normalize(view), behind), haze(cam.eye.xyz, off / max(far, 1e-9), far)), 1); return;
+        const vec3 c = material(m, normalize(view), behind);
+        // A bolt is so bright that it is seen through any rain, which the numbers of what glows don't reach.
+        const bool bolt = (floatBitsToUint(objects[which].wear.y) >> 13 & 3u) == 2u && (floatBitsToUint(surface.z) >> 20 & 1023u) > 995u;
+        o = vec4(bolt ? c : hazed(c, haze(cam.eye.xyz, off / max(far, 1e-9), far)), 1); return;
     }
     float key = max(dot(m, normalize(vec3(-0.4, -0.55, 0.75))), 0.0);
     float fill = max(dot(m, normalize(vec3(0.7, 0.3, 0.2))), 0.0);

@@ -48,7 +48,7 @@ struct Loaded { mesh: u64, smooth: bool, part: u16, slot: u32, fits: bool }
 /// What is drawn: with which slot of the GPU, how (1: it is selected, 2: only its edges), which object and which of its looks.
 /// `tuft`: which part of the fur on it, if it is that. `spread`: it stands for many copies, by which of the lists of their places.
 @derive(Copy)
-priv struct Drawn { slot: u32, how: u32, object: u64, look: u64, tuft: Option<u64> = .None, spread: Option<u64> = .None }
+priv struct Drawn { slot: u32, how: u32, object: u64, look: u64, tuft: Option<u64> = .None, spread: Option<u64> = .None, span: u32 = 0, plain: Option<u64> = .None }
 
 /// A picture of the scene that the GPU has, or had no room for: its place in the list of those is its slot there.
 /// `strokes`: how much had been painted when it was sent.
@@ -107,6 +107,8 @@ pub struct View {
     priv edit: Option<([f32; 16], bool, f32)>
     /// Or which faces sculpting leaves as they are: of which object, where that is, and the numbers of its mesh and of those faces.
     priv masked: Option<(u64, [f32; 16], u64, u64)> = .None
+    /// What it knew of what gets wet: see `Scene.soak_state`.
+    priv wet: u64 = 0
     priv above: Above = Above { of: .None, numbers: [0.0; 20] }
     priv misty: Option<bee_scene.Mist> = .None
     /// The object that shows how much a bone pulls on it, and another number whenever that isn't the same.
@@ -207,8 +209,10 @@ pub fn View.show(mut v: View, s: bee_scene.Scene, views: [Shown], grid: bool, sc
     // Its time may be another one though nothing moves.
     let h = s.heaven()
     let fog = s.mist()
-    if h != v.above.of || fog != v.misty { v.sent = false }
+    let wet = s.soak_state()
+    if h != v.above.of || fog != v.misty || wet != v.wet { v.sent = false }
     v.misty = fog
+    v.wet = wet
     let same = v.sent
     if !same { v.sent = send(mut v, s) }
     let above = with_fog(v.above.numbers, fog, h.is_some())
@@ -544,16 +548,26 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         let i = q.0
         // They would hide what is edited.
         if s.editing == .Some(i) { continue }
-        let where_ = s.strewn(i, q.1)
+        let where_ = s.strewn_now(i, q.1)
         if where_.is_empty() { continue }
         for p in s.copied(i, q.1) {
             let o = s.objects[p.0]
             if o.shown >= s.meshes.len() { continue }
-            let all = [s.objects[i].place.times(w).times(p.1) for w in where_]
+            let all = [w.times(p.1) for w in where_]
             load(mut v, s, o.shown, o.smooth)
+            // Trees that are far away from who looks have a simpler shape: each is in both lists, and the card takes one.
+            let plain = s.plain(p.0)
+            let (near, far) = if plain is .Some(q) { let d = q.1.round().max(1.0).min(4095.0).to_u32(); (d << 20, d << 8) } else { (0u32, 0u32) }
             for l in v.loaded {
                 if l.mesh != o.shown || l.smooth != o.smooth || !l.fits { continue }
-                list.push(Drawn { slot: l.slot, how: 0, object: p.0, look: std.num.min(l.part.to_u64(), o.looks.len() - 1), spread: .Some(spreads.len()) })
+                list.push(Drawn { slot: l.slot, how: 0, object: p.0, look: std.num.min(l.part.to_u64(), o.looks.len() - 1), spread: .Some(spreads.len()), span: near })
+            }
+            if plain is .Some(q) {
+                load(mut v, s, q.0, true)
+                for l in v.loaded {
+                    if l.mesh != q.0 || !l.smooth || !l.fits { continue }
+                    list.push(Drawn { slot: l.slot, how: 0, object: p.0, look: std.num.min(l.part.to_u64(), o.looks.len() - 1), spread: .Some(spreads.len()), span: far, plain: .Some(q.0) })
+                }
             }
             if o.coat is .Some(coat) {
                 load(mut v, s, coat, true)
@@ -568,10 +582,10 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
             spreads.push(all)
         }
     }
-    let falls = s.shower()
-    if falls is .Some(f) {
-        load(mut v, s, f.0, false)
-        for l in v.loaded { if l.mesh == f.0 && !l.smooth && l.fits { list.push(Drawn { slot: l.slot, how: 0, object: FALLS, look: 0 }) } }
+    let falls = s.brought()
+    for n in 0..falls.len() {
+        load(mut v, s, falls[n].mesh, false)
+        for l in v.loaded { if l.mesh == falls[n].mesh && !l.smooth && l.fits { list.push(Drawn { slot: l.slot, how: 0, object: FALLS, look: n }) } }
     }
     // Those with one mesh follow each other, and are drawn as one.
     list.sort_by({ (a: Drawn, b: Drawn) -> Ordering => in_order(a).cmp(in_order(b)) })
@@ -584,10 +598,11 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
     v.worn.clear()
     for i in 0..list.len() {
         let d = list[i]
-        if d.object == FALLS && falls is .Some(f) {
-            push_object(bee_scene.Mat4.identity().m, 2, d, f.1, false, [0.0; 4], 0, 0.0, mut objects)
+        if d.object == FALLS {
+            let f = falls[d.look]
+            push_object(bee_scene.Mat4.identity().m, 2, d, f.look, false, [0.0; 4], 0, 0.0, mut objects)
             for w in [d.slot, (objects.len() / 28 - 1).to_u32(), 1u32, 0u32] { runs.push(w) }
-            let (c, r) = s.meshes[f.0].bounds()
+            let (c, r) = s.meshes[f.mesh].bounds()
             for b in [c.x, c.y, c.z, r] { balls.push(b) }
             continue
         }
@@ -605,7 +620,7 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
         if own.finish.differs > 0.0 && d.tuft.is_none() { own = own.in_its_way(s.luck(d.object)) }
         let look = if tinted { bee_scene.Look { color: [1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.8 } } else { own }
         let fine: f32 = if d.tuft.is_some() { std.f32.from_bits(skin_of(list, d, s.fur_reach(d.object))) } else if look.toon.ink > 0.0 { s.broadest_line(d.object) } else { 0.0 }
-        push_object(if d.spread is .Some(k) { spreads[k][0].m } else { o.place.m }, if tinted { 2 } else { s.soaks(d.object) }, d, look, s.active == .Some(d.object), cover, wear, fine, mut objects)
+        push_object(if d.spread is .Some(k) { spreads[k][0].m } else { o.place.m }, if tinted { 2 } else if d.tuft.is_some() { if s.somebody_of(d.object).is_some() { bee_scene.SOAKS_CLOTH } else { 0 } } else { s.soaks(d.object, d.look) }, d, look, s.active == .Some(d.object), cover, wear, fine, mut objects)
         if d.spread is .Some(k) {
             // The others differ in nothing but their places.
             let first = objects.len() - 28
@@ -614,14 +629,14 @@ priv fn send(mut v: View, s: bee_scene.Scene) -> bool needs { Shim } {
                 for w in [m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14]] { objects.push(w) }
                 for w in 12..28u64 { objects.push(objects[first + w]) }
             }
-            for w in [d.slot, (first / 28).to_u32(), spreads[k].len().to_u32(), d.how] { runs.push(w) }
+            for w in [d.slot, (first / 28).to_u32(), spreads[k].len().to_u32(), d.how | d.span] { runs.push(w) }
         } else if i > 0 && list[i - 1].slot == d.slot && list[i - 1].how == d.how && list[i - 1].spread.is_none() {
             let n = runs.len()
             runs[n - 2] += 1
             continue
         }
         if d.spread.is_none() { for w in [d.slot, i.to_u32(), 1u32, d.how] { runs.push(w) } }
-        let (c, r) = ball_of(mut v, s, if d.tuft.is_some() { o.coat ?? o.shown } else { o.shown })
+        let (c, r) = ball_of(mut v, s, if d.tuft.is_some() { o.coat ?? o.shown } else { d.plain ?? o.shown })
         for f in [c.x, c.y, c.z, r] { balls.push(f) }
     }
     look_up(mut v, s)
@@ -694,13 +709,15 @@ priv fn push_object(m: [f32; 16], soaks: u32, d: Drawn, l: bee_scene.Look, activ
     let all: [f32; 28] = [
         m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14],
         l.color[0], l.color[1], l.color[2], state,
-        l.metallic, l.roughness, std.f32.from_bits(glow(l)), l.glass + (1.0 - l.glass) * (1.0 - l.alpha),
-        cover[0], cover[1], cover[2], cover[3], std.f32.from_bits(wear), std.f32.from_bits(drawn_as(l.toon) | soaks << 13 | (if d.tuft.is_some() { FUR_BIT } else { 0u32 })), std.f32.from_bits(ink_as(l.toon)), fine,
+        l.metallic, l.roughness, std.f32.from_bits(glow(l) | (if soaks == bee_scene.SOAKS_PANE { PANE_BIT } else { 0u32 })), l.glass + (1.0 - l.glass) * (1.0 - l.alpha),
+        cover[0], cover[1], cover[2], cover[3], std.f32.from_bits(wear), std.f32.from_bits(drawn_as(l.toon) | (soaks & 3) << 13 | (if d.tuft.is_some() { FUR_BIT } else { 0u32 })), std.f32.from_bits(ink_as(l.toon)), fine,
     ]
     for f in all { out.push(f) }
 }
 /// Beside how it is drawn: that it is fur.
 const FUR_BIT: u32 = 32768
+/// Beside what it glows with: that it is a pane that drops run down.
+const PANE_BIT: u32 = 0x4000_0000
 /// How something is drawn, as `toon_of` in `common.glsl` reads it: its steps, the darkest of them, and how broad its line is.
 fn drawn_as(t: bee_scene.Toon) -> u32 { t.steps | (t.dark * 1023.0).round().to_u32() << 3 | (t.ink * 1024.0).round().to_u32() << 16 }
 /// Ten bits for each colour of its ink, as the screen has them.

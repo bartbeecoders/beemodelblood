@@ -16,6 +16,10 @@ pub const SCATTER_APART: u64 = 10
 pub const SCATTER_CLEAR: u64 = 11
 pub const SCATTER_ROOM: u64 = 12
 pub const SCATTER_WAYS: u64 = 13
+pub const SCATTER_SWAY: u64 = 14
+pub const SCATTER_VALLEY: u64 = 15
+pub const SCATTER_PATCHES: u64 = 16
+pub const SCATTER_WOOD: u64 = 17
 pub const SCATTER_MOST: f32 = 200000.0
 /// How a message begins that says that there are fewer than wanted.
 pub const FEWER: str = "there is only room for "
@@ -42,6 +46,10 @@ priv fn scatter_params() -> Vec<Param> {
         flag("Clear of others", SCATTER_CLEAR, true, "nothing where something else stands or lies, or where a copy would reach into it. What moves isn't in the way"),
         number("Room", SCATTER_ROOM, 0.0, 1000.0, 0.02, 0.01, "how far they are from other things, in metres"),
         number("Clear of ways", SCATTER_WAYS, 0.0, 100.0, 0.3, 0.01, "how far they are from where somebody walks by an action, in metres; 0: they may be trodden on"),
+        number("Sway", SCATTER_SWAY, 0.0, 4.0, 1.0, 0.01, "how far they lean in the wind of the scene, in waves that go over them; 0: they stand still, as stones"),
+        number("Valleys", SCATTER_VALLEY, -1.0, 1.0, 0.0, 0.01, "above 0 more of them stand where the ground is lower than around it, and below 0 more on what is higher"),
+        number("Clearings", SCATTER_PATCHES, 0.0, 1.0, 0.0, 0.01, "how much of it stays bare, in large patches with soft edges"),
+        flag("One wood", SCATTER_WOOD, false, "it keeps as far from the copies of the others that have this as from its own, as trees of several kinds in one wood"),
     ]
 }
 /// Which of its modifiers put copies on it: grass and flowers may share a meadow.
@@ -90,7 +98,7 @@ priv fn strew(mut s: Scene, by: [u64], all: bool) {
     for i in s.with_children(by) { went[i] = true }
     for i in by { went[i] = true }
     let (shape, bone) = (false, false)
-    for i in 0..went.len() { if went[i] { if s.objects[i].what == .Mesh { shape = true } else { bone = true } } }
+    for i in 0..went.len() { if went[i] { if s.objects[i].what == .Mesh { shape = true } else { bone = true; if s.objects[i].is_path() { shape = true } } } }
     for i in 0..s.objects.len() {
         if s.objects[i].modifiers.is_empty() && !went[i] { continue }
         let l = s.objects[i].scatters()
@@ -115,6 +123,7 @@ priv fn strew(mut s: Scene, by: [u64], all: bool) {
         }
         s.sown_late.retain({ q => q != i })
     }
+    plain_trees(mut s)
 }
 priv fn sow(s: Scene, i: u64, k: u64) -> (Vec<Mat4>, Option<str>) {
     let none: Vec<Mat4> = []
@@ -159,13 +168,32 @@ priv fn sow(s: Scene, i: u64, k: u64) -> (Vec<Mat4>, Option<str>) {
     let way = if v[SCATTER_CLEAR] >= 0.5 { things_near(s, i, points, wide * largest + room, tall * largest + room) } else { Hurdles {} }
     let trod = if v[SCATTER_WAYS] > 0.0 { trodden(s, points, v[SCATTER_WAYS] + wide * largest) } else { [] }
     let apart = v[SCATTER_APART]
+    // Beside roads and rivers, and not on them.
+    let ways = if v[SCATTER_CLEAR] >= 0.5 { courses_in(s, i, false) } else { [] }
+    let (lows, patches) = (v[SCATTER_VALLEY], v[SCATTER_PATCHES])
+    let (from_low, from_high) = box_of_points(points)
+    let across = (from_high.x - from_low.x).max(from_high.y - from_low.y)
+    let land: Option<Relief> = if lows != 0.0 { Relief.of(s.meshes[s.objects[i].mesh], 200.0) } else { .None }
+    let valley: Vec<f32> = if land is .Some(l) { l.valleys(l.step * 18.0) } else { [] }
+    let tries = if lows != 0.0 || patches > 0.0 { TRIES * 3 } else { TRIES }
     // Of each cell the last that stands in it, and for each the one before it.
     let heads: Map<u64, u32> = Map.new()
     let before: Vec<u32> = []
     let stood: Vec<Vec3> = []
     let out: Vec<Mat4> = Vec.with_capacity(many)
+    // Those of the same wood that stand already.
+    if apart > 0.0 && v[SCATTER_WOOD] >= 0.5 { for q in s.objects[i].scatters() {
+        if q >= k || s.objects[i].modifiers[q].values[SCATTER_WOOD] < 0.5 { continue }
+        for w in s.strewn(i, q) {
+            let p = place.times(w).point(Vec3.zero())
+            let key = cell_key(p, apart, 0, 0, 0)
+            before.push(heads.lookup(key) ?? NIL)
+            heads.insert(key, stood.len().to_u32())
+            stood.push(p)
+        }
+    } }
     let n: u32 = 0
-    while out.len() < many && n.to_u64() < many * TRIES + 200 {
+    while out.len() < many && n.to_u64() < many * tries + 200 {
         n += 1
         let r = (luck_of(n, seed, 1).to_f64() + luck_of(n, seed, 2).to_f64() / 16777216.0) * sum
         let (from, to) = (0u64, sums.len() - 1)
@@ -182,6 +210,10 @@ priv fn sow(s: Scene, i: u64, k: u64) -> (Vec<Mat4>, Option<str>) {
         let a = points[g.0[0].to_u64()]
         let p = a.plus(points[g.0[1].to_u64()].minus(a).times(x)).plus(points[g.0[2].to_u64()].minus(a).times(y))
         let size = v[SCATTER_SIZE] * (1.0 + v[SCATTER_SIZES] * (luck_of(n, seed, 5) * 2.0 - 1.0)).max(0.05)
+        let here = back.point(p)
+        if land is .Some(l) && luck_of(n, seed, 7) > held_in(0.42 + 0.95 * lows * valley[l.nearest(here.x, here.y)] + 0.5 * (1.0 - lows.abs())) { continue }
+        if patches > 0.0 && luck_of(n, seed, 8) > held_in((swell(p.x * 7.0 / across, p.y * 7.0 / across, 6001).0 * 1.3 + swell(p.x * 19.0 / across, p.y * 19.0 / across, 6002).0 * 0.4 + 0.72 - patches * 1.1) * 4.0) { continue }
+        if ways.any({ w => w.is_on(here, wide * size * 0.3) }) { continue }
         if apart > 0.0 && has_near(heads, before, stood, p, apart) { continue }
         if trod.any({ w => is_on_way(p, w, v[SCATTER_WAYS] + wide * size * 0.5) }) { continue }
         if way.meets(p, wide * size + room, tall * size + room, tall * size * 0.05) { continue }

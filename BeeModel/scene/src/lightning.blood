@@ -1,0 +1,275 @@
+/// Lightning: when it strikes, how it lights the sky and all below it, its bolt, and the thunder that comes after it, later the farther away it is. Strikes come by
+/// themselves by a seed, or at frames that somebody chose, and are the same each time.
+namespace bee_scene
+
+/// The values of a `Weather` that say how much lightning there is, and by which seed; after them come those that somebody chose, three numbers each.
+const BOLTS: u64 = 6
+const CHOSEN: u64 = 8
+pub const BOLTS_MOST: f32 = 2.0
+/// So many can be chosen in one scene.
+pub const STRIKES_MOST: u64 = 200
+/// How fast thunder comes, in metres a second.
+pub const SOUND_SPEED: f32 = 343.0
+/// A strike may be so near and so far, in metres.
+pub const STRIKE_NEAR: f32 = 50.0
+pub const STRIKE_FAR: f32 = 8000.0
+/// So many seconds one of them lights. It shines up twice in it and no more: screens that flash more often than three times a second are dangerous for some.
+priv const SHINES_FOR: f32 = 0.6
+/// So many seconds are from one to the next at least, of those that come by themselves.
+pub const STRIKE_APART: f32 = 1.5
+
+/// A flash of lightning. `at`: its frame. `toward`: where it strikes, in degrees from X to Y, seen from whoever looks. `far`: how many metres away.
+@derive(Copy, Eq, Show)
+pub struct Strike { pub at: f32, pub toward: f32, pub far: f32 }
+pub fn Strike.is_sound(s: Strike) -> bool { within(s.at, -1.0e6, 1.0e6) && within(s.toward, -3600.0, 3600.0) && within(s.far, STRIKE_NEAR, STRIKE_FAR) }
+/// How many seconds after it the thunder is heard.
+pub fn Strike.later(s: Strike) -> f32 { s.far / SOUND_SPEED }
+/// Those that somebody chose.
+pub fn Object.strikes(o: Object) -> Vec<Strike> {
+    let out: Vec<Strike> = []
+    let .Some(l) = o.lamp else { return out }
+    if l.kind != WEATHER { return out }
+    let k = CHOSEN
+    while k + 2 < l.values.len() && out.len() < STRIKES_MOST {
+        let s = Strike { at: l.values[k], toward: l.values[k + 1], far: l.values[k + 2] }
+        if s.is_sound() { out.push(s) }
+        k += 3
+    }
+    out
+}
+pub fn Scene.set_strikes(mut s: Scene, i: u64, to: [Strike]) {
+    let .Some(w) = s.objects[i].weather() else { return }
+    let v = w.values()
+    for b in to { for x in [b.at, b.toward, b.far] { v.push(x) } }
+    // What was there before is longer, and would stay.
+    let new: Option<bee_files.Lamp> = .Some(bee_files.Lamp { kind: WEATHER, values: move v })
+    if s.objects[i].lamp == new { return }
+    s.touch_place(i)
+    s.objects[i].lamp = move new
+}
+
+/// The frames of a shot, or of all of the scene.
+priv struct Spell { shot: Option<u64>, veil: Set<u32>, from: f32, to: f32 }
+/// All that light up in those frames, in their order.
+priv fn strikes_in(s: Scene, x: Spell) -> Vec<Strike> {
+    let out: Vec<Strike> = []
+    let (at, had) = weather_in(s, x.shot, x.veil, x.from)
+    let .Some(w) = had else { return out }
+    let long = SHINES_FOR * s.film.rate
+    if w.bolts > 0.0 {
+        // Each has a span of time of its own, and strikes somewhere in its middle.
+        let span = (7.0 / w.bolts).max(STRIKE_APART / 0.4)
+        let first = ((x.from - long - s.film.first.to_f32()) / s.film.rate / span).floor().to_i64()
+        let last = ((x.to - s.film.first.to_f32()) / s.film.rate / span).floor().to_i64()
+        for n in first..last + 1 {
+            let c = tossed(w.seed.to_bits().to_u64() * 8 + 90_001, n)
+            let d = tossed(w.seed.to_bits().to_u64() * 8 + 90_002, n)
+            if d[0] > 0.88 { continue }
+            let b = Strike { at: s.film.first.to_f32() + (n.to_f32() + 0.2 + 0.6 * c[0]) * span * s.film.rate, toward: (c[1] * 360.0).round(), far: 250.0 + 2600.0 * c[2] * c[2] }
+            b.at = b.at.round()
+            if b.at + long >= x.from && b.at < x.to { out.push(b) }
+        }
+    }
+    if at is .Some(i) { for b in s.objects[i].strikes() { if b.at + long >= x.from && b.at < x.to { out.push(b) } } }
+    out.sort_by({ (a: Strike, b: Strike) -> Ordering => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } })
+    out
+}
+/// All of the shot that is looked at, or of the scene.
+pub fn Scene.strikes(s: Scene) -> Vec<Strike> {
+    let (from, to) = if s.shot_now() is .Some(k) { (s.movie.shots[k].start, shot_end(s.movie.shots[k])) } else { (s.film.first, s.film.last + 1) }
+    [b for b in strikes_in(s, Spell { shot: s.shot_now(), veil: s.veil(), from: from.to_f32(), to: to.to_f32() }) if b.at >= from.to_f32()]
+}
+
+/// How bright it is now, from 0 to about 1, and which one that is.
+@derive(Copy, Eq)
+pub struct Flash { pub much: f32, pub of: Strike }
+pub fn Scene.flash(s: Scene) -> Option<Flash> {
+    // Most scenes have no weather, and are asked often.
+    if s.weather_over().is_none() { return .None }
+    let (f, part) = drawn_at(s)
+    let now = f.to_f32() + part
+    let best: Option<Flash> = .None
+    for b in strikes_in(s, Spell { shot: s.shot_now(), veil: s.veil(), from: now, to: now + 1.0e-3 }) {
+        let t = (now - b.at) / s.film.rate
+        if t < -1.0e-4 { continue }
+        let c = tossed(b.at.to_bits().to_u64(), 5)
+        let again = 0.14 + 0.1 * c[0]
+        let much = (-t.max(0.0) / 0.05).exp() + (if t >= again { (0.55 + 0.3 * c[1]) * (-(t - again) / 0.1).exp() } else { 0.0 })
+        // In steps, so that the sky isn't made anew for what nobody sees.
+        much = (much * 16.0).round() / 16.0
+        if much > 0.0 && (if best is .Some(h) { much > h.much } else { true }) { best = .Some(Flash { much: much.min(1.0), of: b }) }
+    }
+    best
+}
+/// A near one is brighter.
+fn Strike.strong(b: Strike) -> f32 { (900.0 / (b.far + 200.0)).sqrt().max(0.35).min(1.6) }
+/// Towards the cloud that it comes out of.
+fn Strike.way(b: Strike) -> Vec3 {
+    let (s, c) = (b.toward * RAD).sin_cos()
+    let (z, r) = (38.0 * RAD).sin_cos()
+    Vec3.new(c * r, s * r, z)
+}
+/// The light that it casts: as that of a sun, for a moment. In a cartoon less, so that its bolt stands out.
+fn Flash.beam(f: Flash, drawn: bool) -> Beam { Beam { to: f.of.way(), power: (if drawn { 2.4 } else { 5.5 }) * f.much * f.of.strong(), size: 5.0, color: Vec3.new(0.74, 0.84, 1.0) } }
+
+// ---- its bolt
+/// So far from the eye the bolt is drawn, in metres, whatever the distance of the strike: what is further away than that is behind it.
+priv const BOLT_FROM: f32 = 140.0
+priv const BOLT_TO: f32 = 450.0
+/// The mesh of it, and what that looks like. `mist`: what of its light the air takes is added to it, so that it is seen through rain.
+priv fn bolt_mesh(f: Flash, eye: Vec3, drawn: bool) -> Mesh {
+    let to = Fallen { points: [], starts: [0], corners: [] }
+    let (s, c) = (f.of.toward * RAD).sin_cos()
+    let out = Vec3.new(c, s, 0.0)
+    let side = Vec3.new(s, -c, 0.0)
+    let far = f.of.far.max(BOLT_FROM).min(BOLT_TO)
+    // A far one is lower over the horizon.
+    let high = far * (0.35 + 0.35 * f.of.strong().min(1.2))
+    let seed = f.of.at.to_bits().to_u64() ^ f.of.toward.to_bits().to_u64() << 7
+    let foot = Vec3.new(eye.x + out.x * far, eye.y + out.y * far, eye.z - far * 0.02)
+    let n: u64 = if drawn { 7 } else { 44 }
+    let way: Vec<Vec3> = []
+    let lean = (tossed(seed, 1)[0] - 0.5) * 0.5
+    let x: f32 = 0.0
+    for k in 0..n + 1 {
+        let t = k.to_f32() / n.to_f32()
+        let c = tossed(seed, k.to_i64() + 10)
+        if drawn { x = (if k % 2 == 0 { -0.06f32 } else { 0.06 }) * (1.2 - t * 0.6) * (0.7 + 0.6 * c[0]) } else { x += (c[0] - 0.5) * 0.055 + (if c[1] > 0.86 { (c[2] - 0.5) * 0.12 } else { 0.0 }) }
+        way.push(foot.plus(side.times((x + lean * (1.0 - t)) * high)).plus(Vec3.new(0.0, 0.0, high * (1.0 - t))))
+    }
+    let broad = high * (if drawn { 0.032 } else { 0.0026 + 0.0014 * f.much })
+    ribbon(mut to, way, side, broad, if drawn { 0.0 } else { 0.5 })
+    // It branches on its way down.
+    for b in 0u64..(if drawn { 2 } else { 9 }) {
+        let c = tossed(seed, b.to_i64() + 500)
+        let from = (if drawn { 2 + b * 2 } else { 3 + (c[0] * 30.0).to_u64() })
+        let at = way[from]
+        let turn: f32 = if b % 2 == 0 { 1.0 } else { -1.0 }
+        let arm: Vec<Vec3> = [at]
+        let many: u64 = if drawn { 3 } else { 6 + (c[1] * 12.0).to_u64() }
+        let step = high / n.to_f32() * (if drawn { 0.8 } else { 0.9 })
+        for k in 0..many {
+            let d = tossed(seed, (b * 64 + k).to_i64() + 9000)
+            at = at.plus(side.times(step * turn * (if drawn { if k % 2 == 0 { 1.1 } else { -0.1 } } else { 0.25 + 1.3 * d[0] }))).plus(Vec3.new(0.0, 0.0, -step * (if drawn { 0.6 } else { 0.25 + 0.7 * d[1] })))
+            arm.push(at)
+        }
+        ribbon(mut to, arm, side, broad * (if drawn { 0.6 } else { 0.5 }), 0.0)
+    }
+    let Fallen { points, starts, corners } = move to
+    Mesh { points, starts, corners }
+}
+/// A band along a way that gets narrower to its end, where `left` of it is there.
+priv fn ribbon(mut to: Fallen, way: [Vec3], side: Vec3, broad: f32, left: f32) {
+    let n = way.len() - 1
+    // At a corner it goes half of each way, so that it is as broad there.
+    let edge: Vec<Vec3> = []
+    for k in 0..n + 1 {
+        let d = way[std.num.min(k + 1, n)].minus(way[if k == 0 { 0 } else { k - 1 }])
+        let e = Vec3.new(side.x * -d.z, side.y * -d.z, d.dot(side))
+        edge.push((if e.length() > 1.0e-6 { e.unit() } else { side }).times(broad * (1.0 - (1.0 - left) * k.to_f32() / n.to_f32())))
+    }
+    for k in 0..n { add_fallen(mut to, [way[k].minus(edge[k]), way[k + 1].minus(edge[k + 1]), way[k + 1].plus(edge[k + 1]), way[k].plus(edge[k])]) }
+}
+/// How bright its bolt has to be for what the air between takes of it.
+priv fn bolt_look(s: Scene, f: Flash, drawn: bool) -> Look {
+    let far = f.of.far.max(BOLT_FROM).min(BOLT_TO)
+    let more: f32 = 1.0
+    if s.mist() is .Some(m) {
+        let high = far * 0.3
+        let part = if m.height > 0.0 { m.height / high * (1.0 - (-high / m.height).exp()) } else { 1.0 }
+        more = (m.amount * far * part).min(12.0).exp()
+    }
+    if drawn { return Look { color: [1.0, 0.95, 0.45], glow: [1.0, 0.95, 0.5], strength: 1.6 * more, toon: Toon { steps: 2, dark: 0.9 } } }
+    Look { color: [0.9, 0.94, 1.0], glow: [0.86, 0.91, 1.0], roughness: 1.0, strength: (4.0 + 26.0 * f.much) * more }
+}
+
+// ---- its thunder
+/// Among the sounds of the weather. There are three of each: of a near one and of a far one, each outside and as in a room.
+const THUNDERS: u64 = WEATHERED + 0x1000
+priv const THUNDER_TAKES: u64 = 3
+priv const THUNDER_LONG: f32 = 7.0
+priv fn thunder_of(b: Strike, inside: bool, at: f64, loud: f32) -> Heard {
+    let n = (tossed(b.at.to_bits().to_u64(), 77)[0] * THUNDER_TAKES.to_f32()).to_u64() % THUNDER_TAKES
+    let near = b.far < 900.0
+    let strong = (700.0 / (b.far + 250.0)).min(1.5).pow(0.6)
+    Heard { sound: THUNDERS + n * 4 + (if near { 2 } else { 0 }) + (if inside { 1 } else { 0 }), at, long: THUNDER_LONG.to_f64(), loud: loud * strong, rise: 0.003, fall: 1.5, room: 0.25 }
+}
+/// The thunder of the shot that is looked at, or of all of the scene.
+fn Scene.thunder_heard(s: Scene, mut out: Vec<Heard>) {
+    let x = Spell { shot: s.shot_now(), veil: s.veil(), from: s.film.first.to_f32(), to: s.film.last.to_f32() + 1.0 }
+    let .Some(w) = weather_in(s, x.shot, x.veil, x.from).1 else { return }
+    let inside = is_indoors(s, x.veil)
+    for b in strikes_in(s, x) { if b.at >= x.from { out.push(thunder_of(b, inside, ((b.at - 0.0) / s.film.rate + b.later()).to_f64(), w.sound)) } }
+}
+/// In the film it comes as long after the flash as in the world, though another shot may be there by then: if that is in a room, it sounds so.
+fn Scene.thunder_in_film(s: Scene, mut out: Vec<Heard>) {
+    let rate = s.film.rate.to_f64()
+    // When each shot begins, and whether it is in a room.
+    let shots: Vec<(f64, bool)> = []
+    let first: i64 = 0
+    let all: Vec<(Strike, f64, f32)> = []
+    for k in 0..s.movie.shots.len() {
+        let o = s.movie.shots[k]
+        let veil: Set<u32> = Set.new()
+        s.leaves_out(k, mut veil)
+        shots.push((first.to_f64() / rate, o.card.is_none() && is_indoors(s, veil)))
+        if o.card.is_none() {
+            let x = Spell { shot: .Some(k), veil, from: o.start.to_f32(), to: shot_end(o).to_f32() }
+            if weather_in(s, x.shot, x.veil, x.from).1 is .Some(w) { for b in strikes_in(s, x) { if b.at >= x.from { all.push((b, (first.to_f64() + (b.at - x.from).to_f64()) / rate, w.sound)) } } }
+        }
+        first += o.length.to_i64()
+    }
+    let end = first.to_f64() / rate
+    for a in all {
+        let at = a.1 + a.0.later().to_f64()
+        if at >= end { continue }
+        let inside = false
+        for q in shots { if q.0 <= at { inside = q.1 } }
+        let h = thunder_of(a.0, inside, at, a.2)
+        h.long = h.long.min(end - at + 0.5)
+        out.push(h)
+    }
+}
+/// One of them: what crackles first where it is near, and then rolls, deeper and deeper.
+priv fn thunder_sound(number: u64) -> Vec<f32> {
+    let k = number - THUNDERS
+    let (near, inside) = (k % 4 >= 2, k % 2 == 1)
+    let d = Hiss { at: 60_013 + (k / 4).to_u32() * 97 + (if near { 11 } else { 0 }) }
+    let n = (THUNDER_LONG * 48_000.0).to_u64()
+    let noise: Vec<f32> = [d.toss() * 2.0 - 1.0 for _ in 0..n]
+    // It comes in several blows, each later and weaker than the one before.
+    let blows: Vec<(f32, f32, f32)> = []
+    let t: f32 = if near { 0.01 } else { 0.25 }
+    while t < 4.5 {
+        let much = (-t * (if near { 0.75 } else { 0.5 })).exp() * (0.45 + 0.75 * d.toss())
+        blows.push((t, much, 0.16 + 0.5 * d.toss()))
+        t += 0.16 + 0.62 * d.toss()
+    }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let (x, y, z) = (0.0f32, 0.0f32, 0.0f32)
+    let crack: f32 = 0.0
+    for i in 0..n {
+        let t = i.to_f32() / 48_000.0
+        let much: f32 = 0.0
+        for b in blows { if t > b.0 { much += b.1 * ((t - b.0) * (if near { 90.0 } else { 9.0 })).min(1.0) * (-(t - b.0) / b.2).exp() } }
+        // The high ones die away on a long way.
+        let high = (if near { 900.0 * (-t * 1.6).exp() + 70.0 } else { 130.0 * (-t * 0.5).exp() + 45.0 }) / 48_000.0 * 2.0 * std.f32.PI
+        x += (noise[i] - x) * high
+        y += (x - y) * high
+        z += (y - z) * 0.0026
+        let v = (y - z) * much * (if near { 3.2 } else { 6.5 }) / high.sqrt()
+        if near && t < 0.9 {
+            // Cloth that is torn.
+            if i % 53 == 0 { crack = if d.toss() > 0.62 { d.toss() } else { crack * 0.55 } }
+            v += noise[i] * crack * 0.5 * (-t * 5.5).exp() * (t * 300.0).min(1.0)
+        }
+        out.push(v)
+    }
+    if inside { sieved(mut out, 25.0, 190.0) }
+    let sum: f64 = 0.0
+    let some = 96_000u64
+    for v in out[..some] { sum += (v * v).to_f64() }
+    let k2 = ((if inside { 0.07 } else { 0.24 }) / (sum / some.to_f64()).sqrt().max(1.0e-9)).to_f32()
+    for i in 0..n { out[i] = (out[i] * k2).tanh() }
+    out
+}

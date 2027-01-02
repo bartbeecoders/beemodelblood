@@ -1,0 +1,135 @@
+/// Roads, rivers and woods on landscapes, by commands.
+namespace bee_ops
+
+/// "x,y x,y" as places seen from above; z may be there too, and isn't asked.
+priv fn spots_read(t: str) -> Result<Vec<bee_scene.Vec3>, str> {
+    let why = "places are X and Y with a space between one and the next, as in \"-40,0 0,12 40,5\""
+    let out: Vec<bee_scene.Vec3> = []
+    for part in t.replace(";", " ").replace("\n", " ").split(" ") {
+        if part.is_empty() { continue }
+        let .Some(v) = numbers_read(part) else { return .Err(why) }
+        if v.len() < 2 || v.len() > 3 || !v.all({ x => x.abs() <= 1.0e6 }) { return .Err(why) }
+        out.push(bee_scene.Vec3.new(v[0], v[1], 0.0))
+    }
+    if out.len() > bee_scene.PATH_MOST { return .Err("a path goes through ${bee_scene.PATH_MOST} points at most") }
+    .Ok(out)
+}
+/// The modifier of that course there is, or a new one.
+priv fn course_had(s: bee_scene.Scene, i: u64, kind: u64, path: u64) -> bee_scene.Modifier {
+    for m in s.objects[i].modifiers { if m.kind == kind && m.object == .Some(path) { return m } }
+    let m = bee_scene.Modifier.new(kind)
+    m.object = .Some(path)
+    m
+}
+priv fn held_value(g: bee_commands.Given, word: str, low: f32, high: f32, mut to: f32) -> Result<(), str> {
+    let .Some(v) = g.number(word) else { return .Ok(()) }
+    if !(v >= low && v <= high) { return .Err("$word is from ${in_short(low)} to ${in_short(high)}") }
+    to = v
+    .Ok(())
+}
+priv fn road_order(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let i = land_named_in(s, g.text("on"))?
+    let path: u64 = 0
+    let new = false
+    if g.text("points") is .Some(t) {
+        if g.text("path").is_some() { return .Err("give one of path and points") }
+        let all = spots_read(t)?
+        if all.len() < 2 { return .Err("a road goes through two places at least") }
+        let at = s.objects[i].place.point(bee_scene.Vec3.zero())
+        path = s.add_path((g.text("name") ?? "Road").trim(), [bee_scene.Vec3.new(p.x - at.x, p.y - at.y, 0.0) for p in all], g.flag("round") == .Some(true), at)
+        new = true
+    } else { path = path_asked(s, g.text("path"))? }
+    let m = course_had(s, i, bee_scene.ROAD, path)
+    let fresh = !s.objects[i].modifiers.any({ o => o.kind == bee_scene.ROAD && o.object == .Some(path) })
+    held_value(g, "wide", 0.3, 100.0, mut m.values[bee_scene.ROAD_WIDE])?
+    held_value(g, "beside", 0.0, 50.0, mut m.values[bee_scene.ROAD_SIDE])?
+    let look = g.text("look")
+    if fresh || look.is_some() {
+        let k = bee_scene.ROAD_LOOKS.find_index({ n => look == .Some(n.clone()) }) ?? 0
+        m.values[bee_scene.ROAD_SLOT] = s.stuffs_for(i, bee_scene.road_looks(k)).to_f32()
+        // Only a road of our time has lines.
+        m.values[bee_scene.ROAD_LINES] = if k == 0 { 1.0 } else { 0.0 }
+    }
+    if g.flag("lines") is .Some(l) { m.values[bee_scene.ROAD_LINES] = if l { 1.0 } else { 0.0 } }
+    if s.lay_road(i, path, m.values[bee_scene.ROAD_WIDE] * 0.5) is .Err(why) { return .Err(why.clone()) }
+    if !s.put_course(i, m) { return .Err("${s.objects[i].name}: $TOO_MANY") }
+    if (new || s.objects[path].hung.is_none()) && s.hang(path, i) is .Err(why) { return .Err(why.clone()) }
+    if s.objects[path].folder == 0 { s.objects[path].folder = s.objects[i].folder }
+    s.select_only([path])
+    s.settle(true)
+    let long = if s.curve(path) is .Some(c) { c.long() } else { 0.0 }
+    let n = s.bridges(i, path)
+    .Ok("${s.objects[path].name} is a road on ${s.objects[i].name}: ${in_short(long.round())} metres long and ${in_short(m.values[bee_scene.ROAD_WIDE])} wide${if n == 0 { "" } else if n == 1 { ", with a bridge" } else { ", with $n bridges" }}. object.follow path=${bee_commands.quoted(s.objects[path].name)} has something go along it")
+}
+priv fn river_order(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let i = land_named_in(s, g.text("on"))?
+    let had: Option<u64> = .None
+    if g.text("name") is .Some(n) { if s.named(n.trim()) is .Some(k) { for m in s.objects[i].modifiers { if m.is_river() && m.object == .Some(k) { had = .Some(k) } } } }
+    let place = s.objects[i].place
+    let .Some(back) = place.inverse() else { return .Err("${s.objects[i].name} is flat: a scale is 0") }
+    let m = course_had(s, i, bee_scene.RIVER, had ?? s.objects.len())
+    held_value(g, "wide", 0.3, 500.0, mut m.values[bee_scene.RIVER_WIDE])?
+    held_value(g, "deep", 0.05, 100.0, mut m.values[bee_scene.RIVER_DEEP])?
+    held_value(g, "banks", 0.0, 200.0, mut m.values[bee_scene.RIVER_BANK])?
+    held_value(g, "seed", 0.0, 999999.0, mut m.values[bee_scene.RIVER_SEED])?
+    let from = bee_scene.Vec3.zero()
+    if g.text("from") is .Some(t) {
+        let all = spots_read(t)?
+        if all.len() != 1 { return .Err("from is a place as 40,60, along X and Y") }
+        from = all[0]
+    } else if had is .Some(k) && s.curve(k) is .Some(c) { from = c.spot(0.0).0 } else { return .Err("from is where it begins, as from=40,60") }
+    let half = m.values[bee_scene.RIVER_WIDE] * 0.5
+    let points = match s.river_from(i, back.point(bee_scene.Vec3.new(from.x, from.y, place.point(bee_scene.Vec3.zero()).z)), half, m.values[bee_scene.RIVER_DEEP], m.values[bee_scene.RIVER_SEED].max(0.0).to_u32()) { .Ok(p) => p.clone(), .Err(why) => return .Err(why.clone()) }
+    let path = if had is .Some(k) { k } else {
+        let n = s.add_path((g.text("name") ?? "River").trim(), points, false, bee_scene.Vec3.zero())
+        s.objects[n].folder = s.objects[i].folder
+        n
+    }
+    s.lay_river(i, path, points)
+    if had.is_none() {
+        m.object = .Some(path)
+        m.values[bee_scene.RIVER_SLOT] = s.stuffs_for(i, [bee_scene.river_look()]).to_f32()
+    }
+    if !s.put_course(i, m) { return .Err("${s.objects[i].name}: $TOO_MANY") }
+    if had.is_none() && s.hang(path, i) is .Err(why) { return .Err(why.clone()) }
+    s.settle(true)
+    // Roads that it crosses get bridges.
+    s.lay_again(i, false)
+    s.select_only([path])
+    s.settle(true)
+    let c = s.curve(path)
+    let (long, end) = if c is .Some(c) { (c.long(), c.spot(c.long()).0) } else { (0.0f32, from) }
+    let coarse = s.squares_of(i) * 2.5 > m.values[bee_scene.RIVER_WIDE]
+    .Ok("${s.objects[path].name} runs ${in_short(long.round())} metres down to ${in_short(end.x.round())},${in_short(end.y.round())}${if s.land(i) is .Some(l) && l.has_water() { ", into the ${if l.kind == bee_scene.ISLAND { "sea" } else { "lake" }}" } else { ", where the landscape ends" }}${if coarse { ". The squares of ${s.objects[i].name} are large for it: more cells make its banks smoother" } else { "" }}")
+}
+priv fn forest_order(mut s: bee_scene.Scene, g: bee_commands.Given) -> Result<str, str> {
+    let i = land_named_in(s, g.text("on"))?
+    let l = s.land(i) ?? bee_scene.Land.new(0)
+    let amount = g.number("amount") ?? 0.5
+    if !(amount >= 0.0 && amount <= 1.0) { return .Err("amount is from 0, which takes the wood away, to 1") }
+    if amount == 0.0 {
+        s.fell(i)
+        s.settle(true)
+        return .Ok("${s.objects[i].name} has no wood")
+    }
+    let kinds: Vec<u64> = []
+    let names = if g.text("kinds") is .Some(t) { [w.trim().clone() for w in t.split(",")] } else { bee_scene.usual_wood(l.look) }
+    for n in names {
+        let .Some(k) = bee_scene.tree_named(n) else { return .Err("no tree is called $n. There are ${std.text.join(bee_scene.tree_kinds(), ", ")}") }
+        if bee_scene.IVY == k { return .Err("ivy grows on something, and not in a wood") }
+        if !kinds.contains(k) { kinds.push(k) }
+    }
+    if kinds.len() > 6 { return .Err("a wood has 6 kinds of trees at most") }
+    let seed: f32 = 1.0
+    held_value(g, "seed", 0.0, 999999.0, mut seed)?
+    let was = s.objects[i].wood()
+    let leafy = g.flag("leafy") ?? (if was.is_empty() { false } else if s.objects[i].modifiers[was[0]].object is .Some(t) { s.is_leafy(t) } else { false })
+    let toon = s.usual_toon()
+    if s.forest(i, kinds, amount, leafy, seed.to_u32()) is .Err(why) { return .Err(why.clone()) }
+    if toon is .Some(t) { let _ = s.draw_like([s.objects[i].modifiers[k].object ?? i for k in s.objects[i].wood()], t) }
+    s.select_only([i])
+    s.settle(true)
+    let n: u64 = 0
+    for k in s.objects[i].wood() { n += s.strewn(i, k).len() }
+    .Ok("$n trees stand on ${s.objects[i].name}: ${std.text.join([bee_scene.tree_kinds()[k].clone() for k in kinds], ", ")}")
+}
